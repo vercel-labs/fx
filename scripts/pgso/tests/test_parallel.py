@@ -272,7 +272,10 @@ class PlanAndIsolationTests(unittest.TestCase):
         self.assertEqual({"verify-tui-resume": 3, "verify-tui-auth-source-selection": 2}, split)
         assigned = [name for row in plan["behavior"] for name in row["scenarios"].split(",")]
         expected = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
-        self.assertCountEqual([s.name for s in expected.candidate_scenarios], assigned)
+        self.assertCountEqual(
+            [s.name for s in (*expected.candidate_scenarios, *expected.pr_ci_only_scenarios)],
+            assigned,
+        )
         self.assertFalse(any("parts" in row for row in plan["training"]))
 
     def test_parts_share_the_pool_and_do_not_publish_an_incomplete_scenario(self) -> None:

@@ -103,8 +103,8 @@ pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older
-/// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
-/// the text.
+/// conversation archives, for the first `max_search_phrases` of `phrases`;
+/// the text names any others. Caller owns the text.
 pub fn search(alloc: Allocator, store: Store, phrases: []const []const u8) ![]u8 {
     return records.search(alloc, store, phrases, records.search_result_limit);
 }
@@ -303,7 +303,12 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     if (turns.len == 0) return error.NothingToCompact;
     if (caller.bindsReasoning() and !request.fold_every_turn) {
         if (caller.compactsWithProvider()) {
-            const provider_window = try window.atTurnStart(out, request.history, request.active, chosen);
+            // A model that drops the reasoning of what follows its block
+            // gets a block of everything, and no turn stays after it.
+            const provider_window = if (caller.keeps_turns_after_block)
+                try window.atTurnStart(out, request.history, request.active, chosen)
+            else
+                try window.chooseEverything(out, request.history, request.active, request.size, route) orelse return error.NothingToCompact;
             const provider_turns = try turnsFrom(out, provider_window.older, request.append_messages);
             if (try compactWithProvider(work, request, arena, provider_window, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;

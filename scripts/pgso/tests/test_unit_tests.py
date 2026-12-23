@@ -59,7 +59,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
     def test_the_unit_test_artifact_has_its_own_layout(self) -> None:
         self.assertEqual("fx-test", self.paths.control_binary.name)
         self.assertEqual("unit-tests.bc", self.paths.bitcode.name)
-        self.assertEqual(("aarch64-linux", "x86_64-linux"), unit_tests.TARGETS)
+        self.assertEqual(("aarch64-linux", "x86_64-linux", "aarch64-macos"), unit_tests.TARGETS)
 
     def test_every_function_is_marked_minsize_and_cold_before_the_profile_use_passes(self) -> None:
         argv = unit_tests.optimize_argv(self.toolchain(), self.paths)
@@ -440,11 +440,41 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertTrue((self.paths.logs / "crashed-retry.json").is_file())
         self.assertIn(f"logs: {self.paths.logs / 'crashed.json'} and {self.paths.logs / 'crashed-retry.json'}", str(raised.exception))
 
-    def test_the_step_refuses_a_target_that_is_not_linux(self) -> None:
-        toolchain = types.SimpleNamespace(target="aarch64-macos", platform=macos)
-        with self.assertRaisesRegex(PgsoError, "only on Linux"):
+    def test_the_step_refuses_an_unsupported_target(self) -> None:
+        toolchain = types.SimpleNamespace(target="x86_64-macos", platform=macos)
+        with self.assertRaisesRegex(PgsoError, "do not support target"):
             unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "output")
         self.assertFalse((self.root / "output").exists())
+
+    def test_differential_unit_tests_pass_on_parity_and_fail_on_divergence(self) -> None:
+        ctrl = self.write_executable(
+            "ctrl-pass",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...OK\\nAll 2 tests passed.\\n')",
+        )
+        cand_ok = self.write_executable(
+            "cand-pass",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...OK\\nAll 2 tests passed.\\n')",
+        )
+        res = unit_tests.run_differential_tests(ctrl, cand_ok, self.root, self.paths.logs, target="aarch64-linux", shard=(1, 3))
+        self.assertEqual(2, res["passed"])
+        self.assertEqual(0, res["mismatches"])
+
+        cand_fail = self.write_executable(
+            "cand-fail",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...FAIL (WrongValue)\\n1 passed; 0 skipped; 1 failed.\\n')\nsys.exit(1)",
+        )
+        with self.assertRaisesRegex(PgsoError, "diverged from ReleaseSafe control"):
+            unit_tests.run_differential_tests(ctrl, cand_fail, self.root, self.paths.logs, target="aarch64-linux", shard=(1, 3))
+        diff_doc = json.loads((self.paths.logs / "unit-tests-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual("failed", diff_doc["status"])
+        self.assertTrue(any(m["test_name"] == "beta" and m["control"] == "OK" and m["candidate"] == "FAIL" for m in diff_doc["mismatches"]))
+
+        cand_skip = self.write_executable(
+            "cand-skip",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...SKIP\\n1 passed; 1 skipped; 0 failed.\\n')",
+        )
+        with self.assertRaisesRegex(PgsoError, "diverged from ReleaseSafe control"):
+            unit_tests.run_differential_tests(ctrl, cand_skip, self.root, self.paths.logs, target="aarch64-macos", shard=(2, 3))
 
     def test_the_outliner_runs_on_four_parts_and_never_on_the_whole_test_module(self) -> None:
         crt = self.root / "rcrt1.o"
@@ -817,7 +847,11 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             mock.patch.object(unit_tests, "build_control", side_effect=fake_build_control),
             mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_emit_bitcode),
             mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}, "compact-error-names": {}}),
-            mock.patch.object(unit_tests, "run_tests", return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False}),
+            mock.patch.object(
+                unit_tests,
+                "run_differential_tests",
+                return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False, "differential_status": "passed", "mismatches": 0},
+            ),
         ):
             summary = unit_tests.transformed_unit_tests(
                 toolchain,
@@ -829,12 +863,156 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual("1/3", summary["shard"])
         summary_file = self.root / "sharded-out" / "unit-summary.json"
         self.assertEqual(summary, json.loads(summary_file.read_text()))
+        manifest_file = self.root / "sharded-out" / "manifest.json"
+        manifest = json.loads(manifest_file.read_text())
+        self.assertEqual("unit_tests", manifest["phase"])
+        self.assertEqual("passed", manifest["status"])
+        self.assertEqual("1/3", manifest["shard"])
+        self.assertEqual(0, manifest["mismatches"])
+        self.assertEqual("aarch64-linux", manifest["identity"]["target"])
+        self.assertEqual("stable", manifest["identity"]["update_channel"])
         self.assertEqual(2, len(seen_build_argvs))
         for argv in seen_build_argvs:
             for item in expected_filters:
                 self.assertIn(f"-Dtest-filter={item}", argv)
         self.assertIn("install-test", seen_build_argvs[0])
         self.assertIn("pgso-ir", seen_build_argvs[1])
+
+    def test_stage_control_product_exe_copies_ir_fx_into_control_bin(self) -> None:
+        paths = PipelinePaths.create(self.root / "stage-out", selector=unit_tests.SELECTOR)
+        paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+        ir_fx = paths.ir_prefix / "bin" / "fx"
+        ir_fx.parent.mkdir(parents=True, exist_ok=True)
+        ir_fx.write_bytes(b"#!/bin/sh\necho fx\n")
+        ir_fx.chmod(0o755)
+        control_fx = paths.control_binary.parent / "fx"
+        self.assertFalse(control_fx.exists())
+        unit_tests._stage_control_product_exe(paths)
+        self.assertTrue(control_fx.is_file())
+        self.assertEqual(ir_fx.read_bytes(), control_fx.read_bytes())
+
+    def test_transformed_unit_tests_runs_control_and_bitcode_in_parallel_when_workers_two(self) -> None:
+        import threading
+        from unittest import mock
+
+        toolchain = types.SimpleNamespace(
+            target=linux.ARM64.TARGET,
+            zig=self.root / "zig",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_control(_tc: object, _spec: object, paths: PipelinePaths) -> pathlib.Path:
+            barrier.wait()
+            paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            paths.control_binary.write_bytes(b"ctrl")
+            return paths.control_binary
+
+        def fake_bitcode(_tc: object, _spec: object, paths: PipelinePaths) -> str:
+            barrier.wait()
+            paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+            paths.bitcode.write_bytes(b"BC\xc0\xde")
+            return "0" * 64
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch.object(unit_tests, "build_control", side_effect=fake_control),
+            mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_bitcode),
+            mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}}),
+            mock.patch.object(
+                unit_tests,
+                "run_differential_tests",
+                return_value={"passed": 5, "skipped": 0, "failed": 0, "retried": False, "differential_status": "passed", "mismatches": 0},
+            ),
+        ):
+            summary = unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "parallel-unit")
+        self.assertEqual(5, summary["tests"]["passed"])
+
+    def test_outline_in_parts_respects_build_workers_and_preserves_link_order(self) -> None:
+        import threading
+        from unittest import mock
+
+        source = self.root / "in.bc"
+        source.write_bytes(b"BC\xc0\xdein")
+        output = self.root / "out.bc"
+        toolchain = types.SimpleNamespace(
+            llvm_split=self.root / "llvm-split",
+            llvm_link=self.root / "llvm-link",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+        linked_parts: list[pathlib.Path] = []
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def fake_run_checked(argv: tuple[str, ...], **_kwargs: object) -> object:
+            cmd = pathlib.Path(argv[0]).name
+            if cmd == "llvm-split":
+                prefix = pathlib.Path(argv[argv.index("-o") + 1])
+                for index in range(unit_tests.OUTLINE_PARTS):
+                    prefix.with_name(f"{prefix.name}{index}").write_bytes(f"BC\xc0\xdepart{index}".encode())
+            elif cmd == "llvm-link":
+                out_path = pathlib.Path(argv[argv.index("-o") + 1])
+                linked_parts.extend(pathlib.Path(item) for item in argv[1 : argv.index("-o")])
+                out_path.write_bytes(b"BC\xc0\xdelinked")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_outline(_tc: object, _paths: PipelinePaths, part: pathlib.Path, out_part: pathlib.Path, _name: str) -> None:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if part.name.endswith((".0", ".1")):
+                    barrier.wait()
+                out_part.write_bytes(part.read_bytes())
+            finally:
+                with lock:
+                    active -= 1
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch.object(unit_tests, "_rewrite_outliner_input", return_value=source),
+            mock.patch.object(unit_tests, "run_checked", side_effect=fake_run_checked),
+            mock.patch.object(unit_tests, "_outline_and_check", side_effect=fake_outline),
+        ):
+            unit_tests.outline_in_parts(toolchain, self.paths, source, output, "unit-tests")
+
+        self.assertEqual(2, peak)
+        self.assertEqual(
+            [f"fx-test.outlined.{index}.bc" for index in range(unit_tests.OUTLINE_PARTS)],
+            [part.name for part in linked_parts],
+        )
+
+    def test_real_repo_six_and_seven_shard_unions_match_every_named_test_exactly_once(self) -> None:
+        from scripts import unit_test_shards
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        names = unit_test_shards.test_names(repo_root / "src")
+        files = {namespace: len(found) for namespace, found in names.items()}
+        run_seconds = unit_test_shards.read_weights(repo_root / "scripts" / unit_test_shards.WEIGHTS.name)
+        all_full_names = {
+            unit_test_shards.test_name_prefix(namespace) + description
+            for namespace, found in names.items()
+            for description in found
+        }
+        self.assertGreater(len(all_full_names), 20_000)
+        for shard_count in (6, 7):
+            with self.subTest(shard_count=shard_count):
+                self.assertEqual([], unit_test_shards.problems(files, shard_count, names, run_seconds))
+                filter_sets = [
+                    tuple(unit_test_shards.filters(files, index, shard_count, run_seconds))
+                    for index in range(shard_count)
+                ]
+                seen: set[str] = set()
+                for filters in filter_sets:
+                    self.assertTrue(filters)
+                    matched = {full for full in all_full_names if any(flt in full for flt in filters)}
+                    self.assertTrue(matched)
+                    self.assertEqual(set(), seen & matched)
+                    seen |= matched
+                self.assertEqual(all_full_names, seen)
 
     def test_readme_lists_every_required_pass(self) -> None:
         readme = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
