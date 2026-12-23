@@ -1391,6 +1391,18 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// Whether a focused decision or auth surface is currently active so
+        /// `cursor_probe` fails closed and never passes interleaved bytes
+        /// around an unfinished probe candidate (`RULES.md` R1.8, R4.1).
+        pub fn decisionOrAuthSurfaceActiveForCursorProbe(app: *App) bool {
+            const screen_agent = agents.screenAgentOf(app);
+            if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) return true;
+            if (comptime runtime_profile.allows(App, .native_auth)) {
+                if (authPickerShows(app, screen_agent)) return true;
+            }
+            return false;
+        }
+
         /// Latches the sticky dropped-input guard when a split CPR reply
         /// completes across a read delivery boundary while a decision or auth
         /// surface is focused (`RULES.md` R4.1, R3.8), so an interleaved Deny

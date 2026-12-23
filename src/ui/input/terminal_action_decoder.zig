@@ -643,6 +643,9 @@ pub const Decoder = struct {
                 const was_aborted_csi = self.aborted_csi_pending;
                 const was_held_csi_gap = self.csi_held_across_gap;
                 if (self.stage == 0) self.finishEscape();
+                if (resolved != .ignore and self.late_marker.next != null and !self.late_marker.holds()) {
+                    self.late_marker = .{};
+                }
                 if (was_aborted_csi and self.stage == 0 and context.decision_surface_focused and resolved == .ignore) {
                     self.orphan_csi = .{ .active = true, .paste_next = null };
                     debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
@@ -1277,6 +1280,12 @@ pub const Decoder = struct {
             return true;
         }
         if (!lm.holds()) {
+            // An unheld `LateMarker(1..4)` (from `ESC[`, `ESC[2`, `ESC[20`,
+            // `ESC[200`) survives an interleaved ignored terminal CSI reply
+            // (such as a late CPR `\x1b[3;1R` arriving after the probe's late
+            // window closed) instead of dropping bracketed-paste framing before
+            // the delayed `00~` / `0~` / `~` suffix arrives (`RULES.md` R3.8, R4.1).
+            if (byte == 0x1b and lm.held_from >= 1) return false;
             self.late_marker = .{};
             return false;
         }

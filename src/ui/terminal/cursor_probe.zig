@@ -109,6 +109,9 @@ pub const Parser = struct {
     /// ambiguous paste-start prefix had already been handed to
     /// `terminal_action_decoder`, so the decoder can clear that stale prefix.
     consumed_deferred_prefix: bool = false,
+    /// Updated by the host before `feed` so focused decision/auth surfaces never
+    /// pass interleaved bytes around an unfinished probe candidate (`RULES.md` R4.1).
+    decision_surface_active: bool = false,
     /// True for interactive runtime probes (`beginOrQueueWithTimeout`) so
     /// user typing interleaved mid-split-CPR passes through cleanly without
     /// altering launch-cursor verbatim buffering (`begin`).
@@ -215,12 +218,13 @@ pub const Parser = struct {
         if (self.candidate_len > 0) {
             self.candidate_held_across_gap = true;
         }
-        if (self.pending_position != null) {
-            self.pending_held_across_gap = true;
-        }
         if (self.abandoned_tail_len > 0) {
             self.abandoned_tail_held_across_gap = true;
         }
+    }
+
+    pub fn setDecisionSurfaceActive(self: *Parser, active: bool) void {
+        self.decision_surface_active = active;
     }
 
     pub fn takeCompletedAcrossGap(self: *Parser) bool {
@@ -456,7 +460,7 @@ pub const Parser = struct {
                 return false;
             }
         }
-        if (byte == 0x1b or byte == 0x9b) return false;
+        if (byte < 0x20 or byte == 0x7f or byte == 0x9b) return false;
         if (byte == '?') return false;
         if (byte == ';') {
             // `;` can continue CPR only after row digits and before any prior `;`.
@@ -497,7 +501,7 @@ pub const Parser = struct {
     }
 
     fn feedAbandonedTail(self: *Parser, byte: u8) ?FeedResult {
-        if (self.preserve_interleaved_typing and isInterleavedUserByteInCsi(self.abandoned_tail[0..self.abandoned_tail_len], byte)) {
+        if (!self.decision_surface_active and self.preserve_interleaved_typing and isInterleavedUserByteInCsi(self.abandoned_tail[0..self.abandoned_tail_len], byte)) {
             return self.forwardUserByteTrackingUtf8(byte);
         }
         if (byte == 0x1b or byte == 0x9b) {
@@ -526,6 +530,7 @@ pub const Parser = struct {
             };
             switch (status) {
                 .prefix => {
+                    if (self.abandoned_tail_held_across_gap) self.completed_across_gap = true;
                     self.extendLateWindowForObservedCpr();
                     return .pending;
                 },
@@ -548,6 +553,7 @@ pub const Parser = struct {
                         self.abandoned_col1_row = null;
                         return self.complete(position);
                     }
+                    if (across_gap) self.completed_across_gap = true;
                     return .pending;
                 },
                 .invalid => {},
@@ -595,11 +601,11 @@ pub const Parser = struct {
         {
             if (self.feedAbandonedTail(byte)) |result| return result;
         }
-        if (self.preserve_interleaved_typing and (self.mode == .waiting or self.mode == .discarding_late)) {
+        if (!self.decision_surface_active and self.preserve_interleaved_typing and (self.mode == .waiting or self.mode == .discarding_late)) {
             if (self.candidate_len > 0 and isInterleavedUserByteInCsi(self.candidate[0..self.candidate_len], byte)) {
                 return self.forwardUserByteTrackingUtf8(byte);
             }
-            if (self.candidate_len == 0 and self.pending_position != null and byte != 0x1b and byte != 0x9b) {
+            if (self.candidate_len == 0 and self.pending_position != null and byte >= 0x20 and byte != 0x7f and byte != 0x9b) {
                 return self.forwardUserByteTrackingUtf8(byte);
             }
         }
@@ -636,11 +642,15 @@ pub const Parser = struct {
         if (self.candidate_len == self.candidate.len) {
             return self.forwardOverflow(byte);
         }
+        const absorbed_after_gap = self.candidate_len > 0 and self.candidate_held_across_gap;
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
 
         return switch (classifyPrivateCandidate(self.candidate[0..self.candidate_len])) {
-            .prefix => .pending,
+            .prefix => blk: {
+                if (absorbed_after_gap) self.completed_across_gap = true;
+                break :blk .pending;
+            },
             .complete => |position| self.handlePosition(position),
             .invalid => self.forwardInvalidCandidate(.private),
         };
@@ -650,11 +660,15 @@ pub const Parser = struct {
         if (self.candidate_len == self.candidate.len) {
             return self.forwardOverflow(byte);
         }
+        const absorbed_after_gap = self.candidate_len > 0 and self.candidate_held_across_gap;
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
 
         return switch (classifyAnsiCandidate(self.candidate[0..self.candidate_len])) {
-            .prefix => .pending,
+            .prefix => blk: {
+                if (absorbed_after_gap) self.completed_across_gap = true;
+                break :blk .pending;
+            },
             .complete => |position| self.handlePosition(position),
             .invalid => self.forwardInvalidCandidate(.ansi_tagged),
         };
@@ -779,6 +793,8 @@ pub const Parser = struct {
         const bytes = self.candidate[0..self.candidate_len];
         const suffix_start = prefixSuffixStart(bytes, protocol);
         const forward_len = suffix_start orelse bytes.len;
+        const across_gap = self.candidate_held_across_gap or self.pending_held_across_gap;
+        if (across_gap) self.completed_across_gap = true;
 
         var forwarded = ForwardBytes{};
         const prior_pending_len = self.pending_response_len;
@@ -790,6 +806,7 @@ pub const Parser = struct {
             forwarded.len = self.pending_response_len;
             self.pending_response_len = 0;
             self.pending_position = null;
+            self.pending_held_across_gap = false;
         }
         @memcpy(
             forwarded.storage[forwarded.len..][0..forward_len],
