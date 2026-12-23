@@ -24,6 +24,7 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6649,6 +6650,109 @@ describe("acp: model-independent", () => {
       } finally {
         await client?.close();
         gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP subagent keeps retrying past the fx ask retry budget",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-no-ask-budget-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+      const childPrompt = "ACP_SUBAGENT_RETRY_PAST_BUDGET_TASK";
+      const createId = "acp_retry_past_budget_child";
+      let childReqs = 0;
+      let childFirstAt = 0;
+      let childLastAt = 0;
+      let sawReport = false;
+      let reportContainedRecovered = false;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"') && body.includes(childPrompt)) {
+          childReqs += 1;
+          const now = Date.now();
+          if (childReqs === 1) childFirstAt = now;
+          childLastAt = now;
+          if (childReqs <= 3) return retryAfterUnavailable(1);
+          return finalText("ACP_SUBAGENT_RECOVERED_PAST_BUDGET");
+        }
+        if (acpLatestUserIsReport(body)) {
+          sawReport = true;
+          if (body.includes("ACP_SUBAGENT_RECOVERED_PAST_BUDGET")) {
+            reportContainedRecovered = true;
+          }
+          return finalText("ACP_PARENT_GOT_RECOVERED_REPORT");
+        }
+        if (body.includes(createId)) {
+          return finalText("ACP_PARENT_DISPATCHED");
+        }
+        return fakeGatewayToolCall(createId, "subagent", {
+          request: { action: "message", agent: "worker", message: childPrompt },
+        });
+      });
+      const proxyTried: string[] = [];
+      const proxy = createServer((socket) => {
+        let head = "";
+        socket.on("data", (chunk) => {
+          head += chunk.toString("latin1");
+          const end = head.indexOf("\r\n");
+          if (end < 0) return;
+          proxyTried.push(head.slice(0, end).split(" ").slice(0, 2).join(" "));
+          socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        socket.on("error", () => {});
+      });
+      await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+      const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_HOME: join(root.home, ".fx"),
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+            FX_E2E_DISABLE_DOTENV: "1",
+            AI_GATEWAY_API_KEY: "synthetic-gateway-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            VERCEL_TOKEN: undefined,
+            HTTP_PROXY: proxyUrl,
+            HTTPS_PROXY: proxyUrl,
+            http_proxy: undefined,
+            https_proxy: undefined,
+            ALL_PROXY: undefined,
+            all_proxy: undefined,
+            NO_PROXY: "127.0.0.1,localhost",
+            no_proxy: "127.0.0.1,localhost",
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+          },
+        });
+        await startAutoSession(client);
+
+        const result = await runPrompt(
+          client,
+          "Delegate a retrying task to a subagent.",
+          TIMEOUT,
+        );
+        expect(proxyTried).toEqual([]);
+        expect(result.promptResult.error).toBeUndefined();
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(childReqs).toBe(4);
+        expect(childLastAt - childFirstAt).toBeGreaterThan(1_500);
+        expect(sawReport).toBe(true);
+        expect(reportContainedRecovered).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        proxy.close();
+        proxy.closeAllConnections?.();
         rmSync(root.root, { recursive: true, force: true });
       }
     },

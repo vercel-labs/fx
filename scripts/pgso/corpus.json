@@ -548,6 +548,18 @@
       "test_file": "gateway-stream-lifecycle.test.ts"
     },
     {
+      "name": "verify-subagent-retry-budget",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-retry-budget.test.ts"
+      ],
+      "test_file": "subagent-retry-budget.test.ts",
+      "requires_tmux": false
+    },
+    {
       "name": "verify-session-title",
       "argv": [
         "bun",

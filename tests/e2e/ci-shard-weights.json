@@ -113,5 +113,6 @@
   { "file": "pty-hangup.test.ts", "weight": 2 },
   { "file": "process-alive.test.ts", "weight": 2 },
   { "file": "real-path-corpus.test.ts", "weight": 1 },
-  { "file": "tui-intercom.test.ts", "weight": 30 }
+  { "file": "tui-intercom.test.ts", "weight": 30 },
+  { "file": "subagent-retry-budget.test.ts", "weight": 25 }
 ]
