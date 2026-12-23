@@ -3,6 +3,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const command_output_content = @import("../tooling/command_output_content.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -18,6 +19,16 @@ const frame_header_bytes: usize = 9;
 const max_frame_payload_bytes: usize = 1024 * 1024;
 const max_agent_line_bytes: usize = max_frame_payload_bytes;
 const max_public_handle_bytes: usize = 128;
+const max_query_matches: usize = 50;
+const query_closing_tag = "</command_output_query>";
+const query_count_notice = std.fmt.comptimePrint(
+    "... (stopped at {d} matches; more matches may be omitted - narrow query or use start_byte/byte_count)\n",
+    .{max_query_matches},
+);
+const query_byte_notice_prefix = "... (stopped at ";
+const query_byte_notice_mid = "-byte limit after ";
+const query_byte_notice_suffix = " matches; more output omitted - narrow query or use start_byte/byte_count)\n";
+const query_byte_notice_fmt = query_byte_notice_prefix ++ "{d}" ++ query_byte_notice_mid ++ "{d}" ++ query_byte_notice_suffix;
 pub const CapturePolicy = enum {
     best_effort,
     required,
@@ -1265,6 +1276,12 @@ pub const Reader = struct {
         std.debug.assert(count <= self.byte_buffer_len - self.byte_buffer_index);
         self.byte_buffer_index += count;
     }
+
+    fn hasRemainingBytes(self: *const Reader) bool {
+        return self.byte_buffer_index < self.byte_buffer_len or
+            self.frame_remaining > 0 or
+            self.offset < self.size;
+    }
 };
 
 fn projectedOutput(
@@ -1298,29 +1315,37 @@ const AgentProjectionReader = struct {
         self.* = undefined;
     }
 
+    fn hasMore(self: *const AgentProjectionReader) bool {
+        return self.stream != null or self.reader.hasRemainingBytes();
+    }
+
     /// Projects logical lines while keeping memory bounded. Oversized lines
     /// stream in independent chunks without changing their content. Each step
     /// takes a run up to the line's end or its limit and leaves the rest of
     /// the run for the next line.
     fn next(self: *AgentProjectionReader, alloc: Allocator) !?[]u8 {
+        return self.nextInto(alloc, alloc);
+    }
+
+    fn nextInto(self: *AgentProjectionReader, line_alloc: Allocator, out_alloc: Allocator) !?[]u8 {
         while (true) {
             const run = (try self.reader.peekRun()) orelse {
                 if (self.stream == null) return null;
-                return try self.finishLine(alloc);
+                return try self.finishLine(out_alloc);
             };
 
             if (self.stream) |stream| {
-                if (stream != run.stream) return try self.finishLine(alloc);
+                if (stream != run.stream) return try self.finishLine(out_alloc);
             } else {
                 self.stream = run.stream;
             }
 
-            if (self.line.items.len == max_agent_line_bytes) return try self.finishChunk(alloc);
+            if (self.line.items.len == max_agent_line_bytes) return try self.finishChunk(out_alloc);
             const room = @min(run.bytes.len, max_agent_line_bytes - self.line.items.len);
             const taken = if (std.mem.findScalar(u8, run.bytes[0..room], '\n')) |newline| newline + 1 else room;
-            try self.line.appendSlice(alloc, run.bytes[0..taken]);
+            try self.line.appendSlice(line_alloc, run.bytes[0..taken]);
             self.reader.takeRun(taken);
-            if (run.bytes[taken - 1] == '\n') return try self.finishLine(alloc);
+            if (run.bytes[taken - 1] == '\n') return try self.finishLine(out_alloc);
         }
     }
 
@@ -1453,27 +1478,66 @@ fn searchAgentQuery(
     trimmed_query: []const u8,
     max_response_bytes: usize,
 ) ![]u8 {
-    var matches: std.ArrayList(u8) = .empty;
-    defer matches.deinit(alloc);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try fmt_rt.print(&out.writer, "<command_output_query handle=\"{s}\">\nquery: ", .{handle});
+    try text_utils.writeJsonCompact(trimmed_query, &out.writer);
+    try out.writer.writeAll("\n");
+    const header_len = out.written().len;
+
+    const max_byte_notice_bytes = 1 +
+        query_byte_notice_prefix.len + tool_result_limits.decimalDigitCount(max_response_bytes) +
+        query_byte_notice_mid.len + tool_result_limits.decimalDigitCount(max_query_matches) +
+        query_byte_notice_suffix.len;
+    const reserved_tail_bytes = @max(query_count_notice.len, max_byte_notice_bytes) + query_closing_tag.len;
+    const match_limit = max_response_bytes -| reserved_tail_bytes;
+
     var match_count: usize = 0;
+    var truncated_by_count = false;
+    var truncated_by_bytes = false;
     var projector: AgentProjectionReader = .{ .reader = reader };
     defer projector.deinit(alloc);
+    var block_arena = std.heap.ArenaAllocator.init(alloc);
+    defer block_arena.deinit();
+    const block_alloc = block_arena.allocator();
 
-    while (try projector.next(alloc)) |block| {
-        defer alloc.free(block);
+    while (try projector.nextInto(alloc, block_alloc)) |block| {
+        defer _ = block_arena.reset(.retain_capacity);
         if (std.mem.find(u8, block, trimmed_query) == null) continue;
-        const remaining = max_response_bytes -| matches.items.len;
-        if (remaining == 0) break;
+        const remaining = match_limit -| out.written().len;
         const end = text_utils.utf8BackwardBoundary(block, @min(block.len, remaining));
-        if (end > 0) try matches.appendSlice(alloc, block[0..end]);
+        if (end == 0 and block.len > 0) {
+            truncated_by_bytes = true;
+            break;
+        }
+        try out.writer.writeAll(block[0..end]);
         match_count += 1;
-        if (match_count >= 50 or matches.items.len >= max_response_bytes) break;
+        if (end < block.len) {
+            truncated_by_bytes = true;
+            break;
+        }
+        if (out.written().len >= match_limit) {
+            truncated_by_bytes = projector.hasMore();
+            break;
+        }
+        if (match_count >= max_query_matches) {
+            truncated_by_count = projector.hasMore();
+            break;
+        }
     }
-    if (match_count == 0) try matches.appendSlice(alloc, "(no matches)\n");
-    return alloc.print(
-        "<command_output_query handle=\"{s}\">\nquery: {f}\n{s}</command_output_query>",
-        .{ handle, std.json.fmt(trimmed_query, .{}), matches.items },
-    );
+    if (match_count == 0 and !truncated_by_bytes) {
+        try out.writer.writeAll("(no matches)\n");
+    } else if (truncated_by_count) {
+        try out.writer.writeAll(query_count_notice);
+    } else if (truncated_by_bytes) {
+        const written_matches = out.written()[header_len..];
+        if (written_matches.len > 0 and written_matches[written_matches.len - 1] != '\n') {
+            try out.writer.writeByte('\n');
+        }
+        try fmt_rt.print(&out.writer, query_byte_notice_fmt, .{ max_response_bytes, match_count });
+    }
+    try out.writer.writeAll(query_closing_tag);
+    return try out.toOwnedSlice();
 }
 
 fn readExactInto(
@@ -2593,4 +2657,257 @@ test "identical failure escalation: Capture rawOutputDigest ignores framing and 
     const unavail = try Capture.create(alloc, 4, null);
     unavail.appendAccepted(alloc, .stdout, "too-large-without-backing");
     try std.testing.expect(unavail.rawOutputDigest() == null);
+}
+
+test "agent command replay query discloses match-count and byte-limit caps" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (1) Exactly 50 matching lines: no truncation notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..51) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "hit-", 64 * 1024);
+        defer alloc.free(query);
+        try std.testing.expect(std.mem.find(u8, query, "hit-1") != null);
+        try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at") == null);
+    }
+
+    // (2) 51 matching lines: 50 emitted plus explicit match-count notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..52) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "hit-", 64 * 1024);
+        defer alloc.free(query);
+        try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
+        try std.testing.expect(std.mem.find(u8, query, "hit-51") == null);
+        try std.testing.expect(query.len <= 64 * 1024);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 50 matches; more matches may be omitted") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+    }
+
+    // (3) 10 matching lines exceeding max_response_bytes: explicit byte-limit notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const pad = text_utils.repeat("x", 100);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..11) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "wide-", 256);
+        defer alloc.free(query);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(query));
+        try std.testing.expect(query.len <= 256);
+        try std.testing.expect(std.mem.find(u8, query, "wide-1-") != null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 256-byte limit after ") != null);
+        try std.testing.expect(std.mem.find(u8, query, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+    }
+
+    // (4) max_response_bytes = 0 with a match: byte-limit notice, never "(no matches)".
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        try capture.appendAcceptedRequired(arena, .stdout, "present-needle\n");
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "present-needle", 0);
+        defer alloc.free(query);
+        try std.testing.expect(std.mem.find(u8, query, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 0-byte limit after 0 matches; more output omitted") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+
+        const miss = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "absent-needle", 0);
+        defer alloc.free(miss);
+        try std.testing.expect(std.mem.find(u8, miss, "(no matches)") != null);
+        try std.testing.expect(std.mem.find(u8, miss, "stopped at") == null);
+    }
+}
+
+test "agent command replay query bounds total bytes, tail scan, arena scratch, and notice newlines" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (1) 64 KiB mid-line byte-capped response fits <= 65536 bytes, has no em dash or
+    // stray blank line, and passes prepareModelOutputWithTruncation without clipping.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const pad = text_utils.repeat("x", 8 * 1024);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..11) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const cap: usize = 64 * 1024;
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "wide-", cap);
+        defer alloc.free(query);
+        try std.testing.expect(query.len <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(query));
+        try std.testing.expect(std.mem.find(u8, query, "\n... (stopped at 65536-byte limit after ") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+
+        const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
+            alloc,
+            "read_tool_result",
+            query,
+            cap,
+        );
+        defer alloc.free(prepared.model_output);
+        try std.testing.expect(!prepared.truncated);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "... (stopped at 65536-byte limit") != null);
+        try std.testing.expect(std.mem.endsWith(u8, prepared.model_output, "</command_output_query>"));
+    }
+
+    // (2) Tiny max_response_bytes smaller than header+notice+closing tag never underflows
+    // and emits no stray blank line before the notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        try capture.appendAcceptedRequired(arena, .stdout, "present-needle\n");
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        for ([_]usize{ 0, 100, 180 }) |tiny_cap| {
+            const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "present-needle", tiny_cap);
+            defer alloc.free(query);
+            try std.testing.expect(std.mem.find(u8, query, "(no matches)") == null);
+            try std.testing.expect(std.mem.find(u8, query, "query: \"present-needle\"\n... (stopped at ") != null);
+            try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+            try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+            try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+        }
+    }
+
+    // (3) 50 matches followed by a large non-matching tail stops immediately without
+    // scanning the tail and reports "more matches may be omitted".
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..51) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const noise = text_utils.repeat("nonmatching-tail-line-0123456789\n", 256);
+        for (0..128) |_| try capture.appendAcceptedRequired(arena, .stdout, noise);
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const before = test_run_peeks;
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "hit-", 64 * 1024);
+        defer alloc.free(query);
+        const peeks = test_run_peeks - before;
+        try std.testing.expect(peeks <= 60);
+        try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 50 matches; more matches may be omitted - narrow query or use start_byte/byte_count)") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+    }
+
+    // (4) Exact byte-cap match ending in '\n' stops before scanning a large tail
+    // and emits no stray blank line before the byte-limit notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const line = "exact-hit-" ++ text_utils.repeat("a", 500) ++ "\n";
+        try capture.appendAcceptedRequired(arena, .stdout, line);
+        const noise = text_utils.repeat("nonmatching-tail-line-0123456789\n", 256);
+        for (0..128) |_| try capture.appendAcceptedRequired(arena, .stdout, noise);
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const header_len = "<command_output_query handle=\"\">\nquery: \"exact-hit-\"\n".len + descriptor.handle.len;
+        const expected_block = try projectedOutput(alloc, .stdout, line);
+        defer alloc.free(expected_block);
+        const block_len = expected_block.len;
+        const reserved_tail = "\n... (stopped at 999-byte limit after 50 matches; more output omitted - narrow query or use start_byte/byte_count)\n</command_output_query>".len;
+        const exact_cap = header_len + block_len + reserved_tail;
+        try std.testing.expect(exact_cap >= 100 and exact_cap < 1000);
+
+        const before = test_run_peeks;
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "exact-hit-", exact_cap);
+        defer alloc.free(query);
+        const peeks = test_run_peeks - before;
+        try std.testing.expect(peeks <= 10);
+        try std.testing.expect(query.len <= exact_cap);
+        try std.testing.expect(std.mem.find(u8, query, "[/stdout]\n... (stopped at ") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+
+        const eof_capture = try Capture.createEphemeral(arena, 0, &store);
+        try eof_capture.appendAcceptedRequired(arena, .stdout, line);
+        const eof_desc = (try eof_capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer eof_capture.releaseRetained(arena);
+        const eof_query = try searchAgentQueryEphemeral(alloc, &store, eof_desc.handle, "exact-hit-", exact_cap);
+        defer alloc.free(eof_query);
+        try std.testing.expect(eof_query.len <= exact_cap);
+        try std.testing.expect(std.mem.find(u8, eof_query, "stopped at") == null);
+    }
+
+    // (5) Parent arena allocator does not retain per-block scratch across many
+    // non-matching lines that require terminal-safe encoding.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const ansi_line = "\x1b[31m" ++ text_utils.repeat("z", 16 * 1024) ++ "\n";
+        for (0..200) |_| try capture.appendAcceptedRequired(arena, .stdout, ansi_line);
+        try capture.appendAcceptedRequired(arena, .stdout, "late-needle\n");
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        var parent_arena = std.heap.ArenaAllocator.init(alloc);
+        defer parent_arena.deinit();
+        const query = try searchAgentQueryEphemeral(
+            parent_arena.allocator(),
+            &store,
+            descriptor.handle,
+            "late-needle",
+            64 * 1024,
+        );
+        try std.testing.expect(std.mem.find(u8, query, "late-needle") != null);
+        try std.testing.expect(parent_arena.queryCapacity() < 1024 * 1024);
+    }
 }

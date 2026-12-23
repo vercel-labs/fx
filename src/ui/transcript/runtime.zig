@@ -7177,6 +7177,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "assistant_tail",
     "assistant_tail_revision",
     "tail_block_previews",
+    "held_block_buffer",
     "notebook",
     "cursor_row",
     "cursor_col",
@@ -7186,6 +7187,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_band_dirty",
     "has_painted_transcript",
     "flow_unwritten",
+    "resume_committed_history",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -7296,6 +7298,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "keeps_held_screen",
     "inline_images",
     "screen_paint_cut",
+    "last_screen_write_accepted_bytes",
     "detached_commit_alloc",
     "ui_observer",
     "tail_last_line",
@@ -7366,6 +7369,17 @@ pub const StagedAssistantTail = struct {
     }
 };
 
+pub const SuspendPrimaryCleanup = union(enum) {
+    keep_committed,
+    erase_from_row: u16,
+};
+
+const ResumeCommittedHistory = struct {
+    visual_offset: u32,
+    source_cols: u16,
+    visible_non_space_bytes: usize,
+};
+
 pub const TranscriptRuntime = struct {
     staged_assistant_tails: std.ArrayList(StagedAssistantTail) = .empty,
     staged_assistant_tails_alloc: ?Allocator = null,
@@ -7373,6 +7387,7 @@ pub const TranscriptRuntime = struct {
     staged_tail_prefix: StagedTailPrefixState = .{},
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
+    held_block_buffer: HeldBlockBuffer = .{},
     /// Monotonic counter bumped on every mutation to `assistant_tail` or its
     /// preview state, so `CompactTranscriptSourceCache` reuses and shares the
     /// prepared source across unchanged frames while a reply streams.
@@ -7618,6 +7633,10 @@ pub const TranscriptRuntime = struct {
     /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
     /// SessionSwitch).
     flow_unwritten: bool = false,
+    /// Scrollback prefix already written to the terminal before a job-control
+    /// suspend (`Ctrl+Z`), so `fg` does not re-write those rows when reanchoring
+    /// without `ESC[3J]` (`RULES.md` R1.8).
+    resume_committed_history: ?ResumeCommittedHistory = null,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
@@ -7675,6 +7694,11 @@ pub const TranscriptRuntime = struct {
     /// last row it took whole; empty when no cut paint waits
     /// (`writeScreenFrame`).
     screen_paint_cut: std.ArrayList(u8) = .empty,
+    /// Bytes accepted from the start of `bytes` during the most recent
+    /// `writeScreenFrame` call when `resume_at == 0` (0 when resumed or blocked
+    /// before writing). Lets `renderApprovalScreen` know with wire accuracy
+    /// whether a prepended DA1 fence crossed the PTY before `WouldBlock` (R4.1).
+    last_screen_write_accepted_bytes: usize = 0,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
     /// This allocator releases that commit state without claiming ownership
@@ -7792,6 +7816,7 @@ pub const TranscriptRuntime = struct {
             self.staged_assistant_tails.deinit(list_alloc);
             self.staged_assistant_tails_alloc = null;
         }
+        self.held_block_buffer.deinit(alloc);
         transcript_store.freeAssistantTail(self, alloc);
     }
 
@@ -8034,6 +8059,62 @@ pub const TranscriptRuntime = struct {
         transcript_store.clearAssistantTail(self, alloc);
     }
 
+    /// Non-rendered buffer of the currently held streaming code block or table,
+    /// fed by O(new bytes) `turn_held_block_update` deltas so `Ctrl+C` / `Esc Esc`
+    /// freezes the received block synchronously before `Cancelled`.
+    pub const HeldBlockBuffer = struct {
+        kind: ?types.HeldBlockProgress.Kind = null,
+        language: std.ArrayList(u8) = .empty,
+        committed: std.ArrayList(u8) = .empty,
+        open_line: std.ArrayList(u8) = .empty,
+
+        pub fn deinit(self: *HeldBlockBuffer, alloc: Allocator) void {
+            self.language.deinit(alloc);
+            self.committed.deinit(alloc);
+            self.open_line.deinit(alloc);
+        }
+
+        pub fn clear(self: *HeldBlockBuffer) void {
+            self.kind = null;
+            self.language.clearRetainingCapacity();
+            self.committed.clearRetainingCapacity();
+            self.open_line.clearRetainingCapacity();
+        }
+
+        pub fn hasContent(self: *const HeldBlockBuffer) bool {
+            return self.kind != null and (self.committed.items.len > 0 or self.open_line.items.len > 0);
+        }
+    };
+
+    pub fn clearHeldBlockBuffer(self: *TranscriptRuntime) void {
+        self.held_block_buffer.clear();
+    }
+
+    pub fn hasHeldBlock(self: *const TranscriptRuntime) bool {
+        return self.held_block_buffer.hasContent();
+    }
+
+    pub fn applyHeldBlockUpdate(self: *TranscriptRuntime, alloc: Allocator, update: types.HeldBlockUpdate) !void {
+        const progress = update.progress orelse {
+            self.held_block_buffer.clear();
+            return;
+        };
+        if (update.reset or self.held_block_buffer.kind != progress.kind) {
+            self.held_block_buffer.clear();
+            self.held_block_buffer.kind = progress.kind;
+            if (update.language.len > 0) {
+                try self.held_block_buffer.language.appendSlice(alloc, update.language);
+            }
+        }
+        if (update.committed_delta.len > 0) {
+            try self.held_block_buffer.committed.appendSlice(alloc, update.committed_delta);
+        }
+        self.held_block_buffer.open_line.clearRetainingCapacity();
+        if (update.open_line.len > 0) {
+            try self.held_block_buffer.open_line.appendSlice(alloc, update.open_line);
+        }
+    }
+
     /// A cancelled turn keeps the text and received block rows, as committed entries.
     pub fn freezeAssistantTail(self: *TranscriptRuntime, alloc: Allocator, reason: []const u8) !void {
         if (self.tail_block_previews.pausedBlock()) |paused| {
@@ -8061,8 +8142,51 @@ pub const TranscriptRuntime = struct {
                 }
             }
         }
+        try self.appendHeldBlockToTailForFreeze(alloc);
         try transcript_store.freezeAssistantTail(self, alloc, reason);
         self.discardStagedAssistantTail();
+        self.held_block_buffer.clear();
+    }
+
+    fn appendHeldBlockToTailForFreeze(self: *TranscriptRuntime, alloc: Allocator) !void {
+        const kind = self.held_block_buffer.kind orelse return;
+        if (!self.held_block_buffer.hasContent()) return;
+        var combined: std.ArrayList(u8) = .empty;
+        defer combined.deinit(alloc);
+        try combined.ensureTotalCapacity(alloc, self.held_block_buffer.committed.items.len + self.held_block_buffer.open_line.items.len);
+        combined.appendSliceAssumeCapacity(self.held_block_buffer.committed.items);
+        combined.appendSliceAssumeCapacity(self.held_block_buffer.open_line.items);
+        switch (kind) {
+            .code => {
+                // Defense-in-depth: `committed` passed `handleModelLine` and
+                // `open_line` passed `heldBlockRaw`, both using `appendTerminalSafeText`
+                // (idempotent on already-safe text), so escaping again guarantees
+                // raw model terminal controls can never reach `writeRawStyles(.all)`.
+                const lang = try text_utils.dupeTerminalSafeText(alloc, self.held_block_buffer.language.items);
+                errdefer alloc.free(lang);
+                const code = try text_utils.dupeTerminalSafeText(alloc, combined.items);
+                errdefer alloc.free(code);
+                const last_line_has_lf = code.len > 0 and code[code.len - 1] == '\n';
+                try self.assistant_tail.append(alloc, .{ .assistant_code_block = .{
+                    .id = std.math.maxInt(u32),
+                    .created_at_ms = 0,
+                    .block = .{
+                        .language = lang,
+                        .code = code,
+                        .last_line_has_lf = last_line_has_lf,
+                    },
+                } });
+            },
+            .table => {
+                var table = (try assistant_presentation.MarkdownProcessor.parseHeldTableForFreeze(alloc, combined.items)) orelse return;
+                errdefer table.deinit(alloc);
+                try self.assistant_tail.append(alloc, .{ .assistant_table = .{
+                    .id = std.math.maxInt(u32),
+                    .created_at_ms = 0,
+                    .table = table,
+                } });
+            },
+        }
     }
 
     fn stagedMatchesPausedTail(
@@ -8739,12 +8863,14 @@ pub const TranscriptRuntime = struct {
         }
         self.pending_session_scrollback_handoff = null;
         self.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
+        self.footer_viewport.has_frame = false;
         self.cursor_row = 1;
         self.cursor_col = 1;
         debug_trace.logf("scroll", "session_scrollback_handoff rows={d} owned_top={d}", .{ pending.total_rows, scroll_plan.prior_owned_top });
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
             self.pending_session_scrollback_handoff = null;
@@ -12173,6 +12299,150 @@ pub const TranscriptRuntime = struct {
         self.has_committed_frame = true;
     }
 
+    fn hasOpenAssistantLine(self: *const TranscriptRuntime) bool {
+        if (!self.notebook.transcript_release.assistant_tail_writable) return false;
+        const entries = self.notebook.entries.items;
+        if (entries.len == 0) return false;
+        return switch (entries[entries.len - 1]) {
+            .assistant_turn => |assistant| !assistant.sealed and
+                assistant.segments.text.items.len > 0 and
+                assistant.segments.text.items[assistant.segments.text.items.len - 1] != '\n',
+            else => false,
+        };
+    }
+
+    fn committedFlowPrefixForSuspend(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+    ) []const u8 {
+        const lines = anchor.retention_identity.lines;
+        const first_running = self.firstRunningToolEntryId();
+        var committed_lines: usize = 0;
+        while (committed_lines < lines.len) : (committed_lines += 1) {
+            if (lines[committed_lines] != .entry) continue;
+            const entry = lines[committed_lines].entry;
+            if (entry.entry_id == transcript_store.tail_entry_id) break;
+            if (first_running) |running_id| {
+                if (entry.entry_id >= running_id) break;
+            }
+            if (anchor.sealed_header_id) |header_id| {
+                if (entry.projection_part == .group_header and entry.entry_id == header_id) break;
+            }
+        }
+        var prefix = if (committed_lines < lines.len) blk: {
+            while (committed_lines > 0 and
+                (lines[committed_lines - 1] == .block_separator or
+                    lines[committed_lines - 1] == .boundary_blank))
+            {
+                committed_lines -= 1;
+            }
+            break :blk flowPrefixLines(anchor.flow, committed_lines);
+        } else anchor.flow;
+        if (self.notebook.replaceable_last_line and self.notebook.replaceable_start < prefix.len) {
+            prefix = prefix[0..self.notebook.replaceable_start];
+        }
+        if (committed_lines == lines.len and self.hasOpenAssistantLine() and
+            prefix.len > 0 and prefix[prefix.len - 1] != '\n')
+        {
+            prefix = if (std.mem.findScalarLast(u8, prefix, '\n')) |nl|
+                prefix[0 .. nl + 1]
+            else
+                prefix[0..0];
+        }
+        return prefix;
+    }
+
+    /// Records the scrollback and committed on-screen prefix already written to
+    /// the terminal before a job-control suspend (`Ctrl+Z`) so `fg` resumes from
+    /// that point without duplicating rows already on the terminal (`RULES.md` R1.8).
+    /// Returns which primary-screen rows are uncommitted (provisional tail,
+    /// running/pending-approval tool rows, or out-of-order mid-drain preview)
+    /// and should be erased before `SIGTSTP`, leaving every final committed row
+    /// readable while suspended.
+    pub fn captureResumeCommittedHistory(self: *TranscriptRuntime) SuspendPrimaryCleanup {
+        if (self.owedOutputHandle() != null) return .keep_committed;
+        if (self.resume_committed_history != null) return .keep_committed;
+        switch (self.transcript_commit_state) {
+            .stable => |anchor| {
+                const cols = self.committed_frame_layout.terminal_cols;
+                if (anchor.total_visual_rows == 0 or cols == 0) return .keep_committed;
+                // Mid-paced-drain with an un-drained gap behind the live tail:
+                // the visible screen holds an out-of-order tail preview ahead of
+                // `history_visual_offset`. Erase that preview so the shell does
+                // not push it into scrollback out of order.
+                if (anchor.history_catchup_pending and anchor.history_visual_offset < anchor.visual_offset) {
+                    const h = anchor.history_visual_offset;
+                    if (h > 0) {
+                        const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, h);
+                        self.resume_committed_history = .{
+                            .visual_offset = h,
+                            .source_cols = cols,
+                            .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(anchor.flow[0..prefix_end]),
+                        };
+                    }
+                    return .{ .erase_from_row = @max(self.owned_top_row, 1) };
+                }
+                // Contiguous rows on screen (`H == V`, whether `H == 0` in a
+                // short session or `H > 0` after scrolling): keep every
+                // committed/final row readable on screen during suspend and
+                // include it in the resume floor; erase only provisional rows
+                // (live streaming tail, running/pending-approval tools,
+                // replaceable tail) plus the footer/composer.
+                var prefix = self.committedFlowPrefixForSuspend(anchor);
+                var committed_rows = @min(
+                    anchor.total_visual_rows,
+                    transcript_painter.visualRowsInBytes(prefix, cols),
+                );
+                if (committed_rows < anchor.history_visual_offset) {
+                    committed_rows = @min(anchor.total_visual_rows, anchor.history_visual_offset);
+                    const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, committed_rows);
+                    prefix = anchor.flow[0..prefix_end];
+                }
+                if (committed_rows > 0) {
+                    self.resume_committed_history = .{
+                        .visual_offset = committed_rows,
+                        .source_cols = cols,
+                        .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(prefix),
+                    };
+                }
+                if (committed_rows >= anchor.total_visual_rows) return .keep_committed;
+                const kept_screen_rows: u16 = @intCast(@min(committed_rows -| anchor.visual_offset, self.layout.rows));
+                const top = @max(self.owned_top_row, 1);
+                return .{ .erase_from_row = @min(self.layout.rows, top +| kept_screen_rows) };
+            },
+            .recovering => |receipt| {
+                if (receipt.accepted_history_visual_offset == 0 or receipt.attempt_cols == 0) return .keep_committed;
+                const h = receipt.accepted_history_visual_offset;
+                const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(receipt.flow, receipt.attempt_cols, h);
+                self.resume_committed_history = .{
+                    .visual_offset = h,
+                    .source_cols = receipt.attempt_cols,
+                    .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(receipt.flow[0..prefix_end]),
+                };
+                return .{ .erase_from_row = @max(self.owned_top_row, 1) };
+            },
+            .invalid => return .keep_committed,
+        }
+    }
+
+    fn resumeCommittedFloor(
+        self: *const TranscriptRuntime,
+        flow_bytes: []const u8,
+        total_visual_rows: u32,
+    ) u32 {
+        if (self.terminal_reset_pending) return 0;
+        const saved = self.resume_committed_history orelse return 0;
+        if (self.layout.cols == saved.source_cols) {
+            return @min(saved.visual_offset, total_visual_rows);
+        }
+        const mapped = transcript_painter.visualOffsetAfterVisibleNonSpaceBytesInFlow(
+            flow_bytes,
+            self.layout.cols,
+            saved.visible_non_space_bytes,
+        );
+        return @min(mapped, total_visual_rows);
+    }
+
     /// Reanchors the inline primary viewport below the shell cursor after a
     /// job-control continue (`fg`), without clearing row 1 or scrollback.
     pub fn reanchorAfterJobControlResume(
@@ -12186,6 +12456,7 @@ pub const TranscriptRuntime = struct {
             "resume state={s} view={d} history={d} terminal={d}x{d} owned_top={d} start_row={d}",
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
         );
+        _ = self.captureResumeCommittedHistory();
         self.forgetScreenPaintCut(.terminal_reset);
         self.provisional_launch = null;
         self.terminal_reset_pending = false;
@@ -12237,6 +12508,7 @@ pub const TranscriptRuntime = struct {
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, self.cursor_row, self.cursor_col },
         );
         self.forgetScreenPaintCut(.terminal_reset);
+        self.resume_committed_history = null;
         self.terminal_reset_pending = true;
         try self.anchorViewportForReset(metrics);
     }
@@ -12326,7 +12598,27 @@ pub const TranscriptRuntime = struct {
         footer_surface_opening: bool,
         prepared: *const ?transcript_painter.PreparedTranscriptSurfacePaint,
     ) !render_engine.frame_fixed_point.FramePlan {
-        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, input, prepare_candidate, resolve_candidate);
+        var solve_input = input;
+        if (self.flowStartsUnwritten() and !self.terminal_reset_pending and self.resume_committed_history != null) {
+            const source_bytes: ?[]const u8 = if (comptime @hasField(Context, "source")) blk: {
+                const src = ctx.source;
+                if (comptime @typeInfo(@TypeOf(src)) == .optional) {
+                    break :blk if (src) |s| s.bytes else null;
+                } else {
+                    break :blk src.bytes;
+                }
+            } else null;
+            if (source_bytes) |bytes| {
+                const total_rows: u32 = solve_input.transcript.natural_visual_rows;
+                const floor = self.resumeCommittedFloor(bytes, total_rows);
+                if (floor > 0) {
+                    const unwritten = total_rows -| floor;
+                    solve_input.transcript.natural_visual_rows = @intCast(@min(@max(unwritten, 1), std.math.maxInt(u16)));
+                    solve_input.transcript.rows_above_projection = true;
+                }
+            }
+        }
+        const plan = try render_engine.frame_fixed_point.solve(Context, ctx, solve_input, prepare_candidate, resolve_candidate);
         const selection = if (prepared.*) |*paint| paint.selection else null;
         const source_rows = if (prepared.*) |*paint| paint.sourceTotalVisualRows() else 0;
         if (!self.footerCloseResetDecision(input.footer, plan.layout.footer_area, footer_surface_opening, selection, source_rows)) return plan;
@@ -13924,7 +14216,7 @@ pub const TranscriptRuntime = struct {
             // 0), also when a footer change replays them with the rows it
             // displaces, so a recovery from such a frame has no view to catch up:
             // live rows that land meanwhile grow the debt, never a scroll
-            // (`tests/tla/flow_ledger/FlowLedger.tla` Recover).
+            // (`tests/tla/flow_ledger/FlowLedger.tla` WholeFrame, RecoverHolds).
             .recovery_tracks_semantic_progress = !writes_behind_live_view and (source_compatible or geometry_rebase),
             .recovery_projection_deferred = false,
             .history_behind_live_view = writes_behind_live_view and semantic_rows > 0,
@@ -14605,9 +14897,25 @@ pub const TranscriptRuntime = struct {
             },
         };
         if (self.flowStartsUnwritten()) {
-            target.history_visual_offset = 0;
-            target.history_catchup_pending = target.visual_offset > 0;
-            target.normal_buffer_recovery_pending = false;
+            const resume_floor = self.resumeCommittedFloor(prepared.bytes, target.total_visual_rows);
+            if (resume_floor > 0) {
+                if (target.visual_offset < resume_floor and !projection_area.isEmpty()) {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        resume_floor,
+                    );
+                }
+                target.history_visual_offset = @min(resume_floor, target.visual_offset);
+                target.history_catchup_pending = target.visual_offset > target.history_visual_offset;
+                target.normal_buffer_recovery_pending = false;
+            } else {
+                target.history_visual_offset = 0;
+                target.history_catchup_pending = target.visual_offset > 0;
+                target.normal_buffer_recovery_pending = false;
+            }
         }
         if (scroll_facts.publication_hold != .none) {
             if (target.history_catchup_pending) {
@@ -16772,6 +17080,7 @@ pub const TranscriptRuntime = struct {
                 self.flow_unwritten = true;
             } else if (self.flow_unwritten) {
                 self.flow_unwritten = false;
+                self.resume_committed_history = null;
                 if (comptime @import("builtin").is_test) {
                     if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
                 }
@@ -17418,6 +17727,7 @@ pub const TranscriptRuntime = struct {
     /// written from its first byte. A hang-up or another write error is
     /// returned.
     pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        self.last_screen_write_accepted_bytes = 0;
         // The approval screen can show the transcript, and its images with
         // it: a paint whose images cannot go first waits, as a busy terminal
         // that took none of it would make it.
@@ -17432,12 +17742,14 @@ pub const TranscriptRuntime = struct {
         const wire = resumed orelse bytes;
         const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
             .complete => {
+                self.last_screen_write_accepted_bytes = bytes.len;
                 self.forgetScreenPaintCut(.painted);
                 return .complete;
             },
             .partial => |partial| partial,
         };
         if (partial.err != error.WouldBlock) return partial.err;
+        if (resume_at == 0) self.last_screen_write_accepted_bytes = partial.accepted_bytes;
         if (partial.accepted_bytes > 0) {
             var cleanup_buf: render_engine.terminal_diff.CutCleanupBuffer = undefined;
             const autowrap = if (self.shadow_vt) |grid| grid.autowrap else false;

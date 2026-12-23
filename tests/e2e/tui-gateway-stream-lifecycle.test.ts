@@ -29,20 +29,13 @@ import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
-  AUTO_EXA_SERIALIZED_TOOL_NAMES,
-  customProviderGuidanceState,
-  findUnavailableCapabilityReferences,
   parseGatewayRequest,
-  serializedToolNames,
-  toolShapesWithoutDescriptions,
-  WEB_SEARCH_GUIDANCE,
   contentText,
 } from "./conditional-guidance-oracle";
 import {
   HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
-  fakeGatewayPermissionDecision,
   fakeGatewaySerializedToolCall,
   fakeGatewaySse,
   fakeGatewayToolCall,
@@ -67,9 +60,8 @@ import {
   toolRowLines,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
-import { expectPermissionModeContext } from "./permission-mode-context";
 import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 import { writtenBytesHolding } from "./tape-writes";
 import { terminalModeWithoutPendin } from "./terminal-mode";
@@ -4431,11 +4423,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           "| two | all ABIs.<br>Running now |\n" +
           "| open | one<b",
       );
-      const open = await session.waitForStableScrollback((value) => value.includes("│ open"), 5_000, 300);
+      // Hold blocks until closed: while the table is open mid-cell at `one<b`,
+      // the prose paragraph renders, the footer shows table progress, and no
+      // partial table row or `<b` is drawn.
+      const open = await session.waitForPane(
+        (value) => value.includes("A paragraph keeps <br> as text.") && value.includes("Writing table"),
+        TIMEOUT,
+      );
       expect(open).toContain("A paragraph keeps <br> as text.");
-      expect(rows(open).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
-      expect(rowAfter(open, "all ABIs.")).toMatch(/│\s+│ Running now\s+│$/);
-      expect(rows(open).filter((row) => row.includes("│")).join("\n")).not.toContain("<");
+      expect(open).not.toContain("│ open");
+      expect(open).not.toContain("one<b");
 
       held.send("r>two |\n| code | `a<br>b` |\n\nDone.\n");
       held.release("");
@@ -4445,6 +4442,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(rows(settled).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
       expect(rowAfter(settled, "│ open")).toMatch(/│\s+│ two\s+│$/);
       expect(rows(settled).find((row) => row.includes("│ code"))).toMatch(/│ code\s+│ a<br>b\s+│$/);
+      expect(rows(settled).filter((row) => row.includes("│") && !row.includes("│ code")).join("\n")).not.toContain("<");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -7334,7 +7332,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         "held idle submitted prompt stream",
       );
       await session.waitForText("Working", TIMEOUT);
-      await Bun.sleep(250);
+      await session.waitForPane((pane) => composerContains(pane, newerDraft), TIMEOUT);
       const thinkingGrid = await session.capturePaneGrid();
       const rowContaining = (grid: string[], needle: string) => {
         const row = grid.findIndex((line) => line.includes(needle));
@@ -7346,7 +7344,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       expect(composerContains(thinkingGrid.join("\n"), newerDraft)).toBe(true);
       await session.sendKeys("C-c");
-      expect(composerContains((await session.capturePaneGrid()).join("\n"), newerDraft)).toBe(false);
+      await session.waitForPane((pane) => !composerContains(pane, newerDraft), TIMEOUT);
       expect(hold.cancelled).toBe(false);
       await session.sendKeys("C-c");
       const cancelledPane = await session.waitForText(
@@ -7547,12 +7545,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Explain agent hosts at length.");
+      // Hold blocks until closed: pausing at the first two backticks of each
+      // closing fence holds the code block off screen with footer progress
+      // ("Writing code") and never flashes a partial "``" row.
       const partialFenceShown = (pane: string) =>
         pane.split("\n").some((line) => line.trim() === "``");
       for (let index = 0; index < releases.length; index += 2) {
-        await session.waitForPane(partialFenceShown, TIMEOUT);
+        const heldPane = await session.waitForPane((pane) => pane.includes("Writing code"), TIMEOUT);
+        expect(partialFenceShown(heldPane)).toBe(false);
         releases[index]!();
-        await session.waitForPane((pane) => !partialFenceShown(pane), TIMEOUT);
+        await session.waitForPane((pane) => !pane.includes("Writing code"), TIMEOUT);
         releases[index + 1]!();
       }
       await session.waitForReplyAndTurnEnd("STEADY_REPLY_END", TIMEOUT);
@@ -7560,11 +7562,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const framesDir = join(framesRoot, "frames");
       const composerRow = (grid: string[]) => grid.findLastIndex((line) => line.startsWith("|┃"));
-      const statusRow = (grid: string[]) => grid.findLastIndex((line) => /^\|.{0,2}Generating\b/.test(line));
+      const statusRow = (grid: string[]) =>
+        grid.findLastIndex((line) => /^\|.{0,2}(?:Generating|Writing (?:code|table))\b/.test(line));
       const frames = readdirSync(framesDir)
         .filter((name) => name.endsWith(".grid.txt"))
         .sort()
         .map((name) => ({ name, grid: readFileSync(join(framesDir, name), "utf8").split("\n") }));
+      for (const frame of frames) {
+        expect(frame.grid.some((line) => /^\|[\s]*``[\s]*\|$/.test(line))).toBe(false);
+      }
       const bottomComposerRow = composerRow(frames.at(-1)!.grid);
       // From the first frame whose composer reached its last row, every frame
       // keeps the composer there, and the status line on one row.
@@ -7580,7 +7586,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }
       expect(moved).toEqual([]);
       expect([...statusRows]).toHaveLength(1);
-      expect(frames.some((frame) => frame.grid.some((line) => line.trim().startsWith("|  ``")))).toBe(true);
+      expect(frames.some((frame) => frame.grid.some((line) => line.includes("Writing code")))).toBe(true);
+      expect(frames.some((frame) => frame.grid.some((line) => line.trim().startsWith("|  ``")))).toBe(false);
       const scrollback = await session.captureFullScrollback();
       for (const section of sections) {
         expect(scrollback.split("\n").filter((line) => line.trim() === section)).toHaveLength(1);
@@ -8249,8 +8256,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Generating", TIMEOUT);
 
       await session.sendText(steering);
-      await Bun.sleep(150);
-      const pendingPane = await session.capturePane();
+      const pendingPane = await session.waitForSteadyPane(
+        (pane) => pane.includes(`┋ ${steering}`),
+        TIMEOUT,
+      );
       expect(toolHandoff.cancelled).toBe(false);
       expect(pendingPane).toContain(`┋ ${steering}`);
       expect(pendingPane).not.toContain("Esc to steer now");
@@ -8342,8 +8351,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendKeys("Enter");
       await session.sendText(secondSteering);
       await session.sendText(thirdSteering);
-      await Bun.sleep(150);
-      const pendingPane = await session.capturePane();
+      const pendingPane = await session.waitForAllText(
+        [
+          "┋ FIRST_BEGIN what is this",
+          "┋ Lockfile failed policy check…",
+          `┋ ${secondSteering}`,
+          `┋ ${thirdSteering}`,
+        ],
+        TIMEOUT,
+      );
       expect(pendingPane).toContain("┋ FIRST_BEGIN what is this");
       expect(pendingPane).toContain("┋ Lockfile failed policy check…");
       expect(pendingPane).not.toContain("HIDDEN_STEERING_TAIL");
@@ -11322,8 +11338,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Say hello.");
-      await session.waitForText(answer, TIMEOUT);
-      await Bun.sleep(250);
+      await session.waitForReplyAndTurnEnd(answer, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
       const lines = scrollback.split("\n").map((line) => line.trim());
       const commentary_index = lines.indexOf(commentary);
@@ -11435,9 +11450,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Render the launch-history table.");
-      await session.waitForText(tail, TIMEOUT);
-      await session.waitForPane(hasEmptyComposer, TIMEOUT);
-      await Bun.sleep(100);
+      await session.waitForReplyAndTurnEnd(tail, TIMEOUT);
+      await session.waitForStableComposer(TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
       const escapedScrollback = await session.captureFullScrollbackEscapes();
@@ -13313,10 +13327,13 @@ async function startDelegatingSession() {
 // exact last request, as the child's, linked to main.
 test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's cache with its trace headers", async () => {
   const { host, mainId } = await startDelegatingSession();
-  const childTurn = host.requests.find((request) =>
+  const findChildTurn = () => host.requests.find((request) =>
     request.body.includes("You are the subagent") && JSON.parse(request.body).maxOutputTokens !== 1);
-  expect(childTurn).toBeDefined();
-  const childId = childTurn!.headers.get("x-session-id");
+  // `subagent` message returns as soon as the child is queued; wait for the
+  // child's own turn request to reach the fake gateway before inspecting it.
+  await waitForCondition(() => findChildTurn() !== undefined, "the subagent's first request", TIMEOUT);
+  const childTurn = findChildTurn()!;
+  const childId = childTurn.headers.get("x-session-id");
   expect(childId).toBeTruthy();
   expect(childId).not.toBe(mainId);
 
@@ -13324,7 +13341,7 @@ test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
   await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
   expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
-  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn!.body), maxOutputTokens: 1 });
+  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn.body), maxOutputTokens: 1 });
 }, 60_000);
 
 // A person can type on a subagent's own screen. That turn keeps the child's
@@ -14925,13 +14942,13 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
   try {
     await session.waitForStableComposer(TIMEOUT);
 
-    // Turn 1: unclosed fence ends at EOF -> all 30 received lines appear once in order.
+    // Turn 1 (hold blocks until closed): unclosed fence stays held while streaming, then commits all 30 lines at EOF.
     await session.sendText("stream unclosed code block");
-    await session.waitForText("UEND05", TIMEOUT);
+    await session.waitForText("Writing code… 5 lines", TIMEOUT);
     eofOverflowGate.release();
-    await waitForFileState(tracePath, (text) => (text ?? "").includes("tail block preview paused"), TIMEOUT);
+    await session.waitForText("Writing code… 30 lines", TIMEOUT);
     const eofPaused = await session.capturePane();
-    expect(eofPaused).toContain("UEND01");
+    expect(eofPaused).not.toContain("UEND01");
     expect(eofPaused).not.toContain("UEND30");
     eofEndGate.release();
     await session.waitForPane(
@@ -14940,14 +14957,13 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
     );
     expect(extractIds(await session.captureFullScrollback(), "UEND")).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
 
-    // Turn 2: stream failure mid-block -> all 28 received lines appear once in order with error notice.
-    const beforeFail = readFileSync(tracePath, "utf8").length;
+    // Turn 2 (hold blocks until closed): stream failure mid-block commits all 28 received lines once before the error notice.
     await session.sendText("TURN2_FAIL_PROMPT");
-    await session.waitForText("FEND05", TIMEOUT);
+    await session.waitForText("Writing code… 5 lines", TIMEOUT);
     failOverflowGate.release();
-    await waitForFileState(tracePath, (text) => (text ?? "").slice(beforeFail).includes("tail block preview paused"), TIMEOUT);
+    await session.waitForText("Writing code… 28 lines", TIMEOUT);
     const failPaused = await session.capturePane();
-    expect(failPaused).toContain("FEND01");
+    expect(failPaused).not.toContain("FEND01");
     expect(failPaused).not.toContain("FEND28");
     failEndGate.release();
     await session.waitForPane(
@@ -16394,12 +16410,15 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.sendLiteral("KEEP_EXISTING_DRAFT");
         await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false, TIMEOUT);
         await run.tmuxSession.sendKeys("Escape");
+        // The transcript echoes the rejected prompt with the composer glyph and
+        // still shows "Cancelled" from the previous cancel, so wait until the
+        // given-back prompt actually lands on the live composer's last row.
         const afterDraftEsc = await run.tmuxSession.waitForPane(
           (pane) =>
             !pane.includes("The provider rejected this request · press Esc") &&
             pane.includes("Cancelled") &&
             composerContains(pane, "KEEP_EXISTING_DRAFT") &&
-            composerContains(pane, "MREC_B_DRAFT_REJECTED"),
+            (lastComposerLine(pane)?.includes("MREC_B_DRAFT_REJECTED") ?? false),
           TIMEOUT,
         );
         // The transcript shows the rejected prompt above; the composer's rows are the last ones.

@@ -871,7 +871,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("WIDTH_FLOW_DONE", TIMEOUT);
-    await Bun.sleep(300);
+    await session.waitForStableComposer(TIMEOUT);
 
     // The 126-column activity cap used to freeze these phrases with trailing
     // marks; at 160 columns the full launch command fits and must render
@@ -944,7 +944,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("FULL_WIDTH_FLOW_DONE", TIMEOUT);
-    await Bun.sleep(300);
+    await session.waitForStableComposer(TIMEOUT);
 
     // The main view shows the launch command's steps in short form. The
     // run, the session's input, and its stop share one row, whose note stays.

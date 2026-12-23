@@ -40,7 +40,12 @@ const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
 const cancel_sequence: u8 = 0x18;
 /// The transient row under the answer: hidden, or the turn's word while its
 /// model works or thinks, as the TUI says it (R1.4).
-const ActivityRow = enum { hidden, working, thinking };
+const ActivityRow = union(enum) {
+    hidden,
+    working,
+    thinking,
+    held_block: types.HeldBlockProgress,
+};
 
 /// Where a resize finds the split relative to the hidden cursor (`Runtime.splitAtNewSize`).
 const CursorRest = enum {
@@ -824,9 +829,27 @@ pub const Runtime = struct {
         const row: ActivityRow = switch (self.shown_phase) {
             .working => .working,
             .thinking => .thinking,
+            .generating => if (self.activity_row == .held_block) self.activity_row else .hidden,
+            .running, .waiting_for_subagent => .hidden,
+        };
+        if (std.meta.eql(self.activity_row, row)) return;
+        self.activity_row = row;
+        self.render() catch |err| return self.failWith(err);
+    }
+
+    pub fn showHeldBlock(self: *Runtime, held: ?types.HeldBlockProgress) !void {
+        self.lock();
+        defer self.unlock();
+        try self.checkPendingError();
+        if (self.finished) return;
+        const row: ActivityRow = if (held) |progress|
+            .{ .held_block = progress }
+        else switch (self.shown_phase) {
+            .working => .working,
+            .thinking => .thinking,
             .generating, .running, .waiting_for_subagent => .hidden,
         };
-        if (self.activity_row == row) return;
+        if (std.meta.eql(self.activity_row, row)) return;
         self.activity_row = row;
         self.render() catch |err| return self.failWith(err);
     }
@@ -1957,13 +1980,15 @@ const PaintContext = struct {
     fn paintActivity(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
         const self: *PaintContext = @ptrCast(@alignCast(raw));
         if (surface.plan.activity_band.isEmpty()) return;
-        const phase: types.TurnPhase = switch (self.runtime.activity_row) {
+        var held_buf: [64]u8 = undefined;
+        const label = switch (self.runtime.activity_row) {
             .hidden => return,
-            .working => .working,
-            .thinking => .thinking,
+            .working => activity_status.markedTurnPhaseLabel(.working),
+            .thinking => activity_status.markedTurnPhaseLabel(.thinking),
+            .held_block => |held| activity_status.formatHeldBlockLabel(&held_buf, held),
         };
         _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
-            .label = activity_status.markedTurnPhaseLabel(phase),
+            .label = label,
             .shimmer_pos = 0,
             .style = .live,
             .thinking_blink = .lit,
