@@ -88,12 +88,21 @@ function endsWithAt(text: string, end: number, suffix: string): boolean {
   return end >= suffix.length && text.startsWith(suffix, end - suffix.length);
 }
 
+function hasUnquotedGtBeforeEnd(text: string, from: number, endExclusive: number): boolean {
+  let inQuotes = false;
+  for (let i = from; i < endExclusive; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x22 /* '"' */) inQuotes = !inQuotes;
+    else if (!inQuotes && code === 0x3e /* '>' */) return true;
+  }
+  return inQuotes;
+}
+
 function matchTrailingBlock(text: string, end: number): { start: number; tag: string } | null {
   if (endsWithAt(text, end, "/>")) {
     const open = text.lastIndexOf("<", end - 2);
     if (open >= 0 && (open === 0 || text.charCodeAt(open - 1) === 0x0a)) {
-      const gt = text.indexOf(">", open + 1);
-      if (gt === -1 || gt === end - 1) {
+      if (!hasUnquotedGtBeforeEnd(text, open + 1, end - 2)) {
         for (const tag of SELF_CLOSING_CARRIED_TAGS) {
           if (!text.startsWith(tag, open + 1)) continue;
           const after = text.charCodeAt(open + 1 + tag.length);
@@ -109,19 +118,18 @@ function matchTrailingBlock(text: string, end: number): { start: number; tag: st
     const close = `</${tag}>`;
     if (!endsWithAt(text, end, close)) continue;
     const closeStart = end - close.length;
+    const lastGt = closeStart > 0 ? text.lastIndexOf(">", closeStart - 1) : -1;
+    if (lastGt < 0) continue;
     const openPrefix = `<${tag}`;
-    let pos = closeStart;
+    let pos = Math.min(closeStart, lastGt);
     while (pos > 0) {
       const open = text.lastIndexOf(openPrefix, pos - 1);
       if (open < 0) break;
       const nextCode = text.charCodeAt(open + openPrefix.length);
       const validDelimiter = nextCode === 0x3e /* '>' */ || isAsciiWhitespace(nextCode);
       const onLineStart = open === 0 || text.charCodeAt(open - 1) === 0x0a;
-      if (validDelimiter && onLineStart) {
-        const openGt = text.indexOf(">", open + openPrefix.length);
-        if (openGt !== -1 && openGt < closeStart) {
-          return { start: open, tag };
-        }
+      if (validDelimiter && onLineStart && lastGt >= open + openPrefix.length) {
+        return { start: open, tag };
       }
       pos = open;
     }

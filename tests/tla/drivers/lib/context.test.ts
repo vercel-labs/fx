@@ -65,18 +65,25 @@ describe("parseToolResultJson", () => {
     expect(() => parseToolResultJson({ type: "text", value: "<html>500 Internal Server Error</html>" })).toThrow();
   });
 
-  test("stays linear on long whitespace runs without quadratic backtracking", () => {
+  test("stays linear on long whitespace runs and repeated unclosed openers without quadratic backtracking", () => {
     const spaces = " ".repeat(200_000);
     const jsonWithSpaces = `{"ok":true}${spaces}`;
+    const repeatedCtxOpeners = `${"\n<fx-context-update \n".repeat(40_000)}</fx-context-update>`;
+    const repeatedRuleOpeners = `{"a":">"}${"\n<scoped-rules \n".repeat(40_000)}</scoped-rules>`;
 
     const t0 = performance.now();
     expect(stripCarriedContextNotes(spaces)).toBe(spaces);
     expect(stripCarriedContextNotes(jsonWithSpaces)).toBe(jsonWithSpaces);
+    expect(stripCarriedContextNotes(repeatedCtxOpeners)).toBe(repeatedCtxOpeners);
+    expect(stripCarriedContextNotes(repeatedRuleOpeners)).toBe(repeatedRuleOpeners);
     const elapsedMs = performance.now() - t0;
-    expect(elapsedMs).toBeLessThan(250);
+    expect(elapsedMs).toBeLessThan(100);
   });
 
   test("stays in sync with every carried context-note form in the Zig source", () => {
+    // Note: paired carried tags must be registered in `carried_tags` in
+    // `src/core/shared/model_context_encoding.zig` (which `writeCarriedEscaped`
+    // also relies on so tool output cannot forge them).
     const encodingSrc = readFileSync(join(worktree, "src/core/shared/model_context_encoding.zig"), "utf8");
     const contextSrc = readFileSync(join(worktree, "src/builtins/context.zig"), "utf8");
     const orchestratorSrc = readFileSync(join(worktree, "src/core/agent/runtime/orchestrator.zig"), "utf8");
@@ -138,7 +145,8 @@ describe("parseToolResultJson", () => {
     ]);
     const omittedSample =
       `${payload}\n\n<project-rules-omitted from="sub/AGENTS.md" reason="denied" />\n\n` +
-      `<project-rules-omitted-summary omitted_count="1" reasons="denied=1" records_sha256="abc" />`;
+      `<project-rules-omitted from="a>b/AGENTS.md" reason="denied" />\n\n` +
+      `<project-rules-omitted-summary omitted_count="2" reasons="denied=2" records_sha256="abc" />`;
     expect(stripCarriedContextNotes(omittedSample)).toBe(payload);
 
     const truncatedRuleSample =
