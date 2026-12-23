@@ -5749,3 +5749,240 @@ class ColdArm64SchedulingTests(LlvmCase):
         self.assertEqual(1, utf8_res.returncode)
         self.assertIn("is not UTF-8:", utf8_res.stderr)
 
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ColdRodataAndErrorNameHardeningTests(LlvmCase):
+    INFLATE_RO_STUB = (
+        "define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {\n"
+        "  ret void\n}\n"
+    )
+    PATCH_PTRS_STUB = (
+        "define void @__pgso_patch_ptrs(ptr %d, i64 %dl, ptr %ctx) {\n"
+        "  ret void\n}\n"
+    )
+
+    def _dis_verified(self, bc: pathlib.Path) -> str:
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bc)], check=True)
+        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bc), "-o", "-"], text=True)
+
+    @staticmethod
+    def _fn_attrs_map(dis: str) -> dict[str, str]:
+        groups: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("attributes #"):
+                head, body = line.split(" = {", 1)
+                groups[head.split()[1]] = body
+        out: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("define "):
+                name = line.split("@", 1)[1].split("(", 1)[0].strip('"')
+                tail = line.rsplit(")", 1)[1].rsplit("{", 1)[0]
+                out[name] = ""
+                for tok in tail.split():
+                    if tok.startswith("#") and tok in groups:
+                        out[name] = groups[tok]
+                        break
+        return out
+
+    def _compressible_cstr(self, name: str, token: str, repeats: int = 16) -> str:
+        payload = (token + "_") * repeats
+        return f'@{name} = internal unnamed_addr constant [{len(payload) + 1} x i8] c"{payload}\\00", align 1\n'
+
+    def test_debug_trace_sink_split_isolates_auto_reachable_callers(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_normal_4", "normal_packed_log_four")
+            + self._compressible_cstr("s_normal_0", "normal_packed_log_zero")
+            + self._compressible_cstr("s_sig_4", "signal_packed_log_four")
+            + self._compressible_cstr("s_shared", "shared_packed_log_both")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog4(ptr %t, i64 %a, i64 %b, i64 %c, i64 %d) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_shared, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  ret void\n}\n"
+            + "define void @normal_caller() {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_normal_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal_0)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_shared)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @normal_caller()\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(1, summary["guard_calls"], summary)
+        self.assertEqual(2, summary["skipped_sink_auto_reachable"], summary)
+
+        cleaned = self.cleaned_ir(out)
+        self.assertNotIn("@s_normal_4 =", cleaned)
+        self.assertNotIn("@s_normal_0 =", cleaned)
+        self.assertIn("@s_sig_4 =", cleaned)
+        self.assertIn("@s_shared =", cleaned)
+
+        orig_sink = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("pgso.ensure_cold_rodata", orig_sink)
+        disp_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call void @pgso.ensure_cold_rodata.0()", disp_body)
+        sig_body = cleaned.split("define internal void @on_sig(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_raw(", sig_body)
+        self.assertNotIn("@core.shared.debug_trace.emitPackedLog4(", sig_body)
+        w4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", w4_body)
+        self.assertIn("i1 true)", w4_body)
+        raw4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4.pgso_raw(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", raw4_body)
+        self.assertIn("i1 false)", raw4_body)
+        w0_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog0(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", w0_body)
+        self.assertIn("i1 true)", w0_body)
+
+    def test_debug_trace_sink_split_refuses_address_taken_sink(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_normal", "normal_addr_taken_sink_tmpl")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "@sink_slot = global ptr @core.shared.debug_trace.emitPackedLogWords\n"
+            + "define internal void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call void @core.shared.debug_trace.emitPackedLogWords(ptr null, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal)\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split_addr_taken", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(0, summary["items"], summary)
+        self.assertEqual(1, summary["skipped_sink_auto_reachable"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@s_normal =", cleaned)
+        self.assertNotIn("pgso_dispatch", cleaned)
+
+    def test_cold_rodata_alignment_and_const_ptr_addend_soundness(self) -> None:
+        import ctypes as C
+        import struct
+        import zlib
+        from scripts.pgso import ir_size
+
+        pad = ", ".join(["i64 0"] * 32)
+        ir = (
+            self.INFLATE_RO_STUB
+            + self.PATCH_PTRS_STUB
+            + '@target_def = internal constant [8 x i8] c"ABCDEFGH", align 1\n'
+            + f'@omitted_align = internal constant {{ ptr, [32 x i64] }} {{ ptr @target_def, [32 x i64] [{pad}] }}\n'
+            + f'@under_aligned = internal constant <{{ ptr, [32 x i64] }}> <{{ ptr @target_def, [32 x i64] [{pad}] }}>, align 1\n'
+            + f'@addend_tbl = internal constant {{ ptr, ptr, [32 x i64] }} {{ ptr getelementptr (i8, ptr null, i64 24), ptr getelementptr (i8, ptr inttoptr (i64 4096 to ptr), i64 16), [32 x i64] [{pad}] }}, align 8\n'
+            + self._compressible_cstr("s_odd", "odd_align_pad_string_for_rodata")
+            + "declare void @sink(ptr)\n"
+            + "define void @cold_u() minsize {\n"
+            + "  call void @sink(ptr @omitted_align)\n"
+            + "  call void @sink(ptr @under_aligned)\n"
+            + "  call void @sink(ptr @addend_tbl)\n"
+            + "  call void @sink(ptr @s_odd)\n"
+            + "  ret void\n}\n"
+        )
+        src = self.assemble("ro_soundness", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["data_pointer_tables"], summary)
+        self.assertEqual(1, summary["relocations"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertNotIn("@omitted_align =", cleaned)
+        self.assertIn("@under_aligned =", cleaned)
+        self.assertNotIn("@addend_tbl =", cleaned)
+
+        # Decompress chunk 0 and confirm GEP(null, 24) and GEP(inttoptr(4096), 16) kept their addends.
+        llvm = ir_size.Llvm(LIBLLVM)
+        _, mod = llvm.load(out)
+        z_glob = llvm.GetNamedGlobal(mod, b"pgso.cold_rodata.0.z")
+        n = C.c_size_t()
+        z_raw = C.string_at(llvm.GetAsString(llvm.GetInitializer(z_glob), C.byref(n)), n.value)
+        plain = zlib.decompress(z_raw, -15)
+        qwords = {struct.unpack_from("<Q", plain, off)[0] for off in range(0, len(plain) - 7, 8)}
+        self.assertIn(24, qwords)
+        self.assertIn(4112, qwords)
+
+        missing = self.root / "missing-rodata-exclude.txt"
+        err_res, _ = self.run_pass("compress-cold-rodata", src, extra_args=["--exclude-functions", str(missing)])
+        self.assertEqual(1, err_res.returncode)
+        self.assertIn("could not read --exclude-functions list:", err_res.stderr)
+
+    def test_compact_error_names_skips_auto_roots_and_marks_helper_cold(self) -> None:
+        base = (
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } undef, { ptr, i64 } { ptr @n1, i64 3 }], align 8\n'
+            "define internal i64 @debug.defaultPanic(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+            "define internal i64 @normal_err(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+            "define i64 @main(i64 %e) {\n"
+            "  %a = call i64 @debug.defaultPanic(i64 %e)\n"
+            "  %b = call i64 @normal_err(i64 %e)\n"
+            "  %s = add i64 %a, %b\n"
+            "  ret i64 %s\n}\n"
+        )
+        src = self.assemble("err_roots", base)
+        res, out = self.run_pass("compact-error-names", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["rewritten_reads"], summary)
+        self.assertEqual(1, summary["skipped_auto_root_reads"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@__zig_error_name_table =", cleaned)
+        panic_body = cleaned.split("define internal i64 @debug.defaultPanic(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@__zig_error_name_table", panic_body)
+        self.assertNotIn("pgso.error_name", panic_body)
+        norm_body = cleaned.split("define internal i64 @normal_err(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call { ptr, i64 } @pgso.error_name(", norm_body)
+        attrs = self._fn_attrs_map(cleaned)
+        self.assertIn("cold", attrs["pgso.error_name"])
+
+        only_root = (
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } undef, { ptr, i64 } { ptr @n1, i64 3 }], align 8\n'
+            "define internal i64 @debug.defaultPanic(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+        )
+        src_only = self.assemble("err_only_root", only_root)
+        res_only, out_only = self.run_pass("compact-error-names", src_only)
+        self.assertEqual(0, res_only.returncode, res_only.stderr)
+        s_only = json.loads(res_only.stdout)
+        self.assertEqual(0, s_only["rewritten_reads"], s_only)
+        self.assertEqual(1, s_only["skipped_auto_root_reads"], s_only)
+        self.assertNotIn("skipped", s_only)
+        self.assertNotIn("pgso.error_name", self._dis_verified(out_only))
+
