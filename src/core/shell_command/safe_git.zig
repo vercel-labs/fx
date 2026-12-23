@@ -94,35 +94,41 @@ pub const Prepared = union(enum) {
 
 pub const Subcommand = enum { status, diff, log, branch, rev_parse };
 
+/// Default total budget across `prepare`'s own git probes so a blocking include
+/// (such as a FIFO without a writer) cannot stall admission or `fx doctor`.
+const default_prepare_timeout_ms: i64 = 5_000;
+
 /// Decides whether git may run in the absolute directory `cwd`: reads the
 /// repository's config as data, checks the trusted git's version once per
-/// process, and confirms git resolves the same repository fx read. All memory
-/// belongs to `arena`.
+/// process, and confirms git resolves the same repository fx read, all within
+/// `default_prepare_timeout_ms`. All memory belongs to `arena`.
 pub fn prepare(arena: Allocator, cwd: []const u8) Allocator.Error!Prepared {
-    return prepareWith(arena, cwd, unbounded_checks) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // `runCaptured` has no deadline.
-        error.TimeoutExpired => unreachable,
-    };
+    return prepareWithin(arena, cwd, .{ .timeout_ms = default_prepare_timeout_ms });
 }
 
-/// `prepare` whose own git runs, the version check and `rev-parse`, stop at
-/// `limits`' deadline and cancel flag, for a caller with one budget for all
-/// its work. A check the deadline ends refuses with `timed_out`.
+/// `prepare` whose own git runs (version check, `rev-parse`, and config
+/// listings) stop at `limits`' deadline and cancel flag, for a caller with one
+/// budget for all its work. When `limits.deadline` is null, all probes share a
+/// single deadline computed from `limits.timeout_ms`. A check the deadline ends
+/// kills and reaps the child process group and refuses with `timed_out`.
 pub fn prepareWithin(arena: Allocator, cwd: []const u8, limits: Limits) Allocator.Error!Prepared {
-    return prepareWith(arena, cwd, boundedChecks(&limits)) catch |err| switch (err) {
+    var bounded = limits;
+    if (bounded.deadline == null) {
+        bounded.deadline = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(bounded.timeout_ms) });
+    }
+    return prepareWith(arena, cwd, boundedChecks(&bounded)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.TimeoutExpired => return refuse(stoppedBy(limits), cwd),
+        error.TimeoutExpired => return refuse(stoppedBy(bounded), cwd),
     };
 }
 
-pub const CheckError = Allocator.Error || error{TimeoutExpired};
+const CheckError = Allocator.Error || error{TimeoutExpired};
 
 /// Runs one of `prepare`'s own git checks, `argv` in `cwd`, in safe git's
 /// environment. Returns its standard output when it exited 0, or null when
 /// it could not start, failed, or printed more than `output_limit` bytes.
 /// Memory belongs to `arena`.
-pub const CheckRunner = struct {
+const CheckRunner = struct {
     context: ?*const anyopaque = null,
     run: *const fn (
         context: ?*const anyopaque,
@@ -133,12 +139,6 @@ pub const CheckRunner = struct {
     ) CheckError!?[]const u8,
 };
 
-const unbounded_checks: CheckRunner = .{ .run = runCheckUnbounded };
-
-fn runCheckUnbounded(_: ?*const anyopaque, arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!?[]const u8 {
-    return runCaptured(arena, argv, cwd, output_limit);
-}
-
 /// Checks that stop at `limits`' deadline and its cancel flag, both of which
 /// end them with `error.TimeoutExpired`. `limits` must outlive the runner.
 fn boundedChecks(limits: *const Limits) CheckRunner {
@@ -147,9 +147,18 @@ fn boundedChecks(limits: *const Limits) CheckRunner {
 
 fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!?[]const u8 {
     const limits: *const Limits = @ptrCast(@alignCast(context.?));
+    const io = io_mod.getIo();
+    if (limits.deadline) |at| {
+        if (at.compare(.lte, .now(io, at.clock))) return error.TimeoutExpired;
+    }
+    if (cancelRequested(limits.cancel)) return error.TimeoutExpired;
     var env = try environment(arena);
     var probe = limits.*;
     probe.max_stdout = output_limit;
+    // N1008: a scheduled monitor's git command is planned on the input loop,
+    // and its plan runs these bounded probes there.
+    const known = input_loop_guard.beginKnownWait(.safe_git_check, &.{.process_spawn});
+    defer known.end();
     return switch (try runBounded(arena, argv, cwd, &env, null, null, probe)) {
         .ok => |stdout| stdout,
         .failed => |failure| switch (failure) {
@@ -162,7 +171,7 @@ fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const [
 /// `prepare` with `checks` running its git checks, so a caller can give them
 /// a deadline. A check that returns `error.TimeoutExpired` ends it with no
 /// decision, and git does not run; a timed-out version check is not cached.
-pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckError!Prepared {
+fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckError!Prepared {
     const filters = indexer.repoFilters(arena, cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RepoConfigUnavailable => return refuse(.repo_config_unavailable, cwd),
@@ -418,30 +427,6 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
     return std.mem.eql(u8, expected_real, reported_real);
 }
 
-/// Standard output of a successful run, or null when git could not start or
-/// failed. Memory belongs to `arena`.
-fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) Allocator.Error!?[]const u8 {
-    var env = try environment(arena);
-    // N1008: a scheduled monitor's git command is planned on the input loop,
-    // and its plan runs these checks there.
-    const known = input_loop_guard.beginKnownWait(.safe_git_check, &.{.process_run_child});
-    defer known.end();
-    const result = process_group.runChild(arena, io_mod.getIo(), .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-        .environ_map = &env,
-        .stdout_limit = .limited(output_limit),
-        .stderr_limit = .limited(output_limit),
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    return switch (result.term) {
-        .exited => |code| if (code == 0) result.stdout else null,
-        else => null,
-    };
-}
-
 // Workspace capture route. Captures write objects only into an fx-owned bare
 // store whose config fx created; the user's repository config is never read
 // there. `GIT_DIR`, the capture index and the work tree are set explicitly, so
@@ -633,18 +618,29 @@ const OriginChecker = struct {
     anchors: [5][]const u8 = undefined,
     anchor_len: usize = 0,
     anchors_ok: bool = true,
+    worktree_root_real: ?[]const u8 = null,
+    git_dir_real: ?[]const u8 = null,
     common_config_real: ?[]const u8 = null,
     seen: std.ArrayList(SeenOrigin) = .empty,
 
     fn init(arena: Allocator, dirs: RepoDirs) Allocator.Error!OriginChecker {
         var self: OriginChecker = .{ .dirs = dirs };
-        for ([_]?[]const u8{ dirs.worktree_root, dirs.git_dir, dirs.common_dir }) |maybe_dir| {
-            const dir = maybe_dir orelse continue;
-            const real = try realpathOrNull(arena, dir) orelse {
-                self.anchors_ok = false;
-                continue;
-            };
-            self.addAnchor(real);
+        if (dirs.worktree_root) |dir| {
+            if (try realpathOrNull(arena, dir)) |real| {
+                self.worktree_root_real = trimTrailingSep(real);
+                self.addAnchor(real);
+            } else self.anchors_ok = false;
+        }
+        if (dirs.git_dir) |dir| {
+            if (try realpathOrNull(arena, dir)) |real| {
+                self.git_dir_real = trimTrailingSep(real);
+                self.addAnchor(real);
+            } else self.anchors_ok = false;
+        }
+        if (dirs.common_dir) |dir| {
+            if (try realpathOrNull(arena, dir)) |real| {
+                self.addAnchor(real);
+            } else self.anchors_ok = false;
         }
         // When `git_dir` or `common_dir` is a `.git` directory (for example, the
         // main repository of a linked worktree), anchor its parent repository
@@ -739,7 +735,24 @@ const OriginChecker = struct {
             const next = try std.Io.Dir.path.join(arena, &.{ cur_real, comp });
             if (is_final or self.isAtOrUnderAnyAnchor(cur_real)) {
                 const stat = io_mod.statFile(std.Io.Dir.cwd(), next, .{ .follow_symlinks = false }) catch return null;
-                if (stat.kind == .sym_link) return null;
+                if (stat.kind == .sym_link) {
+                    // Allow traversing the repository's own `.git` symlink when
+                    // `layout.discover` and `sameRepository` already accepted it
+                    // (e.g. `capture_store` classifies it as `foreign_git_dir`);
+                    // files and includes inside the target still require `NOFOLLOW`.
+                    const is_root_git_link = !is_final and
+                        std.mem.eql(u8, comp, ".git") and
+                        self.worktree_root_real != null and
+                        self.git_dir_real != null and
+                        std.mem.eql(u8, cur_real, self.worktree_root_real.?);
+                    if (!is_root_git_link) return null;
+                    const resolved = try realpathOrNull(arena, next) orelse return null;
+                    if (!std.mem.eql(u8, trimTrailingSep(resolved), self.git_dir_real.?)) return null;
+                    const target_stat = io_mod.statFile(std.Io.Dir.cwd(), resolved, .{ .follow_symlinks = false }) catch return null;
+                    if (target_stat.kind != .directory) return null;
+                    cur_real = resolved;
+                    continue;
+                }
                 if (is_final) {
                     if (stat.kind != .file) return null;
                 } else if (stat.kind != .directory) {
@@ -2060,7 +2073,8 @@ const SentinelRepo = struct {
 
     fn init(arena: Allocator, dir: std.Io.Dir) !SentinelRepo {
         const git = trustedExecutable() orelse return error.SkipZigTest;
-        if (try versionCheck(arena, git, unbounded_checks) != .supported) return error.SkipZigTest;
+        const init_limits: Limits = .{ .timeout_ms = default_prepare_timeout_ms };
+        if (try versionCheck(arena, git, boundedChecks(&init_limits)) != .supported) return error.SkipZigTest;
         const root = try io_mod.dirRealpathAlloc(arena, dir, ".");
         const self: SentinelRepo = .{
             .arena = arena,
@@ -3803,18 +3817,18 @@ fn checkCollectConfigOom(
     const Mock = struct {
         scoped: []const u8,
         local: []const u8,
-        fn run(ctx: ?*const anyopaque, _: Allocator, argv: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
-            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
-            for (argv) |arg| {
-                if (std.mem.eql(u8, arg, "--show-scope")) return self.scoped;
-                if (std.mem.eql(u8, arg, "--local")) return self.local;
-            }
-            return "hook.pre.command\x00";
+        use_scope: bool,
+        calls: usize = 0,
+        fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            defer self.calls += 1;
+            if (self.use_scope) return self.scoped;
+            return if (self.calls == 0) "hook.pre.command\x00" else self.local;
         }
     };
-    const mock: Mock = .{ .scoped = scoped_listing, .local = local_listing };
-    const checks: CheckRunner = .{ .context = &mock, .run = Mock.run };
     for ([_]bool{ true, false }) |use_scope| {
+        var mock: Mock = .{ .scoped = scoped_listing, .local = local_listing, .use_scope = use_scope };
+        const checks: CheckRunner = .{ .context = &mock, .run = Mock.run };
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const res = try collectConfigNames(arena_state.allocator(), "/usr/bin/git", dirs.worktree_root.?, dirs, use_scope, checks);
@@ -4247,4 +4261,34 @@ test "safe_git packed argument and path tables match source lists" {
         for (case[0]) |expected| try std.testing.expectEqualStrings(expected, iter.next().?);
         try std.testing.expect(iter.next() == null);
     }
+}
+
+test "safe git prepare times out on a FIFO include behind a null byte" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+
+    const fifo_path = try repo.path("repo/.git/hang.fifo");
+    const fifo_z = try arena.dupeSentinel(u8, fifo_path, 0);
+    if (fifo_c.mkfifo(fifo_z.ptr, 0o600) != 0) return error.SkipZigTest;
+
+    const cfg_path = try repo.path("repo/.git/config");
+    const base_cfg = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, cfg_path, arena, .limited(64 * 1024));
+    for ([_][]const u8{
+        "\n# comment \x00\n[include]\n\tpath = hang.fifo\n",
+        "\n[include \"path\x00\"]\n\ta = hang.fifo\n",
+    }) |suffix| {
+        const merged = try std.mem.concat(arena, u8, &.{ base_cfg, suffix });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = merged });
+        const result = try prepareWithin(arena, repo.repo, .{ .timeout_ms = 200 });
+        try std.testing.expectEqual(Refusal.timed_out, result.refused);
+    }
+    try std.testing.expect(default_prepare_timeout_ms > 0);
 }
