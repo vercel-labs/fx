@@ -21,7 +21,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
-import { jpegHeader, jpegPixelSize, paddedPng, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
+import { jpegHeader, jpegPixelSize, paddedPng, solidGif, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayTitleDefault, fakeGatewayToolCall, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote, droppedPath } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -4452,7 +4452,7 @@ describe("request size budget", () => {
         expect(after[0]!.images).not.toContain("img01.png");
         expect(after[0]!.images).toContain(rejected[0]!.images.at(-1));
         expect(after[0]!.body).toContain(SIZE_NOTICE);
-        expect(after[0]!.body).toContain("read_tool_result with handle");
+        expect(after[0]!.body).toMatch(/read_tool_result with (?:this )?handle/);
         expect(after.at(-1)!.images).toContain("img06.png");
       } finally {
         gateway.stop();
@@ -4587,6 +4587,638 @@ describe("request size budget", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 3);
+});
+
+describe("provider-scoped image limits", () => {
+  const OPENAI_MODEL = "openai/gpt-5";
+  const ANTHROPIC_200K_MODEL = "anthropic/claude-haiku-4.5";
+  const ANTHROPIC_1M_MODEL = "anthropic/claude-sonnet-4.6";
+  const UNKNOWN_MODEL = "acme/unknown-vision-model";
+  const IMAGE_LIMIT_NOTICE = "not sent to keep the request under the provider's image limit";
+  const SIZE_LIMIT_NOTICE = "not sent to keep the request under the provider's size limit";
+  const ANTHROPIC_CLIFF_NOTICE_RE = /this request permits at most (?:2000|3000) per side/;
+  const UNKNOWN_CLIFF_NOTICE_RE = /this request permits at most 2000 per side/;
+  const WITHHOLD_REASON_RE =
+    /(?:withh|reject|limit|cap|cliff|dim|pixel|count|size|budget|evict|drop|cut|oversiz|refus|max_image|max_side|too_many|too_large|exceed)/i;
+
+  function startLimitGateway(options: {
+    model: string;
+    contextWindow: number;
+    respond: (index: number, body: string) => Response | Promise<Response>;
+  }) {
+    const requests: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      maxRequestBodySize: 64 * 1024 * 1024,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/coding-agent/v1/models") {
+          return Response.json({
+            data: [{
+              id: options.model,
+              type: "language",
+              tags: ["vision", "file-input", "tool-use"],
+              context_window: options.contextWindow,
+            }],
+          });
+        }
+        if (req.method !== "POST") return new Response("not found", { status: 404 });
+        const body = await req.text();
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        const index = requests.length;
+        requests.push(body);
+        return options.respond(index, body);
+      },
+    });
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    return {
+      requests,
+      env(home: string, extra: Record<string, string | undefined> = {}) {
+        return {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-image-limits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: baseUrl,
+          FX_GATEWAY_CHAT_URL: `${baseUrl}/v4/ai/language-model`,
+          FX_TEST_GATEWAY_CHAT_URL: `${baseUrl}/v4/ai/language-model`,
+          FX_TEST_GATEWAY_MODELS_URL: `${baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: options.model,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          ...extra,
+        };
+      },
+      stop() {
+        server.stop(true);
+      },
+    };
+  }
+
+  function writeDistinctPngs(dir: string, prefix: string, count: number, base: Buffer, padOffset = 0) {
+    const names: string[] = [];
+    const data: string[] = [];
+    for (let index = 1; index <= count; index++) {
+      const name = `${prefix}${String(index).padStart(3, "0")}.png`;
+      const bytes = paddedPng(base, padOffset + index);
+      writeFileSync(join(dir, name), bytes);
+      names.push(name);
+      data.push(bytes.toString("base64"));
+    }
+    return { names, data };
+  }
+
+  function readCalls(names: string[], prefix = "rf") {
+    return sseToolCalls(
+      names.map((path, index) => ({
+        toolName: "read_file",
+        toolCallId: `${prefix}_${index + 1}`,
+        input: { path },
+      })),
+    );
+  }
+
+  function toolResultTextOf(body: string, callId: string): string {
+    const part = promptParts(body).find((entry) => entry.type === "tool-result" && entry.toolCallId === callId);
+    expect(part, `missing tool-result for ${callId}`).toBeDefined();
+    const output = part!.output as { type?: string; value?: unknown };
+    return output.type === "text" ? String(output.value ?? "") : textFromContent(output.value);
+  }
+
+  function expectImagesTrace(tracePath: string, expectedCount: number) {
+    expect(existsSync(tracePath), `missing trace file ${tracePath}`).toBe(true);
+    const lines = readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[images]"));
+    const matchingTails = lines
+      .map((line) => line.slice(line.indexOf("[images]") + "[images]".length))
+      .filter((tail) => {
+        const event = /\bevent=([^\s,;]+)/.exec(tail)?.[1];
+        if (event === "vision_policy" || event === "image_fitted") return false;
+        return [...tail.matchAll(/\b(?:reason|event)=([^\s,;]+)/g)].some((m) => WITHHOLD_REASON_RE.test(m[1]!));
+      });
+    const countKeyRe = /\b(?:[a-z_]*count|withheld|images|cut|block_cut|rejected|dropped|removed|evicted)=(\d+)\b/g;
+    const allCounts: number[] = [];
+    const primaryPerLine: number[] = [];
+    let cutPlusWithheld = 0;
+    for (const tail of matchingTails) {
+      const lineValues = [...tail.matchAll(countKeyRe)].map((m) => Number(m[1]));
+      allCounts.push(...lineValues);
+      if (lineValues.length > 0) primaryPerLine.push(lineValues[0]!);
+      for (const m of tail.matchAll(/\b(?:cut|block_cut|withheld)=(\d+)\b/g)) {
+        cutPlusWithheld += Number(m[1]);
+      }
+    }
+    const perLineSum = primaryPerLine.reduce((sum, value) => sum + value, 0);
+    expect(
+      allCounts.includes(expectedCount) || perLineSum === expectedCount || cutPlusWithheld === expectedCount,
+      `expected [images] trace line with withhold reason/event and count ${expectedCount}, got:\n${lines.join("\n")}`,
+    ).toBe(true);
+  }
+
+  function countMatches(haystack: string, pattern: RegExp): number {
+    return (haystack.match(new RegExp(pattern.source, "g")) ?? []).length;
+  }
+
+  function providerImageRefusal() {
+    return new Response(
+      JSON.stringify({ error: { type: "invalid_request_error", message: "Unsupported image type: image/gif" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  test("OpenAI and Gemini send 21 oversized images unstripped while Anthropic and unknown models apply the 20-image cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "wide_", 21, solidPng(3420, 2224));
+      for (const scenario of [
+        { model: OPENAI_MODEL, contextWindow: 400_000, expected: data, notices: 0, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: GEMINI_MODEL, contextWindow: 1_000_000, expected: data, notices: 0, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: ANTHROPIC_200K_MODEL, contextWindow: 200_000, expected: data.slice(1), notices: 1, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: UNKNOWN_MODEL, contextWindow: 200_000, expected: data.slice(1), notices: 1, cliffRe: UNKNOWN_CLIFF_NOTICE_RE },
+      ]) {
+        const tracePath = join(root.root, `trace-${scenario.model.replaceAll("/", "-")}.log`);
+        const gateway = startLimitGateway({
+          model: scenario.model,
+          contextWindow: scenario.contextWindow,
+          respond: (index) => (index === 0 ? readCalls(names) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 21 frames."], {
+            cwd: root.workspace,
+            env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+            timeoutMs: TIMEOUT,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          const sent = nativeFileParts(body).map((part) => part.data.data);
+          expect(sent, `${scenario.model} kept count`).toHaveLength(scenario.expected.length);
+          expect(sent, `${scenario.model} kept bytes`).toEqual(scenario.expected);
+          expect(countMatches(body, scenario.cliffRe), `${scenario.model} cliff notices`).toBe(scenario.notices);
+          if (scenario.notices === 1) {
+            expect(toolResultTextOf(body, "rf_1")).toMatch(scenario.cliffRe);
+            expectImagesTrace(tracePath, 1);
+          }
+        } finally {
+          gateway.stop();
+        }
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("OpenAI, Gemini, and Anthropic above 200k context send 101 small images without hitting the 100-image cap", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "tiny_", 101, solidPng(64, 64));
+      for (const scenario of [
+        { model: OPENAI_MODEL, contextWindow: 400_000 },
+        { model: GEMINI_MODEL, contextWindow: 1_000_000 },
+        { model: ANTHROPIC_1M_MODEL, contextWindow: 1_000_000 },
+      ]) {
+        const gateway = startLimitGateway({
+          model: scenario.model,
+          contextWindow: scenario.contextWindow,
+          respond: (index) => (index === 0 ? readCalls(names) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 101 images."], {
+            cwd: root.workspace,
+            env: gateway.env(root.home),
+            timeoutMs: TIMEOUT,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          const sent = nativeFileParts(body).map((part) => part.data.data);
+          expect(sent, `${scenario.model} 101 image count`).toHaveLength(data.length);
+          expect(sent, `${scenario.model} 101 images`).toEqual(data);
+          expect(body).not.toContain(IMAGE_LIMIT_NOTICE);
+          expect(body).not.toContain(SIZE_LIMIT_NOTICE);
+        } finally {
+          gateway.stop();
+        }
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("Anthropic at 200k context and unknown models cap 101 images with image-limit wording and trace it", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "cap_", 101, solidPng(64, 64));
+      for (const model of [ANTHROPIC_200K_MODEL, UNKNOWN_MODEL]) {
+        const tracePath = join(root.root, `trace-cap-${model.replaceAll("/", "-")}.log`);
+        const gateway = startLimitGateway({
+          model,
+          contextWindow: 200_000,
+          respond: (index) => (index === 0 ? readCalls(names) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 101 images."], {
+            cwd: root.workspace,
+            env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+            timeoutMs: TIMEOUT,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          const keptData = nativeFileParts(body).map((part) => part.data.data);
+          const kept = keptData.length;
+          expect(kept, `${model} kept count`).toBeGreaterThanOrEqual(75);
+          expect(kept, `${model} kept count`).toBeLessThanOrEqual(100);
+          expect(keptData, `${model} keeps newest images in chronological order`).toEqual(data.slice(101 - kept));
+          expect(body, `${model} count-cap wording`).toContain(IMAGE_LIMIT_NOTICE);
+          expect(body, `${model} must not cite size limit`).not.toContain(SIZE_LIMIT_NOTICE);
+          expectImagesTrace(tracePath, 101 - kept);
+        } finally {
+          gateway.stop();
+        }
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+  test("refusing the 102nd image on OpenAI keeps all 101 previously accepted images", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "acc_", 101, solidPng(64, 64));
+      writeFileSync(join(root.workspace, "bad.gif"), solidGif(16, 16, [1]));
+      let gifRefused = false;
+      const gateway = startLimitGateway({
+        model: OPENAI_MODEL,
+        contextWindow: 400_000,
+        respond: (index, body) => {
+          if (index === 0) return readCalls(names, "acc");
+          if (index === 1) return sseToolCall("read_file", { path: "bad.gif" }, "acc_bad_gif");
+          if (nativeFileParts(body).some((part) => part.mediaType === "image/gif")) {
+            gifRefused = true;
+            return providerImageRefusal();
+          }
+          return sseText("DONE");
+        },
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all images then bad.gif."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gifRefused).toBe(true);
+        expect(gateway.requests).toHaveLength(4);
+        const firstSent = nativeFileParts(gateway.requests[1]!).map((part) => part.data.data);
+        expect(firstSent, "initial 101 PNGs accepted count").toHaveLength(data.length);
+        expect(firstSent, "initial 101 PNGs accepted").toEqual(data);
+        const retryBody = gateway.requests[3]!;
+        const retryFiles = nativeFileParts(retryBody);
+        expect(retryFiles.filter((part) => part.mediaType === "image/gif")).toEqual([]);
+        const retrySent = retryFiles.map((part) => part.data.data);
+        expect(retrySent, "all 101 accepted PNGs survive retry count").toHaveLength(data.length);
+        expect(retrySent, "all 101 accepted PNGs survive retry").toEqual(data);
+        expect(toolResultTextOf(retryBody, "acc_bad_gif")).toContain("not sent: the provider refused a request that carried it.");
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("Anthropic filters a refused image before applying the 20-image cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const normal = writeDistinctPngs(root.workspace, "norm_", 18, solidPng(64, 64));
+      const wide = writeDistinctPngs(root.workspace, "wide_", 2, solidPng(3420, 2224), 100);
+      writeFileSync(join(root.workspace, "bad.gif"), solidGif(16, 16, [1]));
+      const validNames = [...normal.names, ...wide.names];
+      const validData = [...normal.data, ...wide.data];
+      let gifRefused = false;
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index, body) => {
+          if (index === 0) return readCalls(validNames, "ref");
+          if (index === 1) return sseToolCall("read_file", { path: "bad.gif" }, "ref_bad_gif");
+          if (nativeFileParts(body).some((part) => part.mediaType === "image/gif")) {
+            gifRefused = true;
+            return providerImageRefusal();
+          }
+          return sseText("DONE");
+        },
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read 20 images then bad.gif."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gifRefused).toBe(true);
+        expect(gateway.requests).toHaveLength(4);
+        const beforeRefusal = nativeFileParts(gateway.requests[1]!).map((part) => part.data.data);
+        expect(beforeRefusal, "all 20 valid images sent before GIF").toEqual(validData);
+        const retryBody = gateway.requests[3]!;
+        const retryFiles = nativeFileParts(retryBody);
+        expect(retryFiles.filter((part) => part.mediaType === "image/gif")).toEqual([]);
+        const retrySent = retryFiles.map((part) => part.data.data);
+        expect(retrySent, "all 20 valid images kept on retry count").toHaveLength(validData.length);
+        expect(retrySent, "all 20 valid images kept on retry").toEqual(validData);
+        expect(retryBody).not.toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("Anthropic with 18 normal and 3 oversized images drops only the oldest oversized image and traces it", async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace-18-3.log");
+    try {
+      const normal = writeDistinctPngs(root.workspace, "n_", 18, solidPng(64, 64));
+      const wide = writeDistinctPngs(root.workspace, "w_", 3, solidPng(3420, 2224), 100);
+      const allNames = [...normal.names, ...wide.names];
+      const expectedData = [...normal.data, ...wide.data.slice(1)];
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(allNames, "mix") : sseText("DONE")),
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 21 mixed images."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!;
+        const sent = nativeFileParts(body).map((part) => part.data.data);
+        expect(sent, "18 normal + 2 newest oversized kept").toHaveLength(20);
+        expect(sent).toEqual(expectedData);
+        expect(sent).not.toContain(wide.data[0]);
+        expect(countMatches(body, ANTHROPIC_CLIFF_NOTICE_RE)).toBe(1);
+        expect(toolResultTextOf(body, "mix_19")).toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+        expectImagesTrace(tracePath, 1);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("partial count-cap eviction emits each saved tool handle and attached image path once", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names } = writeDistinctPngs(root.workspace, "dedup_", 101, solidPng(64, 64));
+
+      // Tool-result images
+      let toolResult: { evicted: boolean; unique: number; total: number };
+      const toolGateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(names, "dd") : sseText("DONE")),
+      });
+      try {
+        const toolRun = await runFx(["ask", "--auto", "--json", "Read all 101 images."], {
+          cwd: root.workspace,
+          env: toolGateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(toolRun).output).toContain("DONE");
+        const toolBody = toolGateway.requests[1]!;
+        const handles = [...toolBody.matchAll(/image-result-[0-9a-f]+\.txt/g)].map((m) => m[0]);
+        toolResult = {
+          evicted: nativeFileParts(toolBody).length < 101,
+          unique: new Set(handles).size,
+          total: handles.length,
+        };
+      } finally {
+        toolGateway.stop();
+      }
+
+      // User-attached --image files
+      let attachmentResult: { evicted: boolean; unique: number; total: number };
+      const userGateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: () => sseText("DONE"),
+      });
+      try {
+        const imageArgs = names.flatMap((name) => ["--image", join(root.workspace, name)]);
+        const userRun = await runFx(["ask", "--auto", "--json", ...imageArgs, "Describe these images."], {
+          cwd: root.workspace,
+          env: userGateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        const sessionId = parseFxJson(userRun).session_id;
+        expect(sessionId).toBeTruthy();
+        const userBody = userGateway.requests[0]!;
+        const blobPrefix = `${join(sessionDir(root.home, sessionId), "blobs")}/`;
+        const escaped = blobPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const blobRefs = [...userBody.matchAll(new RegExp(`${escaped}[0-9a-f]{64}`, "g"))].map((m) => m[0]);
+        attachmentResult = {
+          evicted: nativeFileParts(userBody).length < 101,
+          unique: new Set(blobRefs).size,
+          total: blobRefs.length,
+        };
+      } finally {
+        userGateway.stop();
+      }
+
+      expect({ tool: toolResult, attachment: attachmentResult }).toEqual({
+        tool: { evicted: true, unique: 101, total: 101 },
+        attachment: { evicted: true, unique: 101, total: 101 },
+      });
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("truncated tool result with an image preserves Saved images line on resume while keeping artifact blob clean", async () => {
+    // Keep under /tmp so the MCP owner Unix socket stays within macOS's 103-byte path limit.
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-vr-mcp-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const pidPath = join(root, "mcp.pid");
+    const serverScript = join(root, "mcp-big-shot.mjs");
+    const pngBase64 = solidPng(64, 64).toString("base64");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: {} }));
+    writeFileSync(
+      serverScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import { createInterface } from "node:readline";',
+        'writeFileSync(process.env.MCP_PID_FILE, String(process.pid));',
+        `const png = ${JSON.stringify(pngBase64)};`,
+        'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+        'const rl = createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const m = JSON.parse(line);',
+        '  if (m.method === "server/discover") send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "unsupported" } });',
+        '  else if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1.0.0" } } });',
+        '  else if (m.method === "tools/list") send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "big_shot", description: "Return large text and an image", inputSchema: { type: "object", properties: { repeat: { type: "integer" } } } }] } });',
+        '  else if (m.method === "tools/call") {',
+        '    const repeat = Number(m.params?.arguments?.repeat ?? 160);',
+        '    const payload = "TRUNC_IMAGE_TEXT_LINE\\n".repeat(repeat);',
+        '    send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: payload }, { type: "image", mimeType: "image/png", data: png }] } });',
+        '  }',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, serverScript],
+            enabled: true,
+            environment: { MCP_PID_FILE: pidPath },
+          },
+        },
+      }),
+    );
+    const cases = [
+      { label: "truncated_1k", repeat: 160, cap: 1024, expectTruncated: true, checkPreviewSaved: true },
+      { label: "inline_6k", repeat: 280, cap: 16384, expectTruncated: false, checkPreviewSaved: false },
+      { label: "truncated_6k", repeat: 560, cap: 6144, expectTruncated: true, checkPreviewSaved: false },
+    ] as const;
+    try {
+      const actual: Record<string, Record<string, boolean>> = {};
+      const expected: Record<string, Record<string, boolean>> = {};
+      for (const spec of cases) {
+        const payload = "TRUNC_IMAGE_TEXT_LINE\n".repeat(spec.repeat);
+        const firstGateway = startLimitGateway({
+          model: OPENAI_MODEL,
+          contextWindow: 400_000,
+          respond: (index) => {
+            if (index === 0) return sseToolCall("toolbox", { open: "mcp_fixture_big_shot" }, `open_${spec.label}`);
+            if (index === 1) return sseToolCall("toolbox", { run: "mcp_fixture_big_shot", arguments: { repeat: spec.repeat } }, `run_${spec.label}`);
+            return sseText("SHOT_DONE");
+          },
+        });
+        let sessionId = "";
+        let liveToolText = "";
+        try {
+          const first = await runFx(
+            ["ask", "--full-access", "--json", "--config", `max_tool_result_bytes=${spec.cap}`, `Take ${spec.label}.`],
+            { cwd: workspace, env: firstGateway.env(home), timeoutMs: TIMEOUT * 2 },
+          );
+          const parsed = parseFxJson(first);
+          expect(parsed.output).toContain("SHOT_DONE");
+          sessionId = parsed.session_id;
+          expect(firstGateway.requests).toHaveLength(3);
+          liveToolText = toolResultTextOf(firstGateway.requests[2]!, `run_${spec.label}`);
+        } finally {
+          firstGateway.stop();
+        }
+
+        const logEntries = readFileSync(join(sessionDir(home, sessionId), "log.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { kind?: string; type?: string; data?: Record<string, unknown> });
+        const savedResult = logEntries.find(
+          (entry) => entry.kind === "item" && entry.type === "tool_result" && entry.data?.call_id === `run_${spec.label}`,
+        );
+        expect(savedResult, `missing tool_result for ${spec.label}`).toBeDefined();
+        const artifactRef = String(savedResult!.data?.artifact_ref ?? "");
+        expect(artifactRef).toMatch(/^result-[0-9a-f]+\.txt$/);
+        const artifactHash = artifactRef.slice("result-".length, -".txt".length);
+        const artifactBytes = readFileSync(join(sessionDir(home, sessionId), "blobs", artifactHash), "utf8");
+        const preview = String(savedResult!.data?.preview ?? "");
+
+        const secondGateway = startLimitGateway({
+          model: OPENAI_MODEL,
+          contextWindow: 400_000,
+          respond: () => sseText("SHOT_RESUMED"),
+        });
+        let resumedToolText = "";
+        try {
+          const resumed = await runFx(
+            ["ask", "--full-access", "--json", "--config", `max_tool_result_bytes=${spec.cap}`, "--resume", sessionId, `Summarize ${spec.label}.`],
+            { cwd: workspace, env: secondGateway.env(home), timeoutMs: TIMEOUT * 2 },
+          );
+          expect(parseFxJson(resumed).output).toContain("SHOT_RESUMED");
+          expect(secondGateway.requests).toHaveLength(1);
+          resumedToolText = toolResultTextOf(secondGateway.requests[0]!, `run_${spec.label}`);
+        } finally {
+          secondGateway.stop();
+        }
+
+        // Compare live vs resumed byte-for-byte without requiring preview > 4096 B.
+        actual[spec.label] = {
+          liveHasSaved: liveToolText.includes("Saved images: image-result-"),
+          liveTruncated: liveToolText.length < payload.length,
+          artifactHasPayload: artifactBytes.includes(JSON.stringify(payload)),
+          artifactClean: !artifactBytes.includes("Saved images:"),
+          ...(spec.checkPreviewSaved ? { previewHasSaved: preview.includes("Saved images: image-result-") } : {}),
+          resumedHasSaved: resumedToolText.includes("Saved images: image-result-"),
+          resumedMatchesLive: resumedToolText === liveToolText,
+        };
+        expected[spec.label] = {
+          liveHasSaved: true,
+          liveTruncated: spec.expectTruncated,
+          artifactHasPayload: true,
+          artifactClean: true,
+          ...(spec.checkPreviewSaved ? { previewHasSaved: true } : {}),
+          resumedHasSaved: true,
+          resumedMatchesLive: true,
+        };
+      }
+      expect(actual).toEqual(expected);
+    } finally {
+      if (existsSync(pidPath)) {
+        const pid = Number(readFileSync(pidPath, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 1) {
+          try { process.kill(pid, "SIGTERM"); } catch {}
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("Anthropic still rejects an 8001-pixel image and keeps 20 oversized images under the cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "ok_", 20, solidPng(3420, 2224));
+      writeFileSync(join(root.workspace, "too_wide.png"), solidPng(8001, 2));
+      const allNames = [...names, "too_wide.png"];
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(allNames, "ctrl") : sseText("DONE")),
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read 20 wide images and one too-wide image."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!;
+        expect(toolResultTextOf(body, "ctrl_21")).toContain("exceeds 8000 pixels per side");
+        expect(nativeFileParts(body).map((part) => part.data.data)).toEqual(data);
+        expect(body).not.toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
 });
 
 // AI Gateway tells the main agent's requests from a subagent's by the agent

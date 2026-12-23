@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { gifFrameCount, solidGif, solidPng } from "./fixtures/image-encoding";
+import { gifFrameCount, paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -198,8 +198,9 @@ function firstCallToolResponses(args: {
 
 function startFakeGateway(
   responses: GatewayResponse[],
-  options: { classifierDecision?: "clear" | "caution"; modelTags?: string[]; contextWindow?: number } = {},
+  options: { classifierDecision?: "clear" | "caution"; model?: string; modelTags?: string[]; contextWindow?: number } = {},
 ) {
+  const modelId = options.model ?? MODEL;
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
   const confirmationRequests: GatewayRequest[] = [];
@@ -210,7 +211,7 @@ function startFakeGateway(
       const url = new URL(req.url);
       if (url.pathname === "/coding-agent/v1/models") {
         return Response.json({
-          data: [{ id: MODEL, type: "language", tags: options.modelTags ?? ["tool-use"], ...(options.contextWindow ? { context_window: options.contextWindow } : {}) }],
+          data: [{ id: modelId, type: "language", tags: options.modelTags ?? ["tool-use"], ...(options.contextWindow ? { context_window: options.contextWindow } : {}) }],
         });
       }
       if (req.method !== "POST") return new Response("not found", { status: 404 });
@@ -850,51 +851,117 @@ describe("filesystem path handling", () => {
   );
 
   test(
-    "read_file withholds images over the strict request limit when more than 20 are requested",
+    "read_file traces rejected images over 8000 pixels per side under images",
     async () => {
       const root = createIsolatedRoot();
-      const frame = solidPng(3420, 2224);
+      const tracePath = join(root.root, "images-trace.log");
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_oversized_trace", "read_file", { path: "oversized.png" }),
+          (body) => {
+            expect(toolResultOutput(body, "read_oversized_trace")).toContain("exceeds 8000 pixels per side");
+            expect(requestFiles(body)).toEqual([]);
+            return finalText("oversized rejected");
+          },
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "oversized.png"), solidPng(8001, 2));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read oversized.png once, then stop."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, {
+              FX_SOUND: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "images",
+            }),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(parseFxJson(result).output).toContain("oversized rejected");
+        const withholdToken = /(?:withh|reject|limit|cap|cliff|dim|pixel|count|size|budget|evict|drop|cut|oversiz|refus|max_image|max_side|too_many|too_large|exceed)/i;
+        const lines = existsSync(tracePath)
+          ? readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[images]"))
+          : [];
+        const matched = lines.some((line) => {
+          const tail = line.slice(line.indexOf("[images]") + "[images]".length);
+          const hasReason = [...tail.matchAll(/\b(?:reason|event)=([^\s,;]+)/g)].some((m) => withholdToken.test(m[1]!));
+          return hasReason && /\b(?:[a-z_]*count|withheld|images|cut|block_cut|rejected|dropped|removed|evicted)=1\b/.test(tail);
+        });
+        expect(matched, `expected [images] trace line with withhold reason= and count 1, got:\n${lines.join("\n")}`).toBe(true);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file applies the 20-image dimension cliff only to Anthropic and drops the oldest oversized image",
+    async () => {
+      const root = createIsolatedRoot();
+      const baseFrame = solidPng(3420, 2224);
+      const frames = Array.from({ length: 21 }, (_, index) => paddedPng(baseFrame, index + 1));
+      const frameBase64 = frames.map((bytes) => bytes.toString("base64"));
       const calls = Array.from({ length: 21 }, (_, index) => ({
         type: "tool-call",
         toolCallId: `read_frame_${index + 1}`,
         toolName: "read_file",
         input: { path: `frame-${index + 1}.png` },
       }));
-      const gateway = startFakeGateway(
-        [
-          sse([
-            ...calls,
-            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-          ]),
-          (body) => {
-            expect(occurrenceCount(body, "this request permits at most 2000 per side")).toBe(21);
-            expect(body).not.toContain('"type":"file"');
-            return finalText("frames withheld");
-          },
-        ],
-        { modelTags: ["tool-use", "vision", "file-input"] },
-      );
       try {
-        for (let index = 0; index < calls.length; index++) {
-          writeFileSync(join(root.workspace, `frame-${index + 1}.png`), frame);
+        for (let index = 0; index < frames.length; index++) {
+          writeFileSync(join(root.workspace, `frame-${index + 1}.png`), frames[index]!);
         }
-        const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Read every requested frame, then stop."],
-          {
-            cwd: root.workspace,
-            env: gatewayEnv(root, gateway, root.home),
-            timeoutMs: TIMEOUT,
-          },
-        );
-        const json = parseFxJson(result);
-        expect(json.tool_calls).toHaveLength(21);
-        expect(withoutCallDetails(json.tool_calls)).toEqual(
-          Array.from({ length: 21 }, () => ({ name: "read_file", status: "success" })),
-        );
-        expect(gateway.requests).toHaveLength(2);
-        expect(gateway.remainingResponseCount()).toBe(0);
+        for (const scenario of [
+          { model: MODEL, contextWindow: 400_000, expectedKept: frameBase64, expectedNotices: 0 },
+          { model: "anthropic/claude-sonnet-4.6", contextWindow: 1_000_000, expectedKept: frameBase64.slice(1), expectedNotices: 1 },
+        ]) {
+          const gateway = startFakeGateway(
+            [
+              sse([
+                ...calls,
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+              ]),
+              () => finalText("frames checked"),
+            ],
+            { model: scenario.model, modelTags: ["tool-use", "vision", "file-input"], contextWindow: scenario.contextWindow },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--auto", "--json", "--no-save", "Read every requested frame, then stop."],
+              {
+                cwd: root.workspace,
+                env: gatewayEnv(root, gateway, root.home, {
+                  FX_MODEL: scenario.model,
+                  FX_SOUND: "0",
+                  FX_DISABLE_KEYCHAIN: "1",
+                }),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const json = parseFxJson(result);
+            expect(json.tool_calls).toHaveLength(21);
+            expect(gateway.requests).toHaveLength(2);
+            const body = gateway.requests[1]!.body;
+            const sent = requestFiles(body).map((file) => file.data);
+            expect(sent, `${scenario.model} kept image count`).toHaveLength(scenario.expectedKept.length);
+            expect(sent, `${scenario.model} kept images`).toEqual(scenario.expectedKept);
+            const cliffNoticeRe = /this request permits at most (?:2000|3000) per side/;
+            const cliffMatches = body.match(new RegExp(cliffNoticeRe.source, "g")) ?? [];
+            expect(cliffMatches, `${scenario.model} cliff notices`).toHaveLength(scenario.expectedNotices);
+            if (scenario.expectedNotices === 1) {
+              expect(toolResultOutput(body, "read_frame_1")).toMatch(cliffNoticeRe);
+            }
+          } finally {
+            gateway.stop();
+          }
+        }
       } finally {
-        gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
@@ -1024,6 +1091,83 @@ describe("filesystem path handling", () => {
         expect(JSON.stringify(next.tools)).toBe(JSON.stringify(live.tools));
       } finally {
         secondGateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "resumed read_file image result preserves Saved images line byte for byte while keeping artifact blob clean",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "pixel.png"), solidPng(64, 64));
+        const firstGateway = startFakeGateway(
+          [
+            toolCall("read_parity_img_1", "read_file", { path: "pixel.png" }),
+            finalText("image parity done"),
+          ],
+          { modelTags: ["tool-use", "vision", "file-input"] },
+        );
+        let sessionId = "";
+        let liveBody = "";
+        try {
+          const first = await runFx(
+            ["ask", "--auto", "--json", "Read pixel.png once, then stop."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, firstGateway, root.home, { FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          sessionId = (parseFxJson(first) as { session_id: string }).session_id;
+          expect(sessionId).toBeTruthy();
+          expect(firstGateway.requests).toHaveLength(2);
+          liveBody = firstGateway.requests[1]!.body;
+          expect(toolResultOutput(liveBody, "read_parity_img_1")).toContain("Saved images: image-result-");
+        } finally {
+          firstGateway.stop();
+        }
+
+        const logLines = readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { kind?: string; type?: string; data?: Record<string, unknown> });
+        const savedResult = logLines.find(
+          (entry) => entry.kind === "item" && entry.type === "tool_result" && entry.data?.call_id === "read_parity_img_1",
+        );
+        expect(savedResult).toBeDefined();
+        const artifactRef = String(savedResult!.data?.artifact_ref ?? "");
+        expect(artifactRef).toMatch(/^result-[0-9a-f]+\.txt$/);
+        const artifactHash = artifactRef.slice("result-".length, -".txt".length);
+        const artifactBytes = readFileSync(join(sessionDir(root.home, sessionId), "blobs", artifactHash), "utf8");
+        expect(artifactBytes).not.toContain("Saved images:");
+        expect(String(savedResult!.data?.preview ?? "")).toContain("Saved images: image-result-");
+
+        const secondGateway = startFakeGateway(
+          [finalText("image parity follow-up done")],
+          { modelTags: ["tool-use", "vision", "file-input"] },
+        );
+        try {
+          const resumed = await runFx(
+            ["ask", "--auto", "--json", "--resume", sessionId, "What did pixel.png show?"],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, secondGateway, root.home, { FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          expect(parseFxJson(resumed).output).toContain("image parity follow-up done");
+          expect(secondGateway.requests).toHaveLength(1);
+          const livePrompt = (JSON.parse(liveBody) as { prompt: unknown[] }).prompt.map((m) => JSON.stringify(m));
+          const nextPrompt = (JSON.parse(secondGateway.requests[0]!.body) as { prompt: unknown[] }).prompt.map((m) => JSON.stringify(m));
+          expect(nextPrompt.length).toBeGreaterThan(livePrompt.length);
+          expect(nextPrompt.slice(0, livePrompt.length)).toEqual(livePrompt);
+        } finally {
+          secondGateway.stop();
+        }
+      } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
     },

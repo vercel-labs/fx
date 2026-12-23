@@ -14,7 +14,7 @@ import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, save
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
-import { solidPng } from "./fixtures/image-encoding";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { parseToolResultJson } from "./tool-result-json";
@@ -4234,6 +4234,63 @@ describe("a custom connection as a run's choice", () => {
       expect(text.stdout).toContain("[models] remote (settings): 1 declared\n - remote-model\n");
       expect(text.stdout).not.toContain("[models] local (");
       expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("openai-chat-completions sends 21 oversized and 101 small attached images without the 20-image cliff or 100-image cap", async () => {
+    const f = fixture((body) => completion(body.model, "ALL_SEEN"));
+    try {
+      const model = "gpt-5";
+      f.settings.providers.local.model_metadata = {
+        [model]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true },
+      } as typeof f.settings.providers.local.model_metadata;
+      f.settings.models.local = model;
+      f.save();
+      const wideBase = solidPng(3420, 2224);
+      const widePaths = Array.from({ length: 21 }, (_, index) => {
+        const path = join(f.workspace, `wide-${index + 1}.png`);
+        writeFileSync(path, paddedPng(wideBase, index + 1));
+        return path;
+      });
+      const tinyBase = solidPng(64, 64);
+      const tinyPaths = Array.from({ length: 101 }, (_, index) => {
+        const path = join(f.workspace, `tiny-${index + 1}.png`);
+        writeFileSync(path, paddedPng(tinyBase, index + 1));
+        return path;
+      });
+      const imagesIn = (body: { messages: Array<{ content?: unknown }> }) =>
+        body.messages
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<{ type?: string }>)
+          .filter((part) => part.type === "image_url").length;
+
+      const env = { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" };
+      const wide = await runFx(
+        ["ask", "--json", "--no-save", ...widePaths.flatMap((p) => ["--image", p]), "Count these wide images."],
+        { cwd: f.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(wide.code, wide.stdout + wide.stderr).toBe(0);
+
+      const tiny = await runFx(
+        ["ask", "--json", "--no-save", ...tinyPaths.flatMap((p) => ["--image", p]), "Count these small images."],
+        { cwd: f.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(tiny.code, tiny.stdout + tiny.stderr).toBe(0);
+      expect(f.requests).toHaveLength(2);
+      const wideRaw = JSON.stringify(f.requests[0]!.body);
+      const tinyRaw = JSON.stringify(f.requests[1]!.body);
+      expect({
+        model: f.requests[0]!.body.model,
+        wide: imagesIn(f.requests[0]!.body),
+        wideCliffNotice: /(?:2000|3000) per side/.test(wideRaw),
+        tiny: imagesIn(f.requests[1]!.body),
+        tinyNotSent: tinyRaw.includes("not sent"),
+      }).toEqual({
+        model,
+        wide: 21,
+        wideCliffNotice: false,
+        tiny: 101,
+        tinyNotSent: false,
+      });
     } finally { f.close(); }
   }, 60_000);
 });
