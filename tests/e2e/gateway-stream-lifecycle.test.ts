@@ -14038,22 +14038,27 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       // After a restart the turn starts with both, idle, each with its
       // purpose: the first line of its instructions, or else of its task.
+      // Both started in one parallel step, so either creation order is valid;
+      // the team note, status output, and new-child handoff must agree on it.
       const opening = promptText(secondRun[0]!);
+      const purposes = {
+        builder: "You build the parser fix for issue 12.",
+        reviewer: "Review src/stats.js and report every bug.",
+      } as const;
+      const order: ReadonlyArray<keyof typeof purposes> =
+        statusText?.startsWith("reviewer:") ? ["reviewer", "builder"] : ["builder", "reviewer"];
       expect(opening).toContain([
         teamHead,
-        "- builder: idle, last work completed. For: You build the parser fix for issue 12.",
-        "- reviewer: idle, last work completed. For: Review src/stats.js and report every bug.",
+        ...order.map((name) => `- ${name}: idle, last work completed. For: ${purposes[name]}`),
       ].join("\n"));
       expect(opening).toContain("ask the user");
       expect(opening).toContain("Do not close one only to shorten this list.");
-      expect(statusText).toBe([
-        "builder: idle, last work completed, reports final. For: You build the parser fix for issue 12.",
-        "reviewer: idle, last work completed, reports final. For: Review src/stats.js and report every bug.",
-      ].join("\n"));
+      expect(statusText).toBe(
+        order.map((name) => `${name}: idle, last work completed, reports final. For: ${purposes[name]}`).join("\n"),
+      );
       expect(fixerText).toContain([
         "fixer is new and starts with no history. Idle subagents, each with its own context:",
-        "- builder: You build the parser fix for issue 12.",
-        "- reviewer: Review src/stats.js and report every bug.",
+        ...order.map((name) => `- ${name}: ${purposes[name]}`),
       ].join("\n"));
       // The new subagent joins the list at the next turn's start, not in
       // this one.

@@ -10541,6 +10541,7 @@ test "parallel batch contract: two wait calls serialize and do not deadlock on t
     try waitForRuns(&fixture, 1);
     defer {
         fixture.release.set(io_mod.getIo());
+        // Cleanup-only in defer; defer cannot propagate errors.
         waitUntilQuiet(runtime) catch {};
     }
 
