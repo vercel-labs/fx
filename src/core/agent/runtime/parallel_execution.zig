@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const types = @import("../../shared/types.zig");
@@ -14,7 +15,10 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
-const subagent_tool = @import("../../../tools/agent/subagent.zig");
+const builtin_tools_built = build_options.builtin_tools;
+const subagent_tool = if (builtin_tools_built) @import("../../../tools/agent/subagent.zig") else struct {
+    pub const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
+};
 const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const ToolCall = types.ToolCall;
@@ -46,16 +50,19 @@ pub fn parallelReadOnlyPrefixLen(registry: tool_dispatch.Registry, calls: []cons
 }
 
 fn isSubagentCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
+    if (comptime !builtin_tools_built) return false;
     if (call.provider_result != null) return false;
     const tool = registry.lookup(call.name) orelse return false;
     return tool.executor_kind == .subagent and tool.activity_kind == .subagent;
 }
 
-/// The subagent a subagent call goes to: `none` for a call that names none,
-/// such as a wait, and `unknown` when its arguments can't be read.
+/// The subagent a subagent call goes to: `none` for a nameless `status`, and
+/// `unknown` when its arguments can't be read or for `wait` (which shares a
+/// single waiter slot and must run alone).
 const SubagentTarget = subagent_tool.Target;
 
 fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
+    if (comptime !builtin_tools_built) return .unknown;
     if (call.argument_integrity != .valid) return .unknown;
     return subagent_tool.parseTargets(arena, call.arguments_json) catch return .unknown;
 }
@@ -902,22 +909,33 @@ test "a status or wait with an empty agent names no subagent, as one without the
     const status_empty = "{\"request\":{\"action\":\"status\",\"agent\":\"\"}}";
     const wait_empty = "{\"request\":{\"action\":\"wait\",\"agent\":\"\"}}";
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", status_empty)) == .none);
-    try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", wait_empty)) == .none);
+    try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", wait_empty)) == .unknown);
     try std.testing.expect(subagentTarget(arena, toolCall("c", "subagent", "{\"request\":{\"action\":\"status\"}}")) == .none);
     // A name is still a name.
     switch (subagentTarget(arena, toolCall("c", "subagent", "{\"request\":{\"action\":\"status\",\"agent\":\"tester\"}}"))) {
         .named => |name| try std.testing.expectEqualStrings("tester", name),
         else => return error.TestExpectedNamed,
     }
-    // Two of them in one step run together, as two without the key do.
-    const calls = [_]ToolCall{
+    // Two nameless statuses run together; wait runs alone so it cannot race the single waiter slot.
+    const status_calls = [_]ToolCall{
+        toolCall("c1", "subagent", status_empty),
+        toolCall("c2", "subagent", status_empty),
+    };
+    const status_group = leadingParallelGroup(std.testing.allocator, registry, &status_calls);
+    try std.testing.expectEqual(GroupKind.subagent, status_group.kind);
+    try std.testing.expectEqual(@as(usize, 2), status_group.len);
+    const wait_calls = [_]ToolCall{
         toolCall("c1", "subagent", status_empty),
         toolCall("c2", "subagent", wait_empty),
         toolCall("c3", "subagent", status_empty),
     };
-    const group = leadingParallelGroup(std.testing.allocator, registry, &calls);
-    try std.testing.expectEqual(GroupKind.subagent, group.kind);
-    try std.testing.expectEqual(@as(usize, 3), group.len);
+    const wait_group = leadingParallelGroup(std.testing.allocator, registry, &wait_calls);
+    try std.testing.expectEqual(GroupKind.subagent, wait_group.kind);
+    try std.testing.expectEqual(@as(usize, 1), wait_group.len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{
+        toolCall("w1", "subagent", wait_empty),
+        toolCall("w2", "subagent", wait_empty),
+    }).len);
 }
 
 test "parallel classifier admits approval-bearing web fetch read groups" {
@@ -1385,7 +1403,7 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
             "\x00\x04\x00",
             "\x02\x02\x00\x04\x08\x0c\x00",
             "\x03\x00\x07\x04\x0b\x0f",
-            // Two waits that name an empty agent run together, as two that name none.
+            // Two waits serialize (each returns `.unknown`) so they never race the single waiter slot.
             "\x06\x06",
             // Batch close with duplicate names: input 0x1b selects batch close,
             // and 0x0a selects ["a2", "a2"] to hit the duplicate skip.
@@ -1407,7 +1425,8 @@ const subagent_parallel_groups_buffer_bytes = 64;
 
 /// Each byte is one call of a step. Its low two bits pick a message (0) or a
 /// stop (1) to agent `a0`..`a3` named by the next two bits, a wait (2) that
-/// names no agent, or an empty one when the third bit is set, or (3) one of:
+/// serializes alone (`.unknown`), with or without an empty agent when the third
+/// bit is set, or (3) one of:
 /// arguments that aren't JSON, a message to `a1` spelled with
 /// a JSON escape, a message to the parent, or a read_file call. The leading
 /// subagent group must stop before a call to an agent already in it, and a
@@ -1430,10 +1449,11 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
         const agent = try arena.print("a{d}", .{(byte >> 2) & 3});
         const id = try arena.print("call_{d}", .{index});
         const flat = (byte & 32) != 0;
+        const bad_json = (byte & 3) == 3 and ((byte >> 2) & 3) == 0;
         var call: ToolCall, const target: Target = switch (byte & 3) {
             0 => .{ toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"m\"}}}}", .{agent})), .{ .named = agent } },
             1 => .{ toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"stop\",\"agent\":\"{s}\"}}}}", .{agent})), .{ .named = agent } },
-            2 => .{ toolCall(id, "subagent", if (byte & 4 == 0) "{\"request\":{\"action\":\"wait\"}}" else "{\"request\":{\"action\":\"wait\",\"agent\":\"\"}}"), .none },
+            2 => .{ toolCall(id, "subagent", if (byte & 4 == 0) "{\"request\":{\"action\":\"wait\"}}" else "{\"request\":{\"action\":\"wait\",\"agent\":\"\"}}"), .unknown },
             else => switch ((byte >> 2) & 3) {
                 0 => .{ toolCall(id, "subagent", "{\"request\":"), .unknown },
                 1 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"a\\u0031\",\"message\":\"m\"}}"), .{ .named = "a1" } },
@@ -1456,7 +1476,7 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
             },
         };
         if (flat and target != .other) {
-            call.arguments_json = if (target == .unknown) "{" else call.arguments_json["{\"request\":".len .. call.arguments_json.len - 1];
+            call.arguments_json = if (bad_json) "{" else call.arguments_json["{\"request\":".len .. call.arguments_json.len - 1];
         }
         try calls.append(arena, call);
         try targets.append(arena, target);
@@ -1540,7 +1560,7 @@ test "parallel batch contract: subagentTarget handles flattened and legacy targe
     const wrap_gamma = toolCall("c6", "subagent", "{\"request\":{\"action\":\"status\",\"agent\":\"gamma\"}}");
 
     try std.testing.expect(subagentTarget(arena, flat_status) == .none);
-    try std.testing.expect(subagentTarget(arena, flat_wait) == .none);
+    try std.testing.expect(subagentTarget(arena, flat_wait) == .unknown);
     try std.testing.expectEqualStrings("alpha", subagentTarget(arena, flat_a).named);
     try std.testing.expectEqualStrings("gamma", subagentTarget(arena, wrap_gamma).named);
     try std.testing.expectEqual(@as(usize, 2), subagentTarget(arena, flat_close_ab).many.len);
@@ -1559,7 +1579,12 @@ test "parallel batch contract: subagentTarget handles flattened and legacy targe
 
     try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_a }).len);
     try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_b }).len);
-    try std.testing.expectEqual(@as(usize, 3), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_status, flat_wait, wrap_gamma }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_status, flat_wait, wrap_gamma }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_wait, flat_wait }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_wait, flat_a }).len);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_wait }).len);
+    try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_a, flat_b, flat_wait }).len);
+    try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_status, wrap_gamma }).len);
     try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_close_ab, flat_b }).len);
     try std.testing.expectEqual(@as(usize, 2), leadingParallelGroup(std.testing.allocator, registry, &.{ flat_close_ab, wrap_gamma }).len);
 }

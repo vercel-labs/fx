@@ -53,14 +53,15 @@ pub const Target = union(enum) { none, named: []const u8, many: []const []const 
 
 /// Pure target extractor sharing `parseRoot` with `decode`. Returns `.unknown`
 /// on malformed JSON, invalid actions, sibling keys beside `request`, empty
-/// `agents`, or empty names, and `.none` only for `wait` or nameless `status`.
+/// `agents`, empty names, or `wait` (which shares a single waiter slot and must
+/// run alone), and `.none` only for nameless `status`.
 pub fn parseTargets(arena: Allocator, args_json: []const u8) Allocator.Error!Target {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
     var problem: Problem = .{};
     var ignored_wait_agent: ?[]const u8 = null;
     const request_input = parseRoot(arena, parsed, &problem, &ignored_wait_agent) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
     return switch (request_input) {
-        .wait => .none,
+        .wait => .unknown,
         .status => |status| if (status.agent) |agent| .{ .named = agent } else .none,
         .message => |message| nonEmptyTarget(message.agent),
         .stop => |stop| nonEmptyTarget(stop.agent),
@@ -948,8 +949,9 @@ test "parallel batch contract: parseTargets covers flattened legacy and invalid 
     try std.testing.expectEqualStrings("eps", (try parseTargets(arena, "{\"action\":\"close\",\"agent\":\"eps\"}")).named);
     const many = (try parseTargets(arena, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}")).many;
     try std.testing.expectEqual(@as(usize, 2), many.len);
-    try std.testing.expect((try parseTargets(arena, "{\"action\":\"wait\"}")) == .none);
-    try std.testing.expect((try parseTargets(arena, "{\"action\":\"wait\",\"agent\":\"alpha\"}")) == .none);
+    try std.testing.expect((try parseTargets(arena, "{\"action\":\"wait\"}")) == .unknown);
+    try std.testing.expect((try parseTargets(arena, "{\"action\":\"wait\",\"agent\":\"alpha\"}")) == .unknown);
+    try std.testing.expect((try parseTargets(arena, "{\"request\":{\"action\":\"wait\"}}")) == .unknown);
     try std.testing.expect((try parseTargets(arena, "{\"action\":\"status\"}")) == .none);
     try std.testing.expect((try parseTargets(arena, "{\"request\":{\"action\":\"status\",\"agent\":\"\"}}")) == .none);
 

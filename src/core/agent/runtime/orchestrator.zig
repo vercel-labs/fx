@@ -11,6 +11,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+// libfx's kernel starts no subagent host, so `deps.live_tool_authority` is never populated.
+const live_tool_authority_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
 const config_runtime = @import("../../config/config_runtime.zig");
 const context_limits = @import("../../config/context_limits.zig");
@@ -4575,6 +4577,7 @@ fn revalidateLiveToolAuthority(
     step_ctx: TraceContext,
 ) !?command_admission.PermissionOutcome {
     var permission_result = initial_permission;
+    if (comptime !live_tool_authority_built) return permission_result;
     var validated_permission_generation = initial_generation;
     var exact_human_approval = permission_result.human_approval;
     while (permission_result.tool_failure == null and !permission_result.decision.isDenied() and deps.live_tool_authority != null) {
@@ -18033,10 +18036,12 @@ fn processQueuedPromptLoop(
             const parallel_permission_eligible = switch (parallel_group.kind) {
                 .none => false,
                 .read_only => if (parallel_group.len > 1) blk: {
-                    if (deps.live_tool_authority) |provider| {
-                        // Fail closed to serial when live mode lookup is absent, fails, or returns `.ask` (RULES.md R4.2).
-                        const child_mode = provider.livePermissionMode(arena) orelse break :blk false;
-                        break :blk child_mode == .auto or child_mode == .yolo;
+                    if (comptime live_tool_authority_built) {
+                        if (deps.live_tool_authority) |provider| {
+                            // Fail closed to serial when live mode lookup is absent, fails, or returns `.ask` (RULES.md R4.2).
+                            const child_mode = provider.livePermissionMode(arena) orelse break :blk false;
+                            break :blk child_mode == .auto or child_mode == .yolo;
+                        }
                     }
                     break :blk root_action_permission_mode == .auto or
                         root_action_permission_mode == .yolo;
@@ -18194,7 +18199,7 @@ fn processQueuedPromptLoop(
                     var call_live_authority: ?runtime_deps.ResolvedLiveToolAuthority = null;
                     var live_rejected_or_failed = false;
                     var live_cancelled = false;
-                    if (deps.live_tool_authority != null) {
+                    if (live_tool_authority_built and deps.live_tool_authority != null) {
                         const resolution = resolveLiveToolAuthority(deps, arena, authorityCall(parallel_call), config.workspace_root, advertised_dynamic_tool_names, target_override) catch |err| blk: {
                             if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                             live_cancelled = true;
@@ -18345,13 +18350,13 @@ fn processQueuedPromptLoop(
                             .failure_kind = .preflight,
                         };
                         precomputed_results[group_index] = failure;
-                        if (deps.live_tool_authority != null and parallel_preserved_review_hold == null and admitted_slots.items.len > 0) latest_generation_stale = true;
+                        if (live_tool_authority_built and deps.live_tool_authority != null and parallel_preserved_review_hold == null and admitted_slots.items.len > 0) latest_generation_stale = true;
                         continue;
                     }
                     const decision = permission_outcome.decision;
                     if (decision.isDenied()) {
                         try settleParallelPermissionDenied(deps, &stream_ctx.provisional_statuses, stream_ctx.alloc, arena, turn_id, parallel_call, parallel_status_started[group_index], &parallel_status_terminalized[group_index], &precomputed_results[group_index], permission_outcome, &turn_review_cache, &user_hooks, &step_batch, advertised_dynamic_tool_names, step_ctx);
-                        if (deps.live_tool_authority != null and parallel_preserved_review_hold == null and admitted_slots.items.len > 0) latest_generation_stale = true;
+                        if (live_tool_authority_built and deps.live_tool_authority != null and parallel_preserved_review_hold == null and admitted_slots.items.len > 0) latest_generation_stale = true;
                         continue;
                     }
 
@@ -18395,7 +18400,7 @@ fn processQueuedPromptLoop(
                 const admitted_status_terminalized = parallel_status_terminalized[0..admitted_len];
 
                 // Fixed-point generation barrier so an earlier admitted call cannot run under stale authority.
-                while (deps.live_tool_authority != null) {
+                while (live_tool_authority_built and deps.live_tool_authority != null) {
                     const target_generation = latest_generation orelse break;
                     var changed = false;
                     for (admitted_slots.items) |*slot| {
@@ -19285,7 +19290,7 @@ fn processQueuedPromptLoop(
             // call as cancelled, in the same place as a cancelled permission
             // check below, and never runs it.
             var live_cancelled = false;
-            var live_authority = if (deps.live_tool_authority != null) live: {
+            var live_authority: ?runtime_deps.ResolvedLiveToolAuthority = if (live_tool_authority_built and deps.live_tool_authority != null) live: {
                 const resolution: LiveToolAuthorityResolution = if (prefetched_live_authority) |v| .{ .resolved = v } else resolveLiveToolAuthority(
                     deps,
                     arena,
