@@ -4447,7 +4447,7 @@ fn expectCompactionNamesAnchor(gateway: *FakeGateway, hooks: *const FakeAgentRun
     try std.testing.expect(std.mem.find(u8, saved.?, "\"reasoning_anchor\":\"" ++ anchor ++ "\"") != null);
 }
 
-test "a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)" {
+test "a GPT-6 compaction during a resend after a cut reply names the session's first effort it saves (D106)" {
     const alloc = std.testing.allocator;
     const model = "openai/gpt-6.1-sol";
     const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
@@ -4479,10 +4479,11 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
     // The compacted part goes as the agent's requests sent it, update included.
     try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
-    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update.
+    // The block leads the resend, which keeps the session's anchor and update.
     try expectBodyContains(&gateway, 2, "cmp_1");
-    try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
-    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
+    try expectBodyContains(&gateway, 2, "\"reasoning\":\"high\"");
+    try expectBodyContains(&gateway, 2, "\"reasoningEffortUpdate\":\"medium\"");
+    try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"low\"");
 }
 
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
@@ -4512,7 +4513,7 @@ test "a Claude turn sends its own effort on the request, with no update, and sav
     try expectSavedEffort(&hooks, null, null);
 }
 
-test "a GPT-6 resend after an empty cut reply sends the lowered effort alone, and the next step returns to the anchor" {
+test "a GPT-6 resend after an empty cut reply keeps the anchor and update" {
     const alloc = std.testing.allocator;
     const model = "openai/gpt-6.1-sol";
     const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
@@ -4542,13 +4543,103 @@ test "a GPT-6 resend after an empty cut reply sends the lowered effort alone, an
     const update_medium = "\"reasoningEffortUpdate\":\"medium\"";
     try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
     try expectBodyContains(&gateway, 0, update_medium);
-    // The resend is today's request: the lowered effort, and no update.
-    try expectBodyContains(&gateway, 1, "\"reasoning\":\"low\"");
-    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+    // The resend keeps the session's anchor and the same update.
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyContains(&gateway, 1, update_medium);
+    try expectBodyNotContains(&gateway, 1, "\"reasoning\":\"low\"");
     // The next step sends the anchor and the same update again.
     try expectBodyContains(&gateway, 2, "\"reasoning\":\"high\"");
     try expectBodyContains(&gateway, 2, update_medium);
     try expectSavedEffort(&hooks, "medium", "medium");
+}
+
+test "consecutive cut replies keep configured, auto, and fitted effort without lowering" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const low_high = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = "model-a", .capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(&low_high) } }};
+    const starts = [_]ToolCall{toolCall("call_cut", "edit_file", "{}")};
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .length },
+        .{ .streamed_tool_starts = &starts, .finish_reason = .length },
+        .{ .content = "Done" },
+    };
+    const cases = [_]struct { asked: types.ReasoningEffort, wire: ?[]const u8, check_trace: bool }{
+        .{ .asked = effort("high"), .wire = "\"reasoning\":\"high\"", .check_trace = true },
+        .{ .asked = .auto, .wire = null, .check_trace = false },
+        .{ .asked = effort("max"), .wire = "\"reasoning\":\"high\"", .check_trace = false },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-trace.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        if (case.check_trace) try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("model-a");
+        job.agent_settings.effort = case.asked;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        if (case.check_trace) debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        for (0..3) |index| {
+            if (case.wire) |expected| {
+                try expectBodyContains(&gateway, index, expected);
+                try expectBodyNotContains(&gateway, index, "\"reasoning\":\"low\"");
+            } else {
+                try expectBodyNotContains(&gateway, index, "\"reasoning\":");
+            }
+        }
+        for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, "low effort") == null);
+        if (case.check_trace) {
+            const trace = try readTraceFile(alloc, trace_path, 65536);
+            defer alloc.free(trace);
+            var cuts: usize = 0;
+            var lines = std.mem.splitScalar(u8, trace, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.find(u8, line, "event=output_limit_cut") != null) {
+                    cuts += 1;
+                    try std.testing.expect(std.mem.find(u8, line, "effort=high") != null);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), cuts);
+        }
+    }
+
+    // A GPT-6 resend whose update is refused retries at the turn effort without updates.
+    const refusal_replies = [_]FakeCompletion{
+        .{ .finish_reason = .length },
+        .{ .status = .bad_request, .err_body = effort_update_refusal },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &refusal_replies);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var history = [_]HistoryTurn{turnThatAsked(effort("high"))};
+    try runRefusedTurn(&gateway, &hooks, &history, "medium");
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    for ([_]usize{ 0, 1 }) |index| {
+        try expectBodyContains(&gateway, index, "\"reasoning\":\"high\"");
+        try expectBodyContains(&gateway, index, "\"reasoningEffortUpdate\":\"medium\"");
+    }
+    try expectBodyContains(&gateway, 2, "\"reasoning\":\"medium\"");
+    try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"low\"");
+    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
 const switch_claude = "anthropic/claude-fable-5.2";
@@ -16515,10 +16606,11 @@ test "a 404 after a reply cut while it reasoned goes on at the effort picked wit
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
     try expectBodyContains(&gateway, 0, "\"reasoning\":\"medium\"");
-    // alpha's resend after its cut reasons less.
+    // alpha's resend after its cut keeps its configured effort.
     try std.testing.expectEqualStrings("alpha", gateway.request_models.items[1]);
-    try expectBodyContains(&gateway, 1, "\"reasoning\":\"low\"");
-    // The lower effort was alpha's; beta runs at the effort picked with it.
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"medium\"");
+    try expectBodyNotContains(&gateway, 1, "\"reasoning\":\"low\"");
+    // beta runs at the effort picked with it.
     try std.testing.expectEqualStrings("beta", gateway.request_models.items[2]);
     try expectBodyContains(&gateway, 2, "\"reasoning\":\"high\"");
 }

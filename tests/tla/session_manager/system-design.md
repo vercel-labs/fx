@@ -2632,9 +2632,7 @@ not drop the cached prompt):
     reasoning: measured live on 2026-11-28 (round 12), GPT-6 kept an earlier
     turn's reasoning usable with the update before it removed. The turns
     keep their saved updates, and the next request sends them again.
-  - **Not covered:** the one resend at a lower effort after a reply cut
-    while it reasoned names its own effort with no updates, as before; the
-    next step names the anchor again. fx's own summary request keeps its
+  - **Not covered:** fx's own summary request keeps its
     least effort. Other models name the turn's effort, as before, and so
     does each request a turn sends to another model: a subagent's request
     that goes on on Claude after a wait gets its own effort and no update.
