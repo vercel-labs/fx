@@ -996,10 +996,15 @@ const quiet_wait_ms = 200;
 /// How long the test waits for the readers to fill the budget before it asks
 /// for the next answer.
 const server_wait_ms = 500;
-/// How long a fake server keeps a connection that the test never uses.
-const idle_server_wait_ms = 30_000;
 /// The wait between the two requests that let an idle budget expire.
 const poll_step_ms = 20;
+
+/// Blocks until the enclosing test cancels this server task, keeping a
+/// connection open without a fixed-duration sleep (RULES.md R7.3).
+fn waitUntilCanceled() Io.Cancelable!void {
+    var never: std.Io.Event = .unset;
+    return never.wait(testing.io);
+}
 
 /// How long one poll waits while a test watches a socket, and how much of the
 /// test's wait each one takes.
@@ -1829,7 +1834,7 @@ fn hangAfterComment(stream: Io.net.Stream) !void {
     try w.interface.writeAll("\n");
     try w.interface.flush();
     comment_flushed.set(testing.io);
-    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+    try waitUntilCanceled();
 }
 
 /// One stream sends a large comment and stays open; the next, one large event.
@@ -1839,7 +1844,7 @@ fn serveCommentThenEvent(server: *Io.net.Server) !void {
     defer hanging.cancel(testing.io) catch {};
     try answerOne(try server.accept(testing.io), 200 * 1024, true);
     // The comment's stream stays open until the test ends.
-    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+    try waitUntilCanceled();
 }
 
 test "a large comment doesn't keep the large read from the next large event" {
@@ -1909,7 +1914,7 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
     var w = stream.writer(testing.io, &out);
     const answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
     while (true) {
-        readRequest(&r.interface) catch return Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+        readRequest(&r.interface) catch return waitUntilCanceled();
         _ = requests.fetchAdd(1, .monotonic);
         try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{answer.len});
         try w.interface.writeAll(answer);
@@ -1945,7 +1950,7 @@ fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(
         _ = connections.fetchAdd(1, .monotonic);
         a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped, answered });
     }
-    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
+    try waitUntilCanceled();
 }
 
 /// A server that keeps connections alive, counting them and the requests on
@@ -2354,6 +2359,7 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         for (1..3) |key| {
             try c.send(key, .post, "{}", &.{});
             try testing.expectEqual(Ending.complete, try endingOf(&c));
+            // Kept sleep: lets the awake clock advance past `max_idle_ms = 0`.
             try Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake);
         }
         try testing.expectEqual(connections, kept.connections.load(.monotonic));

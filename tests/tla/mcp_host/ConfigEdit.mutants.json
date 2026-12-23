@@ -103,14 +103,14 @@
     "config": "ConfigEdit.reload.cfg"
   },
   {
-    "description": "The reload takes its stamp by reading the files again at its hook, after the mod pins: a server another session removed from the profile during the wait is never loaded, and stays callable",
+    "description": "The reload takes its stamp by reading the files again at its hook, after reading the project's file: a server another session removed from the profile meanwhile is never loaded, and stays callable",
     "old": "            /\\ UNCHANGED taken\n       ELSE",
     "new": "            /\\ taken' = DiskView\n       ELSE",
     "invariant": "HostCurrent",
     "config": "ConfigEdit.reload.cfg"
   },
   {
-    "description": "The reload stamps the files as they are once the mod pins let it, not the profile it read before the wait: a server removed from the profile during the wait is never loaded",
+    "description": "The reload stamps the files as they are when it reads the project's file, not the profile it read earlier: a server removed from the profile meanwhile is never loaded",
     "old": "    /\\ taken' = ProjectRead(taken)",
     "new": "    /\\ taken' = DiskView",
     "invariant": "HostCurrent",
@@ -131,7 +131,7 @@
     "config": "ConfigEdit.reload.cfg"
   },
   {
-    "description": "A prompt past its limit does not close the gate a pass opened, so a reload that still waited on a pin changes the host under the prompt's turn",
+    "description": "A prompt past its limit does not close the gate a pass opened, so a reload that is still reading changes the host under the prompt's turn",
     "old": "            /\\ gate' = Closed",
     "new": "            /\\ gate' = gate",
     "invariant": "TurnKeepsServers",

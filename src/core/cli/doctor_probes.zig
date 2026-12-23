@@ -315,6 +315,7 @@ pub const ProcessProbe = struct {
 /// after doctor looked; then each tree is walked and killed. Their waiters
 /// then reap them.
 fn stopTrees(probes: []const *ProcessProbe) void {
+    // Ignore errors when a check's process group has already exited.
     for (probes) |p| if (!p.done.load(.acquire) and p.pid != 0) std.posix.kill(-p.pid, .STOP) catch {};
     const limit = io_mod.milliTimestamp() + stop_land_ms;
     while (true) {
@@ -398,6 +399,7 @@ fn killTree(pid: std.posix.pid_t) void {
 }
 
 fn killGroup(pid: std.posix.pid_t) void {
+    // Fall back to the leader pid if the group is gone; ignore if already exited.
     std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
 }
 
@@ -1071,9 +1073,7 @@ fn statusLine(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error!?struct {
 /// from; that is decided before the state is. The caller owns it.
 fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
     if (readsAsOption(s.name)) {
-        const file = try configFile(alloc, s);
-        defer alloc.free(file);
-        return fmt_rt.allocPrint(alloc, "rename the server in {s} so its name does not start with \"-\"", .{file});
+        return fmt_rt.allocPrint(alloc, "rename the server in {s} so its name does not start with \"-\"", .{configFile(s.source)});
     }
     return switch (s.state) {
         .waiting_for_approval => mcpCommand(alloc, "approve", s.name),
@@ -1085,11 +1085,6 @@ fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
         .unsupported => {
             const quoted = try command_lex.quoteWord(alloc, s.name);
             defer alloc.free(quoted);
-            if (s.source == .mod) {
-                const file = try configFile(alloc, s);
-                defer alloc.free(file);
-                return fmt_rt.allocPrint(alloc, "give {s} a stdio command or an HTTP URL in {s}", .{ quoted, file });
-            }
             return fmt_rt.allocPrint(alloc, "give {s} a stdio command or an HTTP URL, or run fx mcp remove {s}", .{ quoted, quoted });
         },
         .idle, .failed, .connecting, .ready, .retrying, .rejected, .disabled => mcpCommand(alloc, "show", s.name),
@@ -1098,11 +1093,10 @@ fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
 
 /// The file a server's config comes from, as fx names it to the user. Only
 /// an ACP client gives `acp` servers, and doctor never runs under one.
-fn configFile(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
-    return switch (s.source) {
-        .workspace => alloc.dupe(u8, ".mcp.json"),
-        .profile, .acp => alloc.dupe(u8, profile_paths.displayText("~/.fx/mcp.json")),
-        .mod => fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), s.mod_name orelse "unknown" }),
+fn configFile(source: @FieldType(mcp_runtime.Status, "source")) []const u8 {
+    return switch (source) {
+        .workspace => ".mcp.json",
+        .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
     };
 }
 
@@ -1230,13 +1224,18 @@ test "deadline override accepts only a bounded number that is not negative" {
     try std.testing.expectEqual(@as(i64, 2), seconds(1_001));
 }
 
-/// Stands in for a provider that never answers: only the cancel flag ends
-/// its catalog request.
+/// Stands in for a provider that never answers: only cancellation ends its
+/// catalog request.
 const HungCatalog = struct {
     returned: std.atomic.Value(bool) = .init(false),
     fn fetch(raw: ?*anyopaque, _: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
-        while (!input.cancel_flag.?.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        var never_set: std.Io.Event = .unset;
+        while (!input.cancel_flag.?.load(.acquire)) {
+            never_set.wait(io_mod.getIo()) catch |err| switch (err) {
+                error.Canceled => break,
+            };
+        }
         self.returned.store(true, .release);
         return .{ .failure = .{ .access = .init(input.access), .anonymous_fallback_used = false, .failure = .{ .category = .cancellation } } };
     }
@@ -1343,8 +1342,6 @@ test "a child still running at the deadline is killed with its group and its wai
                 left = false;
                 break;
             }
-            io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
-            continue;
         };
         io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
     }
@@ -1453,16 +1450,6 @@ test "a server whose name fx mcp would read as an option gets no child and a ren
     try std.testing.expectEqualStrings(profile_fix, checks.items[5].fix.?);
     try std.testing.expectEqualStrings("-i needs an environment variable", checks.items[6].detail);
     try std.testing.expectEqualStrings(project_fix, checks.items[6].fix.?);
-
-    var mod_checks: std.ArrayList(Check) = .empty;
-    defer freeChecks(alloc, &mod_checks);
-    try serverStatusChecks(&mod_checks, alloc, &.{
-        .{ .name = "-mod", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle },
-        .{ .name = "old-sse", .source = .mod, .mod_name = "alpha", .transport = .sse, .state = .unsupported },
-    });
-    try std.testing.expectEqual(@as(usize, 2), mod_checks.items.len);
-    try std.testing.expectEqualStrings("rename the server in ~/.fx/mods/alpha/mod.json so its name does not start with \"-\"", mod_checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("give old-sse a stdio command or an HTTP URL in ~/.fx/mods/alpha/mod.json", mod_checks.items[1].fix.?);
 
     var waiters: std.Io.Group = .init;
     var processes: std.ArrayList(*ProcessProbe) = .empty;
@@ -3056,17 +3043,13 @@ test "a check's waiter kills what is left in its group while the check's pid is 
 
 test "a check that has already exited does not hold up the stop of the others" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-    const alloc = std.heap.c_allocator;
     const io = io_mod.getIo();
     // No waiter reaps it, so it stays a zombie that can start nothing.
     var exited: ProcessProbe = .{ .name = "exited" };
     exited.child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
     exited.pid = exited.child.id.?;
     defer _ = exited.child.wait(io) catch {};
-    for (0..1_000) |_| {
-        if (!try process_tree.processIsAlive(alloc, exited.pid)) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    _ = try process_tree.waitUntilExitedUncollected(exited.pid);
     const started = io_mod.milliTimestamp();
     stopTrees(&.{&exited});
     try std.testing.expect(exited.stop_landed);

@@ -236,6 +236,7 @@ pub const WorkerEventHandlers = struct {
     write_user_prompt: *const fn (*anyopaque, types.UserTurn) anyerror!void,
     write_user_prompt_with_skill_bindings: ?*const fn (*anyopaque, types.UserTurn, []const worker_runtime.SkillBinding, []const worker_runtime.SkillDisplaySpan) anyerror!void = null,
     append_text: *const fn (*anyopaque, []const u8) anyerror!void,
+    append_restart_notice: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
@@ -783,6 +784,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_output,
                 .turn_token_update,
                 .turn_phase_update,
+                .turn_held_block_update,
                 .diff_block,
                 => .drop,
                 .route_recovery_status => .drop,
@@ -1017,6 +1019,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
+            if (comptime @hasField(@TypeOf(agent.*), "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoverySignInWaiting")) {
+                    switch (event) {
+                        .route_recovery_status => |status| agent.worker.setRecoverySignInWaiting(status.kind == .need_user and status.need == .sign_in),
+                        .clear_route_recovery_status => agent.worker.setRecoverySignInWaiting(false),
+                        else => {},
+                    }
+                }
+            }
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
                 const owned = try worker_runtime.dupeWorkerEvent(std.heap.c_allocator, event);
                 errdefer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned);
@@ -1474,11 +1485,15 @@ pub fn Runtime(comptime App: type) type {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
+            const resume_pending = if (comptime @hasField(@TypeOf(agent.*), "session_persistence"))
+                agent.session_persistence.pending_request_resume != null
+            else
+                false;
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
-            else if (busy or runWorkBesidesScreen(app, agent))
+            else if (busy or resume_pending or runWorkBesidesScreen(app, agent))
                 .working
             else
                 .settled;
@@ -2131,7 +2146,16 @@ pub fn Runtime(comptime App: type) type {
                             },
                             .attempt_restart => |fallback| {
                                 if (!try replaceRestartedAttempt(app)) {
-                                    try handlers.append_text(handlers.ctx, fallback);
+                                    if (handlers.append_restart_notice) |append_notice| {
+                                        if (!try requireAssistantTextDrain(handlers)) {
+                                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                                            drain_owns_current = false;
+                                            break :events;
+                                        }
+                                        try append_notice(handlers.ctx, fallback);
+                                    } else {
+                                        try handlers.append_text(handlers.ctx, fallback);
+                                    }
                                 }
                             },
                         }
@@ -2184,7 +2208,7 @@ pub fn Runtime(comptime App: type) type {
                                         agent,
                                         agent.worker.activeTurnId(),
                                         switch (question_snapshot.source) {
-                                            .agent_question, .mcp_elicitation => .question,
+                                            .agent_question, .mcp_elicitation, .compaction => .question,
                                             .route_recovery => .route_recovery,
                                         },
                                     );
@@ -2273,7 +2297,17 @@ pub fn Runtime(comptime App: type) type {
                         // once; signing in continues the request. Only the
                         // agent on screen opens it: the sign-in shows on the
                         // screen and continues the request of the agent there.
-                        if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn()) {
+                        // Skip opening a sign-in if another instance's sign-in
+                        // already continued this worker before its queued
+                        // `.need_user` status drained.
+                        const worker_still_waiting = if (comptime @hasField(@TypeOf(agent.*), "worker"))
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
+                                agent.worker.recoverySignInWaiting()
+                            else
+                                true
+                        else
+                            true;
+                        if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn() and worker_still_waiting) {
                             if (comptime @hasDecl(App, "beginRecoverySignIn")) {
                                 if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
                             }
@@ -2329,6 +2363,9 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .turn_phase_update => |update| {
                         applyTurnPhase(app, agent, update);
+                    },
+                    .turn_held_block_update => |held| {
+                        applyTurnHeldBlock(app, agent, held.*);
                     },
                     .diff_block => |payload| {
                         // The handler takes the payload; the box is the drain's.
@@ -2723,6 +2760,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
             agent.stream = .{};
+            if (comptime @hasDecl(@TypeOf(app.shell), "clearHeldBlockBuffer")) {
+                if (!isSubagent(app, agent)) app.shell.clearHeldBlockBuffer();
+            }
             if (clear_route_recovery) {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                 if (app.shell.worker_status_state().clear()) {
@@ -2771,12 +2811,28 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
+            if (comptime agents.hasAgentField(App, "child_run")) {
+                app_agents_runtime.Runtime(App).noteChildTurnPhase(app, agent, update);
+            }
             agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
+            if (agent.stream.phase != .generating) agent.stream.held_block = null;
             // Also when the phase stays: its first update comes as the turn's
             // first step begins, which ends the turn's wait to start, so the
             // row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
+        }
+
+        fn applyTurnHeldBlock(app: *App, agent: *AppAgent, held: types.HeldBlockUpdate) void {
+            if (!agent.stream.active) return;
+            const changed = !std.meta.eql(agent.stream.held_block, held.progress);
+            agent.stream.held_block = held.progress;
+            if (comptime @hasDecl(@TypeOf(app.shell), "applyHeldBlockUpdate")) {
+                if (!isSubagent(app, agent)) {
+                    app.shell.applyHeldBlockUpdate(app.alloc, held) catch {};
+                }
+            }
+            if (changed) app.shell.render_requests.request(.footer);
         }
     };
 }
@@ -2931,6 +2987,7 @@ const FakeQuestionSnapshot = struct {
 
 const FakeWorker = struct {
     compaction: @import("../output/compaction_activity.zig").State = .{},
+    recovery_sign_in_waiting: bool = false,
     compaction_reads: usize = 0,
 
     worker_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -2952,6 +3009,18 @@ const FakeWorker = struct {
     /// Finished turns the app told this worker it dropped without saving.
     dropped_finishes: usize = 0,
     committed_finishes: usize = 0,
+
+    pub fn setRecoverySignInWaiting(self: *FakeWorker, waiting: bool) void {
+        self.recovery_sign_in_waiting = waiting;
+    }
+
+    pub fn recoverySignInWaiting(self: *const FakeWorker) bool {
+        return self.recovery_sign_in_waiting;
+    }
+
+    pub fn requestRecoveryContinue(self: *FakeWorker) void {
+        self.recovery_sign_in_waiting = false;
+    }
 
     pub fn noteDrainDeferred(self: *FakeWorker) void {
         if (self.events.pending().len > 0) self.drain_continuation_due = true;
@@ -3473,6 +3542,8 @@ const FakeApp = struct {
     terminal_title_label_len: usize = 0,
     /// Each sign-in a login another fx process saved closed on screen.
     stored_login_sign_in_closes: std.ArrayList(credentials.Source) = .empty,
+    /// How many times `drainEvents` opened a recovery sign-in.
+    recovery_sign_in_starts: usize = 0,
     /// The one approval request id the parent is to answer, as the app's
     /// `approvalWaitsOnPerson` reads it from the shown prompt.
     parent_routed_request: ?u64 = null,
@@ -3503,6 +3574,10 @@ const FakeApp = struct {
 
     pub fn closeRecoverySignInForStoredLogin(self: *FakeApp, source: credentials.Source) !void {
         try self.stored_login_sign_in_closes.append(self.alloc, source);
+    }
+
+    pub fn beginRecoverySignIn(self: *FakeApp, _: anytype) !void {
+        self.recovery_sign_in_starts += 1;
     }
 
     fn pacerCallbacks(self: *FakeApp) void {
@@ -4314,6 +4389,51 @@ test "core.app_worker_runtime a credential event dropped as stale closes no sign
         const closes: usize = if (outcome == .taken) 1 else 0;
         try std.testing.expectEqual(closes, app.stored_login_sign_in_closes.items.len);
     }
+}
+
+test "core.app_worker_runtime a queued sign-in wait already continued before drainEvents opens no second sign-in" {
+    // Still waiting when drainEvents runs: opens the sign-in.
+    {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        const status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+        try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &status });
+        try std.testing.expect(app.agent().worker.recoverySignInWaiting());
+        try Runtime(FakeApp).tick(&app, app.agent(), NoopBridge.handlers(&app));
+        try std.testing.expectEqual(@as(usize, 1), app.recovery_sign_in_starts);
+    }
+    // Continued by another instance's completed sign-in before drainEvents
+    // runs: the stale queued `.need_user` status opens no second sign-in.
+    {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        const status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+        try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &status });
+        try std.testing.expect(app.agent().worker.recoverySignInWaiting());
+        app.agent().worker.requestRecoveryContinue();
+        try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
+        try Runtime(FakeApp).tick(&app, app.agent(), NoopBridge.handlers(&app));
+        try std.testing.expectEqual(@as(usize, 0), app.recovery_sign_in_starts);
+    }
+}
+
+test "core.app_worker_runtime clear_route_recovery_status clears recovery_sign_in_waiting and non-sign-in need_user never sets it" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    // Non-sign-in `.need_user` statuses never mark a sign-in wait.
+    for ([_]@import("../recovery/recovery.zig").Status.Need{ .quota, .content_filter, .rejected, .too_long }) |need| {
+        const status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+        try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &status });
+        try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
+    }
+
+    // `.sign_in` sets the flag, and `.clear_route_recovery_status` clears it.
+    const sign_in_status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &sign_in_status });
+    try std.testing.expect(app.agent().worker.recoverySignInWaiting());
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .clear_route_recovery_status);
+    try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
 }
 
 test "core.app_worker_runtime assistant chunk trace is metadata only" {
@@ -5557,6 +5677,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
+        .{ .source = .compaction, .expected = .question },
         .{ .source = .route_recovery, .expected = .route_recovery },
     };
 

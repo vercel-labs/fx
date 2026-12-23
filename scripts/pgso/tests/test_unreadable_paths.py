@@ -3421,9 +3421,10 @@ class UnreadablePathTests(unittest.TestCase):
         log = self.root / "logs" / "tool.json"
         log.parent.mkdir()
         with self.subTest(case="a refused write"):
-            with denied("write_text", log), self.assertRaises(PgsoError) as raised:
+            with denied("open", log), self.assertRaises(PgsoError) as raised:
                 write(log)
             self.assertEqual(f"could not write command log: {log}: Permission denied", str(raised.exception))
+            self.assertFalse(log.exists())
         log.parent.chmod(0o555)
         try:
             if mode_holds(lambda: (log.parent / "probe").write_text("x")):

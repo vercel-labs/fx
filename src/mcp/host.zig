@@ -15,9 +15,9 @@ pub const Proxy = struct {
     request: *const fn (client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request = directRequest,
 };
 
-/// What `Proxy.request` can fail with: std's errors, and a proxy that
-/// refused the tunnel or its credentials.
-pub const RequestError = std.http.Client.RequestError || error{ ProxyAuthenticationRequired, ProxyConnectFailed };
+/// What `Proxy.request` can fail with: std's errors, an unsendable header, and
+/// a proxy that refused the tunnel or its credentials.
+pub const RequestError = std.http.Client.RequestError || error{ InvalidHttpHeader, ProxyAuthenticationRequired, ProxyConnectFailed };
 
 /// Sends one request straight to its server, the engine's own way, for a
 /// host that hands in none, such as the dev lab. Plain http to `[::1]`,
@@ -56,7 +56,4 @@ pub const Host = struct {
     /// Called from that server's reader task, so it must be safe
     /// to call from any thread, and it must not block for long.
     log: *const fn (context: *anyopaque, server: []const u8, line: []const u8) void,
-    /// Called when `Engine` destroys a server slot after its process stopped
-    /// (retired on reload, or engine deinit), with `Config.host_tag`.
-    slot_destroyed: ?*const fn (context: *anyopaque, host_tag: u64) void = null,
 };

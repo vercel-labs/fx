@@ -199,6 +199,10 @@ pub const StreamChunkContext = struct {
     saw_visible_text_after_tool_start: bool = false,
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
+    /// Trailing line breaks ignoring horizontal whitespace (`' '`, `'\t'`,
+    /// `'\r'`), capped at 2, so whitespace-only trailing lines still count as
+    /// rendered blank rows when spacing a restart notice.
+    trailing_blank_breaks: u8 = 0,
     first_model_output_at_ms: ?i64 = null,
     workspace_root: []const u8 = "",
     file_links: assistant_presentation.FileTargets = .{},
@@ -211,6 +215,9 @@ pub const StreamChunkContext = struct {
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
+    published_held_block: ?types.HeldBlockProgress = null,
+    held_block_sent_bytes: usize = 0,
+    held_block_open_line_len: usize = 0,
     /// This attempt published Running, which keeps steering waiting for the
     /// step's tool calls until a Working ends it (`endToolsPhase`).
     holds_tools_phase: bool = false,
@@ -245,6 +252,15 @@ pub const StreamChunkContext = struct {
         if (text.len > 0 and self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
+        if (text.len > 0) {
+            const non_ws = std.mem.trimEnd(u8, text, " \t\r\n");
+            const blank_breaks = lineBreaksIn(text[non_ws.len..]);
+            if (non_ws.len == 0) {
+                self.trailing_blank_breaks = @intCast(@min(2, self.trailing_blank_breaks + blank_breaks));
+            } else {
+                self.trailing_blank_breaks = @intCast(@min(2, blank_breaks));
+            }
+        }
         // A `\r\n` counts as one line break, and line breaks alone, such as
         // a `\r` and a `\n` in chunks of their own, add to the ones before.
         const rest = std.mem.trimEnd(u8, text, "\r\n");
@@ -271,6 +287,7 @@ pub const StreamChunkContext = struct {
         }
         self.last_byte_was_newline = true;
         self.trailing_newline_count = 1;
+        self.trailing_blank_breaks = 1;
     }
 
     pub fn deinit(self: *StreamChunkContext) void {
@@ -322,9 +339,10 @@ pub const StreamChunkContext = struct {
             self.drop_staged_response_language_candidate();
         }
         if (self.raw_text.items.len > 0) {
+            self.markdown.discardHeldBlock();
             try flushAssistantStream(self);
             const restarted_notice = "\n\n↻ Restarted the answer\n\n";
-            const leading_newlines: usize = @min(self.trailing_newline_count, 2);
+            const leading_newlines: usize = @min(self.trailing_blank_breaks, 2);
             try self.hooks.push_text(self.hooks.ctx, .{
                 .assistant_restarted = restarted_notice[leading_newlines..],
             });
@@ -344,6 +362,7 @@ pub const StreamChunkContext = struct {
         self.response_started = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
+        self.trailing_blank_breaks = 0;
         self.response_language_accepted = false;
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
@@ -356,6 +375,7 @@ pub const StreamChunkContext = struct {
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
         self.published_phase = null;
+        publishHeldBlockProgress(self, null);
         try sendAssistantTail(self);
     }
 
@@ -404,6 +424,7 @@ pub const StreamChunkContext = struct {
         self.paragraph_break_pending = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
+        self.trailing_blank_breaks = 0;
         self.response_language_next_probe_bytes = 5;
         self.resetStagedPresentation();
         finishAssistantTail(self) catch |err| {
@@ -487,6 +508,69 @@ pub fn onStreamReasoningStart(ctx: *anyopaque) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.markModelOutput();
     publishTurnPhase(stream_ctx, .thinking);
+}
+
+fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBlockProgress) void {
+    if (next == null) {
+        if (stream_ctx.published_held_block == null and stream_ctx.held_block_sent_bytes == 0 and stream_ctx.held_block_open_line_len == 0) return;
+        const boxed = worker_runtime.box(std.heap.c_allocator, types.HeldBlockUpdate{}) catch |err| {
+            debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+            return;
+        };
+        stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
+            debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+            return;
+        };
+        stream_ctx.published_held_block = null;
+        stream_ctx.held_block_sent_bytes = 0;
+        stream_ctx.held_block_open_line_len = 0;
+        return;
+    }
+    const processor = if (stream_ctx.response_language_staging()) &stream_ctx.staged_markdown else &stream_ctx.markdown;
+    var raw = processor.heldBlockRaw(stream_ctx.alloc) catch |err| {
+        debug_trace.logf("agent", "held block snapshot failed err={s}", .{@errorName(err)});
+        return;
+    };
+    defer if (raw) |*r| r.deinit(stream_ctx.alloc);
+    const progress_changed = !std.meta.eql(stream_ctx.published_held_block, next);
+    const kind_changed = if (stream_ctx.published_held_block) |prev| prev.kind != next.?.kind else true;
+    const committed_body = if (raw) |r| r.committed else "";
+    const reset = kind_changed or committed_body.len < stream_ctx.held_block_sent_bytes;
+    const delta_start = if (reset) 0 else stream_ctx.held_block_sent_bytes;
+    const committed_delta = committed_body[delta_start..];
+    const open_line = if (raw) |r| r.open_line else "";
+    const open_changed = open_line.len != stream_ctx.held_block_open_line_len or open_line.len > 0;
+    if (!progress_changed and !reset and committed_delta.len == 0 and !open_changed) return;
+    const update = worker_runtime.dupeHeldBlockUpdate(std.heap.c_allocator, .{
+        .progress = next,
+        .reset = reset,
+        .language = if (reset and raw != null) raw.?.language else "",
+        .committed_delta = committed_delta,
+        .open_line = open_line,
+    }) catch |err| {
+        debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+        return;
+    };
+    const boxed = worker_runtime.box(std.heap.c_allocator, update) catch |err| {
+        worker_runtime.freeHeldBlockUpdate(std.heap.c_allocator, update);
+        debug_trace.logf("agent", "held block progress box allocation failed err={s}", .{@errorName(err)});
+        return;
+    };
+    stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
+        debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+        return;
+    };
+    stream_ctx.published_held_block = next;
+    stream_ctx.held_block_sent_bytes = committed_body.len;
+    stream_ctx.held_block_open_line_len = open_line.len;
+}
+
+fn syncHeldBlockProgress(stream_ctx: *StreamChunkContext) void {
+    const next = if (stream_ctx.response_language_staging())
+        stream_ctx.staged_markdown.heldBlockProgress()
+    else
+        stream_ctx.markdown.heldBlockProgress();
+    publishHeldBlockProgress(stream_ctx, next);
 }
 
 pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase) void {
@@ -852,6 +936,7 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
 
     try stream_ctx.staged_markdown.pushWithCompletions(alloc, chunk[start..], &delta_out, .{});
     try deliverStagedTailUpdate(sink, stream_ctx, &delta_out);
+    syncHeldBlockProgress(stream_ctx);
 }
 
 /// Emits only the newly completed staged lines (`delta_out`) once and the
@@ -918,7 +1003,8 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
         .attempt_restart => |t| std.mem.eql(u8, t, b.attempt_restart),
         .thematic_rule, .attempt_start, .operational_text_shown => true,
         .code_block => |cb| std.mem.eql(u8, cb.language, b.code_block.language) and
-            std.mem.eql(u8, cb.code, b.code_block.code),
+            std.mem.eql(u8, cb.code, b.code_block.code) and
+            cb.last_line_has_lf == b.code_block.last_line_has_lf,
         .table => |t| blk: {
             if (t.column_count != b.table.column_count) break :blk false;
             if (!std.mem.eql(assistant_presentation.TableColumnAlign, t.alignments, b.table.alignments)) break :blk false;
@@ -962,6 +1048,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
                             .{ .events = try tail.toOwnedSlice(alloc) },
                         );
                         out.clearRetainingCapacity();
+                        syncHeldBlockProgress(stream_ctx);
                         return;
                     }
                     try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
@@ -970,6 +1057,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
                     if (sink.assistant_tail != null and !tailAlreadyShown(stream_ctx, tail.items)) {
                         try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
                     }
+                    syncHeldBlockProgress(stream_ctx);
                     return;
                 }
             }
@@ -981,6 +1069,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
         out.clearRetainingCapacity();
     }
     try sendAssistantTail(stream_ctx);
+    syncHeldBlockProgress(stream_ctx);
 }
 
 pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
@@ -1020,6 +1109,7 @@ pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
         .code = semantic_code_completion,
         .thematic_rule = semantic_thematic_rule_completion,
     });
+    publishHeldBlockProgress(stream_ctx, null);
     if (out.items.len > 0) {
         const text = if (stream_ctx.trailing_newline_count >= 2 and beginsFootnoteProjection(out.items))
             out.items[1..]
@@ -1435,6 +1525,87 @@ pub fn textForCompletedPresentation(raw_text: []const u8, normalized_text: []con
     return normalized_text;
 }
 
+fn hasNonWhitespaceByte(bytes: []const u8) bool {
+    for (bytes) |byte| {
+        if (!std.ascii.isWhitespace(byte)) return true;
+    }
+    return false;
+}
+
+/// Returns whether `raw_text` contains any non-whitespace ASCII byte after
+/// completed-presentation normalization (`textForCompletedPresentation`).
+pub fn hasVisibleCompletedPresentation(alloc: Allocator, raw_text: []const u8) Allocator.Error!bool {
+    if (!hasNonWhitespaceByte(raw_text)) return false;
+    const normalized = try normalizeAssistantTextForDisplay(alloc, raw_text);
+    defer alloc.free(normalized);
+    return hasNonWhitespaceByte(textForCompletedPresentation(raw_text, normalized));
+}
+
+test "hasVisibleCompletedPresentation rejects strings that normalize to whitespace" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, ""));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, " \t\n"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "\x0b\x0c"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "` `"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "`` ``"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "I'm fx\n` `"));
+    try std.testing.expect(try hasVisibleCompletedPresentation(alloc, "```   ```"));
+    try std.testing.expect(try hasVisibleCompletedPresentation(alloc, "Hello"));
+}
+
+/// Appends `segment` to `out`, keeping the first segment verbatim and joining
+/// later segments with a single blank line after trimming `\r`/`\n` at the seam.
+/// Leaves `out` unchanged if allocation fails.
+pub fn appendParagraphSegment(alloc: Allocator, out: *std.ArrayList(u8), segment: []const u8) Allocator.Error!void {
+    if (out.items.len == 0) {
+        try out.appendSlice(alloc, segment);
+        return;
+    }
+    const trimmed_segment = std.mem.trimStart(u8, segment, "\r\n");
+    if (trimmed_segment.len == 0) return;
+    const trimmed_len = std.mem.trimEnd(u8, out.items, "\r\n").len;
+    const sep: []const u8 = if (trimmed_len > 0) "\n\n" else "";
+    try out.ensureTotalCapacity(alloc, trimmed_len + sep.len + trimmed_segment.len);
+    out.shrinkRetainingCapacity(trimmed_len);
+    out.appendSliceAssumeCapacity(sep);
+    out.appendSliceAssumeCapacity(trimmed_segment);
+}
+
+test "appendParagraphSegment joins completed segments with a single blank line" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    // First segment is appended verbatim, preserving surrounding line breaks.
+    try appendParagraphSegment(alloc, &out, "\nFirst.\r\n\r\n");
+    try std.testing.expectEqualStrings("\nFirst.\r\n\r\n", out.items);
+
+    // Fenced-block trailing CRLF and leading LF collapse to one blank line.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "```\na\n```\r\n\r\n");
+    try appendParagraphSegment(alloc, &out, "\n\nNext.");
+    try std.testing.expectEqualStrings("```\na\n```\n\nNext.", out.items);
+
+    // Three-segment join.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "One");
+    try appendParagraphSegment(alloc, &out, "Two");
+    try appendParagraphSegment(alloc, &out, "Three");
+    try std.testing.expectEqualStrings("One\n\nTwo\n\nThree", out.items);
+
+    // A buffer holding only line breaks does not gain a leading blank line.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "\r\n");
+    try appendParagraphSegment(alloc, &out, "\nOnly");
+    try std.testing.expectEqualStrings("Only", out.items);
+
+    // Appending only line breaks leaves a non-empty buffer unchanged.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "Hello");
+    try appendParagraphSegment(alloc, &out, "\r\n");
+    try std.testing.expectEqualStrings("Hello", out.items);
+}
+
 test "completed presentation preserves fenced code while ordinary text stays normalized" {
     const fenced = "```\nconst hook = await resumeHook(token, { cleanup: true } as CleanupSignal);\n```";
     const tilde_fenced = "~~~zig\nconst hook = await resumeHook(token, { cleanup: true } as CleanupSignal);\n~~~";
@@ -1696,6 +1867,7 @@ const StreamCapture = struct {
     }
 
     fn captureEvent(raw: *anyopaque, event: WorkerEvent) !void {
+        defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
         const self: *StreamCapture = @ptrCast(@alignCast(raw));
         self.event_calls += 1;
         if (self.event_error) |err| return err;
@@ -3962,5 +4134,172 @@ test "recordTextOutput counts a CRLF as one line break, also when it comes in pi
         for (case.chunks) |chunk| stream_ctx.recordTextOutput(chunk);
         try std.testing.expectEqual(case.count, stream_ctx.trailing_newline_count);
         try std.testing.expectEqual(case.ended, stream_ctx.last_byte_was_newline);
+    }
+}
+
+test "restart notice: whitespace-only trailing line keeps one blank row on raw and restored paths" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        chunks: []const []const u8,
+        expected_notice: []const u8,
+    }{
+        .{
+            .name = "whitespace-only line with newline",
+            .chunks = &.{"P040 line text\n   \n"},
+            .expected_notice = "↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "split whitespace-only line with newline",
+            .chunks = &.{ "P040 line text\n", "   ", "\n" },
+            .expected_notice = "↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "trailing space after newline without final newline",
+            .chunks = &.{"P040 line text\n "},
+            .expected_notice = "\n↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "trailing space on non-blank line without newline",
+            .chunks = &.{"P040 line text "},
+            .expected_notice = "\n\n↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "3 trailing newlines",
+            .chunks = &.{"P040 line text\n\n\n"},
+            .expected_notice = "↻ Restarted the answer\n\n",
+        },
+    };
+
+    for (cases) |case| {
+        // Source-only path (piped `fx ask` text output).
+        {
+            errdefer std.debug.print("failed raw N2 case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            hook_set.render_assistant_text = false;
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            for (case.chunks) |chunk| try streamAssistantChunk(&stream_ctx, chunk);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+        }
+
+        // Restored checkpoint path.
+        {
+            errdefer std.debug.print("failed restored N2 case: {s}\n", .{case.name});
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(alloc);
+            for (case.chunks) |chunk| try joined.appendSlice(alloc, chunk);
+
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try stream_ctx.restoreRecoverySource(joined.items, true);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+        }
+    }
+}
+
+test "eventsEqual distinguishes open and closed code block lines" {
+    for ([_][]const u8{ "a\n", "\n" }) |code| {
+        const open: assistant_presentation.Event = .{ .code_block = .{
+            .language = @constCast("python"),
+            .code = @constCast(code),
+            .last_line_has_lf = false,
+        } };
+        const closed: assistant_presentation.Event = .{ .code_block = .{
+            .language = @constCast("python"),
+            .code = @constCast(code),
+            .last_line_has_lf = true,
+        } };
+        try std.testing.expect(!eventsEqual(open, closed));
+        try std.testing.expect(eventsEqual(closed, closed));
+    }
+}
+
+test "streaming a code block publishes held block progress, keeps tail clear, and discards undrawn block on recovery restart" {
+    const alloc = std.testing.allocator;
+    // 1. Normal code block stream: held progress advances then clears on close.
+    {
+        var capture = StreamCapture{};
+        defer capture.deinit(alloc);
+        var hook_set = capture.hooks();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = capture.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer stream_ctx.deinit();
+
+        try streamAssistantChunk(&stream_ctx, "Intro.\n```zig\n");
+        try std.testing.expectEqual(@as(usize, 0), capture.code_blocks.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .code, .lines = 0 }), stream_ctx.published_held_block);
+
+        try streamAssistantChunk(&stream_ctx, "const x = 1;\nconst y = 2;\n");
+        try std.testing.expectEqual(@as(usize, 0), capture.code_blocks.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .code, .lines = 2 }), stream_ctx.published_held_block);
+
+        try streamAssistantChunk(&stream_ctx, "```\n");
+        try std.testing.expectEqual(@as(usize, 1), capture.code_blocks.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), stream_ctx.published_held_block);
+    }
+
+    // 2. Recovery restart mid-code-block discards the undrawn held block without emitting it.
+    {
+        var capture = StreamCapture{};
+        defer capture.deinit(alloc);
+        var hook_set = capture.hooks();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = capture.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer stream_ctx.deinit();
+
+        try streamAssistantChunk(&stream_ctx, "Intro.\n```zig\nconst abandoned = 1;\n");
+        try std.testing.expectEqual(@as(usize, 0), capture.code_blocks.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .code, .lines = 1 }), stream_ctx.published_held_block);
+
+        try stream_ctx.beginRecoveryAttempt();
+        try std.testing.expectEqual(@as(usize, 0), capture.code_blocks.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), stream_ctx.published_held_block);
+
+        try streamAssistantChunk(&stream_ctx, "```zig\nconst fresh = 2;\n```\n");
+        try flushAssistantStream(&stream_ctx);
+        try std.testing.expectEqual(@as(usize, 1), capture.code_blocks.items.len);
+        try std.testing.expectEqualStrings("const fresh = 2;\n", capture.code_blocks.items[0].code);
+    }
+
+    // 3. Table immediately before a tool call: beforeToolRow flushes the held table and clears progress.
+    {
+        var capture = StreamCapture{};
+        defer capture.deinit(alloc);
+        var hook_set = capture.hooks();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = capture.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer stream_ctx.deinit();
+
+        try streamAssistantChunk(&stream_ctx, "| k | v |\n|---|---|\n| a | 1 |\n");
+        try std.testing.expectEqual(@as(usize, 0), capture.tables.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .table, .lines = 3 }), stream_ctx.published_held_block);
+
+        beforeToolRow(&stream_ctx, true);
+        try std.testing.expectEqual(@as(usize, 1), capture.tables.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), stream_ctx.published_held_block);
     }
 }

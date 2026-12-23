@@ -282,15 +282,23 @@ pub fn readSubagentChildIdentityWithin(
     file: std.Io.File,
     max_bytes: usize,
 ) !bool {
-    const buffer = try alloc.alloc(u8, max_bytes);
-    defer alloc.free(buffer);
+    var stack_buf: [16 * 1024]u8 = undefined;
+    const heap_buf = if (max_bytes > stack_buf.len) try alloc.alloc(u8, max_bytes) else null;
+    defer if (heap_buf) |buf| alloc.free(buf);
+    const buffer: []u8 = if (heap_buf) |buf| buf else stack_buf[0..max_bytes];
+
     var filled: usize = 0;
+    // Read a 1 KiB prefix first: a normal `session_started` frame fits in one
+    // short read, and a zero-filled sparse log fails immediately without
+    // reading 16 KiB of zeros.
     const line_end: ?usize = while (filled < buffer.len) {
-        const count = try file.readPositional(io_mod.getIo(), &.{buffer[filled..]}, filled);
+        const want_end = if (filled == 0) @min(buffer.len, 1024) else buffer.len;
+        const count = try file.readPositional(io_mod.getIo(), &.{buffer[filled..want_end]}, filled);
         if (count == 0) break null;
         const start = filled;
         filled += count;
         if (std.mem.findScalar(u8, buffer[start..filled], '\n')) |newline| break start + newline + 1;
+        if (start == 0 and buffer[0] == 0) return error.InvalidSessionFormat;
     } else null;
     const end = line_end orelse {
         if (filled == 0) return error.InvalidSessionFormat;

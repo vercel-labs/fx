@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { gifFrameCount, pngPixelSize, solidGif, solidPng } from "./fixtures/image-encoding";
+import { gifFrameCount, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -1844,7 +1844,7 @@ describe("filesystem path handling", () => {
             name: "grep_files",
             input: scenario.input,
             expectedResultRequest: [],
-            expectedResultOutput: ["big.txt:3001", "LARGE_FILE_NEEDLE"],
+            expectedResultOutput: ["src/big.txt\n  3001: LARGE_FILE_NEEDLE"],
           });
         }
       } finally {

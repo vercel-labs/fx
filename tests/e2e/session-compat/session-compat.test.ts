@@ -279,6 +279,13 @@ const scenarios: Scenario[] = [
       w.script = () => fakeGatewayFinalText("IMAGE_DONE");
       const answer = await w.ask(writer, ["--image", join(w.cwd, "dot.png"), "Describe the image."]);
       expect(answer.output).toBe("IMAGE_DONE");
+      if (writer.name === "new") {
+        // This build saves the image order with the request's estimate,
+        // which the stable release reads past.
+        const calls = (logLines(w.home, answer.session_id) as Array<{ kind: string; type?: string; data?: any }>)
+          .filter((line) => line.kind === "item" && line.type === "model_call");
+        expect(calls.at(-1)?.data?.request_estimate?.image_order?.count).toBe(1);
+      }
       return answer.session_id;
     },
   },
