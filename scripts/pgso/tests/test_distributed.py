@@ -313,7 +313,7 @@ class WorkflowContractTests(unittest.TestCase):
                     f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
                     unit_job,
                 )
-                self.assertIn("needs: [unit-tests, candidate, benchmark-relink, behavior, measure]", aggregate)
+                self.assertIn("needs: [unit-tests, candidate, benchmark-relink, behavior, differential, measure]", aggregate)
 
     def test_macos_driver_tests_run_beside_seed_and_gate_aggregate(self) -> None:
         setup_action = (REPO_ROOT / ".github/actions/setup-pgso/action.yml").read_text()
@@ -334,7 +334,7 @@ class WorkflowContractTests(unittest.TestCase):
         test_step = workflow_step(driver_tests, "      - name: Test the PGSO driver\n")
         self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", test_step)
         self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", test_step)
-        self.assertIn("needs: [driver-tests, candidate, benchmark-relink, behavior, measure]", aggregate)
+        self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, behavior, differential, measure]", aggregate)
 
         release_draft = (REPO_ROOT / ".github/release-draft/release.yml").read_text()
         draft_driver_tests = _job(release_draft, "pgso-macos-arm64-driver-tests")
@@ -350,7 +350,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", draft_test_step)
         self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", draft_test_step)
         self.assertIn(
-            "needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-behavior, pgso-macos-arm64-measure]",
+            "needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-unit-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-behavior, pgso-macos-arm64-differential, pgso-macos-arm64-measure]",
             draft_aggregate,
         )
 
@@ -388,7 +388,7 @@ class WorkflowContractTests(unittest.TestCase):
         for name, prefix, target_prefix, extra_agg in (
             ("pgso-linux-arm64.yml", "pgso-linux-arm64-", "", "unit-tests"),
             ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-", "", "unit-tests"),
-            ("pgso-macos-arm64.yml", "pgso-", "", "driver-tests"),
+            ("pgso-macos-arm64.yml", "pgso-", "", "driver-tests, unit-tests"),
         ):
             workflow = (self.workflows / name).read_text()
             with self.subTest(workflow=name):
@@ -428,7 +428,7 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', measure)
 
                 self.assertIn(
-                    f"needs: [{extra_agg}, candidate, benchmark-relink, behavior, measure]",
+                    f"needs: [{extra_agg}, candidate, benchmark-relink, behavior, differential, measure]",
                     aggregate,
                 )
                 self.assertIn(f"pattern: {prefix}benchmark-relink-${{{{ github.sha }}}}-*", aggregate)
@@ -788,7 +788,7 @@ class WorkflowContractTests(unittest.TestCase):
                         measure,
                     )
                     self.assertIn(f"pattern: {prefix}{kind}-${{{{ github.sha }}}}-*\n", aggregate)
-                self.assertIn("candidate, benchmark-relink, behavior, measure]", aggregate)
+                self.assertIn("candidate, benchmark-relink, behavior, differential, measure]", aggregate)
 
 
 def item_weights(*pairs: tuple[str, float]) -> tuple[tuple[str, float], ...]:
