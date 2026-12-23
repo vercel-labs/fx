@@ -31,6 +31,7 @@
 
 const std = @import("std");
 const contact = @import("contact.zig");
+const core = @import("core.zig");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -48,22 +49,22 @@ const tmp_dir_name = "tmp";
 const new_dir_name = "new";
 const ack_dir_name = "ack";
 
-const max_message_bytes = 64 * 1024;
+pub const max_message_bytes = 64 * 1024;
 const max_ack_bytes = 1024;
 const max_name_bytes = 128;
 const max_reply_to_bytes = 128;
 const max_reason_bytes = 32;
-const max_hop: u8 = 16;
-const msg_id_bytes = 32;
+pub const max_hop: u8 = core.max_hop;
+pub const msg_id_bytes = 32;
 const inbox_hash_bytes = 64;
-const file_name_bytes = 16 + 1 + 32 + 1 + 16 + 5; // 71
+pub const file_name_bytes = 16 + 1 + 32 + 1 + 16 + 5; // 71
 const ack_file_name_bytes = 32 + 5; // 37
 const tmp_file_name_bytes = 32 + 1 + 16 + 8; // 57 (`<msg_id32>-<rand16>.ack.tmp`)
 
-const max_total_pending = 32;
-const max_sender_pending = 8;
+pub const max_total_pending = 32;
+pub const max_sender_pending = 8;
 const max_new_dir_bytes: u64 = 2 * 1024 * 1024;
-const max_scan_entries = 256;
+pub const max_scan_entries = 256;
 
 const tmp_ttl_ns: i128 = std.time.ns_per_hour;
 const new_ttl_ns: i128 = 24 * std.time.ns_per_hour;
@@ -75,12 +76,12 @@ const gc_ttl_ns: i128 = 7 * 24 * std.time.ns_per_hour;
 // single `i64::MAX` timestamp cannot pin subsequent filenames.
 const max_clock_skew_ms: i64 = 24 * std.time.ms_per_hour;
 
-const SenderMode = enum {
+pub const SenderMode = enum {
     ask,
     auto,
     full_access,
 
-    fn label(self: SenderMode) []const u8 {
+    pub fn label(self: SenderMode) []const u8 {
         return switch (self) {
             .ask => "ask",
             .auto => "auto",
@@ -96,9 +97,9 @@ const SenderMode = enum {
     }
 };
 
-const Source = enum { intercom, cli };
+pub const Source = enum { intercom, cli };
 
-const SpoolMessage = struct {
+pub const SpoolMessage = struct {
     msg_id: []const u8,
     source: Source,
     from_id: []const u8,
@@ -113,14 +114,21 @@ const SpoolMessage = struct {
     notify_when_idle: bool = false,
 };
 
-const AckStatus = enum { delivered, denied, rejected, expired };
+pub const AckStatus = enum { delivered, denied, rejected, expired };
 
-const AckRecord = struct {
+pub const AckRecord = struct {
     msg_id: []const u8,
     status: AckStatus,
     reason: ?[]const u8 = null,
     seq: ?u64 = null,
     at_ms: i64,
+};
+
+pub const ReadMessageResult = union(enum) {
+    ok: SpoolMessage,
+    invalid,
+    hop_limit,
+    read_error,
 };
 
 const DecodeError = error{ Invalid, Incompatible, OutOfMemory };
@@ -252,7 +260,7 @@ fn validReason(reason: []const u8) bool {
     return true;
 }
 
-fn validMessage(msg: SpoolMessage) bool {
+fn validMessageEnvelope(msg: SpoolMessage) bool {
     if (!validMsgId(msg.msg_id)) return false;
     const is_cli = msg.source == .cli;
     const from_is_cli = std.mem.eql(u8, msg.from_id, "cli");
@@ -261,11 +269,15 @@ fn validMessage(msg: SpoolMessage) bool {
     if (!validSessionId(msg.to_id)) return false;
     if (std.mem.eql(u8, msg.from_id, msg.to_id)) return false;
     if (!validUtf8Text(msg.from_name, max_name_bytes, false)) return false;
-    if (msg.sent_ms < 0 or msg.hop > max_hop) return false;
+    if (msg.sent_ms < 0) return false;
     if (msg.reply_to) |rt| if (!validUtf8Text(rt, max_reply_to_bytes, false)) return false;
     if (!validUtf8Text(msg.host, contact.max_host_bytes, false)) return false;
     if (!validUtf8Text(msg.body, max_message_bytes, true)) return false;
     return true;
+}
+
+fn validMessage(msg: SpoolMessage) bool {
+    return validMessageEnvelope(msg) and msg.hop <= max_hop;
 }
 
 fn validAck(ack: AckRecord) bool {
@@ -306,7 +318,7 @@ fn encodeMessage(msg: SpoolMessage, writer: *Io.Writer) (Io.Writer.Error || erro
     try writer.writeAll(encoded);
 }
 
-fn decodeMessage(arena: Allocator, bytes: []const u8) DecodeError!SpoolMessage {
+fn decodeMessageEnvelope(arena: Allocator, bytes: []const u8) DecodeError!SpoolMessage {
     if (bytes.len > max_message_bytes or !std.unicode.utf8ValidateSlice(bytes)) return error.Invalid;
     try checkVersion(arena, bytes, max_message_bytes);
     const wire = std.json.parseFromSliceLeaky(WireMessageDecode, arena, bytes, .{
@@ -331,7 +343,13 @@ fn decodeMessage(arena: Allocator, bytes: []const u8) DecodeError!SpoolMessage {
         .body = wire.body.value,
         .notify_when_idle = wire.notify_when_idle orelse false,
     };
-    if (!validMessage(msg)) return error.Invalid;
+    if (!validMessageEnvelope(msg)) return error.Invalid;
+    return msg;
+}
+
+fn decodeMessage(arena: Allocator, bytes: []const u8) DecodeError!SpoolMessage {
+    const msg = try decodeMessageEnvelope(arena, bytes);
+    if (msg.hop > max_hop) return error.Invalid;
     return msg;
 }
 
@@ -401,10 +419,23 @@ fn formatFileName(buf: *[file_name_bytes]u8, sent_ms: i64, msg_id: []const u8, s
     return std.mem.print(buf, "{x:0>16}-{s}-{s}.json", .{ ts, msg_id, sender_hex }) catch unreachable;
 }
 
-const ParsedFileName = struct {
+pub const ParsedFileName = struct {
     sent_ms: i64,
     msg_id: [msg_id_bytes]u8,
     sender_hex: [16]u8,
+};
+
+pub const PendingEntry = struct {
+    name_buf: [file_name_bytes]u8,
+    parsed: ParsedFileName,
+
+    pub fn name(self: *const PendingEntry) []const u8 {
+        return &self.name_buf;
+    }
+
+    fn lessThan(_: void, a: PendingEntry, b: PendingEntry) bool {
+        return std.mem.order(u8, &a.name_buf, &b.name_buf) == .lt;
+    }
 };
 
 fn parseFileName(name: []const u8) ?ParsedFileName {
@@ -470,9 +501,167 @@ pub fn pollInboxStamp(io: Io, scope_dir: Io.Dir, session_id: []const u8) ?DirSta
     return sys.dirStamp(new_dir);
 }
 
-const EnqueueResult = enum { queued, duplicate, queue_full };
+/// Read-only check for at least one valid pending 71-byte spool entry in
+/// `<scope_dir>/inbox/<hash64>/new/`. Returns `false` when absent or on error.
+pub fn hasPendingMail(io: Io, scope_dir: Io.Dir, session_id: []const u8) bool {
+    if (comptime !sys.supported) return false;
+    if (!validSessionId(session_id)) return false;
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash(session_id, &hash_buf);
+    var inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch return false;
+    defer inbox_root.close(io);
+    var inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch return false;
+    defer inbox.close(io);
+    var new_dir = sys.openPrivateDirAt(inbox, new_dir_name) catch return false;
+    defer new_dir.close(io);
+    var it = new_dir.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch return false) |entry| {
+        if (scanned == max_scan_entries) break;
+        scanned += 1;
+        if (parseFileName(entry.name) != null) return true;
+    }
+    return false;
+}
 
-const AckWriteResult = enum { written, already_exists };
+/// Locked drain handle for one session's inbox (`inbox/<hash64>/{tmp,new,ack}`).
+/// Caller must call `close` to release `drain.lock` and all directory descriptors.
+pub const DrainSession = struct {
+    inbox_root: Io.Dir,
+    inbox: Io.Dir,
+    tmp_dir: Io.Dir,
+    new_dir: Io.Dir,
+    ack_dir: Io.Dir,
+    lock: InboxLock,
+
+    /// Opens an existing private inbox for `session_id` and acquires its
+    /// exclusive `drain.lock`. Returns `null` if absent, unsafe, or busy.
+    pub fn open(io: Io, scope_dir: Io.Dir, session_id: []const u8) ?DrainSession {
+        return openImpl(io, scope_dir, session_id) catch null;
+    }
+
+    fn openImpl(io: Io, scope_dir: Io.Dir, session_id: []const u8) !DrainSession {
+        if (comptime !sys.supported) return error.Unsupported;
+        if (!validSessionId(session_id)) return error.InvalidId;
+        var hash_buf: [inbox_hash_bytes]u8 = undefined;
+        const hash_name = inboxDirHash(session_id, &hash_buf);
+        const inbox_root = try sys.openPrivateDirAt(scope_dir, inbox_dir_name);
+        errdefer inbox_root.close(io);
+        const inbox = try sys.openPrivateDirAt(inbox_root, hash_name);
+        errdefer inbox.close(io);
+        var lock = (try InboxLock.acquire(io, inbox_root, inbox, hash_name)) orelse return error.Busy;
+        errdefer lock.release(io);
+        const tmp_dir = try sys.openPrivateDirAt(inbox, tmp_dir_name);
+        errdefer tmp_dir.close(io);
+        const new_dir = try sys.openPrivateDirAt(inbox, new_dir_name);
+        errdefer new_dir.close(io);
+        const ack_dir = try sys.openPrivateDirAt(inbox, ack_dir_name);
+        return .{
+            .inbox_root = inbox_root,
+            .inbox = inbox,
+            .tmp_dir = tmp_dir,
+            .new_dir = new_dir,
+            .ack_dir = ack_dir,
+            .lock = lock,
+        };
+    }
+
+    pub fn close(self: *DrainSession, io: Io) void {
+        self.lock.release(io);
+        self.ack_dir.close(io);
+        self.new_dir.close(io);
+        self.tmp_dir.close(io);
+        self.inbox.close(io);
+        self.inbox_root.close(io);
+        self.* = undefined;
+    }
+
+    /// Scans up to `max_scan_entries` entries in `ack/` and inserts valid
+    /// lowercase 32-hex `<msg_id32>.json` IDs into `ring`.
+    pub fn seedDedup(self: *const DrainSession, io: Io, ring: *core.DedupRing) void {
+        var it = self.ack_dir.iterate();
+        var scanned: usize = 0;
+        while (it.next(io) catch null) |entry| {
+            if (scanned == max_scan_entries) break;
+            scanned += 1;
+            if (entry.name.len != ack_file_name_bytes) continue;
+            if (!std.mem.eql(u8, entry.name[msg_id_bytes..ack_file_name_bytes], ".json")) continue;
+            const id16 = core.DedupRing.parseHex16(entry.name[0..msg_id_bytes]) orelse continue;
+            ring.insert(id16);
+        }
+    }
+
+    /// Scans up to `max_scan_entries` entries in `new/`, collects valid 71-byte
+    /// spool entries into `buf`, and sorts them lexicographically by `name()`.
+    pub fn listPending(self: *const DrainSession, io: Io, buf: *[max_scan_entries]PendingEntry) usize {
+        var it = self.new_dir.iterate();
+        var scanned: usize = 0;
+        var count: usize = 0;
+        while (it.next(io) catch null) |entry| {
+            if (scanned == max_scan_entries) break;
+            scanned += 1;
+            const parsed = parseFileName(entry.name) orelse continue;
+            buf[count] = .{
+                .name_buf = entry.name[0..file_name_bytes].*,
+                .parsed = parsed,
+            };
+            count += 1;
+        }
+        std.mem.sort(PendingEntry, buf[0..count], {}, PendingEntry.lessThan);
+        return count;
+    }
+
+    pub fn hasAck(self: *const DrainSession, msg_id: []const u8) bool {
+        return ackExists(self.ack_dir, msg_id);
+    }
+
+    /// Reads and validates `entry` from `new/` using `O_NOFOLLOW` and
+    /// single-link UID ownership checks (`sys.openRegularAt`). Returned string
+    /// slices inside `.ok` are owned by `arena`.
+    pub fn readMessage(self: *const DrainSession, arena: Allocator, io: Io, entry: *const PendingEntry) ReadMessageResult {
+        const file = sys.openRegularAt(self.new_dir, entry.name(), false) catch return .read_error;
+        defer file.close(io);
+        var raw_buf: [max_message_bytes + 1]u8 = undefined;
+        const raw = sys.readFileLimited(file, &raw_buf, max_message_bytes) catch |err| switch (err) {
+            error.StreamTooLong => return .invalid,
+            error.ReadFailed => return .read_error,
+        };
+        const msg = decodeMessageEnvelope(arena, raw) catch |err| switch (err) {
+            error.OutOfMemory => return .read_error,
+            error.Invalid, error.Incompatible => return .invalid,
+        };
+        if (!std.mem.eql(u8, msg.msg_id, &entry.parsed.msg_id)) return .invalid;
+        var sender_hex: [16]u8 = undefined;
+        senderHash16(msg.from_id, &sender_hex);
+        if (!std.mem.eql(u8, &sender_hex, &entry.parsed.sender_hex)) return .invalid;
+        if (msg.hop > max_hop) return .hop_limit;
+        return .{ .ok = msg };
+    }
+
+    /// Durably writes `ack` (write-once) before unlinking `file_name` from `new/`.
+    pub fn ackAndUnlink(self: *const DrainSession, io: Io, file_name: []const u8, ack: AckRecord) !AckWriteResult {
+        const result = try writeAckOnce(io, self.tmp_dir, self.ack_dir, ack);
+        sys.unlinkAt(self.new_dir, file_name);
+        return result;
+    }
+
+    /// Unlinks an already-acknowledged duplicate `file_name` from `new/`.
+    pub fn unlinkDuplicate(self: *const DrainSession, file_name: []const u8) void {
+        sys.unlinkAt(self.new_dir, file_name);
+    }
+
+    /// Sweeps `.gc/`, `tmp/`, `ack/`, and expired `new/` entries while already
+    /// holding `self.lock`.
+    pub fn sweepExpired(self: *const DrainSession, io: Io, scope_dir: Io.Dir, now_ms: i64) void {
+        const now_ns = @as(i128, now_ms) * std.time.ns_per_ms;
+        sweepGc(io, scope_dir, now_ns);
+        sweepLockedInbox(io, self.tmp_dir, self.new_dir, self.ack_dir, now_ms, now_ns);
+    }
+};
+
+pub const EnqueueResult = enum { queued, duplicate, queue_full };
+
+pub const AckWriteResult = enum { written, already_exists };
 
 fn ackExists(ack_dir: Io.Dir, msg_id: []const u8) bool {
     var name_buf: [ack_file_name_bytes]u8 = undefined;
@@ -521,7 +710,7 @@ fn writeAckOnce(io: Io, tmp_dir: Io.Dir, ack_dir: Io.Dir, ack: AckRecord) !AckWr
 /// pending `new/` timestamp within `now_ms +| max_clock_skew_ms` (ignoring
 /// extreme future outliers such as `i64::MAX`) before serializing the published
 /// JSON so the filename prefix and JSON `sent_ms` always match.
-fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueResult {
+pub fn enqueue(io: Io, scope_dir: Io.Dir, msg: SpoolMessage, now_ms: i64) !EnqueueResult {
     var stamped = msg;
     stamped.sent_ms = now_ms;
     var payload_buf: [max_message_bytes]u8 = undefined;
@@ -739,6 +928,31 @@ fn sweepTmpDir(io: Io, tmp_dir: Io.Dir, new_dir: ?Io.Dir, ack_dir: Io.Dir, now_n
     }
 }
 
+fn sweepLockedInbox(io: Io, tmp_dir: Io.Dir, new_dir_opt: ?Io.Dir, ack_dir: Io.Dir, now_ms: i64, now_ns: i128) void {
+    sweepTmpDir(io, tmp_dir, new_dir_opt, ack_dir, now_ns);
+    sweepDirByTtl(io, ack_dir, now_ns, ack_ttl_ns);
+
+    if (new_dir_opt) |new_dir| {
+        var it = new_dir.iterate();
+        var scanned: usize = 0;
+        while (it.next(io) catch null) |entry| {
+            if (scanned == max_scan_entries) break;
+            scanned += 1;
+            const parsed = parseFileName(entry.name) orelse continue;
+            const info = sys.statAtNoFollow(new_dir.handle, entry.name) catch continue;
+            if (!sys.isRegularOwnedSingleLink(info)) continue;
+            if (now_ns -| @max(info.mtime_ns, info.ctime_ns) < new_ttl_ns) continue;
+            _ = writeAckOnce(io, tmp_dir, ack_dir, .{
+                .msg_id = &parsed.msg_id,
+                .status = .expired,
+                .reason = "ttl_expired",
+                .at_ms = now_ms,
+            }) catch continue;
+            sys.unlinkAt(new_dir, entry.name);
+        }
+    }
+}
+
 /// Expires stale `tmp/`, `ack/`, and `new/` (only while holding `InboxLock`,
 /// writing an `.expired` ack first) entries for `session_id`, plus decoupled
 /// bounded `.gc/` cleanup. Sweeps `ack/` before expiring `new/` so newly
@@ -763,28 +977,7 @@ fn sweepExpired(io: Io, scope_dir: Io.Dir, session_id: []const u8, now_ms: i64) 
     const new_dir_opt: ?Io.Dir = sys.openPrivateDirAt(inbox, new_dir_name) catch null;
     defer if (new_dir_opt) |d| d.close(io);
 
-    sweepTmpDir(io, tmp_dir, new_dir_opt, ack_dir, now_ns);
-    sweepDirByTtl(io, ack_dir, now_ns, ack_ttl_ns);
-
-    if (new_dir_opt) |new_dir| {
-        var it = new_dir.iterate();
-        var scanned: usize = 0;
-        while (it.next(io) catch null) |entry| {
-            if (scanned == max_scan_entries) break;
-            scanned += 1;
-            const parsed = parseFileName(entry.name) orelse continue;
-            const info = sys.statAtNoFollow(new_dir.handle, entry.name) catch continue;
-            if (!sys.isRegularOwnedSingleLink(info)) continue;
-            if (now_ns -| @max(info.mtime_ns, info.ctime_ns) < new_ttl_ns) continue;
-            _ = writeAckOnce(io, tmp_dir, ack_dir, .{
-                .msg_id = &parsed.msg_id,
-                .status = .expired,
-                .reason = "ttl_expired",
-                .at_ms = now_ms,
-            }) catch continue;
-            sys.unlinkAt(new_dir, entry.name);
-        }
-    }
+    sweepLockedInbox(io, tmp_dir, new_dir_opt, ack_dir, now_ms, now_ns);
 }
 
 fn sweepGc(io: Io, scope_dir: Io.Dir, now_ns: i128) void {
@@ -866,6 +1059,156 @@ test "spool enqueue dedupes, enforces 8 per sender, rejects non-empty retire, an
     try testing.expect(pollInboxStamp(io, tmp.dir, "target-b") == null);
 
     sweepExpired(io, tmp.dir, "missing", 9_999_999);
+}
+
+fn writeRawSpoolFile(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
+    const f = try sys.createExclusiveAt(dir, name, false, 0o600);
+    defer f.close(io);
+    try sys.writeAll(f, bytes);
+}
+
+test "DrainSession open, listPending, readMessage, ackAndUnlink, seedDedup, sweep, and hasPendingMail" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try testing.expect(!hasPendingMail(io, tmp.dir, "target-b"));
+    try testing.expect(DrainSession.open(io, tmp.dir, "target-b") == null);
+    try testing.expect(DrainSession.open(io, tmp.dir, "cli") == null);
+    try testing.expect(DrainSession.open(io, tmp.dir, "../escape") == null);
+
+    const m1 = "00000000000000000000000000000001";
+    const m2 = "00000000000000000000000000000002";
+    const m3 = "00000000000000000000000000000003";
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m2), 2_000));
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m3), 3_000));
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, tmp.dir, sampleMsg(m1), 1_000));
+    try testing.expect(hasPendingMail(io, tmp.dir, "target-b"));
+
+    // Open succeeds and blocks a second concurrent DrainSession.
+    var session = DrainSession.open(io, tmp.dir, "target-b") orelse return error.TestUnexpectedResult;
+    defer session.close(io);
+    try testing.expect(DrainSession.open(io, tmp.dir, "target-b") == null);
+
+    // Stray files in new/ are ignored by listPending.
+    try writeRawSpoolFile(io, session.new_dir, "stray.txt", "ignored");
+
+    // m1 was clamped to 3_000 by enqueue skew rules, so sort order is m2 (2000), m1 (3000), m3 (3000).
+    var entries: [max_scan_entries]PendingEntry = undefined;
+    const count = session.listPending(io, &entries);
+    try testing.expectEqual(@as(usize, 3), count);
+    try testing.expectEqualStrings(m2, &entries[0].parsed.msg_id);
+    try testing.expectEqualStrings(m1, &entries[1].parsed.msg_id);
+    try testing.expectEqualStrings(m3, &entries[2].parsed.msg_id);
+    try testing.expect(std.mem.order(u8, entries[0].name(), entries[1].name()) == .lt);
+    try testing.expect(std.mem.order(u8, entries[1].name(), entries[2].name()) == .lt);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Valid readMessage returns .ok with matching fields.
+    switch (session.readMessage(arena, io, &entries[0])) {
+        .ok => |msg| {
+            try testing.expectEqualStrings(m2, msg.msg_id);
+            try testing.expectEqualStrings("sender-a", msg.from_id);
+            try testing.expectEqualStrings("hello\nworld", msg.body);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Craft hop=17 (hop_limit), corrupt JSON, msg_id mismatch, sender_hex mismatch, and hop=17 + msg_id mismatch.
+    var sender_hex: [16]u8 = undefined;
+    senderHash16("sender-a", &sender_hex);
+    var wrong_sender_hex: [16]u8 = undefined;
+    senderHash16("sender-other", &wrong_sender_hex);
+
+    const id_hop = "00000000000000000000000000000010";
+    const id_bad = "00000000000000000000000000000011";
+    const id_mid = "00000000000000000000000000000012";
+    const id_snd = "00000000000000000000000000000013";
+    const id_both = "00000000000000000000000000000014";
+    var nb: [file_name_bytes]u8 = undefined;
+
+    const hop_json = "{\"version\":1,\"msg_id\":\"" ++ id_hop ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-a\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-b\",\"sent_ms\":4000,\"hop\":17,\"host\":\"studio\",\"body\":\"ok\"}";
+    try testing.expectError(error.Invalid, decodeMessage(arena, hop_json));
+    const hop_name = formatFileName(&nb, 4_000, id_hop, &sender_hex).?;
+    try writeRawSpoolFile(io, session.new_dir, hop_name, hop_json);
+    const hop_entry: PendingEntry = .{ .name_buf = nb, .parsed = parseFileName(hop_name).? };
+    try testing.expectEqual(ReadMessageResult.hop_limit, session.readMessage(arena, io, &hop_entry));
+
+    const bad_name = formatFileName(&nb, 4_001, id_bad, &sender_hex).?;
+    try writeRawSpoolFile(io, session.new_dir, bad_name, "{not-json");
+    const bad_entry: PendingEntry = .{ .name_buf = nb, .parsed = parseFileName(bad_name).? };
+    try testing.expectEqual(ReadMessageResult.invalid, session.readMessage(arena, io, &bad_entry));
+
+    const mid_json = "{\"version\":1,\"msg_id\":\"" ++ id_hop ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-a\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-b\",\"sent_ms\":4002,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}";
+    const mid_name = formatFileName(&nb, 4_002, id_mid, &sender_hex).?;
+    try writeRawSpoolFile(io, session.new_dir, mid_name, mid_json);
+    const mid_entry: PendingEntry = .{ .name_buf = nb, .parsed = parseFileName(mid_name).? };
+    try testing.expectEqual(ReadMessageResult.invalid, session.readMessage(arena, io, &mid_entry));
+
+    const snd_json = "{\"version\":1,\"msg_id\":\"" ++ id_snd ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-a\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-b\",\"sent_ms\":4003,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}";
+    const snd_name = formatFileName(&nb, 4_003, id_snd, &wrong_sender_hex).?;
+    try writeRawSpoolFile(io, session.new_dir, snd_name, snd_json);
+    const snd_entry: PendingEntry = .{ .name_buf = nb, .parsed = parseFileName(snd_name).? };
+    try testing.expectEqual(ReadMessageResult.invalid, session.readMessage(arena, io, &snd_entry));
+
+    const both_name = formatFileName(&nb, 4_004, id_both, &sender_hex).?;
+    try writeRawSpoolFile(io, session.new_dir, both_name, hop_json);
+    const both_entry: PendingEntry = .{ .name_buf = nb, .parsed = parseFileName(both_name).? };
+    try testing.expectEqual(ReadMessageResult.invalid, session.readMessage(arena, io, &both_entry));
+
+    // ackAndUnlink writes once before unlinking and rejects overwrite on retry.
+    try testing.expect(!session.hasAck(m2));
+    try testing.expectEqual(AckWriteResult.written, try session.ackAndUnlink(io, entries[0].name(), .{
+        .msg_id = m2,
+        .status = .delivered,
+        .seq = 7,
+        .at_ms = 5_000,
+    }));
+    try testing.expect(session.hasAck(m2));
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(session.new_dir.handle, entries[0].name()));
+
+    try writeRawSpoolFile(io, session.new_dir, entries[0].name(), "dup");
+    try testing.expectEqual(AckWriteResult.already_exists, try session.ackAndUnlink(io, entries[0].name(), .{
+        .msg_id = m2,
+        .status = .rejected,
+        .reason = "invalid",
+        .at_ms = 6_000,
+    }));
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(session.new_dir.handle, entries[0].name()));
+    const ack_file = try sys.openRegularAt(session.ack_dir, m2 ++ ".json", false);
+    defer ack_file.close(io);
+    var ack_raw: [max_ack_bytes + 1]u8 = undefined;
+    const saved_ack = try decodeAck(arena, try sys.readFileLimited(ack_file, &ack_raw, max_ack_bytes));
+    try testing.expectEqual(AckStatus.delivered, saved_ack.status);
+    try testing.expectEqual(@as(?u64, 7), saved_ack.seq);
+
+    // unlinkDuplicate removes the file without creating an ack.
+    session.unlinkDuplicate(entries[1].name());
+    try testing.expect(!session.hasAck(m1));
+    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(session.new_dir.handle, entries[1].name()));
+
+    // Clean out crafted entries.
+    for ([_]*const PendingEntry{ &hop_entry, &bad_entry, &mid_entry, &snd_entry, &both_entry }) |e| {
+        session.unlinkDuplicate(e.name());
+    }
+
+    // seedDedup reads only valid lowercase 32-hex .json files from ack/.
+    try writeRawSpoolFile(io, session.ack_dir, "000000000000000000000000000000AA.json", "{}");
+    try writeRawSpoolFile(io, session.ack_dir, "000000000000000000000000000000bb.txt", "{}");
+    var ring: core.DedupRing = .{};
+    session.seedDedup(io, &ring);
+    try testing.expect(ring.contains(core.DedupRing.parseHex16(m2).?));
+    try testing.expectEqual(@as(u16, 1), ring.len);
+
+    // sweepExpired expires remaining m3 while holding DrainSession's lock.
+    const future_ms = Io.Clock.real.now(io).toMilliseconds() +| (25 * std.time.ms_per_hour);
+    session.sweepExpired(io, tmp.dir, future_ms);
+    try testing.expect(session.hasAck(m3));
+    try testing.expect(!hasPendingMail(io, tmp.dir, "target-b"));
 }
 
 test "spool message enforces canonical 13-field contract and cli invariant" {

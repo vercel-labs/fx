@@ -2542,6 +2542,7 @@ const App = struct {
             skill_tokens,
             author,
         )) return false;
+        if (author == .user) self.noteIntercomLocalUserTurn(agent);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -2596,6 +2597,7 @@ const App = struct {
             draft.input_id,
             true,
         )) return error.PendingPromptQueueRejected;
+        self.noteIntercomLocalUserTurn(agent);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -2633,6 +2635,7 @@ const App = struct {
         errdefer releaseUnadmittedPrompt(agent, queued);
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
+        self.noteIntercomLocalUserTurn(agent);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -3473,6 +3476,39 @@ const App = struct {
         AgentsAppRuntime.noteUserStop(self, agent);
     }
 
+    pub fn noteIntercomUserStop(self: *App, agent: *agents.Agent) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            return IntercomAppRuntime.noteUserStop(self, agent);
+        }
+        return false;
+    }
+
+    pub fn isIntercomPeerMuted(self: *const App, agent: *const agents.Agent) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            const id = if (agent.session_persistence.v2) |v2|
+                v2.id()
+            else if (agent.session_persistence.js_host_session) |*owner|
+                owner.state.id
+            else
+                return false;
+            return IntercomAppRuntime.isPeerMuted(self, id);
+        }
+        return false;
+    }
+
+    pub fn hasPendingPeerActivity(self: *App, agent: *agents.Agent) bool {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            return IntercomAppRuntime.hasPendingPeerActivity(self, agent);
+        }
+        return false;
+    }
+
+    fn noteIntercomLocalUserTurn(self: *App, agent: *agents.Agent) void {
+        if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm) {
+            IntercomAppRuntime.noteLocalUserTurn(self, agent);
+        }
+    }
+
     /// `agent`'s worker began a turn with `author`'s prompt; a subagent's
     /// turn the parent didn't start opens its work in the parent's log.
     pub fn noteChildTurnBegun(self: *App, agent: *agents.Agent, author: types.MessageAuthor) void {
@@ -3495,7 +3531,9 @@ const App = struct {
         std.debug.assert(author != .user);
         // Until the worker takes it, a message still holds its place.
         var place_held = mail == .message;
-        defer if (place_held) agent.worker.releaseAgentMessage();
+        defer if (place_held) {
+            if (author == .peer) agent.worker.releasePeerMessage() else agent.worker.releaseAgentMessage();
+        };
         // A new process has no project instructions until its first user
         // turn; a mail turn gathers them, so it sends the same ones. A
         // failed read does not lose the mail: the turn goes out without

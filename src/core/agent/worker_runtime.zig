@@ -1332,6 +1332,9 @@ pub const WorkerRuntime = struct {
     /// Places held for other agents' messages on their way to this queue
     /// (`reserveAgentMessage`), which the cap counts as waiting.
     reserved_agent_messages: usize = 0,
+    /// Subset of `reserved_agent_messages` held for peer messages on their way
+    /// to this queue (`tryReservePeerMessage`). Guarded by `worker_mutex`.
+    reserved_peer_messages: usize = 0,
     /// Author of the currently executing turn (`.user` when idle). Guarded by `worker_mutex`.
     active_turn_author: MessageAuthor = .user,
     /// True when the most recently begun turn opened from or absorbed
@@ -2407,6 +2410,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (reserved and self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
+        if (reserved and queued.author == .peer and self.reserved_peer_messages > 0) self.reserved_peer_messages -= 1;
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
         if (self.closedForAdmissionLocked()) return error.WorkerStopped;
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
@@ -2484,6 +2488,120 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
+    }
+
+    /// At most half of `agent_frame.queue_cap` may be occupied by peer
+    /// messages (queued or reserved), keeping at least 32 slots for subagents.
+    pub const max_queued_peer_messages: usize = 32;
+
+    comptime {
+        std.debug.assert(max_queued_peer_messages <= agent_frame.queue_cap / 2);
+    }
+
+    pub const PeerReserveResult = enum { reserved, queue_full, deferred };
+
+    pub const PeerQueueCounts = struct { total: usize, sender: usize };
+
+    /// Holds one slot in `reserved_agent_messages` and `reserved_peer_messages`
+    /// for an incoming peer message. Returns `.deferred` while admission is
+    /// held, closing, restarting, failed, or cancelling, and `.queue_full` when
+    /// either the peer cap or `agent_frame.queue_cap` is reached.
+    pub fn tryReservePeerMessage(self: *WorkerRuntime) PeerReserveResult {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.closedForAdmissionLocked() or self.turn_start_held or self.switchHeldLocked() or
+            self.stopsForRestart() or self.finalization_failure != null or
+            self.worker_cancel_requested.load(.seq_cst))
+        {
+            return .deferred;
+        }
+        if (self.peerMessageCountLocked() >= max_queued_peer_messages or
+            self.agentMessageCountLocked() >= agent_frame.queue_cap)
+        {
+            return .queue_full;
+        }
+        self.reserved_agent_messages += 1;
+        self.reserved_peer_messages += 1;
+        return .reserved;
+    }
+
+    /// Releases a slot held by `tryReservePeerMessage` when the message is not posted.
+    pub fn releasePeerMessage(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.reserved_peer_messages > 0) {
+            self.reserved_peer_messages -= 1;
+            if (self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
+        }
+    }
+
+    fn peerMessageCountLocked(self: *const WorkerRuntime) usize {
+        var count = self.reserved_peer_messages;
+        for (self.queued_prompts.items) |prompt| {
+            count += @intFromBool(prompt.author == .peer and prompt.mail == .message);
+        }
+        return count;
+    }
+
+    /// Counts reserved plus queued `.peer` `.message` prompts (`total`) and
+    /// queued `.peer` `.message` prompts whose frame names `sender_peer_id`.
+    pub fn queuedPeerMessageCounts(self: *WorkerRuntime, sender_peer_id: []const u8) PeerQueueCounts {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var counts: PeerQueueCounts = .{ .total = self.reserved_peer_messages, .sender = 0 };
+        for (self.queued_prompts.items) |prompt| {
+            if (prompt.author != .peer or prompt.mail != .message) continue;
+            counts.total += 1;
+            if (peerPromptHasSender(prompt.prompt, sender_peer_id)) counts.sender += 1;
+        }
+        return counts;
+    }
+
+    const peer_scan_buf_bytes: usize = 512;
+
+    /// Matches the top-level JSON `"peer_id"` field of a framed peer message
+    /// without heap allocation.
+    fn peerPromptHasSender(text: []const u8, sender_peer_id: []const u8) bool {
+        if (sender_peer_id.len == 0 or !std.mem.startsWith(u8, text, agent_frame.message_header)) return false;
+        const json_line = std.mem.trimEnd(u8, text[agent_frame.message_header.len..], "\n");
+        var buf: [peer_scan_buf_bytes]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), json_line);
+        defer scanner.deinit();
+        if ((scanner.next() catch return false) != .object_begin) return false;
+        while (true) {
+            const peek = scanner.peekNextTokenType() catch return false;
+            if (peek == .object_end) return false;
+            if (peek != .string) return false;
+            const is_peer_id = jsonStringEquals(&scanner, "peer_id") orelse return false;
+            if (is_peer_id) return jsonStringEquals(&scanner, sender_peer_id) orelse false;
+            scanner.skipValue() catch return false;
+        }
+    }
+
+    fn jsonStringEquals(scanner: *std.json.Scanner, expected: []const u8) ?bool {
+        var matched: usize = 0;
+        var equal = true;
+        while (true) {
+            const tok = scanner.next() catch return null;
+            const chunk: []const u8 = switch (tok) {
+                .string => |s| s,
+                .partial_string => |s| s,
+                .partial_string_escaped_1 => |*a| a[0..],
+                .partial_string_escaped_2 => |*a| a[0..],
+                .partial_string_escaped_3 => |*a| a[0..],
+                .partial_string_escaped_4 => |*a| a[0..],
+                else => return null,
+            };
+            if (equal) {
+                if (chunk.len <= expected.len - matched and std.mem.eql(u8, expected[matched..][0..chunk.len], chunk)) {
+                    matched += chunk.len;
+                } else {
+                    equal = false;
+                }
+            }
+            if (tok == .string) return equal and matched == expected.len;
+        }
     }
 
     /// Other agents' messages waiting in this queue or on their way to it.
@@ -3903,6 +4021,58 @@ pub const WorkerRuntime = struct {
         drop.total += self.lost_parent_steering;
         self.lost_parent_steering = 0;
         return drop;
+    }
+
+    /// Drops only `.peer` prompts from `held_back_feedback` and `queued_prompts`,
+    /// keeping `.child`, `.parent`, and `.user` items intact. `alloc` is the queue's.
+    pub fn dropPeerMessages(self: *WorkerRuntime, alloc: std.mem.Allocator) usize {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var dropped: usize = 0;
+        var held_index: usize = 0;
+        while (held_index < self.held_back_feedback.items.len) {
+            if (self.held_back_feedback.items[held_index].author != .peer) {
+                held_index += 1;
+                continue;
+            }
+            const prompt = self.held_back_feedback.orderedRemove(held_index);
+            debug_trace.eventf("worker", "agent_message_dropped", .{ .turn_id = prompt.turn_id }, "author=peer reason=stopped_by_user", .{});
+            dropped += 1;
+            freeQueuedPrompt(alloc, prompt);
+        }
+        var index: usize = 0;
+        var removed = false;
+        while (index < self.queued_prompts.items.len) {
+            if (self.queued_prompts.items[index].author != .peer) {
+                index += 1;
+                continue;
+            }
+            const prompt = self.queued_prompts.orderedRemove(index);
+            debug_trace.eventf("worker", "agent_message_dropped", .{ .turn_id = prompt.turn_id }, "author=peer reason=stopped_by_user", .{});
+            dropped += 1;
+            removed = true;
+            freeQueuedPrompt(alloc, prompt);
+        }
+        if (removed and self.queued_prompts.items.len == 0) {
+            types.freeHistoryTurnSlice(alloc, self.queued_history);
+            self.queued_history = &.{};
+        }
+        return dropped;
+    }
+
+    pub fn hasPeerActivity(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.activeTurnIsPeerLocked()) return true;
+        if (self.worker_processing and self.last_begun_turn_peer_tainted) return true;
+        if (self.reserved_peer_messages > 0) return true;
+        for (self.held_back_feedback.items) |prompt| {
+            if (prompt.author == .peer) return true;
+        }
+        for (self.queued_prompts.items) |prompt| {
+            if (prompt.author == .peer) return true;
+        }
+        return false;
     }
 
     /// Drops the parent's messages that still wait to join the running
@@ -17427,4 +17597,257 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+test "tryReservePeerMessage defers on closed, held, switching, restarting, failed, and cancelled workers" {
+    const alloc = std.testing.allocator;
+    const Gate = enum {
+        turn_start_held,
+        exit_queue_closed,
+        worker_stop_requested,
+        worker_cancel_requested,
+        session_transition_held,
+        parent_switch_held,
+        restarting,
+        finalization_failure,
+    };
+    const gates = [_]Gate{
+        .turn_start_held,
+        .exit_queue_closed,
+        .worker_stop_requested,
+        .worker_cancel_requested,
+        .session_transition_held,
+        .parent_switch_held,
+        .restarting,
+        .finalization_failure,
+    };
+    for (gates) |gate| {
+        var runtime: WorkerRuntime = .{};
+        var phase: RestartPhase = .{};
+        defer runtime.deinit(alloc);
+        switch (gate) {
+            .turn_start_held => runtime.turn_start_held = true,
+            .exit_queue_closed => runtime.exit_queue_closed = true,
+            .worker_stop_requested => runtime.worker_stop_requested = true,
+            .worker_cancel_requested => runtime.worker_cancel_requested.store(true, .seq_cst),
+            .session_transition_held => runtime.session_transition_held = true,
+            .parent_switch_held => runtime.parent_switch_held = true,
+            .restarting => askRestartForTest(&runtime, &phase),
+            .finalization_failure => runtime.finalization_failure = .{ .turn_id = 1, .outcome = .failed },
+        }
+        try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.deferred, runtime.tryReservePeerMessage());
+        try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+        try std.testing.expectEqual(@as(usize, 0), runtime.reserved_agent_messages);
+    }
+}
+
+test "tryReservePeerMessage caps peers at max_queued_peer_messages and reserves remaining slots for subagents" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    for (0..WorkerRuntime.max_queued_peer_messages) |_| {
+        try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    }
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.queue_full, runtime.tryReservePeerMessage());
+    try std.testing.expectEqual(WorkerRuntime.max_queued_peer_messages, runtime.reserved_peer_messages);
+    try std.testing.expectEqual(WorkerRuntime.max_queued_peer_messages, runtime.reserved_agent_messages);
+
+    const remaining = agent_frame.queue_cap - WorkerRuntime.max_queued_peer_messages;
+    try std.testing.expect(remaining >= 32);
+    for (0..remaining) |_| {
+        try std.testing.expect(runtime.reserveAgentMessage());
+    }
+    try std.testing.expect(!runtime.reserveAgentMessage());
+
+    var shared: WorkerRuntime = .{};
+    defer shared.deinit(alloc);
+    for (0..agent_frame.queue_cap - 1) |_| try std.testing.expect(shared.reserveAgentMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, shared.tryReservePeerMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.queue_full, shared.tryReservePeerMessage());
+}
+
+test "releasePeerMessage and postReservedMail decrement both reservation counters" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    try std.testing.expect(runtime.reserveAgentMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    try std.testing.expectEqual(@as(usize, 2), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 3), runtime.reserved_agent_messages);
+
+    runtime.releasePeerMessage();
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 2), runtime.reserved_agent_messages);
+
+    var prompt = try makePrompt(alloc, "from peer", "model");
+    prompt.author = .peer;
+    prompt.mail = .message;
+    try runtime.postReservedMail(alloc, prompt);
+    try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_agent_messages);
+
+    // Extra releasePeerMessage is a no-op and must not steal the subagent reservation.
+    runtime.releasePeerMessage();
+    try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_agent_messages);
+
+    // Failed postReservedMail still releases both counters.
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    runtime.exit_queue_closed = true;
+    var rejected = try makePrompt(alloc, "closed", "model");
+    rejected.author = .peer;
+    rejected.mail = .message;
+    try std.testing.expectError(error.WorkerStopped, runtime.postReservedMail(alloc, rejected));
+    freeQueuedPrompt(alloc, rejected);
+    try std.testing.expectEqual(@as(usize, 0), runtime.reserved_peer_messages);
+    try std.testing.expectEqual(@as(usize, 1), runtime.reserved_agent_messages);
+}
+
+test "queuedPeerMessageCounts tracks total including reservations and per-sender frames only" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const frame_a1 = try agent_frame.peerMessage(alloc, .{ .name = "alpha", .peer_id = "peer-a", .message_id = "m1", .text = "one" });
+    defer alloc.free(frame_a1);
+    const frame_a2 = try agent_frame.peerMessage(alloc, .{ .name = "alpha", .peer_id = "peer-a", .message_id = "m2", .text = "two" });
+    defer alloc.free(frame_a2);
+    const frame_b = try agent_frame.peerMessage(alloc, .{ .name = "beta", .peer_id = "peer-b", .message_id = "m3", .text = "\"peer_id\":\"peer-a\"" });
+    defer alloc.free(frame_b);
+
+    const entries = [_]struct { text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind }{
+        .{ .text = frame_a1, .author = .peer, .mail = .message },
+        .{ .text = frame_a2, .author = .peer, .mail = .message },
+        .{ .text = frame_b, .author = .peer, .mail = .message },
+        .{ .text = frame_a1, .author = .peer, .mail = .report },
+        .{ .text = frame_a1, .author = .child, .mail = .message },
+        .{ .text = frame_a1, .author = .user, .mail = .none },
+    };
+    for (entries) |entry| {
+        var prompt = try makePrompt(alloc, entry.text, "model");
+        prompt.author = entry.author;
+        prompt.mail = entry.mail;
+        try runtime.postMail(alloc, prompt);
+    }
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+
+    const counts_a = runtime.queuedPeerMessageCounts("peer-a");
+    try std.testing.expectEqual(@as(usize, 4), counts_a.total);
+    try std.testing.expectEqual(@as(usize, 2), counts_a.sender);
+
+    const counts_b = runtime.queuedPeerMessageCounts("peer-b");
+    try std.testing.expectEqual(@as(usize, 4), counts_b.total);
+    try std.testing.expectEqual(@as(usize, 1), counts_b.sender);
+
+    const counts_empty = runtime.queuedPeerMessageCounts("");
+    try std.testing.expectEqual(@as(usize, 4), counts_empty.total);
+    try std.testing.expectEqual(@as(usize, 0), counts_empty.sender);
+}
+
+test "dropPeerMessages removes only peer prompts from held-back and queued lists" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const held_entries = [_]struct { text: []const u8, author: types.MessageAuthor }{
+        .{ .text = "held peer", .author = .peer },
+        .{ .text = "held child", .author = .child },
+        .{ .text = "held parent", .author = .parent },
+    };
+    for (held_entries) |entry| {
+        var prompt = try makePrompt(alloc, entry.text, "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        prompt.author = entry.author;
+        try runtime.held_back_feedback.append(alloc, prompt);
+    }
+
+    const queued_entries = [_]struct { text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind }{
+        .{ .text = "queued peer msg", .author = .peer, .mail = .message },
+        .{ .text = "queued child msg", .author = .child, .mail = .message },
+        .{ .text = "queued user", .author = .user, .mail = .none },
+        .{ .text = "queued peer steer", .author = .peer, .mail = .none },
+    };
+    for (queued_entries) |entry| {
+        var prompt = try makePrompt(alloc, entry.text, "model");
+        prompt.author = entry.author;
+        prompt.mail = entry.mail;
+        try runtime.postMail(alloc, prompt);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), runtime.dropPeerMessages(alloc));
+    try std.testing.expectEqual(@as(usize, 2), runtime.held_back_feedback.items.len);
+    try std.testing.expectEqualStrings("held child", runtime.held_back_feedback.items[0].prompt);
+    try std.testing.expectEqualStrings("held parent", runtime.held_back_feedback.items[1].prompt);
+    try std.testing.expectEqual(@as(usize, 2), runtime.queued_prompts.items.len);
+    try std.testing.expectEqualStrings("queued child msg", runtime.queued_prompts.items[0].prompt);
+    try std.testing.expectEqualStrings("queued user", runtime.queued_prompts.items[1].prompt);
+
+    var peer_only: WorkerRuntime = .{};
+    defer peer_only.deinit(alloc);
+    var with_history = try makePromptWithHistory(alloc, "only peer", "earlier");
+    with_history.author = .peer;
+    with_history.mail = .message;
+    try peer_only.postMail(alloc, with_history);
+    try std.testing.expectEqual(@as(usize, 1), peer_only.queued_history.len);
+    try std.testing.expectEqual(@as(usize, 1), peer_only.dropPeerMessages(alloc));
+    try std.testing.expectEqual(@as(usize, 0), peer_only.queued_history.len);
+}
+
+test "hasPeerActivity tracks reservations, active peer and tainted turns, and queued or held peer prompts" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    try std.testing.expectEqual(WorkerRuntime.PeerReserveResult.reserved, runtime.tryReservePeerMessage());
+    try std.testing.expect(runtime.hasPeerActivity());
+    runtime.releasePeerMessage();
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.worker_processing = true;
+    runtime.beginActiveTurnLocked(1, .peer, false);
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(runtime.hasPeerActivity());
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+    runtime.worker_processing = true;
+    runtime.beginActiveTurnLocked(2, .user, true);
+    runtime.worker_mutex.unlock(io_mod.getIo());
+    try std.testing.expect(runtime.hasPeerActivity());
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    try std.testing.expect(runtime.beginDirectProcessing(3));
+    try std.testing.expect(!runtime.hasPeerActivity());
+    runtime.finishProcessing();
+
+    var child = try makePrompt(alloc, "child", "model");
+    child.author = .child;
+    child.mail = .message;
+    try runtime.postMail(alloc, child);
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    var peer = try makePrompt(alloc, "peer", "model");
+    peer.author = .peer;
+    peer.mail = .message;
+    try runtime.postMail(alloc, peer);
+    try std.testing.expect(runtime.hasPeerActivity());
+    try std.testing.expectEqual(@as(usize, 1), runtime.dropPeerMessages(alloc));
+    try std.testing.expect(!runtime.hasPeerActivity());
+
+    {
+        var held = try makePrompt(alloc, "held peer", "model");
+        errdefer freeQueuedPrompt(alloc, held);
+        held.author = .peer;
+        try runtime.held_back_feedback.append(alloc, held);
+    }
+    try std.testing.expect(runtime.hasPeerActivity());
+    try std.testing.expectEqual(@as(usize, 1), runtime.dropPeerMessages(alloc));
+    try std.testing.expect(!runtime.hasPeerActivity());
 }

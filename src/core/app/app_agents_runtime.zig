@@ -2139,7 +2139,7 @@ pub fn Runtime(comptime App: type) type {
         /// here, so its turn's saved end keeps the line its own screen's
         /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
-            noteUserStop(app, agent);
+            noteSubagentUserStop(app, agent);
             _ = agent.worker.cancelTurnOnScreen(agent.worker.activeTurnId(), .kept_in_log, input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
@@ -4156,7 +4156,8 @@ pub fn Runtime(comptime App: type) type {
             if (openAgentCount(app) <= 1 and !hasActiveMonitors(app)) {
                 var handle_buf: [max_instance_label_bytes]u8 = undefined;
                 if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
-                    return std.mem.print(&app.instances.label_buf, "@{s}", .{handle}) catch "";
+                    const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
+                    return std.mem.print(&app.instances.label_buf, "@{s}{s}", .{ handle, suffix }) catch "";
                 }
                 return "";
             }
@@ -4175,13 +4176,20 @@ pub fn Runtime(comptime App: type) type {
             const total = openInstanceCount(app);
             var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
             if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
-                if (total <= 1) return std.mem.print(buf, "{s}", .{handle}) catch "fx";
+                const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
+                if (total <= 1) return std.mem.print(buf, "{s}{s}", .{ handle, suffix }) catch "fx";
                 const position = instanceNumber(app, app.agent_on_screen) orelse 1;
-                return std.mem.print(buf, "{s} {d}/{d}", .{ handle, position, total }) catch "fx";
+                return std.mem.print(buf, "{s} {d}/{d}{s}", .{ handle, position, total, suffix }) catch "fx";
             }
             if (total <= 1) return "main";
             const position = instanceNumber(app, app.agent_on_screen) orelse 1;
             return std.mem.print(buf, "fx {d}/{d}", .{ position, total }) catch "fx";
+        }
+
+        fn instancePeerMuted(app: *App, child: ?*ChildAgent) bool {
+            if (comptime !@hasDecl(App, "isIntercomPeerMuted")) return false;
+            if (child) |value| if (value.agent.role == .subagent) return false;
+            return app.isIntercomPeerMuted(targetAgent(app, child));
         }
 
         /// The instance whose tree subagent `child` is in: the one that
@@ -5760,6 +5768,11 @@ pub fn Runtime(comptime App: type) type {
         /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
         /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(App, "noteIntercomUserStop")) _ = app.noteIntercomUserStop(agent);
+            noteSubagentUserStop(app, agent);
+        }
+
+        fn noteSubagentUserStop(app: *App, agent: *AppAgent) void {
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
