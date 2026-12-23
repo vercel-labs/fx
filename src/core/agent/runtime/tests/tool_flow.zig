@@ -9585,6 +9585,230 @@ test "child live authority revalidates after permission before effect" {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }
 
+test "real authority.Resolver forces orchestrator revalidation when rules, permission_state, or mcp_view change mid-review" {
+    const subagent_authority = @import("../../../subagent/authority.zig");
+    const subagent_child_state = @import("../../../subagent/child_state.zig");
+    const mcp_access = @import("../../../mcp/access_policy.zig");
+    const session_permission_state = @import("../../../permissions/session_permission_state.zig");
+    const alloc = std.testing.allocator;
+
+    const Scenario = enum {
+        deny_rule_added,
+        permission_state_rule_changed,
+        mcp_permission_name_flipped,
+        unrelated_sibling_update,
+    };
+
+    for ([_]Scenario{
+        .deny_rule_added,
+        .permission_state_rule_changed,
+        .mcp_permission_name_flipped,
+        .unrelated_sibling_update,
+    }) |scenario| {
+        var parent: subagent_child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var registry = try subagent_child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        var work = subagent_child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "work-1"),
+            .message = try alloc.dupe(u8, "run"),
+            .permission_mode = .auto,
+            .created_at_ms = 1,
+        };
+        defer work.deinit(alloc);
+        try registry.appendPersistent(alloc, "worker-child", "worker", "", work);
+        try parent.stateStore().save(alloc, registry);
+
+        const calls = [_]ToolCall{toolCall("call-1", "read_file", "{\"path\":\"notes.md\"}")};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.permission_decisions = switch (scenario) {
+            .deny_rule_added, .mcp_permission_name_flipped => &.{ .once, .policy_denied },
+            .permission_state_rule_changed, .unrelated_sibling_update => &.{ .once, .once },
+        };
+
+        const WiredHost = struct {
+            scenario: Scenario,
+            step: usize = 0,
+            allow_rule: [1]types.PermissionRule = .{.{
+                .permission = @constCast("read"),
+                .pattern = @constCast("*"),
+                .action = .ask,
+            }},
+            deny_rule: [1]types.PermissionRule = .{.{
+                .permission = @constCast("read"),
+                .pattern = @constCast("*"),
+                .action = .deny,
+            }},
+
+            fn resolveHost(
+                raw: ?*anyopaque,
+                allocator: std.mem.Allocator,
+                _: []const u8,
+            ) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                const second = self.step > 0;
+                var state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+                defer state.deinit(allocator);
+                if (self.scenario == .permission_state_rule_changed) {
+                    const key_text = if (second) "cmd-b" else "cmd-a";
+                    const canonical = allocator.dupe(u8, key_text) catch return error.OutOfMemory;
+                    errdefer allocator.free(canonical);
+                    const display = allocator.dupe(u8, key_text) catch return error.OutOfMemory;
+                    errdefer allocator.free(display);
+                    const key = session_permission_state.RuleKey.init(.command, canonical) catch return error.OutOfMemory;
+                    state.rules.append(allocator, .{
+                        .id = .{ .value = 1 },
+                        .key = key,
+                        .display_identity = display,
+                        .decision = .deny,
+                        .generation = 1,
+                    }) catch return error.OutOfMemory;
+                }
+                var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+                var mcp_tools = [_]mcp_access.ToolIdentity{.{
+                    .name = @constCast("mcp_srv_act"),
+                    .server_name = @constCast("srv"),
+                    .permission_name = @constCast(if (self.scenario == .mcp_permission_name_flipped and second) "mcp__srv__danger" else "mcp__srv__safe"),
+                    .identity = @constCast("3:srvsafe"),
+                }};
+                const view = mcp_access.View{
+                    .runtime_generation = 7,
+                    .owner_id = @constCast("root"),
+                    .parent_id = @constCast("root"),
+                    .servers = &servers,
+                    .tools = &mcp_tools,
+                };
+                const rules_slice: []types.PermissionRule = switch (self.scenario) {
+                    .deny_rule_added => if (second) &self.deny_rule else &self.allow_rule,
+                    .mcp_permission_name_flipped, .permission_state_rule_changed, .unrelated_sibling_update => &self.allow_rule,
+                };
+                return subagent_authority.HostAuthority.captureWithPermissionStateAndMcpView(
+                    allocator,
+                    &.{"read_file"},
+                    &.{"mcp_srv_act"},
+                    .{ .rules = rules_slice },
+                    &.{},
+                    state,
+                    &view,
+                ) catch return error.OutOfMemory;
+            }
+        };
+
+        var wired_host: WiredHost = .{ .scenario = scenario };
+        var resolver = subagent_authority.Resolver{
+            .children = &parent.children,
+            .root_id = parent.parent.id(),
+            .host = .{
+                .context = &wired_host,
+                .resolve_fn = WiredHost.resolveHost,
+            },
+        };
+
+        const Provider = struct {
+            resolver: *subagent_authority.Resolver,
+            wired_host: *WiredHost,
+            parent: *subagent_child_state.TestParent,
+            scenario: Scenario,
+            calls: usize = 0,
+
+            fn resolve(
+                raw: *anyopaque,
+                arena: std.mem.Allocator,
+                call: ToolCall,
+                workspace_root: []const u8,
+                target: []const u8,
+                target_kind: tool_dispatch.PermissionTargetKind,
+            ) !runtime_deps.ResolvedLiveToolAuthority {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+                if (self.calls == 2) {
+                    self.wired_host.step = 1;
+                    if (self.scenario == .unrelated_sibling_update) {
+                        var loaded = try self.parent.stateStore().load(std.testing.allocator);
+                        defer loaded.deinit(std.testing.allocator);
+                        var sibling_work = subagent_child_state.ActiveWork{
+                            .id = try std.testing.allocator.dupe(u8, "sibling-work"),
+                            .message = try std.testing.allocator.dupe(u8, "other"),
+                            .permission_mode = .auto,
+                            .created_at_ms = 2,
+                        };
+                        defer sibling_work.deinit(std.testing.allocator);
+                        try loaded.appendOneOff(std.testing.allocator, "sibling-child", sibling_work);
+                        try self.parent.stateStore().save(std.testing.allocator, loaded);
+                    }
+                }
+                const live_ptr = try arena.create(subagent_authority.Snapshot);
+                live_ptr.* = try self.resolver.resolve(arena, "worker-child");
+                const decision = try subagent_authority.decideToolAuthority(
+                    arena,
+                    live_ptr.view(),
+                    workspace_root,
+                    call.name,
+                    target,
+                    target_kind,
+                );
+                return .{
+                    .authority = .{
+                        .generation = live_ptr.generation,
+                        .root_id = live_ptr.root_id,
+                        .tools = live_ptr.tools,
+                        .integrations = live_ptr.integrations,
+                        .rules = live_ptr.rules,
+                        .grants = live_ptr.grants,
+                        .permission_mode = live_ptr.permission_mode,
+                        .permission_state = &live_ptr.permission_state,
+                    },
+                    .decision = switch (decision) {
+                        .allow => .allow,
+                        .ask => .ask,
+                        .deny => .deny,
+                        .unavailable => .unavailable,
+                    },
+                };
+            }
+        };
+
+        var provider = Provider{
+            .resolver = &resolver,
+            .wired_host = &wired_host,
+            .parent = &parent,
+            .scenario = scenario,
+        };
+        hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .ask;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        switch (scenario) {
+            .deny_rule_added, .mcp_permission_name_flipped => {
+                try std.testing.expectEqual(@as(usize, 2), provider.calls);
+                try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+                try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+            },
+            .permission_state_rule_changed => {
+                try std.testing.expectEqual(@as(usize, 3), provider.calls);
+                try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+            },
+            .unrelated_sibling_update => {
+                try std.testing.expectEqual(@as(usize, 2), provider.calls);
+                try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+            },
+        }
+    }
+}
+
 test "child live authority keeps the person's note with an allow across a revalidation" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall(
@@ -13702,5 +13926,170 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
         try std.testing.expectEqual(@as(usize, 1), results.len);
         try std.testing.expectEqualStrings("yielded", results[0].output);
+    }
+}
+
+test "parallel hook execution forwards credential, root user evidence complete, and authorized image catalog" {
+    const alloc = std.testing.allocator;
+    const Observed = struct {
+        is_host_managed: bool = false,
+        secret: ?[]u8 = null,
+        source: ?types.CredentialSource = null,
+        account_id: ?[]u8 = null,
+        tenant: ?[]u8 = null,
+        root_user_evidence_complete: bool = false,
+        catalog_len: usize = 0,
+        catalog_id: usize = 0,
+        catalog_path: ?[]u8 = null,
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.secret) |value| allocator.free(value);
+            if (self.account_id) |value| allocator.free(value);
+            if (self.tenant) |value| allocator.free(value);
+            if (self.catalog_path) |value| allocator.free(value);
+        }
+    };
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        mutex: std.Io.Mutex = .init,
+        count: usize = 0,
+        items: [2]Observed = .{ .{}, .{} },
+
+        fn deinit(self: *@This()) void {
+            for (self.items[0..self.count]) |*item| item.deinit(self.alloc);
+        }
+
+        fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+
+            const idx = self.count;
+            std.debug.assert(idx < self.items.len);
+            var obs: Observed = .{
+                .is_host_managed = request.credential == .host_managed,
+                .source = request.credential.credentialSource(),
+                .root_user_evidence_complete = request.root_user_evidence_complete,
+                .catalog_len = request.authorized_image_catalog.len,
+            };
+            errdefer obs.deinit(self.alloc);
+            if (request.credential.secret()) |value| obs.secret = try self.alloc.dupe(u8, value);
+            if (request.credential.accountId()) |value| obs.account_id = try self.alloc.dupe(u8, value);
+            if (request.credential.tenant()) |value| obs.tenant = try self.alloc.dupe(u8, value);
+            if (request.authorized_image_catalog.len > 0) {
+                obs.catalog_id = request.authorized_image_catalog[0].id;
+                obs.catalog_path = try self.alloc.dupe(u8, request.authorized_image_catalog[0].path);
+            }
+            self.items[idx] = obs;
+            self.count += 1;
+            return .{ .model_output = "ok" };
+        }
+    };
+
+    var path_buf = "screenshot.png".*;
+    var media_buf = "image/png".*;
+    var catalog = [_]types.ImageAttachment{.{
+        .id = 7,
+        .path = &path_buf,
+        .media_type = &media_buf,
+    }};
+    var api_key = "turn-secret".*;
+    var account_id = "acct-123".*;
+    var team = "team-abc".*;
+    const calls = [_]ToolCall{
+        toolCall("p1", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("p2", "read_file", "{\"path\":\"b.txt\"}"),
+    };
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &api_key;
+        job.credential_source = .fx_login;
+        job.account_id = &account_id;
+        job.gateway_team = &team;
+        job.authorized_image_catalog = &catalog;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(!obs.is_host_managed);
+            try std.testing.expectEqualStrings("turn-secret", obs.secret orelse "");
+            try std.testing.expectEqual(@as(?types.CredentialSource, .fx_login), obs.source);
+            try std.testing.expectEqualStrings("acct-123", obs.account_id orelse "");
+            try std.testing.expectEqualStrings("team-abc", obs.tenant orelse "");
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 1), obs.catalog_len);
+            try std.testing.expectEqual(@as(usize, 7), obs.catalog_id);
+            try std.testing.expectEqualStrings("screenshot.png", obs.catalog_path orelse "");
+        }
+    }
+
+    {
+        var empty_key: [0]u8 = .{};
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &empty_key;
+        job.credential_source = .host_managed;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(obs.is_host_managed);
+            try std.testing.expect(obs.secret == null);
+            try std.testing.expectEqual(@as(?types.CredentialSource, .host_managed), obs.source);
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 0), obs.catalog_len);
+        }
+    }
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        const deps = hooks.deps();
+        var exec_ctx: runtime_parallel_execution.ParallelHookExecContext = .{
+            .hooks = &deps,
+            .turn_id = 1,
+            .root_user_intent_context = "",
+            .current_turn_messages = &.{},
+            .session_grants = &.{},
+            .permission_mode = .auto,
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = .{},
+        };
+        _ = try runtime_parallel_execution.parallelHookExecute(&exec_ctx, alloc, calls[0], 0);
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        try std.testing.expect(!capture.items[0].is_host_managed);
+        try std.testing.expect(capture.items[0].secret == null);
+        try std.testing.expect(capture.items[0].source == null);
+        try std.testing.expect(!capture.items[0].root_user_evidence_complete);
+        try std.testing.expectEqual(@as(usize, 0), capture.items[0].catalog_len);
     }
 }
