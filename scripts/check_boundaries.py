@@ -626,6 +626,18 @@ SESSION_USAGE_ACTS = (
     r"std\.debug\.print",
 )
 
+# What src/core/intercom/core.zig may not hold in its production code: ACTS
+# except the bare std.Io.Dir field type on OpenScopeResult and the pure
+# duration unit std.time.ms_per_hour on idle_watch_ttl_ms (still rejecting
+# std.Io.Dir.* calls and every other std.time member).
+INTERCOM_CORE_ACTS = (
+    r"std\.(?:fs|posix|os|process|Thread|heap|crypto\.random)(?![A-Za-z0-9_])",
+    r"std\.Io(?![A-Za-z0-9_]|\.Dir(?![A-Za-z0-9_.]))",
+    r"std\.time(?![A-Za-z0-9_]|\.ms_per_hour(?![A-Za-z0-9_.]))",
+    r"std\.debug\.print",
+    r"Allocator",
+)
+
 # What Zig allows between `pub` and `fn`.
 FN_QUALIFIERS = r'(?:(?:inline|noinline|export|extern(?:\s+"[^"\n]*")?)\s+)*'
 
@@ -751,6 +763,26 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/workspace/grep_search.zig", "runGitForTest"),
                 ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
             ),
+        ),
+    ),
+    "intercom": (
+        FrontDoor("src/core/intercom", "intercom.zig", "Only src/core/intercom/intercom.zig may be imported from outside the intercom module:"),
+        OwnImports(
+            "src/core/intercom",
+            "The intercom module may import only std, builtin, its own files, and the shared fuzz helpers:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+        ),
+        Scan(
+            "src/core/intercom",
+            (r"\bstd\.c\b",),
+            "The intercom module may not reference std.c directly, so standalone TLA+ lab drivers compile without -lc:",
+            outside_tests=False,
+        ),
+        Scan(
+            ("src/core/intercom/core.zig",),
+            INTERCOM_CORE_ACTS,
+            "src/core/intercom/core.zig decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:",
+            globals=True,
         ),
     ),
     "live-steering": (

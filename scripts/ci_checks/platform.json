@@ -61,7 +61,7 @@
         "src/core/images/image_commands.zig",
         "src/core/images/tool_image_display.zig",
         "src/core/indexer/bounded_read.zig",
-        "src/core/intercom/contacts.zig",
+        "src/core/intercom/",
         "src/core/mcp_host/credentials.zig",
         "src/core/mcp_host/login.zig",
         "src/core/mcp_host/mcp_call_client.zig",
@@ -132,8 +132,7 @@
         "src/ui/terminal/late_answers.zig",
         "src/ui/terminal/terminal.zig",
         "src/ui/terminal/theme_monitor.zig",
-        "src/ui/transcript/io.zig",
-        "src/core/intercom/sys.zig"
+        "src/ui/transcript/io.zig"
       ],
       "own": [
         "scripts/binary_size.py",
@@ -179,6 +178,7 @@
         "tests/e2e/tui-auth-source-selection.test.ts",
         "tests/e2e/tui-command-permissions.test.ts",
         "tests/e2e/tui-full-transcript-brutal.test.ts",
+        "tests/e2e/tui-intercom.test.ts",
         "tests/e2e/tui-interrupt-recovery.test.ts",
         "tests/e2e/tui-performance.test.ts",
         "tests/e2e/tui-resume-brutal.test.ts",
@@ -251,6 +251,20 @@
         "tsan"
       ],
       "why": "ThreadSanitizer unit tests when the TSan runtime or workflow changes, or when requested with ci:tsan."
+    },
+    "tsan-intercom": {
+      "covers": [
+        "src/core/intercom/",
+        "src/core/app/app_intercom_runtime.zig",
+        "src/tsan_mremap.zig"
+      ],
+      "labels": [
+        "ci:tsan"
+      ],
+      "jobs": [
+        "tsan-intercom"
+      ],
+      "why": "Blocking ThreadSanitizer unit tests for Intercom when Intercom code or the TSan runtime changes, or when requested with ci:tsan."
     },
     "fuzz-debug-search": {
       "own": [

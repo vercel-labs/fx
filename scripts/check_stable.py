@@ -30,6 +30,8 @@ MARKERS = (
     b"provider_usage",
     b"gatewayCost",
     b"walkie_talkie",
+    b"Send a message to or list other live local fx sessions; use only when the user asks.",
+    b"session_message is unavailable in this session.",
     b"/trust yes",
     b"live steering on ",
     b"respond_style_short",

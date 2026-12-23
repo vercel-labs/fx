@@ -36,6 +36,7 @@ FRONT_DOORS = {
     "hooks": ("src/hooks", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
+    "intercom": ("src/core/intercom", "intercom.zig"),
     "live-steering": ("src/core/live_steering", "live_steering.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "session-usage": ("src/core/session_usage", "session_usage.zig"),
@@ -46,7 +47,7 @@ FRONT_DOORS = {
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "intercom", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
 ACTING = ("continuation", "hooks", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
@@ -88,6 +89,8 @@ NAMED_FILES = (
     "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
+    # The pure intercom core file scanned individually by INTERCOM_CORE_ACTS.
+    "src/core/intercom/core.zig",
     # The files an own-imports rule allows besides its own, each of which
     # must be in the tree.
     *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules if isinstance(rule, check_boundaries.OwnImports) for path in rule.paths),
@@ -2528,6 +2531,28 @@ class RulesTests(unittest.TestCase):
             with self.subTest(name):
                 text = (ROOT / "scripts" / f"check-{name}-boundary.sh").read_text(encoding="utf-8")
                 self.assertIn(f"exec python3 -B -m scripts.check_boundaries {name}\n", text)
+
+    def test_intercom_bans_std_c_and_core_acts_without_blocking_std_crypto_or_bare_types(self) -> None:
+        repo = Repo(self)
+        repo.write({
+            "src/core/intercom/sys.zig": 'const std = @import("std");\npub const H = std.crypto.hash.sha2.Sha256;\n// std.c allowed in comments\n',
+            "src/core/intercom/core.zig": 'const std = @import("std");\npub const ttl = 12 * std.time.ms_per_hour;\npub const R = union(enum) { dir: std.Io.Dir, missing };\n',
+        })
+        ok = repo.check("intercom")
+        self.assertEqual(0, ok.returncode, ok.stderr)
+        for path, bad in (
+            ("src/core/intercom/sys.zig", 'const std = @import("std");\nconst _f = std.c.flock;\n'),
+            ("src/core/intercom/sys.zig", 'const std = @import("std");\ntest "t" { _ = std.c.getpid; }\n'),
+            ("src/core/intercom/core.zig", 'const std = @import("std");\nconst d = std.Io.Dir.cwd;\n'),
+            ("src/core/intercom/core.zig", 'const std = @import("std");\nconst t = std.time.milliTimestamp;\n'),
+            ("src/core/intercom/core.zig", 'var state: u8 = 0;\n'),
+            ("src/core/intercom/core.zig", 'const A = Allocator;\n'),
+        ):
+            with self.subTest(path=path, bad=bad):
+                bad_repo = Repo(self)
+                bad_repo.write({path: bad})
+                result = bad_repo.check("intercom")
+                self.assertEqual(1, result.returncode, result.stderr)
 
 
 class SameLineTestTests(unittest.TestCase):

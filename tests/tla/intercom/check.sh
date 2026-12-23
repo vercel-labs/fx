@@ -1,11 +1,10 @@
 #!/bin/sh
 # Model-check IntercomDiscovery.tla and IntercomSpool.tla.
-# CI does not run this check.
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<EOF
