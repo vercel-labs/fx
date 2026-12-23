@@ -10207,7 +10207,7 @@ test "active paste reply: launch CPR OSC11 and DA1 arriving mid-paste never leak
     var app = nativeClearProbeExitTestApp(alloc, sink);
     defer app.deinit();
     app.terminal_input_runtime.terminal_theme_monitor.start();
-    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, io_mod.milliTimestamp());
     app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
 
     // Bracketed paste starts before the launch replies arrive.
@@ -10263,7 +10263,46 @@ test "active paste reply: in-flight native clear probe CPR arriving mid-paste se
     try std.testing.expectEqualStrings("aMIDEND", app.input_runtime.edit_state.input.items);
 }
 
-test "active paste reply: settled paste strips late CPR OSC11 DA1 but keeps single CPR private CPR and OSC11 query" {
+test "active paste reply: bounded stripping consumes only outstanding unexpired replies and preserves extras" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    const now_ms = io_mod.milliTimestamp();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    // Simulate out-of-order launch where OSC 11 + DA1 were sent, DA1 answered
+    // early, and the one outstanding OSC 11 reply arrives mid-paste alongside
+    // a second literal OSC 11 pasted by the user.
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms);
+    for ("\x1b[?62;22c") |byte| try App.loopHandleByte(&app, byte);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.ownsInput());
+    try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.hasOutstandingOsc11(now_ms));
+
+    for ("\x1b[200~A\x1b]11;rgb:0000/0000/0000\x1b\\B\x1b]11;rgb:ffff/ffff/ffff\x1b\\C\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    // Only the 1 outstanding OSC 11 was stripped; the 2nd literal OSC 11 stays intact.
+    try std.testing.expectEqualStrings("AB]11;rgb:ffff/ffff/ffff\\C", app.input_runtime.edit_state.input.items);
+
+    // Once the query deadline has expired, even the first literal OSC 11 / DA1 stays intact.
+    app.input_runtime.edit_state.input.clearRetainingCapacity();
+    app.input_runtime.edit_state.cursor = 0;
+    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms - 10_000);
+    app.terminal_input_runtime.terminal_theme_monitor.da1_outstanding_deadline_ms = now_ms - 1;
+    app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+    for ("\x1b[200~X\x1b]11;rgb:0000/0000/0000\x1b\\Y\x1b[?62;22cZ\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+    try App.loopSettleInputDeliveryEpoch(&app);
+    try std.testing.expectEqualStrings("X]11;rgb:0000/0000/0000\\Y[?62;22cZ", app.input_runtime.edit_state.input.items);
+}
+
+test "active paste reply: settled session preserves literal CPR pair OSC11 DA1 and DEC2031 pastes" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -10272,23 +10311,31 @@ test "active paste reply: settled paste strips late CPR OSC11 DA1 but keeps sing
     defer app.deinit();
     app.terminal_input_runtime.terminal_theme_monitor.start();
 
-    // 1. Settled paste receiving late CPR pair, OSC 11 rgb reply, DEC-2031 report, and DA1 reply.
-    for ("\x1b[200~START\r\x1b[8;1R\x1b[8;2R\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?997;1n\x1b[?62;22cEND\x1b[201~") |byte| {
+    // Settled session: zero queries outstanding. Pasting a terminal-log fixture
+    // containing literal CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 must
+    // preserve every non-ESC character verbatim (`RULES.md` R3.8).
+    for ("\x1b[200~BEGIN \x1b[6;1R\x1b[6;2R \x1b]11;rgb:0000/0000/0000\x1b\\ \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[?62;22c \x1b[?997;1n END\x1b[201~") |byte| {
         try App.loopHandleByte(&app, byte);
     }
     while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
     try App.loopSettleInputDeliveryEpoch(&app);
-    try std.testing.expectEqualStrings("START\nEND", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(
+        "BEGIN [6;1R[6;2R ]11;rgb:0000/0000/0000\\ ]11;rgb:ffff/ffff/ffff [?62;22c [?997;1n END",
+        app.input_runtime.edit_state.input.items,
+    );
 
-    // 2. Literal pasted single CPR, private resize CPR pair, SGR, and OSC 11 query must stay intact.
+    // Pasting ONLY an OSC 11 reply in a settled session must not collapse to an empty paste.
     app.input_runtime.edit_state.input.clearRetainingCapacity();
     app.input_runtime.edit_state.cursor = 0;
-    for ("\x1b[200~A\x1b[1;1R\x1b[1;1RB\x1b[?10;1R\x1b[?10;2RC\x1b]11;?\x1b\\D\x1b[201~") |byte| {
+    for ("\x1b[200~\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[201~") |byte| {
         try App.loopHandleByte(&app, byte);
     }
     while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
     try App.loopSettleInputDeliveryEpoch(&app);
-    try std.testing.expectEqualStrings("A[1;1R[1;1RB[?10;1R[?10;2RC]11;?\\D", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(
+        "]11;rgb:0000/0000/0000\\",
+        app.input_runtime.edit_state.input.items,
+    );
 }
 
 test "launch cursor fence draining held CPR bytes on an open approval or question at launch never approves or cancels" {

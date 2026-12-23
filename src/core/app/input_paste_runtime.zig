@@ -529,10 +529,29 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
             if (comptime has_paste_reply_filter) {
                 if (filters_text_body and !paste.afterEndMarker()) {
-                    switch (app.terminal_input_runtime.paste_reply_filter.feed(byte)) {
+                    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                    const now_ms = io_mod.milliTimestamp();
+                    const launch_cpr_outstanding = if (comptime has_launch_cursor)
+                        app.terminal_input_runtime.terminal_launch_cursor.hasOutstandingLateCpr(now_ms)
+                    else
+                        false;
+                    switch (app.terminal_input_runtime.paste_reply_filter.feed(byte, .{
+                        .cpr_pair = launch_cpr_outstanding,
+                        .osc11_background = monitor.hasOutstandingOsc11(now_ms),
+                        .da1 = monitor.hasOutstandingDa1(now_ms),
+                        .color_scheme_report = monitor.hasOutstandingColorSchemeReport(now_ms),
+                    })) {
                         .pass => try consumeRawPasteByte(app, byte),
                         .pending => return,
                         .consumed => |reply| {
+                            switch (reply.kind) {
+                                .cpr_pair => if (comptime has_launch_cursor) {
+                                    app.terminal_input_runtime.terminal_launch_cursor.noteLateCprConsumed();
+                                },
+                                .osc11_background => monitor.noteLateOsc11Consumed(),
+                                .da1 => monitor.noteLateDa1Consumed(),
+                                .color_scheme_report => monitor.noteLateColorSchemeReportConsumed(),
+                            }
                             debug_trace.logf(
                                 "input",
                                 "paste terminal reply stripped kind={s} bytes={d}",
@@ -555,7 +574,8 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         const has_paste_reply_filter = blk: {
             if (!@hasField(App, "terminal_input_runtime")) break :blk false;
-            break :blk @hasField(@FieldType(App, "terminal_input_runtime"), "paste_reply_filter");
+            const Rt = @FieldType(App, "terminal_input_runtime");
+            break :blk @hasField(Rt, "paste_reply_filter") and @hasField(Rt, "terminal_theme_monitor");
         };
 
         const has_launch_cursor = blk: {
