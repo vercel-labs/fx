@@ -228,6 +228,7 @@ pub const FakeCompletion = struct {
     finish_reason_raw: []const u8 = "",
     omit_finish: bool = false,
     usage: types.Usage = .{},
+    initial_input_tokens: ?u64 = null,
     generation_id: ?[]const u8 = null,
     /// The model the reply names, when it names one (`config/served_model.zig`).
     served_model: ?[]const u8 = null,
@@ -542,6 +543,7 @@ pub const FakeGateway = struct {
                     completion.finish_reason orelse if (completion.tool_calls.len > 0) .tool_calls else .stop,
                 .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
                 .usage = completion.usage,
+                .initial_input_tokens = completion.initial_input_tokens,
                 .generation_id = completion.generation_id,
                 .served_model = completion.served_model,
                 .token_pass_used_up = completion.token_pass_used_up,
