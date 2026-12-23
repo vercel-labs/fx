@@ -166,6 +166,10 @@ export type Scenario = {
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
   /// for tests that assert mid-fill state before sending a prompt.
   sliceBytes?: number;
+  /// Holds resumed-history catch-up slices via `FX_TEST_HISTORY_FILL_RELEASE`
+  /// until the prompt is submitted (default for `send !== "launch"`) or
+  /// `steps.releaseFill()` is called.
+  holdFill?: boolean;
   /// The key `duringFill` types. The run reports what the frames after fx
   /// read it wrote (`key_frame`).
   typedKey?: string;
@@ -317,7 +321,9 @@ while True:
         try: out = os.read(master, 65536)
         except OSError: out = b""
         if not out: break
-        os.write(1, out)
+        view = memoryview(out)
+        while view:
+            view = view[os.write(1, view):]
 status = fx.wait()
 exit_file = os.path.join(folder, "exit")
 with open(exit_file + ".tmp", "w") as f: f.write(str(status))
@@ -478,25 +484,56 @@ export function paintedRead(read: string, before: string, after: string, shows: 
   return !owesTerminal(before) && !owedAnywhere(after.slice(before.length)) && shows(read);
 }
 
+/// Whether a scrollback capture from tmux is settled: fx had written every
+/// history row (`historyWritten(before)`), owed nothing and committed no new
+/// frame while tmux answered, and tmux showed the cursor (`cursorVisible`):
+/// synchronized frames begin with `\x1b[?2026h\x1b[?25l` and inline-composer
+/// frames restore the cursor with `\x1b[?25h` at the end, so `#{cursor_flag}`
+/// is `0` while tmux is mid-frame inside a catch-up scroll that temporarily
+/// erases top viewport rows before repainting them. Views that intentionally
+/// hide the cursor (such as the transcript viewer or a modal) keep
+/// `#{cursor_flag}` at `0` even between frames, so this check applies only to
+/// scenarios that end at the inline composer.
+export function settledScrollbackRead(before: string, after: string, cursorVisible: boolean): boolean {
+  const delta = after.slice(before.length);
+  return cursorVisible &&
+    historyWritten(before) &&
+    !owedAnywhere(delta) &&
+    !delta.includes("transcript_transition_commit state=");
+}
+
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
-/// is `paintedRead`, returning both the read and the settled trace snapshot.
+/// is `paintedRead` and `settled` returns null, returning both the read and
+/// the settled trace snapshot.
 async function readPainted(
   trace: () => string,
   what: string,
   read: () => Promise<string>,
   shows?: (read: string) => boolean,
   timeout = TIMEOUT * 2,
+  settled?: (before: string, after: string) => string | null,
 ): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
+  let lastReason = "fx still owed the terminal bytes";
   for (;;) {
     const before = trace();
-    if (!owesTerminal(before)) {
+    if (owesTerminal(before)) {
+      lastReason = "fx still owed the terminal bytes";
+    } else {
       const value = await read();
       const after = trace();
-      if (paintedRead(value, before, after, shows)) return { value, trace: after };
+      if (!paintedRead(value, before, after, shows)) {
+        lastReason = owedAnywhere(after.slice(before.length))
+          ? "fx owed the terminal bytes while tmux answered"
+          : "tmux did not show the expected content";
+      } else {
+        const unsettled = settled?.(before, after) ?? null;
+        if (unsettled === null) return { value, trace: after };
+        lastReason = unsettled;
+      }
     }
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what} (${lastReason}).`);
     await Bun.sleep(25);
   }
 }
@@ -725,6 +762,19 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
   const tracePath = join(root, "resume.trace");
   const tapePath = join(root, "resume.fxtape");
   const stderrPath = join(root, "resume.stderr");
+  const holdHistoryFill =
+    scenario.holdFill ??
+    (scenario.send !== "launch" ||
+      scenario.duringFill !== undefined ||
+      (scenario.stopReader !== undefined && scenario.replyWhileStopped === undefined) ||
+      scenario.escThenSecond === true ||
+      scenario.escOnly === true);
+  const fillReleasePath = holdHistoryFill ? join(root, "history-fill.release") : undefined;
+  const releaseFill = () => {
+    if (fillReleasePath !== undefined && !existsSync(fillReleasePath)) {
+      writeFileSync(fillReleasePath, "go\n");
+    }
+  };
   writeFileSync(tracePath, "");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -734,19 +784,6 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
-    const holdHistoryFill =
-      scenario.send !== "launch" ||
-      scenario.duringFill !== undefined ||
-      (scenario.stopReader !== undefined && scenario.replyWhileStopped === undefined) ||
-      scenario.escThenSecond === true ||
-      scenario.escOnly === true;
-    const historyFillReleasePath = join(root, "history-fill.release");
-    let fillReleased = !holdHistoryFill;
-    const releaseFill = () => {
-      if (fillReleased) return;
-      fillReleased = true;
-      writeFileSync(historyFillReleasePath, "1");
-    };
     const traceScopes = process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit,terminal" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped && !scenario.busyTerminal ? ",terminal" : ""}${scenario.replyWhileStopped !== undefined ? ",agent" : ""}${scenario.heldRedraw?.suspend ? ",app" : ""}`;
     const terminalEnv = {
       ...env,
@@ -757,7 +794,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       FX_RECORD: tapePath,
       ...(scenario.typedKey !== undefined ? { FX_RECORD_INPUT: "1" } : {}),
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
-      ...(holdHistoryFill ? { FX_TEST_HISTORY_FILL_RELEASE: historyFillReleasePath } : {}),
+      ...(fillReleasePath !== undefined ? { FX_TEST_HISTORY_FILL_RELEASE: fillReleasePath } : {}),
     };
     const args = scenario.send === "picker"
       ? " -r"
@@ -785,7 +822,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     });
     const trace = () => readFileSync(tracePath, "utf8");
     if (scenario.send === "picker") {
-      await terminal.waitForText("enter resume", TIMEOUT);
+      await terminal.waitForText("Seed one turn.", TIMEOUT);
       await terminal.sendKeys("Enter");
       // The picker's own frames commit at offset 0; wait for the session's.
       await waitFor(() => /transcript_transition_commit state=stable start=\d+ visual_offset=[1-9]/.test(trace()), "the opened session's first frame", TIMEOUT);
@@ -796,7 +833,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
       await terminal.sendText(prompt);
       await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the typed prompt to land while history is owed", TIMEOUT);
-      if (scenario.duringFill === undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+      if (!scenario.holdFill && scenario.duringFill === undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
         releaseFill();
       }
     }
@@ -814,7 +851,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       },
       releaseFill,
     });
-    if (scenario.duringFill !== undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+    if (scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
       releaseFill();
     }
     let heldRedraw: { resets_cut: number; frames_while_owed: number; progress_reports: number; held_seconds: number; cpu_seconds: number } | undefined;
@@ -1076,7 +1113,29 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const { value: scrollback, trace: settledTrace } = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
+    const cursorVisible = () =>
+      session.run(["display-message", "-p", "-t", session.name, "#{cursor_flag}"], { encoding: "utf8" }).trim() === "1";
+    let cursorVisibleBefore = false;
+    let cursorVisibleAfter = false;
+    const { value: scrollback, trace: settledTrace } = await readPainted(
+      trace,
+      "the scrollback",
+      async () => {
+        cursorVisibleBefore = cursorVisible();
+        const value = await session.captureFullScrollback();
+        cursorVisibleAfter = cursorVisible();
+        return value;
+      },
+      undefined,
+      TIMEOUT * 2,
+      (before, after) => {
+        const visible = cursorVisibleBefore && cursorVisibleAfter;
+        if (settledScrollbackRead(before, after, visible)) return null;
+        if (!historyWritten(before)) return "fx still had history catch-up pending";
+        if (after.slice(before.length).includes("transcript_transition_commit state=")) return "a new frame committed while tmux answered";
+        return `tmux cursor stayed hidden (cursor_flag before=${cursorVisibleBefore ? 1 : 0} after=${cursorVisibleAfter ? 1 : 0})`;
+      },
+    );
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
@@ -1117,6 +1176,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       progress,
     };
   } finally {
+    releaseFill();
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
       console.error(`resume fill evidence kept: ${root}; steps=${steps} held=${held}`);

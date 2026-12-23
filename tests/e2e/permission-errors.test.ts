@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -196,7 +197,7 @@ describe("generic permission typed errors", () => {
         expect(tools.map((tool) => tool.name)).not.toContain("shell");
         const last = gateway.requests[2]!.body;
         for (const id of ["direct_shell", "toolbox_shell"]) {
-          const echo = (JSON.parse(executionDeniedReason(last, id)) as { error: PermissionEcho }).error;
+          const echo = parseToolResultJson<{ error: PermissionEcho }>(executionDeniedReason(last, id)).error;
           expect(echo.reason).toBe("policy_denied");
           expect(echo.denied).toBe(true);
         }
@@ -263,7 +264,7 @@ describe("generic permission typed errors", () => {
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(2);
 
-        const echo = (JSON.parse(executionDeniedReason(gateway.requests[1]!.body, toolCallId)) as { error: PermissionEcho }).error;
+        const echo = parseToolResultJson<{ error: PermissionEcho }>(executionDeniedReason(gateway.requests[1]!.body, toolCallId)).error;
         expect(echo.type).toBe("tool_permission_denied");
         expect(echo.tool_name).toBe("shell");
         expect(echo.reason).toBe("policy_denied");
@@ -332,9 +333,9 @@ describe("generic permission typed errors", () => {
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(2);
 
-        const toolResult = JSON.parse(
+        const toolResult = parseToolResultJson<{ error: PermissionEcho }>(
           executionDeniedReason(gateway.requests[1]!.body, toolCallId),
-        ) as { error: PermissionEcho };
+        );
         const echo = toolResult.error;
         expect(echo.type).toBe("tool_permission_denied");
         expect(echo.tool_name).toBe("shell");

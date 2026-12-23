@@ -103,9 +103,10 @@ const archive_heading = "### ";
 const archive_tool_call_heading = "### Tool call";
 
 pub const search_result_limit = 5;
-/// How many phrases one search takes. A model recovering context after
-/// compaction often asks for several facts at once; a lower limit made it
-/// retry with fewer. Cost stays bounded by `max_terms` words in all.
+/// How many phrases one search looks for. A model recovering context after
+/// compaction often asks for several facts at once. `search` looks for the
+/// first this many and names the rest in its result. Cost stays bounded by
+/// `max_terms` words in all.
 pub const max_search_phrases = 6;
 pub const max_file_name_bytes = file_prefix.len + 1 + 20 + file_suffix.len;
 
@@ -253,13 +254,16 @@ comptime {
 }
 
 /// Searches every saved turn and tool call, and earlier conversation
-/// archives, for `queries` and returns the best `limit` results as text for
-/// the agent. Caller owns the returned text.
-pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit: usize) ![]u8 {
+/// archives, for the first `max_search_phrases` of `queries` and returns the
+/// best `limit` results as text for the agent. The text names any queries
+/// past those, so the agent can search them in another call. Caller owns the
+/// returned text.
+pub fn search(alloc: Allocator, store: Store, all_queries: []const []const u8, limit: usize) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const queries = all_queries[0..@min(all_queries.len, max_search_phrases)];
     const query = try prepareQuery(arena, queries);
     if (query.terms.len == 0) return error.EmptySearch;
 
@@ -287,7 +291,7 @@ pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit
     sort_utils.sort(Doc, docs.items, {}, Doc.better);
     var found: usize = 0;
     while (found < @min(limit, docs.items.len) and docs.items[found].score > 0) found += 1;
-    return formatResults(alloc, arena, queries, query, weights, docs.items, found);
+    return formatResults(alloc, arena, queries, all_queries[queries.len..], query, weights, docs.items, found);
 }
 
 /// For each query, how many records hold all of its words, and the first and
@@ -525,12 +529,21 @@ fn termWeights(arena: Allocator, doc_count: usize, counts: []const u32, terms: u
 }
 
 /// The best `found` of `all`, which is sorted best first, after the coverage
-/// of each query over all of them.
-fn formatResults(alloc: Allocator, arena: Allocator, queries: []const []const u8, query: Query, weights: []const f64, all: []const Doc, found: usize) ![]u8 {
+/// of each query over all of them. `skipped` are queries past
+/// `max_search_phrases`, named first as not searched.
+fn formatResults(alloc: Allocator, arena: Allocator, queries: []const []const u8, skipped: []const []const u8, query: Query, weights: []const f64, all: []const Doc, found: usize) ![]u8 {
     const docs = all[0..found];
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
+    if (skipped.len > 0) {
+        try writer.print("Searched the first {d} of {d} phrases. Not searched: ", .{ queries.len, queries.len + skipped.len });
+        for (skipped, 0..) |text, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try text_utils.writeJsonCompact(std.mem.trim(u8, text, " \t\r\n"), writer);
+        }
+        try writer.writeAll(". Search them in another read_tool_result call.\n");
+    }
     try writer.writeAll("<saved_search query=");
     try text_utils.writeJsonCompact(queries, writer);
     try writer.print(" matches=\"{d}\">\n", .{docs.len});

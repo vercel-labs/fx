@@ -19,7 +19,7 @@ from typing import Any, TextIO, TypeVar
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, make_folder, write_text
+from scripts.pgso.model import PgsoError, make_folder, path_error
 
 T = TypeVar("T")
 
@@ -40,6 +40,11 @@ SINK_WAIT_SECONDS = 30.0
 # handler only records it and wakes nothing that the wait watches.
 SINK_SIGNAL_RECHECK_SECONDS = 0.05
 MAX_CAPTURED_OUTPUT_CHARS = 1024 * 1024
+# Capture limit for commands whose full output legitimately exceeds 1 MiB, such
+# as whole-program symbol tables, linker gc logs, and stale profile probes.
+# Kept at 64 MiB (real fx probes are 1-7 MiB) so peak RSS stays bounded on
+# 7 GiB macos-15 runners even with PGSO_BUILD_WORKERS=2.
+LARGE_OUTPUT_CHARS = 64 * 1024 * 1024
 INHERITED_ENVIRONMENT_KEYS = (
     "LANG",
     "LC_ALL",
@@ -102,6 +107,13 @@ class _BoundedCapture:
             return retained
         omitted = self.total_chars - self.retained_chars
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
+
+    def take_text(self) -> str:
+        """Join retained chunks and release the chunk deque immediately so the
+        joined string and the deque are not kept live together during logging."""
+        result = self.text()
+        self.chunks.clear()
+        return result
 
 
 # GitHub Actions also reads the older "##[command]" form of a workflow
@@ -358,7 +370,12 @@ def _write_log(
         "stdout_truncated": stdout_truncated,
     }
     make_folder(path.parent, "command log folder")
-    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", "command log")
+    try:
+        with path.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+    except OSError as error:
+        raise PgsoError(f"could not write command log: {path_error(path, error)}") from error
 
 
 class _Shown:
@@ -599,8 +616,8 @@ def run_checked(
         process = child.process
         # The time the command ran, not the time its output took to drain.
         elapsed_seconds = (child.exited_at if child.exited_at is not None else time.monotonic()) - started
-        stdout = stdout_capture.text()
-        stderr = stderr_capture.text()
+        stdout = stdout_capture.take_text()
+        stderr = stderr_capture.take_text()
         for shown, name in ((stdout_shown, "stdout"), (stderr_shown, "stderr")):
             if shown.dropped:
                 emit_progress(f"some output of {command_display} did not reach {name}; the log has all of it: {log_path}", signalled)

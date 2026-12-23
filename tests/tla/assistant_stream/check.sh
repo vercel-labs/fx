@@ -51,9 +51,8 @@ RestoreReplay restore-mutant-collapsed-color-only RestoreMatchesRetint
 RestoreReplay restore-mutant-attribute-close-is-closingfor FloorIsDirect
 RestoreReplay restore-mutant-reopen-pushes FloorIsDirect
 StagedPreview staged-design -
-StagedPreview staged-mutant-throttle NoStallPastCap
-StagedPreview staged-mutant-trim-visible AllVisibleLinesKept
-StagedPreview staged-mutant-drop-skipped-delta AllVisibleLinesKept
+StagedPreview staged-mutant-preview-while-staging UnacceptedNeverShown
+StagedPreview staged-mutant-trim-visible AcceptMatchesAuthoritative
 StagedPreview staged-mutant-stale-retry NoStalePrefixAcrossRetry
 StagedPreview staged-mutant-staged-history StagedNeverInHistory
 StagedPreview staged-mutant-reject-commits NoRejectedCommit

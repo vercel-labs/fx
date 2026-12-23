@@ -510,7 +510,11 @@ pub const CompactorCaller = struct {
             // A Token Pass conversation of a team with Token Pass retries its
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
-            .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
+            // The route's own policy is the one answer: only a route whose
+            // provider writes compaction blocks has one
+            // (`agent_stream_provider.Provider.providerCompaction`).
+            .provider_compaction = self.stream_provider.providerCompaction(self.model),
+            .keeps_turns_after_block = self.stream_provider.keepsTurnsAfterBlock(self.model),
         };
     }
 
@@ -529,7 +533,7 @@ pub const CompactorCaller = struct {
     fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
-        const kind = (if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null) orelse
+        const kind = self.stream_provider.providerCompaction(self.model) orelse
             return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
         var conversation = sent;
         if (call.older) |older| {

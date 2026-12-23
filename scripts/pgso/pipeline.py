@@ -61,7 +61,14 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso import outliner_suffix
-from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_build_steps, run_checked
+from scripts.pgso.runner import (
+    LARGE_OUTPUT_CHARS,
+    PipelineCancelled,
+    emit_progress,
+    hermetic_environment,
+    run_build_steps,
+    run_checked,
+)
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
     IR_COLD_PRE_MINSIZE_SCRIPT,
@@ -1661,7 +1668,13 @@ def exempt_cold_startup_functions(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "startup-probe-profile-use.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(probe_result, "stderr_truncated", False):
+        raise PgsoError(
+            f"startup probe profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({probe_result.stderr_total_chars} characters)"
+        )
     check_profile_use_stderr(probe_result.stderr)
     _require_bitcode_header(probe)
     attributes_path = paths.logs / "startup-probe-attributes.json"
@@ -2612,7 +2625,13 @@ def _run_cold_pre_minsize_warning_probe(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / f"cold-pre-minsize-probe-{attempt}.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(probe_result, "stderr_truncated", False):
+        raise PgsoError(
+            f"cold pre-minsize warning probe stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({probe_result.stderr_total_chars} characters)"
+        )
     return probe_result.stderr
 
 
@@ -2638,7 +2657,13 @@ def _run_cold_pre_minsize_full_use(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / f"cold-pre-minsize-use-{attempt}.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(use_result, "stderr_truncated", False):
+        raise PgsoError(
+            f"cold pre-minsize profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({use_result.stderr_total_chars} characters)"
+        )
     return use_result.stderr
 
 
@@ -3132,7 +3157,13 @@ def apply_profile(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "profile-use.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(profile_use, "stderr_truncated", False):
+        raise PgsoError(
+            f"profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({profile_use.stderr_total_chars} characters)"
+        )
     (stderr_check or check_profile_use_stderr)(profile_use.stderr)
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
