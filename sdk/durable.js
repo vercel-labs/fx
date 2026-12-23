@@ -2950,6 +2950,7 @@ function turnView({ messageId, resumeRequest = null, start, over = () => {} }) {
     void read();
   };
   const read = async () => {
+    let gaveUp = null;
     try {
       const { log, from, settled, attaching, endWithinMs, unsure, repeated: earlierSend } = await started;
       // A turn whose end this view finds after its own start may be the
@@ -2969,7 +2970,6 @@ function turnView({ messageId, resumeRequest = null, start, over = () => {} }) {
       const reader = log.ui.read(from).getReader();
       // A turn whose end the log holds but no line shows yet: a worker that
       // stopped between the two never writes it, so the outcome is unknown.
-      let gaveUp = null;
       if (endWithinMs !== undefined) {
         gaveUp = setTimeout(() => {
           void reader.cancel().catch(() => {});
@@ -3002,17 +3002,17 @@ function turnView({ messageId, resumeRequest = null, start, over = () => {} }) {
           events.push({ ...(event.type === "turn_end" ? marked(event) : event), cursor });
           wake();
           if (event.type === "turn_end") {
-            if (gaveUp) clearTimeout(gaveUp);
             void reader.cancel().catch(() => {});
             const { type: _type, messageId: _id, ...rest } = event;
             return finish({ messageId: id, ...rest });
           }
         }
       }
-      if (gaveUp) clearTimeout(gaveUp);
       finish(null, new Error("the session stream ended before the turn did"));
     } catch (error) {
       finish(null, error);
+    } finally {
+      if (gaveUp) clearTimeout(gaveUp);
     }
   };
   async function* iterate(raw) {

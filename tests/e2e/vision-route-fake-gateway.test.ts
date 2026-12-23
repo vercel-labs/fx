@@ -1666,11 +1666,12 @@ describe("Vision route fake Gateway", () => {
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendLiteral("/image ");
         await session.pasteText(droppedPath(photoPath));
+        await session.waitForText("[Image 1]", TIMEOUT);
         const draft = await session.captureFullScrollback();
         expect(draft).toContain("[Image 1]");
         expect(draft).not.toContain("/image ");
         await session.sendText(" Describe the attached image.");
-        await session.waitForText("TUI oversized image recovery answer", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("TUI oversized image recovery answer", TIMEOUT);
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         const scrollback = await session.captureFullScrollbackEscapes();
         expect(scrollback).toContain("TUI oversized image recovery answer");
@@ -1686,11 +1687,12 @@ describe("Vision route fake Gateway", () => {
         expect(body).toContain("then read_file the copy.");
 
         await session.pasteText(`/image ${droppedPath(photoPath)}`);
+        await session.waitForText("[Image 2]", TIMEOUT);
         const secondDraft = await session.captureFullScrollback();
         expect(secondDraft).toContain("[Image 2]");
         expect(secondDraft).not.toContain("/image ");
         await session.sendText(" Describe the second image.");
-        await session.waitForText("TUI pasted slash image answer", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("TUI pasted slash image answer", TIMEOUT);
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         expect(gateway.chatRequests).toHaveLength(2);
         expect(nativeFileParts(gateway.chatRequests[1]!.body)).toHaveLength(0);
@@ -1755,6 +1757,7 @@ describe("Vision route fake Gateway", () => {
           await session.waitForPane(hasEmptyComposer, TIMEOUT);
           await session.sendLiteral("/image ");
           await session.pasteText(droppedPath(imagePath));
+          await session.waitForText("[Image 1]", TIMEOUT);
           await session.sendText(" Describe the attached image.");
           await session.waitForAllText([`Model '${refused}' not found`, "press Esc"], TIMEOUT);
           await session.sendText(`/model ${picked}`);
@@ -1890,6 +1893,7 @@ describe("Vision route fake Gateway", () => {
           if (shape === "attached") {
             await session.sendLiteral("/image ");
             await session.pasteText(droppedPath(imagePath));
+            await session.waitForText("[Image 1]", TIMEOUT);
             await session.sendText(" Describe the attached image.");
           } else {
             // A prompt that names the file would attach it; the tool reads it.

@@ -913,7 +913,7 @@ const App = struct {
     hook_gate: app_hook_gate_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
-    /// (app_render_runtime.zig `redrawInTheme`).
+    /// (app_render_runtime.zig `redrawInThemeFromWithOrigin`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
@@ -2161,6 +2161,19 @@ const App = struct {
         else
             null;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        if (self.holdsTerminal()) {
+            if (self.terminal.tty_writer != null) {
+                if (self.terminal.queryLayout(4)) |live| {
+                    const committed = self.shell.committed_frame_layout;
+                    const ref_rows = if (committed.terminal_rows != 0) committed.terminal_rows else self.shell.layout.rows;
+                    const ref_cols = if (committed.terminal_cols != 0) committed.terminal_cols else self.shell.layout.cols;
+                    if (live.rows != ref_rows or live.cols != ref_cols) {
+                        self.shell.terminal_reset_pending = true;
+                    }
+                } else |_| {}
+            }
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
         self.releaseTerminalTraced(&shutdown_trace, .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         app_lifecycle.emitCloseSignalResumeLine(resume_line);
@@ -8726,8 +8739,15 @@ test "split CPR inside digits that times out never approves a visible approval p
         std.debug.assert(probe.consumeDeferredInputDispatch());
         try app.handleCursorDeferredInputByte(deferred);
     }
-    // Decoder expires the partial CSI; then the late orphaned tail `;1R` arrives.
+    // With `holdsNoIdleDecisionCsi`, `ESC[1` stays pending on the focused
+    // approval surface across the quiet pause so `;1R` completes `\x1b[1;1R`
+    // cleanly as `.ignore`; any subsequent orphaned tail (`;1R`) arriving
+    // during `.discarding_late` is still marked replay by `abandoned_csi_tail`
+    // and dropped with a decision-prompt trace (`RULES.md` R4.1).
     _ = app.terminal_input_runtime.terminal_action_decoder.flush(deadline + 40, input_escape_timeout_ms, false);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    for (";1R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
     for (";1R") |byte| try app.handleAfterLaunchCursorByte(byte);
 
     // Neither the released fragment nor the orphaned `;1R` tail may grant approval,
@@ -8843,9 +8863,11 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
             // 3. Late orphaned tail (`21;1R` or `201;1R`) completes the held CSI as `.ignore`.
             for (tail) |byte| try app.handleAfterLaunchCursorByte(byte);
 
-            // 4. A non-paste incomplete CSI (`ESC[21`) reaching the decoder
-            //    directly (after `.discarding_late` ends) still quiet-expires into
-            //    timing-independent `orphan_csi` and drops `;1R` cleanly.
+            // 4. With `holdsNoIdleDecisionCsi`, `ESC[21` also stays pending on
+            //    a focused decision surface across quiet pauses so `;1R`
+            //    completes `\x1b[21;1R` as `.ignore`, while an aborted CSI
+            //    introducer (`ESC [ ESC [ ? 1 ; 2 c`) enters timing-independent
+            //    `orphan_csi` and drops `21;1R` cleanly.
             for ("\x1b[21") |byte| try app.handleTerminalInputByte(byte);
             try InputAppRuntime.routeQuietTerminalAction(
                 &app,
@@ -8854,8 +8876,12 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
                 input_limits,
                 max_prompt_history,
             );
-            try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+            try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
             for (";1R") |byte| try app.handleTerminalInputByte(byte);
+
+            for ("\x1b[\x1b[?1;2c") |byte| try app.handleTerminalInputByte(byte);
+            try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+            for ("21;1R") |byte| try app.handleTerminalInputByte(byte);
 
             const trace = try trace_log.read(alloc);
             defer alloc.free(trace);
@@ -10399,8 +10425,6 @@ test "launch split ESC[ before DA1 then quiet 0-250ms then 21;1R never approves 
 }
 
 test "orphan CSI and orphan control string discards latch dropped-input guard so Deny plus Enter never approves or answers" {
-    const InputAppRuntime = App.InputAppRuntime;
-    const input_limits = App.input_limits;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -10488,15 +10512,8 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
 
             switch (case) {
                 .orphan_csi_digit_then_enter => {
-                    // Unfinished private CSI (`ESC [ ?`) quiet-expires into `orphan_csi`.
-                    for ("\x1b[?") |byte| try app.handleTerminalInputByte(byte);
-                    try InputAppRuntime.routeQuietTerminalAction(
-                        &app,
-                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
-                        input_escape_timeout_ms,
-                        input_limits,
-                        max_prompt_history,
-                    );
+                    // Aborted CSI introducer (`ESC [ ESC [ ? 1 ; 2 c`) enters `orphan_csi`.
+                    for ("\x1b[\x1b[?1;2c") |byte| try app.handleTerminalInputByte(byte);
                     try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
                     // User types Deny digit '3', which orphan_csi swallows, then presses Enter.
                     try app.handleTerminalInputByte('3');
@@ -10506,18 +10523,11 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
                     try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
                 },
                 .orphan_csi_digit_then_da1_then_enter => {
-                    // Unfinished private CSI -> orphan_csi swallows Deny '3' -> DA1
+                    // Aborted CSI -> orphan_csi swallows Deny '3' -> DA1
                     // completion runs `syncAfterResponseFence()` -> user presses Enter:
                     // the sticky dropped-input guard MUST survive DA1 completion and
                     // keep blocking Enter until explicit trusted arrow navigation.
-                    for ("\x1b[?") |byte| try app.handleTerminalInputByte(byte);
-                    try InputAppRuntime.routeQuietTerminalAction(
-                        &app,
-                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
-                        input_escape_timeout_ms,
-                        input_limits,
-                        max_prompt_history,
-                    );
+                    for ("\x1b[\x1b[?1;2c") |byte| try app.handleTerminalInputByte(byte);
                     try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
                     try app.handleTerminalInputByte('3');
                     try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
@@ -10531,16 +10541,9 @@ test "orphan CSI and orphan control string discards latch dropped-input guard so
                     try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
                 },
                 .orphan_csi_final_n_then_enter => {
-                    // Unfinished private CSI -> orphan_csi -> user types 'n' (CSI final
+                    // Aborted CSI -> orphan_csi -> user types 'n' (CSI final
                     // byte, which also exits orphan_csi) -> then presses Enter.
-                    for ("\x1b[?") |byte| try app.handleTerminalInputByte(byte);
-                    try InputAppRuntime.routeQuietTerminalAction(
-                        &app,
-                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
-                        input_escape_timeout_ms,
-                        input_limits,
-                        max_prompt_history,
-                    );
+                    for ("\x1b[\x1b[?1;2c") |byte| try app.handleTerminalInputByte(byte);
                     try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
                     try app.handleTerminalInputByte('n');
                     try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
@@ -28680,6 +28683,11 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     defer sink.close(io_mod.getIo());
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
+    // A catalog fetched just now for this access, so opening a model picker
+    // starts no live fetch: a unit test has no network (R7.3).
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const child = try addTestChildAgent(&app, "child-id");
     child.name = try alloc.dupe(u8, "child");
     app.skills.items = @constCast(&sk_skills);
@@ -28690,6 +28698,8 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
     try expectTextNamed(label, "moved to", "sk-gamma", shownSkillHighlight(&app));
     try openDraftAsideMenu(&app, child, menu, label);
+    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    try std.testing.expect(app.model_cache.fetch == null);
     try closeDraftAsideMenu(&app, exit);
     try expectTextNamed(label, "composer", "use $sk", app.input_runtime.edit_state.input.items);
     try expectTextNamed(label, "given back", "sk-gamma", shownSkillHighlight(&app));
@@ -28706,6 +28716,11 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             defer sink.close(io_mod.getIo());
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
+            // A catalog fetched just now for this access, so Ctrl+P and model
+            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            app.model_cache.state = .ready;
+            app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+            app.model_cache.last_attempt_ms = model_catalog.clockMs();
             const child = try addTestChildAgent(&app, "child-id");
             child.name = try alloc.dupe(u8, "child");
             app.skills.items = @constCast(&demo_skills);
@@ -28721,6 +28736,8 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             }
 
             try openDraftAsideMenu(&app, child, case.menu, label);
+            try std.testing.expect(!app.model_cache.fetch_in_flight);
+            try std.testing.expect(app.model_cache.fetch == null);
             try closeDraftAsideMenu(&app, case.exit);
 
             const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});

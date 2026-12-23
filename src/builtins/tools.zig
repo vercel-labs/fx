@@ -787,7 +787,7 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
         .json_type = .array,
         .bounds = &.{ .max_items = compactor.max_search_phrases },
         .shape = &.{ .array_values = .{ .json_type = .string } },
-        .description = "Without a handle: up to three phrases to find in turns and tool calls saved by compaction.",
+        .description = std.fmt.comptimePrint("Without a handle: up to {d} phrases to find in turns and tool calls saved by compaction.", .{compactor.max_search_phrases}),
     },
 };
 
@@ -1002,9 +1002,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1a982903e187cf7973758684508578ab46c69869bf506a597d047f111a5d4753"
+            "9f7fbe9ec645b20d85497b01f5c4f23f797eb293afb206a28cf6203795077cf6"
         else
-            "1f9871bb57ac475508c64425306336c0879b6afee1bbb4a9960535e21ce8f8d2",
+            "a1a032e8ecaa4db36f9c51af9d845cad8883b468bb3379f0658de201fa647439",
         &actual_hex,
     );
 }
@@ -1783,8 +1783,13 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     for ([_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" }) |name| {
         try std.testing.expect(properties.get(name) != null);
     }
-    try std.testing.expectEqual(@as(i64, 3), properties.get("search").?.object.get("maxItems").?.integer);
-    try std.testing.expect(std.mem.find(u8, properties.get("search").?.object.get("description").?.string, "Without a handle") != null);
+    // The model reads the limit in the schema and in words, and both match
+    // the limit decode enforces.
+    try std.testing.expectEqual(@as(i64, 6), properties.get("search").?.object.get("maxItems").?.integer);
+    try std.testing.expectEqualStrings(
+        "Without a handle: up to 6 phrases to find in turns and tool calls saved by compaction.",
+        properties.get("search").?.object.get("description").?.string,
+    );
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);

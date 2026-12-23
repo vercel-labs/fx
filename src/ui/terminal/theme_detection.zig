@@ -543,9 +543,9 @@ test "the startup background query ends at its deadline when nothing waits" {
     };
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 test "the startup background query reads at most its buffer past its deadline" {

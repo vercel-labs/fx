@@ -1024,6 +1024,13 @@ jobs:
       contents: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      profile-status: ${{ steps.profile.outputs.profile-status }}
+      needs-refresh: ${{ steps.profile.outputs.needs-refresh }}
+      refresh-in-progress: ${{ steps.profile.outputs.refresh-in-progress }}
+      profile-run-id: ${{ steps.profile.outputs.profile-run-id }}
+      profile-artifact: ${{ steps.profile.outputs.profile-artifact }}
+      night-sha: ${{ steps.profile.outputs.night-sha }}
+      failing-nightly-url: ${{ steps.profile.outputs.failing-nightly-url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -1044,15 +1051,61 @@ jobs:
           fi
           printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
 
+      - name: Inspect newest nightly or refreshed stale profile
+        id: profile
+        if: steps.decide.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux --current-run-id "$GITHUB_RUN_ID")
+          rc=$?
+          set -e
+          printf '%s\n' "$night"
+          if [ "$rc" -eq 75 ]; then
+            if [ "$(jq -r '.status // empty' <<<"$night")" != "profile_stale" ]; then
+              echo "::error::find-profile exited 75 without status=profile_stale"
+              exit 75
+            fi
+            {
+              printf 'profile-status=profile_stale\n'
+              printf 'needs-refresh=%s\n' "$(jq -r '.needs_refresh // false' <<<"$night")"
+              printf 'refresh-in-progress=%s\n' "$(jq -r '.refresh_in_progress // false' <<<"$night")"
+              printf 'profile-run-id=\n'
+              printf 'profile-artifact=\n'
+              printf 'night-sha=\n'
+              printf 'failing-nightly-url=%s\n' "$(jq -r '.failing_nightly_url // empty' <<<"$night")"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          {
+            printf 'profile-status=ok\n'
+            printf 'needs-refresh=%s\n' "$(jq -r '.needs_refresh // false' <<<"$night")"
+            printf 'refresh-in-progress=%s\n' "$(jq -r '.refresh_in_progress // false' <<<"$night")"
+            printf 'profile-run-id=%s\n' "$(jq -r '.run_id // empty' <<<"$night")"
+            printf 'profile-artifact=%s\n' "$(jq -r '.artifact // empty' <<<"$night")"
+            printf 'night-sha=%s\n' "$(jq -r '.head_sha // empty' <<<"$night")"
+            printf 'failing-nightly-url=%s\n' "$(jq -r '.failing_nightly_url // empty' <<<"$night")"
+          } >> "$GITHUB_OUTPUT"
+
   pgso-stale-linux-arm64:
     name: Stale-profile PGSO candidate (Linux arm64)
     needs: pgso-stale-linux-arm64-decide
-    if: needs.pgso-stale-linux-arm64-decide.outputs.run == 'true'
+    if: >-
+      needs.pgso-stale-linux-arm64-decide.outputs.run == 'true' &&
+      needs.pgso-stale-linux-arm64-decide.outputs.profile-status == 'ok' &&
+      needs.pgso-stale-linux-arm64-decide.outputs.needs-refresh != 'true' &&
+      needs.pgso-stale-linux-arm64-decide.outputs.refresh-in-progress != 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     permissions:
       actions: read
       contents: read
+    outputs:
+      outcome: ${{ steps.build.outputs.outcome }}
+      drift-summary: ${{ steps.build.outputs.drift-summary }}
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -1071,32 +1124,43 @@ jobs:
         with:
           llvm: "true"
 
-      - name: Find the last qualified night's profile
-        id: night
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
-          printf '%s\n' "$night"
-          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
-
       - name: Download the night's candidate artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.night.outputs.run-id }}
-          ARTIFACT: ${{ steps.night.outputs.artifact }}
+          RUN_ID: ${{ needs.pgso-stale-linux-arm64-decide.outputs.profile-run-id }}
+          ARTIFACT: ${{ needs.pgso-stale-linux-arm64-decide.outputs.profile-artifact }}
         run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
 
       - name: Build the candidate from the night's profile
+        id: build
         run: |
+          set +e
           python3 -m scripts.pgso.stale candidate \
             --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
             --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --target aarch64-linux
+          rc=$?
+          set -e
+          if [ "$rc" -eq 75 ]; then
+            manifest="$RUNNER_TEMP/fx-pgso-stale/manifest.json"
+            if [ ! -f "$manifest" ] || [ "$(jq -r '.status // empty' "$manifest")" != "profile_stale" ]; then
+              echo "::error::stale candidate exited 75 without a status=profile_stale manifest"
+              exit 75
+            fi
+            drift=$(jq -r '"\(.evidence.profile_use.drifted_functions) of \(.evidence.profile_use.profiled_functions) profiled functions drifted (\((.evidence.profile_use.share * 1000 | round) / 10)%, limit 10%)"' "$manifest")
+            echo "::notice::PGSO profile (${{ needs.pgso-stale-linux-arm64-decide.outputs.night-sha }}) drifted past the 10% cap: $drift"
+            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
+            printf 'drift-summary=%s\n' "$drift" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          printf 'outcome=success\n' >> "$GITHUB_OUTPUT"
+          printf 'drift-summary=\n' >> "$GITHUB_OUTPUT"
 
       - name: Smoke test the candidate
+        if: steps.build.outputs.outcome == 'success'
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
 
       - name: Upload evidence
@@ -1111,12 +1175,122 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  pgso-stale-linux-arm64-refresh:
+    name: Refresh stale PGSO profile (Linux arm64)
+    needs: [pgso-stale-linux-arm64-decide, pgso-stale-linux-arm64]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      needs.pgso-stale-linux-arm64-decide.outputs.run == 'true' &&
+      needs.pgso-stale-linux-arm64-decide.outputs.refresh-in-progress != 'true' &&
+      (needs.pgso-stale-linux-arm64-decide.outputs.needs-refresh == 'true' || needs.pgso-stale-linux-arm64.outputs.outcome == 'profile_stale')
+    concurrency:
+      group: pgso-stale-refresh-linux-arm64
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Re-check whether a newer profile landed or another refresh is active
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_RUN_ID: ${{ needs.pgso-stale-linux-arm64-decide.outputs.profile-run-id }}
+        run: |
+          set +e
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux --current-run-id "$GITHUB_RUN_ID")
+          rc=$?
+          set -e
+          printf '%s\n' "$night"
+          skip=false
+          if [ "$rc" -eq 75 ]; then
+            if [ "$(jq -r '.status // empty' <<<"$night")" != "profile_stale" ]; then
+              echo "::error::find-profile exited 75 without status=profile_stale"
+              exit 75
+            fi
+            if [ "$(jq -r '.refresh_in_progress // false' <<<"$night")" = true ]; then
+              skip=true
+            fi
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          else
+            in_prog=$(jq -r '.refresh_in_progress // false' <<<"$night")
+            needs_ref=$(jq -r '.needs_refresh // false' <<<"$night")
+            new_run_id=$(jq -r '.run_id // empty' <<<"$night")
+            if [ "$in_prog" = true ] || { [ "$needs_ref" != true ] && [ -n "$new_run_id" ] && [ "$new_run_id" != "$OLD_RUN_ID" ]; }; then
+              skip=true
+            fi
+          fi
+          if [ "$skip" = true ]; then
+            echo "::notice::A newer stale profile already exists or another refresh is active; skipping duplicate refresh."
+          fi
+          printf 'skip=%s\n' "$skip" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pinned tools
+        id: setup
+        if: steps.recheck.outputs.skip != 'true'
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+          bun: "true"
+
+      - name: Install zsh
+        if: steps.recheck.outputs.skip != 'true'
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Install E2E dependencies
+        if: steps.recheck.outputs.skip != 'true'
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Build workloads-only refreshed stale profile
+        if: steps.recheck.outputs.skip != 'true'
+        run: |
+          python3 -m scripts.pgso.stale refresh \
+            --output-dir "$RUNNER_TEMP/fx-pgso-refresh" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --target aarch64-linux
+
+      - name: Upload refreshed stale profile
+        if: steps.recheck.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-profile-linux-arm64
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-refresh/manifest.json
+            ${{ runner.temp }}/fx-pgso-refresh/profiles/merged.profdata
+            ${{ runner.temp }}/fx-pgso-refresh/logs/startup-exempt.txt
+            ${{ runner.temp }}/fx-pgso-refresh/logs/startup-order.txt
+            ${{ runner.temp }}/fx-pgso-refresh/logs/no-merge-functions.txt
+            ${{ runner.temp }}/fx-pgso-refresh/logs/cold-rodata-exclude.txt
+          if-no-files-found: error
+          retention-days: 7
+
   # Only a scheduled check of main reports, so a dispatch cannot open or close
   # the issue.
   pgso-stale-linux-arm64-report:
     name: Report stale-profile PGSO result (Linux arm64)
-    needs: [pgso-stale-linux-arm64-decide, pgso-stale-linux-arm64]
+    needs: [pgso-stale-linux-arm64-decide, pgso-stale-linux-arm64, pgso-stale-linux-arm64-refresh]
     if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.pgso-stale-linux-arm64-decide.outputs.run == 'true'
+    concurrency:
+      group: pgso-stale-report-linux-arm64
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1129,15 +1303,35 @@ jobs:
         if: vars.FX_NEW_CI == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.pgso-stale-linux-arm64.result == 'success' && 'success' || 'failure' }}
+          CANDIDATE_RESULT: ${{ needs.pgso-stale-linux-arm64.result }}
+          CANDIDATE_OUTCOME: ${{ needs.pgso-stale-linux-arm64.outputs.outcome }}
+          REFRESH_RESULT: ${{ needs.pgso-stale-linux-arm64-refresh.result }}
+          REFRESH_IN_PROGRESS: ${{ needs.pgso-stale-linux-arm64-decide.outputs.refresh-in-progress }}
+          NEEDS_REFRESH: ${{ needs.pgso-stale-linux-arm64-decide.outputs.needs-refresh }}
+          PROFILE_STATUS: ${{ needs.pgso-stale-linux-arm64-decide.outputs.profile-status }}
+          NIGHT_SHA: ${{ needs.pgso-stale-linux-arm64-decide.outputs.night-sha }}
+          FAILING_NIGHTLY_URL: ${{ needs.pgso-stale-linux-arm64-decide.outputs.failing-nightly-url }}
+          DRIFT_SUMMARY: ${{ needs.pgso-stale-linux-arm64.outputs.drift-summary }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: >-
-          python3 -m scripts.pgso.stale report
-          --repo "$GITHUB_REPOSITORY"
-          --result "$RESULT"
-          --run-url "$RUN_URL"
-          --commit "$GITHUB_SHA"
-          --target aarch64-linux
+        run: |
+          if [ "$CANDIDATE_RESULT" = failure ] || [ "$CANDIDATE_RESULT" = cancelled ] || [ "$REFRESH_RESULT" = failure ] || [ "$REFRESH_RESULT" = cancelled ]; then
+            result=failure
+          elif [ "$CANDIDATE_OUTCOME" = success ]; then
+            result=success
+          elif [ "$CANDIDATE_OUTCOME" = profile_stale ] || [ "$NEEDS_REFRESH" = true ] || [ "$PROFILE_STATUS" = profile_stale ] || [ "$REFRESH_IN_PROGRESS" = true ]; then
+            result=profile_stale
+          else
+            result=failure
+          fi
+          python3 -m scripts.pgso.stale report \
+            --repo "$GITHUB_REPOSITORY" \
+            --result "$result" \
+            --run-url "$RUN_URL" \
+            --commit "$GITHUB_SHA" \
+            --target aarch64-linux \
+            --night-sha "$NIGHT_SHA" \
+            --failing-nightly-url "$FAILING_NIGHTLY_URL" \
+            --drift-summary "$DRIFT_SUMMARY"
 
   pgso-stale-macos-arm64-decide:
     name: Decide whether this commit needs a stale PGSO check (macOS arm64)
@@ -1151,6 +1345,13 @@ jobs:
       contents: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      profile-status: ${{ steps.profile.outputs.profile-status }}
+      needs-refresh: ${{ steps.profile.outputs.needs-refresh }}
+      refresh-in-progress: ${{ steps.profile.outputs.refresh-in-progress }}
+      profile-run-id: ${{ steps.profile.outputs.profile-run-id }}
+      profile-artifact: ${{ steps.profile.outputs.profile-artifact }}
+      night-sha: ${{ steps.profile.outputs.night-sha }}
+      failing-nightly-url: ${{ steps.profile.outputs.failing-nightly-url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -1169,15 +1370,61 @@ jobs:
           fi
           printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
 
+      - name: Inspect newest nightly or refreshed stale profile
+        id: profile
+        if: steps.decide.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-macos --current-run-id "$GITHUB_RUN_ID")
+          rc=$?
+          set -e
+          printf '%s\n' "$night"
+          if [ "$rc" -eq 75 ]; then
+            if [ "$(jq -r '.status // empty' <<<"$night")" != "profile_stale" ]; then
+              echo "::error::find-profile exited 75 without status=profile_stale"
+              exit 75
+            fi
+            {
+              printf 'profile-status=profile_stale\n'
+              printf 'needs-refresh=%s\n' "$(jq -r '.needs_refresh // false' <<<"$night")"
+              printf 'refresh-in-progress=%s\n' "$(jq -r '.refresh_in_progress // false' <<<"$night")"
+              printf 'profile-run-id=\n'
+              printf 'profile-artifact=\n'
+              printf 'night-sha=\n'
+              printf 'failing-nightly-url=%s\n' "$(jq -r '.failing_nightly_url // empty' <<<"$night")"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          {
+            printf 'profile-status=ok\n'
+            printf 'needs-refresh=%s\n' "$(jq -r '.needs_refresh // false' <<<"$night")"
+            printf 'refresh-in-progress=%s\n' "$(jq -r '.refresh_in_progress // false' <<<"$night")"
+            printf 'profile-run-id=%s\n' "$(jq -r '.run_id // empty' <<<"$night")"
+            printf 'profile-artifact=%s\n' "$(jq -r '.artifact // empty' <<<"$night")"
+            printf 'night-sha=%s\n' "$(jq -r '.head_sha // empty' <<<"$night")"
+            printf 'failing-nightly-url=%s\n' "$(jq -r '.failing_nightly_url // empty' <<<"$night")"
+          } >> "$GITHUB_OUTPUT"
+
   pgso-stale-macos-arm64:
     name: Stale-profile PGSO candidate (macOS arm64)
     needs: pgso-stale-macos-arm64-decide
-    if: needs.pgso-stale-macos-arm64-decide.outputs.run == 'true'
+    if: >-
+      needs.pgso-stale-macos-arm64-decide.outputs.run == 'true' &&
+      needs.pgso-stale-macos-arm64-decide.outputs.profile-status == 'ok' &&
+      needs.pgso-stale-macos-arm64-decide.outputs.needs-refresh != 'true' &&
+      needs.pgso-stale-macos-arm64-decide.outputs.refresh-in-progress != 'true'
     runs-on: macos-15
     timeout-minutes: 90
     permissions:
       actions: read
       contents: read
+    outputs:
+      outcome: ${{ steps.build.outputs.outcome }}
+      drift-summary: ${{ steps.build.outputs.drift-summary }}
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -1196,32 +1443,43 @@ jobs:
         with:
           llvm: "true"
 
-      - name: Find the last qualified night's profile
-        id: night
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-macos)
-          printf '%s\n' "$night"
-          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
-
       - name: Download the night's candidate artifact
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.night.outputs.run-id }}
-          ARTIFACT: ${{ steps.night.outputs.artifact }}
+          RUN_ID: ${{ needs.pgso-stale-macos-arm64-decide.outputs.profile-run-id }}
+          ARTIFACT: ${{ needs.pgso-stale-macos-arm64-decide.outputs.profile-artifact }}
         run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
 
       - name: Build the candidate from the night's profile
+        id: build
         run: |
+          set +e
           python3 -m scripts.pgso.stale candidate \
             --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
             --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --target aarch64-macos
+          rc=$?
+          set -e
+          if [ "$rc" -eq 75 ]; then
+            manifest="$RUNNER_TEMP/fx-pgso-stale/manifest.json"
+            if [ ! -f "$manifest" ] || [ "$(jq -r '.status // empty' "$manifest")" != "profile_stale" ]; then
+              echo "::error::stale candidate exited 75 without a status=profile_stale manifest"
+              exit 75
+            fi
+            drift=$(jq -r '"\(.evidence.profile_use.drifted_functions) of \(.evidence.profile_use.profiled_functions) profiled functions drifted (\((.evidence.profile_use.share * 1000 | round) / 10)%, limit 10%)"' "$manifest")
+            echo "::notice::PGSO profile (${{ needs.pgso-stale-macos-arm64-decide.outputs.night-sha }}) drifted past the 10% cap: $drift"
+            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
+            printf 'drift-summary=%s\n' "$drift" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          printf 'outcome=success\n' >> "$GITHUB_OUTPUT"
+          printf 'drift-summary=\n' >> "$GITHUB_OUTPUT"
 
       - name: Smoke test the candidate
+        if: steps.build.outputs.outcome == 'success'
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
 
       - name: Upload evidence
@@ -1236,10 +1494,112 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  pgso-stale-macos-arm64-refresh:
+    name: Refresh stale PGSO profile (macOS arm64)
+    needs: [pgso-stale-macos-arm64-decide, pgso-stale-macos-arm64]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      needs.pgso-stale-macos-arm64-decide.outputs.run == 'true' &&
+      needs.pgso-stale-macos-arm64-decide.outputs.refresh-in-progress != 'true' &&
+      (needs.pgso-stale-macos-arm64-decide.outputs.needs-refresh == 'true' || needs.pgso-stale-macos-arm64.outputs.outcome == 'profile_stale')
+    concurrency:
+      group: pgso-stale-refresh-macos-arm64
+      cancel-in-progress: false
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Re-check whether a newer profile landed or another refresh is active
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_RUN_ID: ${{ needs.pgso-stale-macos-arm64-decide.outputs.profile-run-id }}
+        run: |
+          set +e
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-macos --current-run-id "$GITHUB_RUN_ID")
+          rc=$?
+          set -e
+          printf '%s\n' "$night"
+          skip=false
+          if [ "$rc" -eq 75 ]; then
+            if [ "$(jq -r '.status // empty' <<<"$night")" != "profile_stale" ]; then
+              echo "::error::find-profile exited 75 without status=profile_stale"
+              exit 75
+            fi
+            if [ "$(jq -r '.refresh_in_progress // false' <<<"$night")" = true ]; then
+              skip=true
+            fi
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          else
+            in_prog=$(jq -r '.refresh_in_progress // false' <<<"$night")
+            needs_ref=$(jq -r '.needs_refresh // false' <<<"$night")
+            new_run_id=$(jq -r '.run_id // empty' <<<"$night")
+            if [ "$in_prog" = true ] || { [ "$needs_ref" != true ] && [ -n "$new_run_id" ] && [ "$new_run_id" != "$OLD_RUN_ID" ]; }; then
+              skip=true
+            fi
+          fi
+          if [ "$skip" = true ]; then
+            echo "::notice::A newer stale profile already exists or another refresh is active; skipping duplicate refresh."
+          fi
+          printf 'skip=%s\n' "$skip" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pinned tools
+        id: setup
+        if: steps.recheck.outputs.skip != 'true'
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+          bun: "true"
+
+      - name: Install E2E dependencies
+        if: steps.recheck.outputs.skip != 'true'
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Build workloads-only refreshed stale profile
+        if: steps.recheck.outputs.skip != 'true'
+        run: |
+          python3 -m scripts.pgso.stale refresh \
+            --output-dir "$RUNNER_TEMP/fx-pgso-refresh" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --target aarch64-macos
+
+      - name: Upload refreshed stale profile
+        if: steps.recheck.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-profile-macos-arm64
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-refresh/manifest.json
+            ${{ runner.temp }}/fx-pgso-refresh/profiles/merged.profdata
+            ${{ runner.temp }}/fx-pgso-refresh/logs/no-merge-functions.txt
+            ${{ runner.temp }}/fx-pgso-refresh/logs/cold-rodata-exclude.txt
+          if-no-files-found: error
+          retention-days: 7
+
   pgso-stale-macos-arm64-report:
     name: Report stale-profile PGSO result (macOS arm64)
-    needs: [pgso-stale-macos-arm64-decide, pgso-stale-macos-arm64]
+    needs: [pgso-stale-macos-arm64-decide, pgso-stale-macos-arm64, pgso-stale-macos-arm64-refresh]
     if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.pgso-stale-macos-arm64-decide.outputs.run == 'true'
+    concurrency:
+      group: pgso-stale-report-macos-arm64
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1252,15 +1612,35 @@ jobs:
         if: vars.FX_NEW_CI == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.pgso-stale-macos-arm64.result == 'success' && 'success' || 'failure' }}
+          CANDIDATE_RESULT: ${{ needs.pgso-stale-macos-arm64.result }}
+          CANDIDATE_OUTCOME: ${{ needs.pgso-stale-macos-arm64.outputs.outcome }}
+          REFRESH_RESULT: ${{ needs.pgso-stale-macos-arm64-refresh.result }}
+          REFRESH_IN_PROGRESS: ${{ needs.pgso-stale-macos-arm64-decide.outputs.refresh-in-progress }}
+          NEEDS_REFRESH: ${{ needs.pgso-stale-macos-arm64-decide.outputs.needs-refresh }}
+          PROFILE_STATUS: ${{ needs.pgso-stale-macos-arm64-decide.outputs.profile-status }}
+          NIGHT_SHA: ${{ needs.pgso-stale-macos-arm64-decide.outputs.night-sha }}
+          FAILING_NIGHTLY_URL: ${{ needs.pgso-stale-macos-arm64-decide.outputs.failing-nightly-url }}
+          DRIFT_SUMMARY: ${{ needs.pgso-stale-macos-arm64.outputs.drift-summary }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: >-
-          python3 -m scripts.pgso.stale report
-          --repo "$GITHUB_REPOSITORY"
-          --result "$RESULT"
-          --run-url "$RUN_URL"
-          --commit "$GITHUB_SHA"
-          --target aarch64-macos
+        run: |
+          if [ "$CANDIDATE_RESULT" = failure ] || [ "$CANDIDATE_RESULT" = cancelled ] || [ "$REFRESH_RESULT" = failure ] || [ "$REFRESH_RESULT" = cancelled ]; then
+            result=failure
+          elif [ "$CANDIDATE_OUTCOME" = success ]; then
+            result=success
+          elif [ "$CANDIDATE_OUTCOME" = profile_stale ] || [ "$NEEDS_REFRESH" = true ] || [ "$PROFILE_STATUS" = profile_stale ] || [ "$REFRESH_IN_PROGRESS" = true ]; then
+            result=profile_stale
+          else
+            result=failure
+          fi
+          python3 -m scripts.pgso.stale report \
+            --repo "$GITHUB_REPOSITORY" \
+            --result "$result" \
+            --run-url "$RUN_URL" \
+            --commit "$GITHUB_SHA" \
+            --target aarch64-macos \
+            --night-sha "$NIGHT_SHA" \
+            --failing-nightly-url "$FAILING_NIGHTLY_URL" \
+            --drift-summary "$DRIFT_SUMMARY"
 
   # ============================================================================
   # Release dry run (replaces release-dry-run.yml)
@@ -1425,7 +1805,7 @@ jobs:
           ARTIFACT_ID: ${{ matrix.artifact-id }}
           EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -1507,7 +1887,7 @@ jobs:
           ARTIFACT_ID: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
           EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
         run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
           if [ "$EXTERNAL" = true ]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
           fi
@@ -2633,7 +3013,7 @@ jobs:
           set -euo pipefail
           evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
           base="$(cat "$evidence_dir/base-sha.txt")"
-          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || exit 1
           echo "BASE_SHA=$base" >> "$GITHUB_ENV"
           chmod +x "$evidence_dir/head-fx"
           if [ -f "$evidence_dir/base-fx" ]; then
@@ -2798,7 +3178,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SIGNED_RUN: ${{ inputs.signed_run }}
         run: |
-          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SIGNED_RUN" > "$RUNNER_TEMP/signed-source.json"
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .conclusion == "success" and .head_branch == "main" and
@@ -2880,8 +3260,8 @@ jobs:
           SIGNED_RUN: ${{ inputs.signed_run }}
         run: |
           test -z "$SIGNED_RUN"
-          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
-          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]] || exit 1
+          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]] || exit 1
           test "$CONTROL_ARTIFACT" != "$CANDIDATE_ARTIFACT"
           mkdir -p "$FX_PGSO_COMPARE_INPUT"
           for lane in control candidate; do
@@ -2894,7 +3274,7 @@ jobs:
               (.name | test("^pgso-evidence-macos-arm64-[a-f0-9]{40}(-attempt-[1-9][0-9]*)?$"))
             ' "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
             run_id=$(jq -er .workflow_run.id "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json")
-            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || exit 1
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
             jq -e --arg repo "$GITHUB_REPOSITORY" --arg lane "$lane" '
               .status == "completed" and .conclusion == "success" and
@@ -2932,7 +3312,7 @@ jobs:
         run: |
           for lane in control candidate; do
             source_sha=$(jq -er .evidence.identity.source_sha "$FX_PGSO_COMPARE_INPUT/$lane/manifest.json")
-            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
             gh api "repos/$GITHUB_REPOSITORY/git/commits/$source_sha" > "$FX_PGSO_COMPARE_INPUT/$lane-source.json"
           done
           if jq -e '.event == "workflow_dispatch"' "$FX_PGSO_COMPARE_INPUT/candidate-run.json" > /dev/null; then
