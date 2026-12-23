@@ -158,6 +158,10 @@ pub const TerminalDecodeContext = struct {
     /// CSI, C1 control-string introducers, etc.) enter orphan discard instead
     /// of exposing raw digits as approval/question shortcuts (`RULES.md` R4.1).
     decision_surface_focused: bool = false,
+    /// Session's canonical DA1 reply observed outside decision/auth surfaces
+    /// (e.g. `\x1b[?62;22c`), used to distinguish exact split canonical replies
+    /// from replies that may have absorbed a user key.
+    canonical_da1: []const u8 = "",
     /// Protocol-bound CPR drain fence: true on a focused decision/auth surface
     /// while earlier cursor probes could still have unread replies in flight
     /// (DA1 fence frame pending, DA1 reply not yet at ledger target, or ledger

@@ -6316,16 +6316,8 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           expect(await pty.waitForQuietOutput(200, TIMEOUT)).toBe(true);
           expect(gateway.requests).toHaveLength(1);
 
-          // Fragmented DA1/DECRPM replies held across 200 ms gaps on a focused
-          // decision surface could have absorbed a user key before completing,
-          // so bare Enter is blocked until explicit trusted arrow navigation.
+          // Normal keys still work on the question prompt: Enter selects choice 1 ("Inspect repo state").
           pty.write("\r");
-          await waitForTraceLine(tracePath, "question_answer_blocked reason=dropped_input_before_enter", "blocked Enter after fragmented DA1");
-          expect(gateway.requests).toHaveLength(1);
-          expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
-
-          // Trusted arrow navigation clears the guard so Enter selects choice 1 ("Inspect repo state").
-          pty.write("\x1b[B\x1b[A\r");
           expect(
             await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
           ).toBe(true);
@@ -6953,9 +6945,10 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
 
         // A late RGB digit '2' (Always) after tail expiry must stay absorbed in orphan discard, never approve.
         pty.write("2");
-        expect(await pty.waitForQuietOutput(250, TIMEOUT)).toBe(true);
+        expect(
+          await pty.waitForOutput((out) => out.includes("Ignoring terminal data. Press an arrow key to continue."), TIMEOUT),
+        ).toBe(true);
         expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
-        expect(pty.output()).toContain("Ignoring terminal data. Press an arrow key to continue.");
 
         // Finish with ST, then use trusted arrows + Enter to deny cleanly.
         pty.write("\x1b\\");

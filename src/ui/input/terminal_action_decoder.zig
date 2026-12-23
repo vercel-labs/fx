@@ -66,6 +66,13 @@ pub const Decoder = struct {
     /// Previous byte fed into the currently pending CSI sequence, used to
     /// distinguish DECRPM (`$y`) from a non-reply `'y'` completing a held CSI.
     csi_prev_byte: u8 = 0,
+    /// Captures the bytes of an in-flight escape/CSI sequence (up to 32 bytes)
+    /// so untrusted CSI completion on a focused decision surface can
+    /// distinguish exact canonical replies (DA1/DECRPM/DEC-2031) from replies
+    /// that could have absorbed a user key (`RULES.md` R3.8, R4.1).
+    csi_buf: [32]u8 = undefined,
+    csi_len: u8 = 0,
+    csi_overflow: bool = false,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
@@ -613,6 +620,18 @@ pub const Decoder = struct {
             }
 
             const seq_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted;
+            if (prior_stage == 0) {
+                self.csi_len = 0;
+                self.csi_overflow = false;
+            }
+            if (prior_stage != 0 or self.stage != 0) {
+                if (self.csi_len < self.csi_buf.len) {
+                    self.csi_buf[self.csi_len] = byte;
+                    self.csi_len += 1;
+                } else {
+                    self.csi_overflow = true;
+                }
+            }
             if (self.stage != 0) {
                 self.started_ms = context.now_ms;
                 self.pending_untrusted = seq_untrusted;
@@ -655,11 +674,33 @@ pub const Decoder = struct {
                     context.decision_surface_focused and
                     resolved == .ignore and
                     byte >= 0x20 and byte < 0x7f;
-                if (held_csi_non_reply or bare_esc_swallowed_key) {
+                const csi_bytes: []const u8 = if (self.csi_overflow) "" else self.csi_buf[0..self.csi_len];
+                const is_decrpm_5522 = csi_bytes.len == 11 and
+                    std.mem.startsWith(u8, csi_bytes, "\x1b[?5522;") and
+                    csi_bytes[8] >= '0' and csi_bytes[8] <= '4' and
+                    std.mem.eql(u8, csi_bytes[9..], "$y");
+                const canonical_private_csi = !self.csi_overflow and
+                    ((context.canonical_da1.len > 0 and std.mem.eql(u8, csi_bytes, context.canonical_da1)) or
+                        std.mem.eql(u8, csi_bytes, "\x1b[?997;1n") or
+                        std.mem.eql(u8, csi_bytes, "\x1b[?997;2n") or
+                        is_decrpm_5522);
+                const untrusted_csi_discard = seq_untrusted and
+                    self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    escape_parser.isCsiStage(prior_stage) and
+                    !canonical_private_csi;
+                if (self.stage == 0) {
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                }
+                if (held_csi_non_reply or bare_esc_swallowed_key or untrusted_csi_discard) {
                     if (held_csi_non_reply) {
                         debug_trace.logf("input", "held csi completed by non-reply byte", .{});
-                    } else {
+                    } else if (bare_esc_swallowed_key) {
                         debug_trace.logf("input", "bare escape swallowed printable key on decision surface", .{});
+                    } else {
+                        debug_trace.logf("input", "untrusted csi discarded on decision surface", .{});
                     }
                     ingress.discarded = .all;
                 }
@@ -1393,6 +1434,9 @@ pub const Decoder = struct {
         self.stage = 1;
         self.param = 0;
         self.param2 = 0;
+        self.csi_buf[0] = 0x1b;
+        self.csi_len = 1;
+        self.csi_overflow = false;
         self.mouse.reset();
         self.started_ms = now_ms;
         self.cancel_pending = cancel_pending;

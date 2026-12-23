@@ -242,6 +242,13 @@ pub const Monitor = struct {
     /// arriving at ledger 0 never underflow).
     da1_sent: u64 = 0,
     da1_received: u64 = 0,
+    /// First clean DA1 reply observed outside a decision/auth surface (typically
+    /// at startup, e.g. `\x1b[?62;22c`). DA1 parameters are constant per terminal
+    /// session, so a later fragmented DA1 that is byte-identical cannot contain
+    /// an absorbed user digit, whereas any deviation latches the sticky guard
+    /// (`RULES.md` R3.8, R4.1).
+    canonical_da1: [32]u8 = undefined,
+    canonical_da1_len: u8 = 0,
     /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
     /// (for callers like `beginDecisionFence()` that do not take an injected
     /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
@@ -489,13 +496,13 @@ pub const Monitor = struct {
     pub fn noteReplyStreamProgress(self: *Monitor, now_ms: i64) void {
         if (!self.enabled) return;
         const next = io_mod.addMillis(now_ms, background_response_timeout_ms);
-        if (self.osc11_unanswered and now_ms < self.expected_osc11_cap_ms) {
+        if (self.osc11_unanswered and now_ms < self.expected_osc11_deadline_ms and now_ms < self.expected_osc11_cap_ms) {
             self.expected_osc11_deadline_ms = @min(
                 self.expected_osc11_cap_ms,
                 @max(self.expected_osc11_deadline_ms, next),
             );
         }
-        if (self.expected_da1_deadline_ms > 0 and now_ms < self.expected_da1_cap_ms) {
+        if (self.expected_da1_deadline_ms > 0 and now_ms < self.expected_da1_deadline_ms and now_ms < self.expected_da1_cap_ms) {
             if (self.da1_received < self.da1_sent or self.query_state == .awaiting_response_fence or self.query_state == .awaiting_background) {
                 self.expected_da1_deadline_ms = @min(
                     self.expected_da1_cap_ms,
@@ -583,6 +590,10 @@ pub const Monitor = struct {
             .awaiting_response_fence, .awaiting_background => true,
             .idle, .background_ready, .awaiting_report => false,
         };
+    }
+
+    pub fn canonicalDa1(self: *const Monitor) []const u8 {
+        return self.canonical_da1[0..self.canonical_da1_len];
     }
 
     /// Whether an unanswered OSC 11 background query is still within its
@@ -1134,9 +1145,6 @@ pub const Monitor = struct {
             self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
         }
         if (std.mem.eql(u8, candidate, dark_response)) {
-            if (decision_surface_focused and self.candidate_held_across_gap) {
-                self.osc11_filter_sticky_drop = true;
-            }
             self.clearCandidate();
             self.decision_fence_decrpm_confirmed = false;
             self.noteReplyStreamProgress(now_ms);
@@ -1144,9 +1152,6 @@ pub const Monitor = struct {
             return .consumed;
         }
         if (std.mem.eql(u8, candidate, light_response)) {
-            if (decision_surface_focused and self.candidate_held_across_gap) {
-                self.osc11_filter_sticky_drop = true;
-            }
             self.clearCandidate();
             self.decision_fence_decrpm_confirmed = false;
             self.noteReplyStreamProgress(now_ms);
@@ -1173,9 +1178,6 @@ pub const Monitor = struct {
                 },
                 .mode => |support| {
                     const report = clipboard_protocol.classifyModeReport(candidate);
-                    if (decision_surface_focused and self.candidate_held_across_gap) {
-                        self.osc11_filter_sticky_drop = true;
-                    }
                     self.clearCandidate();
                     if (self.decision_fence_target != null) {
                         self.decision_fence_decrpm_confirmed = if (report) |r| r.confirmsDisabled() else false;
@@ -1208,13 +1210,23 @@ pub const Monitor = struct {
         switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
             .pending => return .pending,
             .complete => {
-                // On a focused decision/auth surface, a DA1 reply held across a
-                // read boundary or >= 30 ms gap could have absorbed a user Deny
-                // digit ('3') as a valid parameter before completing with 'c':
-                // latch the sticky guard so a following Enter cannot approve
-                // default Once (`RULES.md` R3.8, R4.1).
-                if (decision_surface_focused and self.candidate_held_across_gap) {
-                    self.osc11_filter_sticky_drop = true;
+                // Record the session's canonical DA1 reply outside decision
+                // surfaces. On a focused decision/auth surface, a DA1 reply
+                // held across a read boundary or >= 30 ms gap latches the
+                // sticky guard only if it deviates from the canonical DA1 (e.g.
+                // absorbed a user Deny digit `'3'` -> `\x1b[?62;322c`) or no
+                // canonical DA1 has been observed yet (`RULES.md` R3.8, R4.1).
+                if (!decision_surface_focused and self.canonical_da1_len == 0 and candidate.len <= self.canonical_da1.len) {
+                    @memcpy(self.canonical_da1[0..candidate.len], candidate);
+                    self.canonical_da1_len = @intCast(candidate.len);
+                } else if (decision_surface_focused) {
+                    if (self.canonical_da1_len > 0) {
+                        if (!std.mem.eql(u8, candidate, self.canonical_da1[0..self.canonical_da1_len])) {
+                            self.osc11_filter_sticky_drop = true;
+                        }
+                    } else if (self.candidate_held_across_gap) {
+                        self.osc11_filter_sticky_drop = true;
+                    }
                 }
                 self.clearCandidate();
                 self.noteReplyStreamProgress(now_ms);
@@ -1459,10 +1471,6 @@ pub const Monitor = struct {
                     "theme clipboard reply start dropped bytes={d} reason=idle_timeout",
                     .{self.candidate_len},
                 );
-                if (candidate.len >= 3 and std.mem.startsWith(u8, candidate, "\x1b[?")) {
-                    self.abandoned_private_csi = true;
-                }
-                self.osc11_filter_sticky_drop = true;
                 self.dropped_clipboard_start = clipboard_protocol.droppedStartKind(candidate);
                 self.clearCandidate();
             } else {
@@ -1470,11 +1478,6 @@ pub const Monitor = struct {
                     self.osc11_unanswered and self.candidate_started_ms < self.expected_osc11_cap_ms)
                 {
                     self.osc11_lone_esc_at_ms = now_ms;
-                }
-                if ((candidate.len >= 3 and std.mem.startsWith(u8, candidate, "\x1b[?")) or
-                    (candidate.len == 2 and std.mem.eql(u8, candidate, "\x1b[") and self.da1_received < self.da1_sent))
-                {
-                    self.abandoned_private_csi = true;
                 }
                 if ((candidate.len >= 3 or (candidate.len == 2 and self.osc11_unanswered)) and
                     std.mem.startsWith(u8, candidate, "\x1b]"))
@@ -1767,7 +1770,7 @@ pub const Monitor = struct {
     }
 
     fn expectsDa1Reply(self: *const Monitor, now_ms: i64) bool {
-        if (self.expected_da1_deadline_ms == 0 or now_ms >= self.expected_da1_cap_ms) return false;
+        if (self.expected_da1_deadline_ms == 0 or now_ms >= self.expected_da1_deadline_ms or now_ms >= self.expected_da1_cap_ms) return false;
         return self.da1_received < self.da1_sent or
             self.query_state == .awaiting_response_fence or
             self.query_state == .awaiting_background;
@@ -1819,11 +1822,12 @@ pub const Monitor = struct {
             @memcpy(self.deferred[0..len], self.candidate[begin..self.candidate_len]);
             self.deferred_start = 0;
             self.deferred_len = len;
-            // Any multi-byte candidate (`candidate_len >= 2`) that timed out in
-            // `theme_monitor` was held as a potential reply prefix (except a
-            // synthetic post-lone-ESC `]` at `synthetic_prefix_len == 1`);
-            // lone user `ESC` (`candidate_len == 1`) remains trusted.
-            self.deferred_from_reply_hold = (self.candidate_len >= 2 or self.candidate_held_for_expected_reply) and
+            // Any reply-shaped candidate (`candidate_len >= 3`, e.g. `\x1b[?`,
+            // `\x1b]1`) that timed out in `theme_monitor` was held as a
+            // potential reply prefix (except a synthetic post-lone-ESC `]` at
+            // `synthetic_prefix_len == 1`); bare 2-byte `\x1b[` and lone user
+            // `ESC` (`candidate_len == 1`) remain trusted.
+            self.deferred_from_reply_hold = (self.candidate_len >= 3 or self.candidate_held_for_expected_reply) and
                 self.candidate_synthetic_prefix_len != 1;
         }
         self.clearCandidate();
@@ -1840,9 +1844,10 @@ pub const Monitor = struct {
         // Bytes before the disproving final byte (`len - 1`) were held as a
         // reply-shaped prefix (`candidate_len >= 4`, i.e. prefix >= 3 bytes like
         // `\x1b[?` or `\x1b]1`, or `candidate_held_for_expected_reply`). Bare
-        // 2-byte `\x1b[` + arrow final byte (`candidate_len == 3`) stays trusted.
+        // 2-byte `\x1b[` + arrow final byte (`candidate_len == 3`) and 0 ms
+        // single-read non-expected sequences stay trusted.
         const was_reply_prefix = self.candidate_held_for_expected_reply or
-            (self.candidate_len >= 4 and self.candidate[0] == 0x1b);
+            (self.candidate_held_across_gap and self.candidate_len >= 4 and self.candidate[0] == 0x1b);
         forwarded.replay_prefix_len = if (was_reply_prefix and self.candidate_synthetic_prefix_len == 0 and len > 0)
             len - 1
         else

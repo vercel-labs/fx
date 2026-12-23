@@ -1141,6 +1141,7 @@ pub fn Runtime(comptime App: type) type {
                     (orphanControlStringSurfaceActive(app, agent) and
                         app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active),
                 .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
+                .canonical_da1 = app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1(),
                 .cpr_fence_active = cprFenceActive(app, agent),
                 .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
             };
@@ -1480,7 +1481,11 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.enterOrphanForIntroducer(allow_bel, now);
             }
             if (csi_abandoned) {
-                app.terminal_input_runtime.terminal_action_decoder.orphan_csi = .{ .active = true, .paste_next = null };
+                if (app.terminal_input_runtime.terminal_action_decoder.stage == 0) {
+                    app.terminal_input_runtime.terminal_action_decoder.orphan_csi = .{ .active = true, .paste_next = null };
+                } else {
+                    app.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final = true;
+                }
             }
             syncOrphanDiscardHint(app);
         }
@@ -31430,6 +31435,7 @@ fn feedThroughThemeMonitorAt(app: *RoutingFakeApp, bytes: []const u8, now_ms: i6
         Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
         Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
     }
+    monitor.noteDeliveryEnd();
     app.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
 }
 
@@ -31647,13 +31653,12 @@ test "runtime OSC 11 and DA1 split across prompt submit and approval open preser
         const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
         try std.testing.expect(update.light);
 
-        // Because the DA1 reply was fragmented across >= 100 ms gaps on an
-        // already-open approval, the sticky guard latches on DA1 completion;
-        // trusted arrow navigation clears it and `'1'` approves.
-        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
-        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[A", now_ms + 50);
-        showRoutingApproval(&app);
-        try feedThroughThemeMonitorAt(&app, "1", now_ms + 60);
+        // Because the split DA1 matches the session's canonical DA1 observed
+        // outside the approval (`\x1b[?62;22c`), no user digit could have been
+        // absorbed: no guard/hint is latched and `'1'` approves first try.
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        try feedThroughThemeMonitorAt(&app, "1", now_ms + 50);
         try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
     }
 }
@@ -31665,16 +31670,23 @@ test "fragmented DA1 absorbing Deny digit then completing normally still latches
     const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
     monitor.start();
     monitor.noteLaunchBackgroundQuerySent(false, 0);
-    // Complete OSC 11 cleanly so only DA1 remains.
-    try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\", 10);
+    // Complete launch OSC 11 and canonical launch DA1 (`\x1b[?62;22c`) on composer.
+    try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
 
     try installRoutingCommandApproval(&app);
     showRoutingApproval(&app);
 
-    // Read 1: fragmented DA1 prefix `\x1b[?62;` held across read boundary / gap.
+    // 1. Canonical split DA1 with NO user keys leaves NO guard/hint.
+    try feedThroughThemeMonitorAt(&app, "\x1b[?62;", 30);
+    monitor.noteDeliveryEnd();
+    try feedThroughThemeMonitorAt(&app, "22c", 45);
+    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+
+    // 2. Fragmented DA1 absorbing user Deny digit '3' (`\x1b[?62;322c`) deviates
+    //    from canonical `\x1b[?62;22c` and MUST latch the sticky guard before Enter.
     try feedThroughThemeMonitorAt(&app, "\x1b[?62;", 50);
     monitor.noteDeliveryEnd();
-    // User types Deny digit '3' (absorbed as valid DA1 parameter), then terminal completes with `22c`.
     try feedThroughThemeMonitorAt(&app, "3", 90);
     try feedThroughThemeMonitorAt(&app, "22c", 120);
     try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
@@ -31894,12 +31906,19 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
             try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), fence_app.agent().worker.submitted_permission);
 
             // Split-DA1 completion guard and undrained-fence arrow preservation inside property loop:
-            // (a) Split DA1 absorbing Deny '3' then completing still blocks Enter.
+            // (a) Canonical split DA1 with no user keys leaves NO hint; split DA1
+            //     absorbing Deny '3' deviates from canonical and blocks Enter.
             var da1_app = try RoutingFakeApp.init(alloc);
             defer da1_app.deinit();
             da1_app.terminal_input_runtime.terminal_theme_monitor.start();
+            try feedThroughThemeMonitorAt(&da1_app, "\x1b[?62;22c", 10);
             try installRoutingCommandApproval(&da1_app);
             showRoutingApproval(&da1_app);
+            try feedThroughThemeMonitorAt(&da1_app, "\x1b[?62;", 40);
+            da1_app.terminal_input_runtime.terminal_theme_monitor.noteDeliveryEnd();
+            try feedThroughThemeMonitorAt(&da1_app, "22c", 70);
+            try std.testing.expect(!da1_app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(!da1_app.terminal_input_runtime.orphanDiscardHintActive());
             try feedThroughThemeMonitorAt(&da1_app, "\x1b[?62;", 100);
             da1_app.terminal_input_runtime.terminal_theme_monitor.noteDeliveryEnd();
             try feedThroughThemeMonitorAt(&da1_app, "3", 140);
