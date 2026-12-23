@@ -44,12 +44,9 @@ pub const Position = cursor_probe.Position;
 
 /// How long fx listens for the launch cursor answer, counted from the query.
 pub const cursor_reply_deadline_ms: i64 = 1000;
-/// How long an unfinished ESC candidate waits in the event loop before
+/// How long an unfinished lone-ESC candidate waits in the event loop before
 /// flushing as ordinary input (matches `theme_monitor.response_idle_timeout_ms`).
 const candidate_idle_timeout_ms: i64 = 75;
-/// How long a complete first tagged CPR waits for its column-2 confirmation
-/// before flushing as ordinary input.
-const pending_pair_idle_timeout_ms: i64 = cursor_probe.response_idle_timeout_ms;
 
 /// The most bytes held while fx waits. A full hold ends the wait, and the
 /// bytes after it stay queued in the terminal, in order.
@@ -121,6 +118,10 @@ pub const LaunchCursor = struct {
     candidate_deadline_ms: i64 = 0,
     /// Whether `launch_cursor_unknown` was already traced for `miss`.
     miss_traced: bool = false,
+    /// Deadline for an unanswered launch CPR query (even after an out-of-order
+    /// DA1 fence cleared `waiting()`) so active paste strips at most that 1 late
+    /// launch CPR within the launch deadline (`RULES.md` R1.8, R3.8).
+    late_cpr_deadline_ms: i64 = 0,
 
     /// Clears the previous query outcome so the same `LaunchCursor` can ask
     /// again (such as after a job-control resume), keeping any unread held
@@ -141,6 +142,7 @@ pub const LaunchCursor = struct {
         self.asked = false;
         self.position = null;
         self.miss = null;
+        self.late_cpr_deadline_ms = 0;
         self.held_len = remaining;
         self.held_taken = 0;
         self.delivery_ends = next_delivery_ends;
@@ -153,14 +155,32 @@ pub const LaunchCursor = struct {
     /// `cursor_reply_deadline_ms` later.
     pub fn noteAsked(self: *LaunchCursor, now_ms: i64) void {
         // A parser that has not begun can always begin.
-        self.probe.begin(.ansi_tagged, std.math.add(i64, now_ms, cursor_reply_deadline_ms) catch std.math.maxInt(i64)) catch unreachable;
+        const deadline_ms = std.math.add(i64, now_ms, cursor_reply_deadline_ms) catch std.math.maxInt(i64);
+        self.probe.begin(.ansi_tagged, deadline_ms) catch unreachable;
         self.asked = true;
+        self.late_cpr_deadline_ms = deadline_ms;
     }
 
     /// The host has no rows of its own above fx, such as a JavaScript host's
     /// fresh terminal, so fx starts at the top without asking.
     pub fn noteFreshSurface(self: *LaunchCursor) void {
         self.position = .{ .row = 1, .col = 1 };
+        self.late_cpr_deadline_ms = 0;
+    }
+
+    /// Whether the single launch CPR query is still unanswered and within its
+    /// launch response deadline (`RULES.md` R1.8, R3.8).
+    pub fn hasOutstandingLateCpr(self: *const LaunchCursor, now_ms: i64) bool {
+        return self.asked and
+            self.position == null and
+            self.late_cpr_deadline_ms != 0 and
+            now_ms < self.late_cpr_deadline_ms;
+    }
+
+    /// Records that a late out-of-order launch CPR pair arriving mid-paste was
+    /// consumed so subsequent pasted CPR bytes remain untouched.
+    pub fn noteLateCprConsumed(self: *LaunchCursor) void {
+        self.late_cpr_deadline_ms = 0;
     }
 
     /// Whether fx still waits for the answer.
@@ -189,6 +209,7 @@ pub const LaunchCursor = struct {
             .forward => |bytes| self.hold(bytes.slice()),
             .position => |position| {
                 self.position = position;
+                self.late_cpr_deadline_ms = 0;
                 self.moveDeliveryEndsOffAnswer();
             },
             // Only a parser that gave up reports a late answer, and fx stops
@@ -286,6 +307,10 @@ pub const LaunchCursor = struct {
         return self.taken_ends_delivery;
     }
 
+    pub fn noteDeliveryEnd(self: *LaunchCursor) void {
+        self.probe.noteDeliveryEnd();
+    }
+
     /// Feeds one event-loop byte after the first frame (or during Pass 1) while
     /// listening asynchronously for a late launch cursor answer (`RULES.md` R2.1).
     pub fn feedEventLoop(self: *LaunchCursor, byte: u8, now_ms: i64) cursor_probe.FeedResult {
@@ -309,6 +334,7 @@ pub const LaunchCursor = struct {
             },
             .position => |position| {
                 self.position = position;
+                self.late_cpr_deadline_ms = 0;
                 self.candidate_deadline_ms = 0;
                 return .{ .position = position };
             },
@@ -318,10 +344,13 @@ pub const LaunchCursor = struct {
     }
 
     fn candidateIdleTimeoutMs(self: *const LaunchCursor) i64 {
-        return if (self.probe.pending_response_len > 0 and self.probe.candidate_len == 0)
-            pending_pair_idle_timeout_ms
-        else
-            candidate_idle_timeout_ms;
+        // Flush a lone 0x1b quickly as a real Esc key; hold multi-byte CPR
+        // prefixes (`ESC [ digits [; digits]`) and first-half pairs up to the
+        // non-blocking probe timeout so split launch replies never leak.
+        if (self.probe.candidate_len == 1 and self.probe.pending_response_len == 0) {
+            return candidate_idle_timeout_ms;
+        }
+        return cursor_probe.native_clear_idle_timeout_ms;
     }
 
     /// Whether the event-loop listener holds an unfinished candidate or
@@ -739,4 +768,32 @@ test "split launch cursor reply straddling launch drain and event loop completes
     }
     try testing.expectEqual(Position{ .row = 6, .col = 1 }, got.?);
     try testing.expect(!launch.waiting());
+}
+
+test "split launch cursor reply across reads with 120 ms gaps stays held without leaking" {
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var launch: LaunchCursor = .{};
+        launch.noteAsked(1_000);
+        const wire = "\x1b[6;1R\x1b[6;2R";
+        var now: i64 = 1_010;
+        var pos: ?Position = null;
+        var offset: usize = 0;
+        while (offset < wire.len) : (offset += chunk_size) {
+            const end = @min(wire.len, offset + chunk_size);
+            for (wire[offset..end]) |byte| {
+                switch (launch.feedEventLoop(byte, now)) {
+                    .pending => {},
+                    .position => |p| pos = p,
+                    .forward, .late_response => return error.TestUnexpectedResult,
+                }
+            }
+            if (end < wire.len) {
+                now += 120;
+                try testing.expectEqual(@as(?Miss, null), launch.pollEventLoop(now));
+                try testing.expectEqual(@as(?u8, null), launch.takeDeferredEventLoopByte());
+            }
+        }
+        try testing.expectEqual(Position{ .row = 6, .col = 1 }, pos.?);
+        try testing.expect(!launch.waiting());
+    }
 }

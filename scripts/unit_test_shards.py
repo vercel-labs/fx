@@ -101,6 +101,13 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);",
         ),
     ),
+    "its own testing_permissions module in zig build test": (
+        "core/shared/testing_permissions.zig",
+        (
+            'root_source_file = b.path("src/core/shared/testing_permissions.zig")',
+            "test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = testing_permissions })).step);",
+        ),
+    ),
     "the protocol module's own tests in zig build test": (
         "protocol/protocol.zig",
         (
@@ -150,6 +157,7 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/testing_corpus": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
+    "core/shared/testing_permissions": "its own testing_permissions module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
@@ -341,7 +349,13 @@ def test_name_prefix(namespace: str) -> str:
     return namespace.replace("/", ".") + ".test."
 
 
-def plan(files: dict[str, int], count: int, run_seconds: Mapping[str, float] | None = None) -> list[list[str]]:
+def plan(
+    files: dict[str, int],
+    count: int,
+    run_seconds: Mapping[str, float] | None = None,
+    *,
+    compile_seconds_per_test: float = COMPILE_SECONDS_PER_TEST,
+) -> list[list[str]]:
     """Deals the groups of `files` into `count` shards, each a sorted list of
     groups, by each group's cost: its tests' compile time and, from
     `run_seconds`, its tests' run time."""
@@ -371,7 +385,7 @@ def plan(files: dict[str, int], count: int, run_seconds: Mapping[str, float] | N
     measured = run_seconds or {}
 
     def cost(members: list[str]) -> float:
-        return sum(sizes[g] * COMPILE_SECONDS_PER_TEST + measured.get(g, 0.0) for g in members)
+        return sum(sizes[g] * compile_seconds_per_test + measured.get(g, 0.0) for g in members)
 
     ordered = sorted(clusters.values(), key=lambda members: (-cost(members), sorted(members)))
     shards: list[list[str]] = [[] for _ in range(count)]
@@ -483,6 +497,7 @@ def filters(
     *,
     names: Mapping[str, list[str]] | None = None,
     splits: Mapping[str, int] | None = None,
+    compile_seconds_per_test: float = COMPILE_SECONDS_PER_TEST,
 ) -> list[str]:
     if count < 1:
         raise ValueError("the shard count must be at least 1")
@@ -492,7 +507,7 @@ def filters(
         if names is None:
             raise ValueError("test names are required when splitting a group")
         return filter_plan(names, count, run_seconds, splits)[index]
-    return [filter_of(group) for group in plan(files, count, run_seconds)[index]]
+    return [filter_of(group) for group in plan(files, count, run_seconds, compile_seconds_per_test=compile_seconds_per_test)[index]]
 
 
 def read_weights(path: pathlib.Path = WEIGHTS) -> dict[str, float]:

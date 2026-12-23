@@ -2632,9 +2632,7 @@ not drop the cached prompt):
     reasoning: measured live on 2026-11-28 (round 12), GPT-6 kept an earlier
     turn's reasoning usable with the update before it removed. The turns
     keep their saved updates, and the next request sends them again.
-  - **Not covered:** the one resend at a lower effort after a reply cut
-    while it reasoned names its own effort with no updates, as before; the
-    next step names the anchor again. fx's own summary request keeps its
+  - **Not covered:** fx's own summary request keeps its
     least effort. Other models name the turn's effort, as before, and so
     does each request a turn sends to another model: a subagent's request
     that goes on on Claude after a wait gets its own effort and no update.
@@ -3393,6 +3391,29 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   sync, for a cost no measure showed; or keep D3's limit for tool calls.
   No TLA+ change: the specs model a kill, which keeps written bytes, and
   `SessionLog.tla` already models what a sync makes durable.
+
+- **D125 Decision:** turns a compaction keeps without their reasoning stay
+  that way across a resume.
+  - **Save:** a compaction whose kept turns are sent without their
+    reasoning (fx's own summary on a model that binds its reasoning, or kept
+    turns holding such a model's reasoning; any later path that drops it in
+    place, such as a refused block's fallback) sets `kept_reasoning:
+    "dropped"` in its checkpoint payload. Other payloads have
+    `"kept_reasoning": null`, as for `toolbox_menu` (D103).
+  - **Restore:** a resume that reads such a checkpoint drops the reasoning
+    of every raw turn it counts as kept (`kept_turns`, the turn running then
+    included), so the requests after it send those turns as another model's
+    are, and fx does not summarize them again
+    (`compactor.keptReasoningToRefold` finds none). A fork copies the log,
+    so it restores the same way.
+  - **Older fx:** ignores the payload field, reads the kept turns with their
+    reasoning, and summarizes them again before its first request, as it
+    does today.
+
+  **Why:** the reasoning a binding provider signed was written after turns
+  the summary replaced, so it must not follow the summary; before this, the
+  flag lived in memory only and every resume (each `fx ask` turn) summarized
+  the kept turns again.
 
 ## Design Risks And Failure Behavior
 
