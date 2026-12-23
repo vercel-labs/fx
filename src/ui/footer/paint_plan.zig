@@ -1798,7 +1798,7 @@ fn expectFrameMarkerOneCell(frame: *const footer_viewport.ComposedFooterFrame, r
         try grid.feed(row.text.items);
         const marker = grid.cellAt(1, 1) orelse return error.TestUnexpectedResult;
         const gap = grid.cellAt(1, 2) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u21, '≣'), marker.codepoint);
+        try std.testing.expectEqual(@as(u21, '/'), marker.codepoint);
         try std.testing.expectEqual(@as(u8, 1), marker.width);
         try std.testing.expectEqual(@as(u21, ' '), gap.codepoint);
         return;
@@ -1866,7 +1866,7 @@ test "a composer that filters an open list shows the filter marker and its place
         ui_render.initTheme(light, null);
         var empty = try composeFilterComposerTestFrame(alloc, "", true);
         defer empty.frame.deinit(alloc);
-        try expectFrameRowTextTrimmed(&empty.frame, empty.input_row, cols, "≣ search");
+        try expectFrameRowTextTrimmed(&empty.frame, empty.input_row, cols, "/ search");
         try expectFrameMarkerOneCell(&empty.frame, empty.input_row, cols);
         try expectFrameCellForeground(&empty.frame, empty.input_row, cols, 1, .{ .indexed = if (light) 235 else 255 });
         try expectFrameCellForeground(&empty.frame, empty.input_row, cols, 3, .{ .indexed = if (light) 250 else 240 });
@@ -1878,7 +1878,7 @@ test "a composer that filters an open list shows the filter marker and its place
         var typed = try composeFilterComposerTestFrame(alloc, query, true);
         defer typed.frame.deinit(alloc);
         var want_buf: [64]u8 = undefined;
-        const want = try std.mem.print(&want_buf, "≣ {s}", .{query});
+        const want = try std.mem.print(&want_buf, "/ {s}", .{query});
         try expectFrameRowTextTrimmed(&typed.frame, typed.input_row, cols, want);
         try std.testing.expectEqual(@as(u16, @intCast(3 + query.len)), typed.frame.cursor.col);
         try std.testing.expectEqual(typed.cursor_col, typed.frame.cursor.col);

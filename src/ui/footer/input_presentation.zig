@@ -1143,9 +1143,7 @@ test "slash and effort menu hints keep 'use' while it fits and reach every varia
 /// place: write a message, or filter the open list.
 pub const ComposerRole = enum { message, filter };
 
-/// U+2263 avoids the terminal-dependent width of U+2630, which became wide
-/// in Unicode 16 and can misalign the composer cursor.
-pub const filter_marker = "≣";
+pub const filter_marker = "/";
 const filter_placeholder = "search";
 
 test "the composer's filter marker is one cell, as the bar it replaces is" {

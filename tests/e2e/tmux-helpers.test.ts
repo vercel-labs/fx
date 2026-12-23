@@ -3173,10 +3173,12 @@ test("lastComposerLine returns the final unindented composer line or undefined",
 });
 
 test("a composer that filters an open list counts as the composer, and empty when it shows its placeholder", () => {
-  expect(lastComposerLine("┃ earlier prompt\n\n≣ mo\n────\nCommands 11")).toBe("≣ mo");
-  expect(hasEmptyComposer("≣ search\n────\nSessions 1")).toBe(true);
-  expect(hasEmptyComposer("≣ mo\n────\nCommands 11")).toBe(false);
-  expect(hasEmptyComposer("  ≣ search in a reply")).toBe(false);
+  expect(lastComposerLine("┃ earlier prompt\n\n/ mo\n────\nCommands 11")).toBe("/ mo");
+  expect(hasEmptyComposer("/ search\n────\nSessions 1")).toBe(true);
+  expect(hasEmptyComposer("/ mo\n────\nCommands 11")).toBe(false);
+  expect(lastComposerLine("/ mo\n/help\n/Users/example/fx")).toBe("/ mo");
+  expect(hasEmptyComposer("/\n/Users/example/fx")).toBe(false);
+  expect(hasEmptyComposer("  / search in a reply")).toBe(false);
   expect(hasEmptyComposer("┃\n\nauto")).toBe(true);
 });
 

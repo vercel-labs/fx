@@ -4480,7 +4480,7 @@ scenario("short monitor: 80x12 detail pins action with feedback, detail consumes
   // Stale Enter on the empty list launches no new monitor.
   await shell.session.sendKeys("Enter");
   const stillEmpty = await shell.session.waitForText("No monitors are running.", 10_000);
-  expect(lastComposerLine(stillEmpty)).toBe("≣ search");
+  expect(lastComposerLine(stillEmpty)).toBe("/ search");
 
   await shell.session.sendKeys("Escape");
   await shell.session.waitForPane(
