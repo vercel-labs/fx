@@ -1544,6 +1544,8 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
+            app.shell.releaseHistoryFillHold();
+
             // Process exit ends all live streaming; freeze any already-shown
             // provisional tail and release finality-held rows into scrollback
             // before handing the terminal back (UI-7.1, R1.8).
@@ -1552,7 +1554,6 @@ pub fn Runtime(comptime App: type) type {
             }
             app.shell.notebook.transcript_release.policy = .append_only;
             app.shell.notebook.transcript_release.assistant_tail_writable = false;
-
             app.shell.render_requests.input_awaits_frame = false;
             if (!app.shell.render_requests.hasPending()) {
                 app.shell.render_requests.request(.transcript);

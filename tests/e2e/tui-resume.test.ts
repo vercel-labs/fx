@@ -19423,7 +19423,7 @@ type DrainCase = {
   /// nothing.
   send: "launch" | "typed" | "pasted" | "none";
   /// Runs while the history is still being written, before a typed prompt.
-  duringDrain?: (terminal: TmuxSession, committed: () => boolean) => Promise<void>;
+  duringDrain?: (terminal: TmuxSession, committed: () => boolean, releaseFill: () => void) => Promise<void>;
   /// Types `DRAIN_TYPED` while the frame after the prompt is written.
   typeDuringFinish?: boolean;
   /// `duringDrain` writes the rest of the history itself, so a typed
@@ -19541,6 +19541,14 @@ async function resumeLongHistory(options: DrainCase) {
   };
   const tracePath = join(root, "resume.trace");
   const stderrPath = join(root, "resume.stderr");
+  const holdHistoryFill = (options.send === "typed" || options.send === "pasted") && !options.typeDuringFinish;
+  const historyFillReleasePath = join(root, "history-fill.release");
+  let fillReleased = !holdHistoryFill;
+  const releaseFill = () => {
+    if (fillReleased) return;
+    fillReleased = true;
+    writeFileSync(historyFillReleasePath, "1");
+  };
   writeFileSync(tracePath, "");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -19550,14 +19558,6 @@ async function resumeLongHistory(options: DrainCase) {
     expect(code).toBe(0);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
-    const holdHistoryFill = (options.send === "typed" || options.send === "pasted") && !options.typeDuringFinish;
-    const historyFillReleasePath = join(root, "history-fill.release");
-    let fillReleased = !holdHistoryFill;
-    const releaseFill = () => {
-      if (fillReleased) return;
-      fillReleased = true;
-      writeFileSync(historyFillReleasePath, "1");
-    };
     const terminalEnv = {
       ...env,
       FX_TRACE_LOG: tracePath,
@@ -19580,7 +19580,7 @@ async function resumeLongHistory(options: DrainCase) {
       await terminal.sendLiteral(DRAIN_TYPED);
     }
     if (options.send !== "launch") await terminal.waitForComposer(TIMEOUT);
-    await options.duringDrain?.(terminal, committed);
+    await options.duringDrain?.(terminal, committed, releaseFill);
     if (options.send !== "none") {
       if (options.send === "typed") {
         // Unless `duringDrain` wrote it, the history is still being written,
@@ -19618,6 +19618,7 @@ async function resumeLongHistory(options: DrainCase) {
     passed = true;
     return { scrollback: drainScrollbackFacts(scrollback, options.lines), pastedScrollback, frames };
   } finally {
+    releaseFill();
     if (!passed) console.error(`resume drain evidence kept: ${root}; steps=${steps} held=${held}`);
     hold.dispose();
     await terminal?.kill();
@@ -19672,8 +19673,11 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       send: "typed",
       drainEndsBeforeSend: true,
       sliceBytes: DRAIN_MID_SLICE_BYTES,
-      duringDrain: async (terminal, committed) => {
+      duringDrain: async (terminal, committed, releaseFill) => {
         expect(committed()).toBe(false);
+        // Release the test hold right before resizing so the resize replay
+        // exercises an unheld active fill rather than staying paused.
+        releaseFill();
         await terminal.resizeWindow(100, 30);
         await waitForCondition(committed, "the history after the resize");
         await terminal.resizeWindow(100, 40);
