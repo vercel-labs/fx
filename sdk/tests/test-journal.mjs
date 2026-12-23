@@ -2018,7 +2018,7 @@ test("a cancel during a retry wait is stored before the turn's end, or the end i
     // The core says it waits to send the request again.
     const onEvent = (event) => {
       if (event.type !== "acp.receive") return;
-      if (event.message?.method === "session/update" && /retry/i.test(JSON.stringify(event.message.params))) waiting();
+      if (event.message?.method === "session/update" && /retry|· in \d+s \(try /i.test(JSON.stringify(event.message.params))) waiting();
       if (cancelSent && event.message?.method === "libfx/journal_append") afterCancel.push(...event.message.params.events.map((sent) => sent.type));
     };
     const journal = eventJournal();

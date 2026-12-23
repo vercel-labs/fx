@@ -181,13 +181,6 @@ pub const Monitor = struct {
     /// without blocking non-OSC11 user keys (`z`, arrows, etc.).
     osc11_tail_discard_until_ms: i64 = 0,
     osc11_tail_saw_esc: bool = false,
-    /// Snapshot of the confirmed OSC 11 prefix + post-cap tail bytes (up to
-    /// `max_candidate_bytes`) so clean ST/BEL termination of a slow equal-channel
-    /// reply (`d1_900`) can verify no stray user digit was absorbed before
-    /// clearing the transient decision guard (`RULES.md` R3.8, R4.1).
-    osc11_tail_buf: [max_candidate_bytes]u8 = undefined,
-    osc11_tail_len: u8 = 0,
-    osc11_tail_overflowed: bool = false,
     /// Tracks `0x1b` while an abandoned control string is awaiting BEL/ST on
     /// the composer so a real ST terminator clears provenance cleanly.
     abandoned_saw_esc: bool = false,
@@ -251,13 +244,26 @@ pub const Monitor = struct {
     /// arriving at ledger 0 never underflow).
     da1_sent: u64 = 0,
     da1_received: u64 = 0,
-    /// Session's canonical DA1 reply learned outside decision/auth surfaces
-    /// (e.g. `\x1b[?62;22c` at launch). On a focused decision/auth surface, any
-    /// DA1 that spans a read boundary/gap OR deviates from this baseline (or
-    /// arrives before a baseline is known) latches the sticky guard (`RULES.md`
-    /// R3.8, R4.1).
+    /// Session's canonical DA1 reply learned from a single-read, whole-read,
+    /// grammar-valid DA1 reply (e.g. `\x1b[?62;22c` at launch). Once learned,
+    /// it is never overwritten for the session. On a focused decision/auth
+    /// surface, any DA1 that spans a read boundary/gap OR deviates from this
+    /// baseline (or arrives before a baseline is known) latches the sticky
+    /// guard (`RULES.md` R3.8, R4.1).
     canonical_da1: [32]u8 = undefined,
     canonical_da1_len: u8 = 0,
+    /// Candidate baseline captured within the current read delivery; promoted
+    /// to `canonical_da1` at `noteDeliveryEnd()` only if the entire read
+    /// contained zero forwarded (non-reply/user) bytes.
+    pending_canonical_da1: [32]u8 = undefined,
+    pending_canonical_da1_len: u8 = 0,
+    read_had_forwarded_byte: bool = false,
+    da1_trusted_pending_on_decision: bool = false,
+    /// True once non-decision (composer) user input has been forwarded in this
+    /// session, distinguishing a launch-resumed decision surface (`fx -c` /
+    /// `--resume`, where no composer input preceded frame 1) from an approval
+    /// opened after user typing when launch DA1 was suppressed (`RULES.md` R4.1).
+    saw_composer_input: bool = false,
     /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
     /// (for callers like `beginDecisionFence()` that do not take an injected
     /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
@@ -274,6 +280,11 @@ pub const Monitor = struct {
     /// drain fence (armed only when a cursor probe ran since the last cleared
     /// fence, and cleared by the DA1 ledger alone, `RULES.md` R4.1).
     cpr_fence_target: ?u64 = null,
+    /// Target `da1_sent` position carried over to the composer when an untrusted
+    /// `Esc` cancels a decision surface while `cpr_fence_target` is still
+    /// unanswered, so late CPR tail fragments (`21;1R`, `[21;1R`) are absorbed
+    /// instead of leaking into the composer draft (`RULES.md` R4.1, R3.8).
+    composer_cpr_drain_target: ?u64 = null,
     /// True once a CPR drain fence was armed for the active decision surface
     /// (so an uncertain DA1 write fails closed only when a probe actually ran).
     cpr_fence_armed: bool = false,
@@ -485,8 +496,6 @@ pub const Monitor = struct {
         self.osc11_introducer_seen = false;
         self.osc11_tail_discard_until_ms = 0;
         self.osc11_tail_saw_esc = false;
-        self.osc11_tail_len = 0;
-        self.osc11_tail_overflowed = false;
         self.armExpectedDa1(now_ms);
     }
 
@@ -599,6 +608,23 @@ pub const Monitor = struct {
             .awaiting_response_fence, .awaiting_background => true,
             .idle, .background_ready, .awaiting_report => false,
         };
+    }
+
+    pub fn noteComposerUserInput(self: *Monitor) void {
+        self.saw_composer_input = true;
+    }
+
+    /// Marks that the current read delivery contained at least one byte that
+    /// passed upstream reply owners (`theme_monitor`, `launch_cursor`,
+    /// `cursor_probe`) into `terminal_action_decoder`, so any DA1 seen in the
+    /// same read cannot establish the session DA1 baseline (`RULES.md` R4.1).
+    pub fn noteReadHadNonReplyByte(self: *Monitor) void {
+        self.read_had_forwarded_byte = true;
+        self.pending_canonical_da1_len = 0;
+        if (self.da1_trusted_pending_on_decision) {
+            self.osc11_filter_sticky_drop = true;
+            self.da1_trusted_pending_on_decision = false;
+        }
     }
 
     pub fn canonicalDa1(self: *const Monitor) []const u8 {
@@ -776,6 +802,7 @@ pub const Monitor = struct {
     }
 
     pub fn beginDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
+        self.composer_cpr_drain_target = null;
         self.recordDa1SentWithProbeSnapshot(probes_started);
         self.decision_fence_target = self.da1_sent;
         self.decision_fence_decrpm_confirmed = false;
@@ -790,6 +817,7 @@ pub const Monitor = struct {
     /// `beginDecisionFenceWithProbes`. Callers invoke this only when at least
     /// one cursor probe remains unfenced (`RULES.md` R4.1).
     pub fn armCprFenceAtCurrentDa1(self: *Monitor) void {
+        self.composer_cpr_drain_target = null;
         self.cpr_fence_target = self.da1_sent;
         self.cpr_fence_armed = true;
         debug_trace.logf(
@@ -820,6 +848,7 @@ pub const Monitor = struct {
     /// CPR drain fence (used under tmux or when DEC mode 5522 is not enabled
     /// and a cursor probe was issued prior to the decision surface, R4.1).
     pub fn beginCprOnlyDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
+        self.composer_cpr_drain_target = null;
         self.recordDa1SentWithProbeSnapshot(probes_started);
         self.cpr_fence_target = self.da1_sent;
         self.cpr_fence_armed = true;
@@ -875,6 +904,30 @@ pub const Monitor = struct {
     /// True while a decision/auth surface's CPR drain fence was armed and has
     /// not yet been satisfied by its matching DA1 reply (or the process DA1
     /// ledger became unknown after a cut/failed write, failing closed per R4.1).
+    /// Transfers a still-pending decision CPR fence to a composer-side drain
+    /// fence when an untrusted `Esc` cancels and closes a decision surface
+    /// before DA1 proves earlier CPR bytes have drained (`RULES.md` R4.1, R3.8).
+    pub fn armComposerCprDrainFromPendingFence(self: *Monitor) void {
+        if (self.cpr_fence_target) |target| {
+            if (!self.da1_ledger_unknown and self.da1_received < target) {
+                self.composer_cpr_drain_target = target;
+                debug_trace.logf(
+                    "theme",
+                    "composer_cpr_drain_started target={d} received={d}",
+                    .{ target, self.da1_received },
+                );
+            }
+        }
+    }
+
+    pub fn composerCprDrainPending(self: *const Monitor) bool {
+        return self.composer_cpr_drain_target != null;
+    }
+
+    pub fn clearComposerCprDrain(self: *Monitor) void {
+        self.composer_cpr_drain_target = null;
+    }
+
     pub fn cprFencePending(self: *const Monitor) bool {
         return self.cpr_fence_target != null or (self.cpr_fence_armed and self.da1_ledger_unknown);
     }
@@ -900,12 +953,24 @@ pub const Monitor = struct {
 
     /// Marks any incomplete candidate held at the end of a terminal read
     /// delivery as held across a read boundary so downstream decoders preserve
-    /// gap provenance when the candidate is later forwarded (`RULES.md` R3.8,
-    /// R4.1).
+    /// gap provenance when the candidate is later forwarded, and promotes a
+    /// clean whole-read DA1 baseline captured during that delivery (`RULES.md`
+    /// R3.8, R4.1).
     pub fn noteDeliveryEnd(self: *Monitor) void {
         if (self.candidate_len > 0) {
             self.candidate_held_across_gap = true;
         }
+        if (self.canonical_da1_len == 0 and
+            self.pending_canonical_da1_len > 0 and
+            !self.read_had_forwarded_byte)
+        {
+            const n = self.pending_canonical_da1_len;
+            @memcpy(self.canonical_da1[0..n], self.pending_canonical_da1[0..n]);
+            self.canonical_da1_len = n;
+        }
+        self.pending_canonical_da1_len = 0;
+        self.read_had_forwarded_byte = false;
+        self.da1_trusted_pending_on_decision = false;
     }
 
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
@@ -913,6 +978,10 @@ pub const Monitor = struct {
     }
 
     pub fn feedWithSurface(self: *Monitor, byte: u8, now_ms: i64, decision_surface_focused: bool) FeedResult {
+        return self.feedWithSurfaceInner(byte, now_ms, decision_surface_focused);
+    }
+
+    fn feedWithSurfaceInner(self: *Monitor, byte: u8, now_ms: i64, decision_surface_focused: bool) FeedResult {
         if (!self.enabled) return forwardByte(byte);
         // If an abandoned control string is persisting while composer has focus,
         // clear it only when an actual BEL/ST terminator arrives on the wire.
@@ -964,16 +1033,15 @@ pub const Monitor = struct {
             } else if (self.osc11_tail_saw_esc) {
                 self.osc11_tail_saw_esc = false;
                 if (byte == '\\') {
-                    self.appendOsc11TailByte(0x1b);
-                    self.appendOsc11TailByte('\\');
-                    const clean = !self.osc11_tail_overflowed and
-                        osc11ReplyHasCleanEqualChannels(self.osc11_tail_buf[0..self.osc11_tail_len]);
                     self.clearOsc11TailState();
-                    if (clean) {
+                    if (decision_surface_focused) {
+                        // A post-cap OSC 11 tail spanned the 15 s cap and read
+                        // boundaries, so ST completion must latch the sticky
+                        // guard regardless of syntactic validity (`RULES.md` R3.8, R4.1).
+                        self.osc11_filter_sticky_drop = true;
+                    } else {
                         self.osc11_filter_held_byte = false;
                         self.osc11_clean_reply_completed = true;
-                    } else {
-                        self.osc11_filter_sticky_drop = true;
                     }
                     return .consumed;
                 }
@@ -999,15 +1067,15 @@ pub const Monitor = struct {
                 self.osc11_filter_sticky_drop = true;
                 return forwardByte(byte);
             } else if (byte == 0x07) {
-                self.appendOsc11TailByte(0x07);
-                const clean = !self.osc11_tail_overflowed and
-                    osc11ReplyHasCleanEqualChannels(self.osc11_tail_buf[0..self.osc11_tail_len]);
                 self.clearOsc11TailState();
-                if (clean) {
+                if (decision_surface_focused) {
+                    // A post-cap OSC 11 tail spanned the 15 s cap and read
+                    // boundaries, so BEL completion must latch the sticky guard
+                    // regardless of syntactic validity (`RULES.md` R3.8, R4.1).
+                    self.osc11_filter_sticky_drop = true;
+                } else {
                     self.osc11_filter_held_byte = false;
                     self.osc11_clean_reply_completed = true;
-                } else {
-                    self.osc11_filter_sticky_drop = true;
                 }
                 return .consumed;
             } else if (byte == 0x1b) {
@@ -1015,7 +1083,6 @@ pub const Monitor = struct {
                 self.osc11_filter_held_byte = true;
                 return .pending;
             } else if (isOsc11BodyByte(byte)) {
-                self.appendOsc11TailByte(byte);
                 self.osc11_filter_held_byte = true;
                 return .consumed;
             } else {
@@ -1207,8 +1274,7 @@ pub const Monitor = struct {
                 .none => if (clipboard_start) return self.dropBrokenClipboardStart(byte, now_ms),
                 .pending => return .pending,
                 .packet => {
-                    self.candidate_len = 0;
-                    self.candidate_deadline_ms = 0;
+                    self.clearCandidate();
                     self.decision_fence_decrpm_confirmed = false;
                     return .clipboard_packet;
                 },
@@ -1232,14 +1298,18 @@ pub const Monitor = struct {
             .none => {},
             .pending => return .pending,
             .other => {
-                self.candidate_len = 0;
-                self.candidate_deadline_ms = 0;
+                if (decision_surface_focused and self.candidate_held_across_gap) {
+                    self.osc11_filter_sticky_drop = true;
+                }
+                self.clearCandidate();
                 self.decision_fence_decrpm_confirmed = false;
                 return .consumed;
             },
             .supported, .unsupported => |reply| {
-                self.candidate_len = 0;
-                self.candidate_deadline_ms = 0;
+                if (decision_surface_focused and self.candidate_held_across_gap) {
+                    self.osc11_filter_sticky_drop = true;
+                }
+                self.clearCandidate();
                 self.decision_fence_decrpm_confirmed = false;
                 self.image_reply_expected = false;
                 return .{ .image_support = reply == .supported };
@@ -1249,18 +1319,39 @@ pub const Monitor = struct {
         switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
             .pending => return .pending,
             .complete => {
-                // Record the session's canonical DA1 reply outside decision
-                // surfaces. On a focused decision/auth surface, latch the
-                // sticky guard if the DA1 spanned a read boundary/gap (even if
-                // canonical) OR if it deviates from the session baseline (or no
-                // baseline was observed yet), including single-read coalesced
-                // replies (`RULES.md` R3.8, R4.1).
-                if (!decision_surface_focused and self.canonical_da1_len == 0 and candidate.len <= self.canonical_da1.len) {
-                    @memcpy(self.canonical_da1[0..candidate.len], candidate);
-                    self.canonical_da1_len = @intCast(candidate.len);
+                // Learn the session's canonical DA1 baseline ONLY from a reply
+                // that (a) arrived in one read (`!candidate_held_across_gap`),
+                // (b) was part of a read with zero forwarded/user bytes
+                // (promoted at `noteDeliveryEnd()`), (c) arrived outside any
+                // decision/auth surface OR answered startup's `from_launch_probe`
+                // on a launch-resumed decision surface (`da1_received == 0`),
+                // and (d) passes `isValidCanonicalDa1` (known conformance class
+                // and attribute codes). Once learned, never overwrite it.
+                const valid_grammar = isValidCanonicalDa1(candidate);
+                const is_launch_probe_first_da1 = self.da1_received == 0 and !self.saw_composer_input and switch (self.query_state) {
+                    .awaiting_background => |query| query.from_launch_probe,
+                    else => false,
+                };
+                if (self.canonical_da1_len == 0 and
+                    self.pending_canonical_da1_len == 0 and
+                    !self.candidate_held_across_gap and
+                    !self.read_had_forwarded_byte and
+                    valid_grammar and
+                    candidate.len <= self.pending_canonical_da1.len and
+                    (!decision_surface_focused or is_launch_probe_first_da1))
+                {
+                    @memcpy(self.pending_canonical_da1[0..candidate.len], candidate);
+                    self.pending_canonical_da1_len = @intCast(candidate.len);
+                    if (decision_surface_focused) self.da1_trusted_pending_on_decision = true;
                 } else if (decision_surface_focused) {
-                    const matches_baseline = self.canonical_da1_len > 0 and
+                    const matches_committed = self.canonical_da1_len > 0 and
                         std.mem.eql(u8, candidate, self.canonical_da1[0..self.canonical_da1_len]);
+                    const matches_pending = !matches_committed and
+                        self.pending_canonical_da1_len > 0 and
+                        !self.read_had_forwarded_byte and
+                        std.mem.eql(u8, candidate, self.pending_canonical_da1[0..self.pending_canonical_da1_len]);
+                    if (matches_pending) self.da1_trusted_pending_on_decision = true;
+                    const matches_baseline = valid_grammar and (matches_committed or matches_pending);
                     if (self.candidate_held_across_gap or !matches_baseline) {
                         self.osc11_filter_sticky_drop = true;
                     }
@@ -1308,6 +1399,16 @@ pub const Monitor = struct {
                         );
                     }
                 }
+                if (self.composer_cpr_drain_target) |target| {
+                    if (!self.da1_ledger_unknown and self.da1_received >= target) {
+                        self.composer_cpr_drain_target = null;
+                        debug_trace.logf(
+                            "theme",
+                            "composer_cpr_drain_cleared received={d} target={d}",
+                            .{ self.da1_received, target },
+                        );
+                    }
+                }
                 return .consumed;
             },
             .invalid => {},
@@ -1340,7 +1441,7 @@ pub const Monitor = struct {
             }
             if (theme_protocol.parseOsc11Response(candidate)) |background| {
                 const clean_channels = osc11ReplyHasCleanEqualChannels(candidate);
-                const spanned_gap = self.candidate_held_across_gap;
+                const spanned_gap = self.candidate_held_across_gap or self.candidate_synthetic_prefix_len > 0;
                 self.clearCandidate();
                 self.expected_osc11_deadline_ms = 0;
                 self.expected_osc11_cap_ms = 0;
@@ -1447,20 +1548,9 @@ pub const Monitor = struct {
         return completed;
     }
 
-    fn appendOsc11TailByte(self: *Monitor, byte: u8) void {
-        if (self.osc11_tail_len < self.osc11_tail_buf.len) {
-            self.osc11_tail_buf[self.osc11_tail_len] = byte;
-            self.osc11_tail_len += 1;
-        } else {
-            self.osc11_tail_overflowed = true;
-        }
-    }
-
     fn clearOsc11TailState(self: *Monitor) void {
         self.osc11_tail_discard_until_ms = 0;
         self.osc11_tail_saw_esc = false;
-        self.osc11_tail_len = 0;
-        self.osc11_tail_overflowed = false;
         self.osc11_unanswered = false;
         self.osc11_introducer_seen = false;
     }
@@ -1496,12 +1586,10 @@ pub const Monitor = struct {
                 if (self.osc11_unanswered and now_ms >= self.expected_osc11_cap_ms) {
                     // Preserve the confirmed prefix across the bounded post-cap
                     // tail window so clean equal-channel ST/BEL completion
-                    // clears the transient guard without a stuck hint, while
-                    // expiry transfers to persistent fail-closed orphan discard.
-                    const copy_len = if (candidate[candidate.len - 1] == 0x1b) candidate.len - 1 else candidate.len;
-                    @memcpy(self.osc11_tail_buf[0..copy_len], candidate[0..copy_len]);
-                    self.osc11_tail_len = @intCast(copy_len);
-                    self.osc11_tail_overflowed = false;
+                    // Discard remaining tail bytes up to BEL/ST/window. On a
+                    // focused decision surface, completion (BEL or ST) latches
+                    // the sticky guard unconditionally, while window expiry
+                    // transfers to persistent fail-closed orphan discard.
                     self.osc11_tail_discard_until_ms = io_mod.addMillis(now_ms, osc11_post_cap_tail_window_ms);
                     self.osc11_tail_saw_esc = candidate[candidate.len - 1] == 0x1b;
                 } else {
@@ -2007,6 +2095,43 @@ fn isOsc11BodyByte(byte: u8) bool {
         '0'...'9', 'a'...'f', 'A'...'F', 'r', 'g', ':', '/', ';', ' ', '#' => true,
         else => false,
     };
+}
+
+/// Validates that a DA1 reply (`\x1b[?Ps;...c`) has a known VT/xterm
+/// conformance class (`1, 4, 6, 7, 12, 60..65`) and only known DEC/xterm
+/// attribute codes (`0..29, 42, 44, 45, 46, 52`) so corrupted replies that
+/// absorbed user digits (e.g. `32`, `232`, `322`, `632`) can never poison
+/// the session DA1 baseline (`RULES.md` R3.8, R4.1).
+fn isValidCanonicalDa1(candidate: []const u8) bool {
+    if (candidate.len < 5 or !std.mem.startsWith(u8, candidate, "\x1b[?") or candidate[candidate.len - 1] != 'c') {
+        return false;
+    }
+    const body = candidate[3 .. candidate.len - 1];
+    if (body.len == 0) return false;
+    var iter = std.mem.splitScalar(u8, body, ';');
+    var first = true;
+    while (iter.next()) |part| {
+        if (part.len == 0) {
+            if (first) return false;
+            continue;
+        }
+        const val = std.fmt.parseUnsigned(u16, part, 10) catch return false;
+        if (first) {
+            first = false;
+            const valid_class = switch (val) {
+                1, 4, 6, 7, 12, 60...65 => true,
+                else => false,
+            };
+            if (!valid_class) return false;
+        } else {
+            const valid_attr = switch (val) {
+                0...29, 42, 44, 45, 46, 52 => true,
+                else => false,
+            };
+            if (!valid_attr) return false;
+        }
+    }
+    return !first;
 }
 
 /// Returns true only when `candidate` is a well-formed `\x1b]11;rgb:R/G/B`
