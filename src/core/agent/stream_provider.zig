@@ -1114,7 +1114,10 @@ pub const Provider = struct {
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
     /// Whose own on-demand compaction writes `model`'s compaction block
-    /// through this provider; null when none does.
+    /// through this provider; null when none does. The only answer to
+    /// whether a compaction asks the provider for its block: callers ask
+    /// `providerCompaction` and never check the provider id themselves. Only
+    /// the AI Gateway stream sets it (`vercel_model_policy.providerCompaction`).
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
     /// A reply `model` wrote keeps its reasoning only after the exact
     /// messages it was written after, for any model whose replies a session

@@ -2298,7 +2298,7 @@ fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32
 
 pub fn liveToolRows(self: anytype) ?u16 {
     if (comptime !@hasField(@TypeOf(self.*), "tail_preview_max_rows")) return null;
-    const last = self.notebook.tool_details.getLastOrNull() orelse return null;
+    const last = self.notebook.tool_details.last() orelse return null;
     const group = last.presentation_group_id orelse return null;
     if (last.origin != .live or group.turn_id <= self.finalizedToolTurnWatermark()) return null;
     const capacity = self.tail_preview_max_rows orelse return null;

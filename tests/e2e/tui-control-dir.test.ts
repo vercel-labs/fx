@@ -40,7 +40,7 @@ interface ControlWait {
   schema: number;
   session_id: string;
   wait_id: string;
-  kind: "question" | "approval" | "route_recovery" | "mcp_elicitation";
+  kind: "question" | "approval" | "route_recovery" | "mcp_elicitation" | "compaction";
   source: string;
   request_id?: number;
   questions?: Array<{

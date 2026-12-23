@@ -103,8 +103,8 @@ pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older
-/// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
-/// the text.
+/// conversation archives, for the first `max_search_phrases` of `phrases`;
+/// the text names any others. Caller owns the text.
 pub fn search(alloc: Allocator, store: Store, phrases: []const []const u8) ![]u8 {
     return records.search(alloc, store, phrases, records.search_result_limit);
 }
@@ -240,6 +240,21 @@ pub const Result = struct {
         self.* = undefined;
     }
 };
+
+/// Whether `compact` finds turns to compact in `history` with these
+/// arguments, as its first step decides, before it reports anything or
+/// sends a request. A typed `/compact` that asks the person first checks
+/// this, so it never asks when there is nothing to compact.
+pub fn findsTurns(alloc: Allocator, history: []const types.HistoryTurn, size: Size, route: model_provider.ProviderSelection, fold_every_turn: bool, trace_ctx: debug_trace.TraceContext) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chosen = if (fold_every_turn)
+        try window.chooseEverything(arena, history, null, size, route)
+    else
+        try window.choose(arena, history, null, size, route, trace_ctx);
+    return chosen != null;
+}
 
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
 /// the model writes the summary. `alloc` owns the result, which the caller
@@ -610,21 +625,10 @@ fn userText(arena: Allocator, message: types.ChatMessage) Allocator.Error![]cons
     const content = message.content orelse "";
     if (message.images.len == 0) return content;
     var notes: std.Io.Writer.Allocating = .init(arena);
-    for (message.images) |image| writeImageNote(&notes.writer, image) catch return error.OutOfMemory;
+    for (message.images) |image| checkpoint.writeImageNote(&notes.writer, image.id, image.savedPath()) catch return error.OutOfMemory;
     const written = notes.written();
     if (agent_frame.isFrame(content)) return std.mem.concat(arena, u8, &.{ content, "\n", written[0 .. written.len - 1] });
     return std.mem.concat(arena, u8, &.{ written, content });
-}
-
-fn writeImageNote(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
-    try writer.print("[There was an image here (Image #{d}), ", .{image.id});
-    const path = image.savedPath() orelse return writer.writeAll("not saved.]\n");
-    // Quoted as in the note each request gives while the image is sent
-    // (`image_attachments.noteAttachmentLocations`): a home folder can hold
-    // spaces or brackets.
-    try writer.writeAll("saved at ");
-    try text_utils.writeJsonCompact(path, writer);
-    try writer.writeAll("; read_file it to see it again.]\n");
 }
 
 /// The user's answers in a question tool's result. None when the result does
@@ -642,6 +646,18 @@ const AnthropicBinds = struct {
     const vtable: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined, .binds_reasoning = bindsReasoning };
     const no_policy: ModelCaller.VTable = .{ .capabilities = undefined, .send = undefined };
 };
+
+test "findsTurns says what compact's first step decides: one turn stays, two leave the older one, and a fold takes every turn" {
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const size: Size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 };
+    const route: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..1], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..2], size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, &history, size, route, false, .{}));
+    try std.testing.expect(try findsTurns(std.testing.allocator, history[0..1], size, route, true, .{}));
+    try std.testing.expect(!try findsTurns(std.testing.allocator, history[0..0], size, route, true, .{}));
+}
 
 test "a kept turn's reasoning counts as bound only when its model's provider binds it" {
     var unused: u8 = 0;

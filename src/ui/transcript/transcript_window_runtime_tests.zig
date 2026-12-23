@@ -1232,7 +1232,7 @@ test "transcript window: the cycle Ctrl+O read moves with its transcript when an
 }
 
 test "a transcript window drop that runs out of memory leaves the transcript as it was" {
-    const backing = std.testing.allocator;
+    const backing = testing_allocator.no_resize;
     var fail_after: usize = 0;
     while (true) : (fail_after += 1) {
         var failing = std.testing.FailingAllocator.init(backing, .{});
