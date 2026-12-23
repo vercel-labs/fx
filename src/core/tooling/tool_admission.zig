@@ -1836,7 +1836,6 @@ fn resolveOrdinaryPermissionOutcome(
     permission_mode: PermissionMode,
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
-    var skip_reversible_auto = false;
     var warning: ?[]const u8 = null;
     if (command_call) {
         const default_outcome = try defaultRunCommandPermissionOutcome(
@@ -1846,10 +1845,7 @@ fn resolveOrdinaryPermissionOutcome(
             permission_mode,
         );
         if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
-        if (default_outcome.warning) |w| {
-            warning = w;
-            skip_reversible_auto = true;
-        } else if (try runCommandContextOrNull(input, arena, call)) |command| {
+        if (try runCommandContextOrNull(input, arena, call)) |command| {
             if (command_effect.startsWithGit(command.command) and
                 try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd))
             {
@@ -1877,8 +1873,7 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            if (!skip_reversible_auto and
-                command.execution_mode == .captured and
+            if (command.execution_mode == .captured and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
@@ -3958,8 +3953,6 @@ fn defaultRunCommandPermissionOutcome(
         // not make safe does not run at all.
         .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto)
             .{ .tool_failure = unsafe_git_hold_output }
-        else if (reason == .git_config_null_byte)
-            .{ .decision = .permission_required, .warning = command_effect.git_config_null_byte_warning }
         else
             .{ .decision = .permission_required },
     };
@@ -10691,7 +10684,7 @@ test "automatic git that safe git refuses is held instead of running plain git" 
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
-test "git config null byte skips reversible auto and routes to review" {
+test "git config null byte runs safe reads directly without warning and warns on reviewed or ask paths" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -10712,8 +10705,28 @@ test "git config null byte skips reversible auto and routes to review" {
     );
     input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
 
-    const call: ToolCall = .{ .id = "nul-git-status", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
-    const caution = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    // Safe direct reads run directly via safe_git with no review and no warning,
+    // including header null bytes, comment null bytes + normal filter, and embedded null bytes.
+    const safe_call: ToolCall = .{ .id = "nul-git-status", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    for ([_][]const u8{
+        "[filter \"x.clean\x00\"]\n\ta = /bin/true\n",
+        "# note\x00\n[filter \"x\"]\n\tclean = /bin/true\n\trequired = true\n",
+        "[filter \"z\x00\"]\n\tclean = /bin/true\n",
+    }) |cfg| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = cfg });
+        const direct = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+        try std.testing.expectEqual(ToolPermissionDecision.once, direct.decision);
+        try std.testing.expect(direct.tool_failure == null);
+        try std.testing.expect(direct.execution_authority.?.run_command == .direct_only);
+        try std.testing.expect(direct.warning == null);
+    }
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    // Commands outside the safe path still route to review with a warning and reviewer evidence.
+    const review_call: ToolCall = .{ .id = "nul-git-diff-word", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git diff --word-diff\",\"profile\":\"clean\"}" };
+    const caution = try requestPermissionOutcome(input, arena, review_call, .auto, &.{});
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, caution.decision);
     try std.testing.expect(caution.tool_failure == null);
@@ -10722,14 +10735,15 @@ test "git config null byte skips reversible auto and routes to review" {
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, fake.git_config_warning.?);
 
     fake.decision = .clear;
-    const cleared = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    const log_call: ToolCall = .{ .id = "nul-git-log-p", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git log -p\",\"profile\":\"clean\"}" };
+    const cleared = try requestPermissionOutcome(input, arena, log_call, .auto, &.{});
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, cleared.decision);
     try std.testing.expect(cleared.execution_authority.?.run_command == .shell_allowed);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, cleared.warning.?);
 
     // Ask mode without a prompter preserves the warning.
-    const ask_no_prompt = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    const ask_no_prompt = try requestPermissionOutcome(input, arena, safe_call, .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, ask_no_prompt.decision);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_no_prompt.warning.?);
 
@@ -10737,7 +10751,7 @@ test "git config null byte skips reversible auto and routes to review" {
     var recording = RecordingPrompter{ .decision = .once };
     var prompt_input = input;
     prompt_input.permission_prompter = recording.personPrompter();
-    const ask_prompted = try requestPermissionOutcome(prompt_input, arena, call, .ask, &.{});
+    const ask_prompted = try requestPermissionOutcome(prompt_input, arena, safe_call, .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.once, ask_prompted.decision);
     try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_prompted.warning.?);
@@ -10745,7 +10759,7 @@ test "git config null byte skips reversible auto and routes to review" {
     fake.invalid = true;
     fake.invalid_reason = .transport_call_failed;
     recording.last_explanation = null;
-    const unavail_prompted = try requestPermissionOutcome(prompt_input, arena, call, .auto, &.{});
+    const unavail_prompted = try requestPermissionOutcome(prompt_input, arena, review_call, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.once, unavail_prompted.decision);
     try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, unavail_prompted.warning.?);
@@ -10759,29 +10773,28 @@ test "git config null byte skips reversible auto and routes to review" {
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, user_outcome.execution_authority.?.run_command.shell_allowed.source);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, user_outcome.warning.?);
 
-    // Embedded null byte in a filter header also routes to review with a warning.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"z\x00\"]\n\tclean = /bin/true\n" });
+    // Allocation failures propagate cleanly on null-byte git admission.
     fake.invalid = false;
     fake.invalid_reason = null;
     fake.decision = .caution;
-    const z_outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, z_outcome.decision);
-    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, z_outcome.warning.?);
-
-    // Allocation failures propagate cleanly on null-byte git admission.
     for ([_]PermissionMode{ .ask, .auto }) |mode| {
         try std.testing.checkAllAllocationFailures(
             testing_allocator.no_resize,
             checkShellAdmissionAllocationFailures,
-            .{ input, call, mode },
+            .{ input, safe_call, mode },
         );
     }
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkShellAdmissionAllocationFailures,
+        .{ input, review_call, .auto },
+    );
 
     // Mixed symlink and null byte stays a hard unsafe_git hold.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.inc", .data = "" });
     try tmp.dir.symLink(std.testing.io, "../../target.inc", "workspace/.git/config.worktree", .{});
     const calls_before_mixed = fake.calls;
-    const mixed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    const mixed = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
     try std.testing.expectEqual(calls_before_mixed, fake.calls);
     try std.testing.expectEqualStrings(unsafe_git_hold_output, mixed.tool_failure.?);
 }
