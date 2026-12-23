@@ -1668,7 +1668,7 @@ class StartupProfileShardTests(unittest.TestCase):
             ),
         )
         self.assertEqual((), shard_startup_scenarios(linux.STARTUP_SCENARIOS, ("tui-resize",)))
-        self.assertEqual((), shard_startup_scenarios(macos.STARTUP_SCENARIOS, ("direct-help",)))
+        self.assertEqual(("direct-help",), shard_startup_scenarios(macos.STARTUP_SCENARIOS, ("direct-help",)))
 
     def write_shard(
         self,
@@ -1711,13 +1711,13 @@ class StartupProfileShardTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(b"status").hexdigest(), hashes["direct-status"])
             self.assertEqual(b"help", (destination / "direct-help.profdata").read_bytes())
 
-    def test_macos_shards_without_startup_profiles_collect_nothing(self) -> None:
+    def test_shards_without_startup_scenarios_collect_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             manifest = root / "manifest.json"
             self.assertEqual(
                 {},
-                collect_startup_profiles((manifest,), ({},), macos.STARTUP_SCENARIOS, root / "out"),
+                collect_startup_profiles((manifest,), ({},), (), root / "out"),
             )
 
     def test_candidate_rejects_missing_duplicate_unexpected_or_changed_profiles(self) -> None:
