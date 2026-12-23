@@ -3871,6 +3871,75 @@ elif cmd == "rename-profile":
         self.assertEqual(3, prep_call_count())
         self.assertEqual(original_bytes, prep_bc.read_bytes())
 
+    def test_warning_probe_captures_stderr_past_default_limit_without_truncating(self) -> None:
+        import dataclasses
+        from scripts.pgso import runner
+        from scripts.pgso.pipeline import _run_cold_pre_minsize_warning_probe
+
+        tc, _, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "probe-large-stderr", selector="file_index")
+        marked_input = paths.logs / "marked-1.bc"
+        marked_input.write_bytes(b"BC\xc0\xde" + b"marked")
+        renamed_profdata = paths.logs / "renamed-1.profdata"
+        renamed_profdata.write_bytes(b"prof")
+
+        warning_count = (runner.MAX_CAPTURED_OUTPUT_CHARS // 90) + 128
+        opt = self._write_exec(
+            "opt-large-stderr",
+            f"""import sys
+for i in range({warning_count}):
+    sys.stderr.write(
+        f"warning: marked.bc: no profile data available for function "
+        f"core.probe.long_function_name_padding_{{i:05d}}__func_{{i}}\\n"
+    )
+""",
+        )
+        tc = dataclasses.replace(tc, opt=opt)
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            stderr = _run_cold_pre_minsize_warning_probe(tc, paths, renamed_profdata, marked_input, attempt=1)
+        log = json.loads((paths.logs / "cold-pre-minsize-probe-1.json").read_text(encoding="utf-8"))
+        self.assertGreater(log["stderr_total_chars"], runner.MAX_CAPTURED_OUTPUT_CHARS)
+        self.assertFalse(log["stderr_truncated"])
+        self.assertIn("core.probe.long_function_name_padding_00000__func_0", stderr)
+        self.assertIn(
+            f"core.probe.long_function_name_padding_{warning_count - 1:05d}__func_{warning_count - 1}",
+            stderr,
+        )
+
+    def test_warning_probe_raises_when_stderr_is_truncated(self) -> None:
+        from scripts.pgso import pipeline as pipe, runner
+
+        tc, _, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "probe-truncated-stderr", selector="file_index")
+        marked_input = paths.logs / "marked-1.bc"
+        marked_input.write_bytes(b"BC\xc0\xde" + b"marked")
+        renamed_profdata = paths.logs / "renamed-1.profdata"
+        renamed_profdata.write_bytes(b"prof")
+
+        captured_kwargs: dict[str, object] = {}
+
+        def fake_run_checked(argv, **kwargs):
+            captured_kwargs.update(kwargs)
+            return runner.CommandResult(
+                argv=tuple(argv),
+                returncode=0,
+                stdout="",
+                stderr="truncated",
+                elapsed_seconds=0.1,
+                stdout_total_chars=0,
+                stderr_total_chars=runner.LARGE_OUTPUT_CHARS + 42,
+                stdout_truncated=False,
+                stderr_truncated=True,
+            )
+
+        with mock.patch.object(pipe, "run_checked", side_effect=fake_run_checked):
+            with self.assertRaises(PgsoError) as caught:
+                pipe._run_cold_pre_minsize_warning_probe(tc, paths, renamed_profdata, marked_input, attempt=1)
+        self.assertEqual(runner.LARGE_OUTPUT_CHARS, captured_kwargs.get("max_capture_chars"))
+        self.assertIn(str(runner.LARGE_OUTPUT_CHARS), str(caught.exception))
+        self.assertIn(str(runner.LARGE_OUTPUT_CHARS + 42), str(caught.exception))
+
 
 
 class ColdPreMinsizeKRootsProtectionTests(unittest.TestCase):
