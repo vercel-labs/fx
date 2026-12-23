@@ -507,8 +507,8 @@ class ZigCacheTests(unittest.TestCase):
         problems = release_cache_problems(files)
         self.assertEqual(
             [
-                f"{name}:40 installs Zig without with:, its version, and use-cache: false on the next lines",
-                f"{name}:43 names a cache: cache-key: pgso-macos-arm64",
+                f"{name}:44 installs Zig without with:, its version, and use-cache: false on the next lines",
+                f"{name}:47 names a cache: cache-key: pgso-macos-arm64",
             ],
             problems,
         )
