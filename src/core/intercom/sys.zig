@@ -55,7 +55,7 @@ pub fn dirStillAt(parent: Io.Dir, dir: Io.Dir, name: []const u8) bool {
         held.dev == at_path.dev and held.ino == at_path.ino;
 }
 
-const FileInfo = struct {
+pub const FileInfo = struct {
     dev: u64,
     ino: u64,
     mode: u32,
@@ -139,13 +139,77 @@ pub fn isRegularOwned(info: FileInfo) bool {
         info.uid == effectiveUid();
 }
 
+/// Whether `info` describes a directory owned by the effective UID.
+pub fn isDirOwned(info: FileInfo) bool {
+    if (comptime !supported) return false;
+    return (info.mode & posix.S.IFMT) == posix.S.IFDIR and info.uid == effectiveUid();
+}
+
+/// Whether `info` describes a symlink owned by the effective UID.
+pub fn isSymlinkOwned(info: FileInfo) bool {
+    if (comptime !supported) return false;
+    return (info.mode & posix.S.IFMT) == posix.S.IFLNK and info.uid == effectiveUid();
+}
+
 /// Whether `info` describes a directory owned by the effective UID with no
 /// group or world permission bits (`mode & 0o077 == 0`).
 fn isDirPrivate(info: FileInfo) bool {
-    if (comptime !supported) return false;
-    return (info.mode & posix.S.IFMT) == posix.S.IFDIR and
-        info.uid == effectiveUid() and
-        (info.mode & 0o077) == 0;
+    return isDirOwned(info) and (info.mode & 0o077) == 0;
+}
+
+const InspectedDir = union(enum) {
+    dir: struct {
+        dir: Io.Dir,
+        writable: bool,
+    },
+    missing,
+    unsafe,
+    other,
+};
+
+/// Opens an existing single-component directory inside `parent` read-only
+/// without following symlinks, classifying missing entries, symlinks or
+/// unowned/unreadable group-or-other-writable entries (`.unsafe`), and open
+/// owned directories with whether group/other write bits (`0o022`) are set.
+pub fn inspectDirAt(parent: Io.Dir, name: []const u8) InspectedDir {
+    if (comptime !supported) return .other;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toSingleComponentName(&z_buf, name) orelse return .other;
+    const fd = rawOpenAt(parent.handle, z, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0) catch |err| return switch (err) {
+        error.FileNotFound => .missing,
+        error.SymLinkLoop, error.NotDir, error.AccessDenied => blk: {
+            const info = statAtNoFollow(parent.handle, name) catch |stat_err| {
+                break :blk if (stat_err == error.FileNotFound) .missing else .other;
+            };
+            const kind = info.mode & posix.S.IFMT;
+            if (kind == posix.S.IFLNK) break :blk .unsafe;
+            if (kind == posix.S.IFDIR and (info.uid != effectiveUid() or (info.mode & 0o022) != 0)) break :blk .unsafe;
+            break :blk .other;
+        },
+        else => .other,
+    };
+    const info = statFd(fd) catch {
+        _ = system.close(fd);
+        return .other;
+    };
+    if ((info.mode & posix.S.IFMT) != posix.S.IFDIR) {
+        _ = system.close(fd);
+        return .other;
+    }
+    if (info.uid != effectiveUid()) {
+        _ = system.close(fd);
+        return .unsafe;
+    }
+    return .{ .dir = .{
+        .dir = .{ .handle = fd },
+        .writable = (info.mode & 0o022) != 0,
+    } };
 }
 
 /// Opens an existing single-component directory inside `parent` without
@@ -504,18 +568,24 @@ pub fn renameAt(old_dir: Io.Dir, old_name: []const u8, new_dir: Io.Dir, new_name
     }
 }
 
-/// Best-effort unlink of `name` inside `dir`.
-pub fn unlinkAt(dir: Io.Dir, name: []const u8) void {
-    if (comptime !supported) return;
+/// Unlinks `name` inside `dir`, returning `true` when the entry was removed.
+pub fn tryUnlinkAt(dir: Io.Dir, name: []const u8) bool {
+    if (comptime !supported) return false;
     var z_buf: [max_name_bytes + 1]u8 = undefined;
-    const z = toSingleComponentName(&z_buf, name) orelse return;
+    const z = toSingleComponentName(&z_buf, name) orelse return false;
     while (true) {
         switch (posix.errno(system.unlinkat(dir.handle, z, 0))) {
+            .SUCCESS => return true,
             .INTR => continue,
-            // Best-effort cleanup: concurrent unlink/ENOENT is expected.
-            else => return,
+            // Best-effort cleanup: concurrent unlink/ENOENT or permission failure returns false.
+            else => return false,
         }
     }
+}
+
+/// Best-effort unlink of `name` inside `dir`.
+pub fn unlinkAt(dir: Io.Dir, name: []const u8) void {
+    _ = tryUnlinkAt(dir, name);
 }
 
 /// Computes the boot-and-namespace-scoped discovery directory name into `buf`.

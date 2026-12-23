@@ -27,7 +27,7 @@ const max_mode_bytes = 32;
 pub const max_host_bytes = 255;
 const max_launch_id_bytes = 64;
 /// Maximum POSIX `AF_UNIX` `sun_path` length excluding trailing NUL.
-const max_doorbell_bytes = 103;
+pub const max_doorbell_bytes = 103;
 
 pub const State = enum { working, idle };
 pub const Blocked = enum { permission, question, hold };
