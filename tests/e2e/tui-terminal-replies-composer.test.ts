@@ -558,3 +558,42 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "Esc and Ctrl+C recover at once from a never-ending private CSI reply and typing works",
+  async () => {
+    await startFx(40, ["ok", "ok"]);
+    const keys = ["\x1b", "\x03"] as const;
+    const words = ["zq9", "wq8"] as const;
+    for (let index = 0; index < keys.length; index += 1) {
+      write("\x1b[?5522;");
+      await Bun.sleep(30);
+      const sentAt = Date.now();
+      write(keys[index]!);
+      if (keys[index] === "\x1b") await Bun.sleep(60);
+      write(`${words[index]}\r`);
+      await waitForRequests(index + 1);
+      expect(Date.now() - sentAt).toBeLessThan(1_500);
+      expect(userText(index)).toBe(words[index]);
+      await waitFor(() => turnsFinished() > index, "the end of the turn");
+    }
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "a never-ending private CSI reply drops after its hold and later typing works",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b[?5522;");
+    await waitFor(() => trace().includes("clipboard reply start dropped"), "the reply to drop after its hold");
+    const sentAt = Date.now();
+    write("Rzq9\r");
+    await waitForRequests(1);
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+    expect(userText(0)).toContain("zq9");
+    expect(userText(0)).not.toContain("5522");
+  },
+  TIMEOUT,
+);
