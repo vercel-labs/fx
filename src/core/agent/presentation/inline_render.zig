@@ -275,13 +275,16 @@ fn noteTurnedOff(alloc: Allocator, turned_off: ?*std.ArrayList(PairSpan), gate: 
     }
 }
 
-/// True when a link, an image, an autolink, or a bare URL parses at `i`.
+/// True when a link, an image, an autolink, or a bare URL candidate starts at `i`.
+/// Bare URLs check candidate extent rather than `isValidLinkUrl` because a cut
+/// before a disqualifying byte (such as an invisible character or length cap)
+/// would make the shorter prefix a valid bare URL.
 fn linkStartsAt(text: []const u8, i: usize, after_opening_delimiter: bool) bool {
     return switch (text[i]) {
         '[' => parseInlineLink(text, i) != null,
         '!' => parseInlineImage(text, i) != null,
         '<' => parseAngleAutolink(text, i) != null,
-        else => parseBareUrl(text, i, after_opening_delimiter) != null,
+        else => bareUrlCandidateEnd(text, i, after_opening_delimiter) != null,
     };
 }
 
@@ -541,12 +544,20 @@ fn tokenize(
         }
 
         if (link_gate.admits(i)) {
-            if (parseBareUrl(text, i, after_opening_delimiter)) |link| {
-                try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .link = .{ .link = link, .visible_prefix = null } });
-                i = link.end;
-                literal_start = i;
-                continue;
+            if (bareUrlCandidateEnd(text, i, after_opening_delimiter)) |end| {
+                const url = text[i..end];
+                if (isValidLinkUrl(url)) {
+                    try flushLiteral(alloc, text, tokens, literal_start, i);
+                    try tokens.append(alloc, .{ .link = .{ .link = .{ .text = url, .url = url, .end = end }, .visible_prefix = null } });
+                    i = end;
+                    literal_start = i;
+                    continue;
+                }
+                // A cut inside a rejected bare URL would drop the disqualifying
+                // byte or length, turning the prefix into a bare URL when shown.
+                if (turned_off) |spans| {
+                    try spans.append(alloc, .{ .start = i, .end = end });
+                }
             }
         }
 
@@ -1984,12 +1995,9 @@ pub fn bareUrlEnd(text: []const u8, start: usize) ?usize {
     return link.end;
 }
 
-/// Bare URL starting at `start`, or null. The extent does not depend on any
-/// emphasis state: it ends at whitespace or a closing bracket, and trailing
-/// punctuation, including `*`, `_`, and `~`, is left outside the link the
-/// way GFM autolinks do, so a delimiter that follows a URL can still close
-/// the span that contains it.
-fn parseBareUrl(text: []const u8, start: usize, after_opening_delimiter: bool) ?InlineLink {
+/// End index of a bare URL candidate starting at `start`, or null when no
+/// bare URL can begin there. Callers validate the slice with `isValidLinkUrl`.
+fn bareUrlCandidateEnd(text: []const u8, start: usize, after_opening_delimiter: bool) ?usize {
     if (!isBareUrlBoundary(text, start, after_opening_delimiter)) return null;
     const scheme_len: usize = if (std.mem.startsWith(u8, text[start..], "https://"))
         "https://".len
@@ -2001,7 +2009,16 @@ fn parseBareUrl(text: []const u8, start: usize, after_opening_delimiter: bool) ?
     var end = start + scheme_len;
     while (end < text.len and !isBareUrlTerminator(text[end])) : (end += 1) {}
     while (end > start + scheme_len and isTrailingBareUrlByte(text[end - 1])) : (end -= 1) {}
+    return end;
+}
 
+/// Bare URL starting at `start`, or null. The extent does not depend on any
+/// emphasis state: it ends at whitespace or a closing bracket, and trailing
+/// punctuation, including `*`, `_`, and `~`, is left outside the link the
+/// way GFM autolinks do, so a delimiter that follows a URL can still close
+/// the span that contains it.
+fn parseBareUrl(text: []const u8, start: usize, after_opening_delimiter: bool) ?InlineLink {
+    const end = bareUrlCandidateEnd(text, start, after_opening_delimiter) orelse return null;
     const url = text[start..end];
     if (!isValidLinkUrl(url)) return null;
     return .{
@@ -2796,6 +2813,17 @@ test "the decided part of an open line shows as the line does when it ends there
 
 test "every saved input of the decided_open_length fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").decided_open_length, max_fuzz_bytes);
+}
+
+test "decided open length does not cut inside a rejected bare URL before its invalid byte" {
+    const cases = [_][]const u8{
+        "https://*a*日\u{00AD}",
+        "https://*a*日\u{00AD} next",
+        "\\[https://*a*日\u{00AD}](bad) x",
+    };
+    for (cases) |line| {
+        try expectDecidedIsShownPrefix(std.testing.allocator, line);
+    }
 }
 
 fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {
