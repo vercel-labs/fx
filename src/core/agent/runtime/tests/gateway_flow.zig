@@ -21157,3 +21157,86 @@ test "processQueuedPrompt clears sign_in_detail across resend retry so subsequen
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
+
+/// Runs a GPT-6 turn whose second request compacts with the provider: one
+/// large earlier turn, two small ones, and a finished step of the turn in
+/// progress. Request 2 asks for the block; request 3 goes on after it.
+fn compactGpt6InTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, model: []const u8, old_assistant: []u8) !void {
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("older request") }, .assistant = @constCast("older answer"), .execution = .{ .tool_steps = &old_steps } } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("middle request") }, .assistant = @constCast("MIDDLE_FACT") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent request") }, .assistant = @constCast("RECENT_FACT") } },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 8_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    hooks.permission_decisions = &.{.once};
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "STEP_RESULT" } }};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+    try runFakePrompt(gateway, hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    try expectBodyContains(gateway, 2, "\"compactionTrigger\":true");
+}
+
+fn savedCompaction(hooks: *const FakeAgentRuntimeDeps) !types.CompactedSummaryHistoryTurn {
+    for (hooks.history_turns.items) |turn| switch (turn) {
+        .compacted_summary => |summary| return summary,
+        else => {},
+    };
+    return error.TestExpectedCompaction;
+}
+
+test "GPT-6.3 Astra's own block takes everything and no turn stays after it; another GPT-6 model keeps its newest turns" {
+    const alloc = std.testing.allocator;
+    const old_assistant = try alloc.alloc(u8, 60_000);
+    defer alloc.free(old_assistant);
+    @memset(old_assistant, 'a');
+    const step_calls = [_]ToolCall{toolCall("STEP_CALL", "read_file", "{\"path\":\"fixture.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &step_calls, .usage = .{ .input_tokens = 12_000, .output_tokens = 100 } },
+        .{ .finish_reason = .length, .usage = .{ .input_tokens = 22_000, .output_tokens = 1_000 } },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block, .generation_id = "gen_block", .usage = .{ .input_tokens = 12_000, .output_tokens = 400 } },
+        .{ .content = "Done", .usage = .{ .input_tokens = 2_000, .output_tokens = 200 } },
+    };
+
+    // Astra drops the reasoning of what follows its own block, so its block
+    // takes the whole request, the step in progress too, and only the
+    // turn's first message follows it.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try compactGpt6InTurn(&gateway, &hooks, "openai/gpt-6.3-astra", old_assistant);
+        const saved = try savedCompaction(&hooks);
+        try std.testing.expectEqual(@as(usize, 0), saved.kept_turns);
+        try std.testing.expectEqual(@as(usize, 3), saved.removed_turn_count);
+        for ([_][]const u8{ "MIDDLE_FACT", "RECENT_FACT", "STEP_RESULT" }) |text| {
+            try expectBodyContains(&gateway, 2, text);
+            try expectBodyNotContains(&gateway, 3, text);
+        }
+    }
+
+    // Sol keeps that reasoning, so its newest turns and the step stay after
+    // the block, as before.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try compactGpt6InTurn(&gateway, &hooks, "openai/gpt-6.1-sol", old_assistant);
+        for ([_][]const u8{ "MIDDLE_FACT", "RECENT_FACT", "STEP_RESULT" }) |text| {
+            try expectBodyNotContains(&gateway, 2, text);
+            try expectBodyContains(&gateway, 3, text);
+        }
+        const saved = try savedCompaction(&hooks);
+        try std.testing.expectEqual(@as(usize, 2), saved.kept_turns);
+        try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
+    }
+}

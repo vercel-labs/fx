@@ -514,6 +514,7 @@ pub const CompactorCaller = struct {
             // provider writes compaction blocks has one
             // (`agent_stream_provider.Provider.providerCompaction`).
             .provider_compaction = self.stream_provider.providerCompaction(self.model),
+            .keeps_turns_after_block = self.stream_provider.keepsTurnsAfterBlock(self.model),
         };
     }
 
