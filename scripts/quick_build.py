@@ -27,7 +27,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from scripts import zig_verbose
+from scripts import child_process, zig_verbose
+from scripts.zig_imports import display
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -38,14 +39,16 @@ LOW_MEMORY_PERCENT = 15
 FOOTPRINT_POLL_SECONDS = 0.03
 FREE_MEMORY_POLL_SECONDS = 0.5
 SOURCE_POLL_SECONDS = 0.2
+CONFIGURE_TIMEOUT_SECONDS = 300
 FIRST_LAUNCH_TIMEOUT_SECONDS = 60
+SYSCTL_TIMEOUT_SECONDS = 10
 MACH_HEADER_BYTES = 32
 LC_BUILD_VERSION = 0x32
 SDK_15_4 = 0x000F0400
 
 
 def say(text: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
+    print(f"[{time.strftime('%H:%M:%S')}] {display(text)}", flush=True)
 
 
 def footprint(pid: int) -> int:
@@ -55,7 +58,8 @@ def footprint(pid: int) -> int:
 
 
 def free_memory_percent() -> int:
-    return int(subprocess.check_output(["sysctl", "-n", "kern.memorystatus_level"]))
+    level = child_process.run(["sysctl", "-n", "kern.memorystatus_level"], timeout_s=SYSCTL_TIMEOUT_SECONDS, check=True)
+    return int(level.stdout)
 
 
 def fx_compile(line: str) -> list[str] | None:
@@ -72,24 +76,20 @@ def compile_command() -> list[str]:
     """The command `zig build` runs to compile fx. It prints the command after
     writing the option files it names and before compiling, so the build is
     stopped there."""
-    build = subprocess.Popen(
+    output = []
+    with child_process.started(
         ["zig", "build", "-Dtarget=x86_64-macos", "-Dupdate-channel=dev", "-Dstrip=true", "-Dtrace-log=false",
          "--verbose", "--prefix", "zig-out/quick-build"],
         cwd=REPO_ROOT, env=zig_verbose.without_color(os.environ),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-    output = []
-    try:
-        for line in build.stdout:
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as build:
+        for raw in build.stream("stdout", CONFIGURE_TIMEOUT_SECONDS):
+            line = raw.decode(errors="replace").rstrip()
             output.append(line)
             if words := fx_compile(line):
                 return words
-    finally:
-        try:
-            os.killpg(build.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        build.wait()
-    sys.exit("quick_build: `zig build` did not reach fx's compile:\n" + "".join(output[-30:]))
+    for line in output[-30:]:
+        print(display(line), file=sys.stderr)
+    sys.exit("quick_build: `zig build` did not reach fx's compile")
 
 
 def compile_fx(command: list[str], cache: Path) -> tuple[Path | None, int, str | None]:
@@ -99,12 +99,11 @@ def compile_fx(command: list[str], cache: Path) -> tuple[Path | None, int, str |
     shutil.rmtree(cache / "o", ignore_errors=True)
     built = cache / "fx"
     peak, stopped, checked = 0, None, 0.0
-    process = subprocess.Popen(
+    with child_process.started(
         ["nice", "-n", "5", *command, "-fno-llvm", "-fno-lld", "--cache-dir", str(cache), f"-femit-bin={built}"],
-        cwd=REPO_ROOT, start_new_session=True)
-    try:
-        while process.poll() is None:
-            used = footprint(process.pid)
+        cwd=REPO_ROOT) as build:
+        while not stopped and not build.wait(FOOTPRINT_POLL_SECONDS):
+            used = footprint(build.process.pid)
             peak = max(peak, used)
             if used > MEMORY_LIMIT_BYTES:
                 stopped = f"it passed the {MEMORY_LIMIT_BYTES / GIB:g} GB limit"
@@ -112,14 +111,7 @@ def compile_fx(command: list[str], cache: Path) -> tuple[Path | None, int, str |
                 checked = time.monotonic()
                 if free_memory_percent() < LOW_MEMORY_PERCENT:
                     stopped = "this Mac is low on memory"
-            if stopped:
-                break
-            time.sleep(FOOTPRINT_POLL_SECONDS)
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-    return (built if process.returncode == 0 else None), peak, stopped
+    return (built if build.process.returncode == 0 else None), peak, stopped
 
 
 def mark_sdk(binary: Path) -> None:
@@ -150,10 +142,10 @@ def install(built: Path, target: Path) -> str | None:
         # Rosetta translates a binary at its first launch. Doing that here
         # makes the person's own launch quick.
         with tempfile.TemporaryDirectory() as home:
-            check = subprocess.run([fresh, "--version"], capture_output=True, text=True,
-                                   env={**os.environ, "HOME": home}, timeout=FIRST_LAUNCH_TIMEOUT_SECONDS)
+            check = child_process.run([fresh, "--version"], timeout_s=FIRST_LAUNCH_TIMEOUT_SECONDS, text=True,
+                                      env={**os.environ, "HOME": home})
         if check.returncode != 0:
-            return check.stderr.strip() or f"exit status {check.returncode}"
+            return " ".join(check.stderr.split()) or f"exit status {check.returncode}"
         fresh.replace(target)
         return None
     except (OSError, subprocess.TimeoutExpired) as error:
