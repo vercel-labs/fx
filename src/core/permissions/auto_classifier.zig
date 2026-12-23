@@ -547,6 +547,8 @@ pub const AttemptLog = struct {
         gateway_reason: review_retry.GatewayReason = .{},
         /// Mirrors `TransportFailure.authentication_rejected`.
         authentication_rejected: bool = false,
+        /// Numeric token counts from the completion, when present (zero prompt/tool text).
+        usage: types.Usage = .{},
     };
 
     items: [capacity]Attempt = undefined,
@@ -598,7 +600,7 @@ const SendReport = struct {
     /// reviewer's answer when the send completed, and empty otherwise;
     /// `failure` says what failed when it did not. With no attempt log and
     /// recording off, this returns before it reads the clock or allocates.
-    fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
+    fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure, usage: types.Usage) void {
         const recording = review_record.enabled();
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
@@ -609,6 +611,7 @@ const SendReport = struct {
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
             .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
+            .usage = usage,
         });
         if (!recording) return;
         review_record.append(.{
@@ -691,6 +694,9 @@ const retry_cancel_poll_ms: u64 = 25;
 /// Tests wait on this virtual boot clock, so a 30-second wait takes no real
 /// time.
 var test_retry_now_ms = std.atomic.Value(u64).init(1_000_000);
+/// Tests offset the monotonic awake clock by this many milliseconds so
+/// deadline-expiry checks run without sleeping.
+var test_awake_offset_ms = std.atomic.Value(i64).init(0);
 
 fn retryNowMs() u64 {
     if (comptime builtin.is_test) return test_retry_now_ms.load(.seq_cst);
@@ -716,11 +722,17 @@ const Retries = struct {
     plan: review_retry.Retry,
     status: ?WaitStatus,
     shown: bool = false,
+    /// Monotonic deadline covering the whole review (first and confirming
+    /// sends). A completed final decision arriving past a single attempt's
+    /// deadline stays valid while this deadline holds.
+    overall_deadline: std.Io.Clock.Timestamp,
 
     fn init(status: ?WaitStatus) Retries {
+        const budget_ms = review_retry.budgetFromValue(io_mod.getenv("FX_TEST_REVIEW_RETRY_BUDGET_MS"));
         return .{
-            .plan = .{ .budget_ms = review_retry.budgetFromValue(io_mod.getenv("FX_TEST_REVIEW_RETRY_BUDGET_MS")) },
+            .plan = .{ .budget_ms = budget_ms },
             .status = status,
+            .overall_deadline = reviewAttemptDeadline(@intCast(@min(budget_ms, std.math.maxInt(u32)))),
         };
     }
 
@@ -910,7 +922,7 @@ pub const Reviewer = struct {
         const transport = self.transport orelse return .{ .invalid = .transport_unconfigured };
         var fallback_cancel = std.atomic.Value(bool).init(false);
         const cancel_flag = self.cancel_flag orelse &fallback_cancel;
-        const deadline = reviewAttemptDeadline(self.timeout_ms);
+        const deadline = reviewAttemptDeadline(review_retry.attemptTimeoutMs(0, null, self.timeout_ms));
         checkBudget(deadline, cancel_flag) catch |err| return constructionFailure(err);
 
         const review_turn = request.review_turn;
@@ -1082,6 +1094,14 @@ pub const Reviewer = struct {
         };
     }
 
+    fn nextAttemptTimeoutMs(self: Reviewer, retries: *const Retries, transport_retries: usize) u32 {
+        return review_retry.attemptTimeoutMs(
+            transport_retries,
+            retries.plan.remainingBudgetMs(retryNowMs()),
+            self.timeout_ms,
+        );
+    }
+
     /// Sends `prompt` and returns its decision. A temporary transport failure
     /// is sent again as `retries` plans, and one malformed completion is
     /// asked again.
@@ -1100,6 +1120,9 @@ pub const Reviewer = struct {
         // included, as `/trace` lists them. The status line's try is the
         // recovery module's (`retries`), which counts across both reviews.
         var attempt: usize = 1;
+        // Counts consecutive retryable transport failures only; read rounds,
+        // malformed-format retries, and `confirmCaution` start fresh at 0.
+        var transport_retries: usize = 0;
         // Each read round rebuilds the payload, so `report.payload` follows it.
         var report: SendReport = .{
             .log = prompt.request.attempt_log,
@@ -1150,7 +1173,7 @@ pub const Reviewer = struct {
                     // A transport that cannot say how its send failed: the
                     // same send is not expected to pass.
                     else => {
-                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) });
+                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) }, .{});
                         return .{ .invalid = .transport_call_failed };
                     },
                 };
@@ -1162,11 +1185,11 @@ pub const Reviewer = struct {
             } });
             switch (transport_outcome) {
                 .cancelled => {
-                    report.finish(attempt, .cancelled, send_started_ms, "", null);
+                    report.finish(attempt, .cancelled, send_started_ms, "", null, .{});
                     return error.Cancelled;
                 },
                 .failed => |failure| {
-                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure);
+                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure, .{});
                     // Only a temporary failure is sent again, with a fresh
                     // deadline, until the review's budget ends
                     // (`tests/tla/auto_classifier/ReviewWait.tla`
@@ -1180,23 +1203,47 @@ pub const Reviewer = struct {
                         return .{ .invalid = failedReason(failure) };
                     }
                     attempt += 1;
+                    transport_retries += 1;
                     debug_trace.logf(
                         "permission",
                         "event=auto_review_transport_retry kind={s} error={s} http_status={d} next_try={?d} target_call_id={s}",
                         .{ @tagName(failure.kind), failure.error_name, failure.http_status, retries.plan.nextTry(), review_turn.target_call_id },
                     );
                     try retries.wait(cancel_flag);
-                    send_deadline = reviewAttemptDeadline(self.timeout_ms);
+                    send_deadline = reviewAttemptDeadline(self.nextAttemptTimeoutMs(retries, transport_retries));
                 },
                 .completion => |*owned| {
                     defer owned.deinit(alloc);
-                    checkBudget(send_deadline, cancel_flag) catch |err| return constructionFailure(err);
+                    const usage = owned.completion.usage;
+                    debug_trace.logf(
+                        "permission",
+                        "event=auto_review_usage target_call_id={s} attempt={d} input_tokens={?d} output_tokens={?d} cache_read_tokens={?d} cache_write_tokens={?d} reasoning_tokens={?d}",
+                        .{
+                            review_turn.target_call_id,
+                            attempt,
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.cache_read_tokens,
+                            usage.cache_write_tokens,
+                            usage.reasoning_tokens,
+                        },
+                    );
+                    // Accept an already-completed final decision unless the
+                    // review was cancelled or its overall retry budget also
+                    // elapsed; `send_deadline` only gates starting another read
+                    // round or malformed-completion retry.
+                    const completion_deadline = if (retries.overall_deadline.raw.nanoseconds > send_deadline.raw.nanoseconds)
+                        retries.overall_deadline
+                    else
+                        send_deadline;
+                    checkBudget(completion_deadline, cancel_flag) catch |err| return constructionFailure(err);
                     // Only a request that offered read_prior_result can make a read round. Each
                     // such round counts at least one read (`StoredReads.read`, even a refused
                     // one), and an offer needs reads left, so there are at most max_stored_reads.
                     // Any other reply, including a read call, goes to parseCompletion.
                     if (offer == .read_only and isReadRound(owned.completion)) {
-                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null);
+                        checkBudget(send_deadline, cancel_flag) catch |err| return constructionFailure(err);
+                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null, usage);
                         try reads.answer(rounds, owned.completion, &follow_up);
                         // Read on while stored answers are unread and time is left; then decide alone.
                         const remaining_ms = max_review_with_reads_ms - (io_mod.milliTimestamp() - started_ms);
@@ -1205,7 +1252,10 @@ pub const Reviewer = struct {
                             .read_only => prompt.read_tools_json,
                             .decision_only => prompt.decision_tools_json,
                         };
-                        send_deadline = reviewAttemptDeadline(@intCast(std.math.clamp(remaining_ms, 1_000, @as(i64, self.timeout_ms))));
+                        transport_retries = 0;
+                        const round_timeout_ms = self.nextAttemptTimeoutMs(retries, 0);
+                        const floor_ms: i64 = @min(@as(i64, review_retry.min_attempt_timeout_ms), @as(i64, round_timeout_ms));
+                        send_deadline = reviewAttemptDeadline(@intCast(std.math.clamp(remaining_ms, floor_ms, @as(i64, round_timeout_ms))));
                         payload = prompt.transport.build_fn(
                             prompt.transport.context,
                             rounds,
@@ -1223,7 +1273,7 @@ pub const Reviewer = struct {
                         continue;
                     }
                     const parsed = try parseCompletion(alloc, owned.completion);
-                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null);
+                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null, usage);
                     if (!recovery_available or parsed != .invalid or !parsed.invalid.is_malformed_completion()) {
                         const decided = switch (quotes) {
                             .checked => try self.requireCautionProof(alloc, parsed, owned.completion, request, prompt.trusted_root_context),
@@ -1231,12 +1281,17 @@ pub const Reviewer = struct {
                         };
                         return reads.holdUnlessRead(alloc, rounds, decided, review_turn.target_call_id);
                     }
+                    checkBudget(send_deadline, cancel_flag) catch |err| return constructionFailure(err);
                     debug_trace.logf(
                         "permission",
                         "event=auto_review_format_retry reason={s} tool_calls={d} content_bytes={d} target_call_id={s}",
                         .{ @tagName(parsed.invalid), owned.completion.tool_calls.len, if (owned.completion.content) |content| content.len else 0, review_turn.target_call_id },
                     );
                     recovery_available = false;
+                    // Reuse the current deadline for the single malformed retry
+                    // while resetting `transport_retries` so a later transport
+                    // failure restarts escalation from 0.
+                    transport_retries = 0;
                     attempt += 1;
                 },
             }
@@ -1260,7 +1315,7 @@ pub const Reviewer = struct {
         errdefer held.deinit(alloc);
         const target_call_id = prompt.request.review_turn.target_call_id;
         debug_trace.logf("permission", "event=auto_review_confirm_start target_call_id={s}", .{target_call_id});
-        var second = try self.decide(alloc, prompt, reviewAttemptDeadline(self.timeout_ms), .unchecked, retries);
+        var second = try self.decide(alloc, prompt, reviewAttemptDeadline(self.nextAttemptTimeoutMs(retries, 0)), .unchecked, retries);
         defer second.deinit(alloc);
         const result: []const u8 = switch (second) {
             .valid => |valid| @tagName(valid.decision),
@@ -2655,11 +2710,26 @@ fn writeXmlElementText(writer: *std.Io.Writer, value: []const u8) !void {
     };
 }
 
+fn awakeNow() std.Io.Clock.Timestamp {
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    if (comptime builtin.is_test) {
+        const offset_ms = test_awake_offset_ms.load(.seq_cst);
+        if (offset_ms != 0) {
+            return .{
+                .clock = .awake,
+                .raw = .fromNanoseconds(now.raw.nanoseconds +| @as(i96, offset_ms) * std.time.ns_per_ms),
+            };
+        }
+    }
+    return now;
+}
+
 fn reviewAttemptDeadline(timeout_ms: u32) std.Io.Clock.Timestamp {
-    return std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+    const now = awakeNow();
+    return .{
         .clock = .awake,
-        .raw = .fromMilliseconds(timeout_ms),
-    });
+        .raw = .fromNanoseconds(now.raw.nanoseconds +| @as(i96, timeout_ms) * std.time.ns_per_ms),
+    };
 }
 
 fn checkBudget(
@@ -2667,7 +2737,7 @@ fn checkBudget(
     cancel_flag: *std.atomic.Value(bool),
 ) error{ Cancelled, TimedOut }!void {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = awakeNow();
     if (now.raw.nanoseconds >= deadline.raw.nanoseconds) return error.TimedOut;
 }
 
@@ -5817,6 +5887,217 @@ test "the attempt log keeps the newest send in its last slot" {
     try std.testing.expectEqual(AttemptLog.capacity + 3, log.sends());
     try std.testing.expectEqual(@as(u32, AttemptLog.capacity + 2), log.last().?.elapsed_ms);
     try std.testing.expectEqual(@as(u32, AttemptLog.capacity - 2), log.slice()[AttemptLog.capacity - 2].elapsed_ms);
+}
+
+test "reviewer escalates transport retry deadlines, resets on format retry, and records completion usage" {
+    const alloc = std.testing.allocator;
+    const State = struct {
+        sends: usize = 0,
+        budgets_ms: [5]i64 = @splat(0),
+        deadlines: [5]i96 = @splat(0),
+        calls: [1]types.ToolCall = undefined,
+
+        fn send(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: []const u8,
+            deadline: std.Io.Clock.Timestamp,
+            _: *std.atomic.Value(bool),
+        ) !TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+            self.budgets_ms[self.sends] = @intCast(@divTrunc(deadline.raw.nanoseconds - now.raw.nanoseconds, std.time.ns_per_ms));
+            self.deadlines[self.sends] = deadline.raw.nanoseconds;
+            self.sends += 1;
+            return switch (self.sends) {
+                1, 2, 4 => .{ .failed = TransportFailure.ofHttpStatus(503, null) },
+                3 => .{ .completion = .{ .completion = .{ .content = "not a tool call" } } },
+                else => {
+                    self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
+                    return .{ .completion = .{ .completion = .{
+                        .tool_calls = &self.calls,
+                        .usage = .{
+                            .input_tokens = 120,
+                            .output_tokens = 15,
+                            .cache_read_tokens = 80,
+                            .cache_write_tokens = 10,
+                            .reasoning_tokens = 5,
+                        },
+                    } } };
+                },
+            };
+        }
+    };
+
+    var state: State = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "review-usage.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+    const reviewer = Reviewer.withTransport(.{
+        .context = &state,
+        .send_fn = State.send,
+        .build_fn = buildTestReviewPayload,
+    }, &cancel, Reviewer.default_timeout_ms);
+    var log: AttemptLog = .{};
+    var request = ProofFixture.request;
+    request.attempt_log = &log;
+
+    var outcome = try reviewer.review(alloc, request);
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
+    try std.testing.expectEqual(@as(usize, 5), state.sends);
+    // 0 -> 10s, 1 -> 20s, 2 -> 30s; malformed retry keeps the exact deadline
+    // of attempt 3 and resets `transport_retries` so the next 503 retries at 20s.
+    try std.testing.expect(state.budgets_ms[0] >= 8_000 and state.budgets_ms[0] <= 11_000);
+    try std.testing.expect(state.budgets_ms[1] >= 18_000 and state.budgets_ms[1] <= 21_000);
+    try std.testing.expect(state.budgets_ms[2] >= 28_000 and state.budgets_ms[2] <= 31_000);
+    try std.testing.expectEqual(state.deadlines[2], state.deadlines[3]);
+    try std.testing.expect(state.budgets_ms[4] >= 18_000 and state.budgets_ms[4] <= 21_000);
+
+    const last_usage = log.last().?.usage;
+    try std.testing.expectEqual(@as(?u64, 120), last_usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 15), last_usage.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 80), last_usage.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 10), last_usage.cache_write_tokens);
+    try std.testing.expectEqual(@as(?u64, 5), last_usage.reasoning_tokens);
+
+    debug_trace.resetForTest();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=auto_review_usage ") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "input_tokens=120 output_tokens=15 cache_read_tokens=80 cache_write_tokens=10 reasoning_tokens=5") != null);
+}
+
+test "slow completion past attempt deadline succeeds within review budget while transport timeout retries" {
+    const alloc = std.testing.allocator;
+    defer test_awake_offset_ms.store(0, .seq_cst);
+
+    const State = struct {
+        const Mode = enum { slow_clear, past_overall, transport_timeouts, slow_cancelled };
+
+        mode: Mode,
+        sends: usize = 0,
+        budgets_ms: [3]i64 = @splat(0),
+        calls: [1]types.ToolCall = undefined,
+
+        fn send(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: []const u8,
+            deadline: std.Io.Clock.Timestamp,
+            cancel_flag: *std.atomic.Value(bool),
+        ) !TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const now = awakeNow();
+            self.budgets_ms[self.sends] = @intCast(@divTrunc(deadline.raw.nanoseconds - now.raw.nanoseconds, std.time.ns_per_ms));
+            self.sends += 1;
+            switch (self.mode) {
+                .slow_clear => _ = test_awake_offset_ms.fetchAdd(15_000, .seq_cst),
+                .past_overall => _ = test_awake_offset_ms.fetchAdd(125_000, .seq_cst),
+                .slow_cancelled => {
+                    _ = test_awake_offset_ms.fetchAdd(15_000, .seq_cst);
+                    cancel_flag.store(true, .seq_cst);
+                },
+                .transport_timeouts => {
+                    if (self.sends == 1) {
+                        _ = test_awake_offset_ms.fetchAdd(10_000, .seq_cst);
+                        return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } };
+                    }
+                    if (self.sends == 2) {
+                        _ = test_awake_offset_ms.fetchAdd(20_000, .seq_cst);
+                        return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } };
+                    }
+                },
+            }
+            self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+        }
+    };
+
+    // Valid decision completing at 15 s (past the 10 s attempt deadline, within
+    // the 120 s overall budget) succeeds without retrying.
+    {
+        test_awake_offset_ms.store(0, .seq_cst);
+        var state: State = .{ .mode = .slow_clear };
+        var cancel = std.atomic.Value(bool).init(false);
+        var log: AttemptLog = .{};
+        var request = ProofFixture.request;
+        request.attempt_log = &log;
+        const reviewer = Reviewer.withTransport(.{
+            .context = &state,
+            .send_fn = State.send,
+            .build_fn = buildTestReviewPayload,
+        }, &cancel, Reviewer.default_timeout_ms);
+        var outcome = try reviewer.review(alloc, request);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), state.sends);
+        try std.testing.expect(state.budgets_ms[0] >= 8_000 and state.budgets_ms[0] <= 11_000);
+        try std.testing.expectEqual(std.meta.Tag(ParseOutcome).valid, std.meta.activeTag(outcome));
+        try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
+        try std.testing.expectEqual(AttemptLog.Result.answered, log.last().?.result);
+    }
+
+    // Completion past the 120 s overall budget still fails closed.
+    {
+        test_awake_offset_ms.store(0, .seq_cst);
+        var state: State = .{ .mode = .past_overall };
+        var cancel = std.atomic.Value(bool).init(false);
+        const reviewer = Reviewer.withTransport(.{
+            .context = &state,
+            .send_fn = State.send,
+            .build_fn = buildTestReviewPayload,
+        }, &cancel, Reviewer.default_timeout_ms);
+        var outcome = try reviewer.review(alloc, ProofFixture.request);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), state.sends);
+        try std.testing.expectEqual(std.meta.Tag(ParseOutcome).invalid, std.meta.activeTag(outcome));
+        try std.testing.expectEqual(InvalidReason.construction_timed_out, outcome.invalid);
+    }
+
+    // A provider that times out at 10 s and 20 s still retries on 10 / 20 / 30 s.
+    {
+        test_awake_offset_ms.store(0, .seq_cst);
+        var state: State = .{ .mode = .transport_timeouts };
+        var cancel = std.atomic.Value(bool).init(false);
+        const reviewer = Reviewer.withTransport(.{
+            .context = &state,
+            .send_fn = State.send,
+            .build_fn = buildTestReviewPayload,
+        }, &cancel, Reviewer.default_timeout_ms);
+        var outcome = try reviewer.review(alloc, ProofFixture.request);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), state.sends);
+        try std.testing.expect(state.budgets_ms[0] >= 8_000 and state.budgets_ms[0] <= 11_000);
+        try std.testing.expect(state.budgets_ms[1] >= 18_000 and state.budgets_ms[1] <= 21_000);
+        try std.testing.expect(state.budgets_ms[2] >= 28_000 and state.budgets_ms[2] <= 31_000);
+        try std.testing.expectEqual(std.meta.Tag(ParseOutcome).valid, std.meta.activeTag(outcome));
+        try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
+    }
+
+    // Cancellation still beats a slow completion returning past the attempt deadline.
+    {
+        test_awake_offset_ms.store(0, .seq_cst);
+        var state: State = .{ .mode = .slow_cancelled };
+        var cancel = std.atomic.Value(bool).init(false);
+        const reviewer = Reviewer.withTransport(.{
+            .context = &state,
+            .send_fn = State.send,
+            .build_fn = buildTestReviewPayload,
+        }, &cancel, Reviewer.default_timeout_ms);
+        try std.testing.expectError(error.Cancelled, reviewer.review(alloc, ProofFixture.request));
+        try std.testing.expectEqual(@as(usize, 1), state.sends);
+    }
 }
 
 test "review sends are labeled by quote mode and answers come from the completion" {
