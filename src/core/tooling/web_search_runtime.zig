@@ -449,7 +449,7 @@ const FakeProvider = struct {
     last_backend: ?web_search_contract.SearchBackendId = null,
     preferred_backends: ?[]const web_search_contract.SearchBackendId = null,
     configured_inputs_seen: bool = false,
-    response_kind: enum { empty, source, incomplete, interleaved_incomplete } = .empty,
+    response_kind: enum { empty, source, zero_usage, incomplete, interleaved_incomplete } = .empty,
     transport_error: ?enum { cancelled, timeout } = null,
 
     fn provider(self: *@This()) web_search_provider.Provider {
@@ -514,6 +514,7 @@ const FakeProvider = struct {
                 }),
                 .usage = .{ .input_tokens = 12, .output_tokens = 34, .web_search_requests = 1 },
             },
+            .zero_usage => .{ .usage = .{ .input_tokens = 0, .output_tokens = 0, .web_search_requests = 1 } },
             .incomplete => .{
                 .content = try alloc.dupe(web_search_contract.ResultItem, &.{
                     .{ .commentary = try alloc.dupe(u8, "partial") },
@@ -835,6 +836,30 @@ test "a web search reply without token counts leaves them out of its trace call"
     // The tool's usage report, which libfx hooks show, still counts them as zero.
     try std.testing.expectEqual(@as(u64, 0), unreported.inner_usage.?.input_tokens);
     try std.testing.expectEqual(@as(u32, 1), unreported.inner_usage.?.web_search_requests);
+}
+
+test "a web search keeps a reported zero in its trace call and a failed one reports no counts" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    var zero_fake = FakeProvider{ .response_kind = .zero_usage };
+    var zero_runtime = fakeRuntime(&zero_fake);
+    var zero = try zero_runtime.execute(alloc, input, &cancel_flag);
+    defer zero.deinit(alloc);
+
+    var failing_fake = FakeProvider{ .transport_error = .timeout };
+    var failing_runtime = fakeRuntime(&failing_fake);
+    try std.testing.expectError(error.TimeoutExpired, failing_runtime.execute(alloc, input, &cancel_flag));
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, 0), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[1].output_tokens);
 }
 
 test "runtime preserves ordered commentary search errors sources and terminal incomplete state" {
