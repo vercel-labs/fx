@@ -2322,6 +2322,10 @@ const App = struct {
                 InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
                 InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, agents.screenAgentOf(self)),
             ),
+            .intercom_wake_ms = if (comptime experiment_build.native and app_intercom_runtime.supported and host_profile.durable_sessions and !host_target.is_wasm)
+                if (IntercomAppRuntime.nextWakeMs(self)) |wake_ms| wake_ms -| io_mod.awakeMilliTimestamp() else null
+            else
+                null,
         };
     }
 

@@ -19,6 +19,7 @@ pub const processId = sys.processId;
 pub const DirStamp = sys.DirStamp;
 pub const openPrivateDirAt = sys.openPrivateDirAt;
 pub const openOrCreatePrivateDirAt = sys.openOrCreatePrivateDirAt;
+pub const randomHex32 = sys.randomHex32;
 
 pub const RecordState = core.RecordState;
 pub const max_handle_bytes = core.max_handle_bytes;
@@ -31,12 +32,23 @@ pub const rate_refill_ms = core.rate_refill_ms;
 pub const rate_burst_ms = core.rate_burst_ms;
 pub const dedup_capacity = core.dedup_capacity;
 pub const lru_capacity = core.lru_capacity;
+pub const debounce_quiet_ms = core.debounce_quiet_ms;
+pub const debounce_max_ms = core.debounce_max_ms;
+pub const max_drain_batch_bytes = core.max_drain_batch_bytes;
+pub const max_idle_watches = core.max_idle_watches;
+pub const idle_watch_ttl_ms = core.idle_watch_ttl_ms;
+pub const watch_probe_interval_ms = core.watch_probe_interval_ms;
 pub const PeerClass = core.PeerClass;
 pub const RejectReason = core.RejectReason;
 pub const DedupRing = core.DedupRing;
 pub const InboundGuardInput = core.InboundGuardInput;
 pub const InboundRejection = core.InboundRejection;
 pub const PeerGuardState = core.PeerGuardState;
+pub const IdleDebounce = core.IdleDebounce;
+pub const WatchState = core.WatchState;
+pub const WatchEvent = core.WatchEvent;
+pub const IdleWatch = core.IdleWatch;
+pub const WatchSet = core.WatchSet;
 
 pub const Contact = contact.Contact;
 pub const State = contact.State;
@@ -79,6 +91,9 @@ pub const PendingEntry = spool.PendingEntry;
 pub const DrainSession = spool.DrainSession;
 pub const hasPendingMail = spool.hasPendingMail;
 pub const spoolEnqueue = spool.enqueue;
+pub const saveWatches = spool.saveWatches;
+pub const loadWatches = spool.loadWatches;
+pub const watcherAlive = spool.watcherAlive;
 
 test {
     _ = contact;

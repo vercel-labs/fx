@@ -591,6 +591,27 @@ fn hasLiveLockForId(io: Io, dir: Io.Dir, id: []const u8) Io.Dir.Iterator.Error!b
     return false;
 }
 
+/// Returns `true` only when some `<id>.<nonce16>.lock` in `dir` is held
+/// exclusively (`.busy` on `LOCK_SH | LOCK_NB`). Returns `false` otherwise so
+/// crashed (`kill -9`) watchers are pruned.
+pub fn hasBusyLockForId(io: Io, dir: Io.Dir, id: []const u8) bool {
+    if (comptime !sys.supported) return false;
+    if (!contact_mod.validId(id)) return false;
+    var it = dir.iterate();
+    var scanned: usize = 0;
+    while (it.next(io) catch return false) |entry| {
+        if (scanned == max_scan_files) break;
+        scanned += 1;
+        const parsed = parseName(entry.name, lock_suffix) orelse continue;
+        if (!std.mem.eql(u8, parsed.id, id)) continue;
+        const lock = sys.openRegularAt(dir, entry.name, false) catch continue;
+        defer lock.close(io);
+        const state = sys.tryLock(lock, false) catch continue;
+        if (state == .busy) return true;
+    }
+    return false;
+}
+
 fn pruneOrphanLock(io: Io, dir: Io.Dir, stem: []const u8) void {
     var lock_buf: [name_buffer_bytes]u8 = undefined;
     var json_buf: [name_buffer_bytes]u8 = undefined;
