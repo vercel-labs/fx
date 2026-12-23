@@ -350,6 +350,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
+          PGSO_BUILD_WORKERS: "2"
           # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
@@ -521,6 +522,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -912,6 +915,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
+          PGSO_BUILD_WORKERS: "2"
           # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
@@ -1083,6 +1087,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -1363,6 +1369,45 @@ jobs:
           retention-days: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && 90 || inputs.evidence-retention-days || 14 }}
 
   # ---- PGSO macOS arm64 (from pgso-macos-arm64.yml) ----
+  pgso-macos-arm64-driver-tests:
+    name: PGSO macos-arm64 / Test the PGSO driver
+    needs: check-version
+    if: >-
+      !cancelled() && (
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
+        (inputs.action == 'pgso' && inputs.target == 'aarch64-macos') ||
+        (inputs.mode == 'pgso' && inputs.target == 'aarch64-macos')
+      )
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.mode == 'pgso' && inputs.ref || '' }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+          tmux: "true"
+
+      - name: Test the PGSO driver
+        env:
+          FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
+        run: python3 -m unittest discover -s scripts/pgso/tests -v
+
   pgso-macos-arm64-seed:
     name: PGSO macos-arm64 / Build seed and plan shards
     needs: check-version
@@ -1403,9 +1448,8 @@ jobs:
           bun: "true"
           hyperfine: "true"
 
-      - name: Test the PGSO driver
-        run: python3 -m unittest discover -s scripts/pgso/tests -v
-
+      # Keep PGSO_BUILD_WORKERS at 1 on macos-15 seed: two concurrent full fx
+      # Zig builds need ~8-9 GiB RSS and OOM a 7 GB macos-15 runner.
       - name: Build immutable seed artifacts
         env:
           # Only release runs ask for it; nightly and dispatched runs build without it.
@@ -1572,6 +1616,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -1788,7 +1834,7 @@ jobs:
 
   pgso-macos-arm64-aggregate:
     name: PGSO macos-arm64 / Aggregate release eligibility
-    needs: [pgso-macos-arm64-candidate, pgso-macos-arm64-behavior, pgso-macos-arm64-measure]
+    needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-behavior, pgso-macos-arm64-measure]
     runs-on: macos-15
     timeout-minutes: 20
     outputs:

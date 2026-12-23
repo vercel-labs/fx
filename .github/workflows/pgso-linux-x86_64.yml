@@ -135,6 +135,7 @@ jobs:
 
       - name: Build immutable seed artifacts
         env:
+          PGSO_BUILD_WORKERS: "2"
           # Only release runs ask for it; nightly and dispatched runs build without it.
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.embed-google-client-secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
         run: |
@@ -292,6 +293,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \

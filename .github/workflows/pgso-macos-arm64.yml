@@ -49,6 +49,33 @@ env:
   FX_SOUND: "0"
 
 jobs:
+  # The driver tests don't feed the candidate, so they run beside it, and
+  # aggregate waits for them.
+  driver-tests:
+    name: Test the PGSO driver
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+          tmux: "true"
+
+      - name: Test the PGSO driver
+        env:
+          FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
+        run: python3 -m unittest discover -s scripts/pgso/tests -v
+
   seed:
     name: Build seed and plan shards
     runs-on: macos-15
@@ -75,9 +102,8 @@ jobs:
           bun: "true"
           hyperfine: "true"
 
-      - name: Test the PGSO driver
-        run: python3 -m unittest discover -s scripts/pgso/tests -v
-
+      # Keep PGSO_BUILD_WORKERS at 1 on macos-15 seed: two concurrent full fx
+      # Zig builds peak at ~8.8 GiB RAM, above macos-15's 7 GB runner limit.
       - name: Build immutable seed artifacts
         env:
           # Only release runs ask for it; nightly and dispatched runs build without it.
@@ -230,6 +256,8 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso-seed/instrumented/fx" "$RUNNER_TEMP/fx-pgso-seed/control/bin/fx"
 
       - name: Build the one production candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.pgso.distributed candidate \
             --seed-dir "$RUNNER_TEMP/fx-pgso-seed" \
@@ -432,7 +460,7 @@ jobs:
 
   aggregate:
     name: Aggregate release eligibility
-    needs: [candidate, behavior, measure]
+    needs: [driver-tests, candidate, behavior, measure]
     runs-on: macos-15
     timeout-minutes: 20
     outputs:
