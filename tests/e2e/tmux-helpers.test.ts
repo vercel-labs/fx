@@ -4825,14 +4825,10 @@ test("sendInterruptEscapePair does not send a third Escape when the confirm repa
     async waitForText() {
       return "esc again to interrupt";
     },
-    async waitForPane(predicate: (pane: string) => boolean, timeoutMs = 5_000) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        const pane = await this.capturePane();
-        if (predicate(pane)) return pane;
-        await Bun.sleep(20);
-      }
-      throw new Error("timed out waiting for pane");
+    async waitForPane(predicate: (pane: string) => boolean) {
+      const pane = await this.capturePane();
+      if (!predicate(pane)) throw new Error("unexpected pane state");
+      return pane;
     },
     async capturePane() {
       return secondSentAt > 0 && Date.now() - secondSentAt >= 350
@@ -4846,34 +4842,36 @@ test("sendInterruptEscapePair does not send a third Escape when the confirm repa
 
 test("sendInterruptEscapePair retries once when the second Escape re-arms and waits for the hint to clear", async () => {
   const sent: string[] = [];
-  let thirdSentAt = 0;
+  let pollsAfterThird = 0;
   let cleared = false;
   const fake = {
     async sendKeys(keys: string) {
       sent.push(keys);
-      if (sent.length === 3) thirdSentAt = Date.now();
     },
     async waitForText() {
       return "esc again to interrupt";
     },
-    async waitForPane(predicate: (pane: string) => boolean, timeoutMs = 5_000) {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
+    async waitForPane(predicate: (pane: string) => boolean) {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
         const pane = await this.capturePane();
         if (predicate(pane)) return pane;
-        await Bun.sleep(20);
+        await Promise.resolve();
       }
       throw new Error("timed out waiting for pane");
     },
     async capturePane() {
-      if (thirdSentAt > 0 && Date.now() - thirdSentAt >= 120) {
-        cleared = true;
-        return "Cancelled";
+      if (sent.length >= 3) {
+        pollsAfterThird += 1;
+        if (pollsAfterThird >= 3) {
+          cleared = true;
+          return "Cancelled";
+        }
       }
       return "esc again to interrupt";
     },
   };
   await TmuxSession.prototype.sendInterruptEscapePair.call(fake as unknown as TmuxSession, 2_000);
   expect(sent).toEqual(["Escape", "Escape", "Escape"]);
+  expect(pollsAfterThird).toBe(3);
   expect(cleared).toBe(true);
 });
