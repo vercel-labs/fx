@@ -570,6 +570,9 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "discard pending paste start marker reason=escape", .{});
                 } else if (escape_parser.isCsiStage(prior_stage)) {
                     debug_trace.logf("input", "discard pending control sequence reason=escape", .{});
+                    if (context.decision_surface_focused) {
+                        ingress.discarded = .before_byte;
+                    }
                 }
                 self.started_ms = context.now_ms;
                 if (escape_parser.isDoubleBareEscapeStage(prior_stage)) {
@@ -635,14 +638,24 @@ pub const Decoder = struct {
                     self.orphan_csi = .{ .active = true, .paste_next = null };
                     debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
                 }
-                const held_csi_non_reply = was_held_csi_gap and
+                const held_csi_non_reply = (was_held_csi_gap or byte < 0x20) and
                     self.stage == 0 and
                     context.decision_surface_focused and
                     resolved == .ignore and
                     escape_parser.isCsiStage(prior_stage) and
                     !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
-                if (held_csi_non_reply) {
-                    debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                const bare_esc_swallowed_key = (escape_parser.isBareEscapeStage(prior_stage) or
+                    escape_parser.isDoubleBareEscapeStage(prior_stage)) and
+                    self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    byte >= 0x20 and byte < 0x7f;
+                if (held_csi_non_reply or bare_esc_swallowed_key) {
+                    if (held_csi_non_reply) {
+                        debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                    } else {
+                        debug_trace.logf("input", "bare escape swallowed printable key on decision surface", .{});
+                    }
                     ingress.discarded = .all;
                 }
                 appendAction(
@@ -650,7 +663,7 @@ pub const Decoder = struct {
                     resolved,
                     was_cancel_pending,
                     if (seq_untrusted) null else chord,
-                    seq_untrusted or held_csi_non_reply,
+                    seq_untrusted or held_csi_non_reply or bare_esc_swallowed_key,
                 );
                 return ingress;
             }
@@ -665,7 +678,7 @@ pub const Decoder = struct {
                         self.orphan_csi = .{ .active = true, .paste_next = null };
                         debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
                     }
-                    const held_csi_non_reply = was_held_csi_gap and
+                    const held_csi_non_reply = (was_held_csi_gap or byte < 0x20) and
                         context.decision_surface_focused and
                         escape_parser.isCsiStage(prior_stage) and
                         !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);

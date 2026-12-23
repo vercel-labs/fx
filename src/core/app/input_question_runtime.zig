@@ -50,6 +50,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 };
                 if (blocks_answer and app.terminal_input_runtime.decisionAffirmativeInputBlocked()) {
                     app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    app.terminal_input_runtime.orphan_discard_hint_shown = true;
                     debug_trace.logf("input", "question_answer_blocked reason=dropped_input_before_enter", .{});
                     try rerenderQuestionBlock(app);
                     return .consumed;

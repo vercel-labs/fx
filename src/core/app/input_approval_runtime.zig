@@ -79,8 +79,10 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         {
                             // Blocking a real affirmative attempt promotes any
                             // transient OSC 11 guard into the sticky guard so
-                            // ST arriving later cannot silently unlock Enter.
+                            // ST arriving later cannot silently unlock Enter
+                            // and the recovery hint is shown immediately.
                             app.terminal_input_runtime.decision_dropped_input_guard = true;
+                            app.terminal_input_runtime.orphan_discard_hint_shown = true;
                             agent.approval_prompt.decision.choice_index = shown_choice;
                             const request_id = if (agent.approval_prompt.request) |request| request.id else 0;
                             traceBlockedAnswer(request_id, decision, "dropped_input_before_enter");

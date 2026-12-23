@@ -5477,6 +5477,7 @@ const App = struct {
                 const now_ms = io_mod.milliTimestamp();
                 switch (launch.feedEventLoop(byte, now_ms)) {
                     .pending => {
+                        if (byte != 0x1b) InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
                         self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
                         return;
                     },
@@ -5486,6 +5487,7 @@ const App = struct {
                         return;
                     },
                     .forward => |forwarded| {
+                        InputAppRuntime.noteReplyHoldPrefixReleased(self, forwarded.held_prefix_len);
                         const batch = forwarded.slice();
                         for (batch, 0..) |forwarded_byte, index| {
                             if (forwarded.held_across_gap and
@@ -5541,6 +5543,7 @@ const App = struct {
         self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(probe_now_ms);
         switch (self.terminal_input_runtime.terminal_cursor_probe.feed(byte)) {
             .pending => {
+                if (byte != 0x1b) InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
                 self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(probe_now_ms);
             },
             .position => |position| {
@@ -5564,6 +5567,7 @@ const App = struct {
     /// Handles the bytes a cursor probe forwards, preserving replay provenance
     /// on held prefix bytes and tracing any remaining bytes once one ends fx.
     fn handleForwardedProbeBatch(self: *App, forwarded: cursor_probe.ForwardBytes) !void {
+        InputAppRuntime.noteReplyHoldPrefixReleased(self, forwarded.held_prefix_len);
         const batch = forwarded.slice();
         for (batch, 0..) |byte, index| {
             if (forwarded.held_across_gap and
@@ -5611,7 +5615,12 @@ const App = struct {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
         self.noteOwnBackground();
-        switch (monitor.feed(byte, now_ms)) {
+        // If an abandoned control string persisted from composer focus, adopt
+        // it into fail-closed orphan discard before handling this byte on a
+        // decision or auth surface (`RULES.md` R4.1).
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+        const decision_focused = InputAppRuntime.decisionSurfaceFocusedForThemeMonitor(self);
+        switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
             .pending, .consumed => {
                 InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
                 if (monitor.takeResponseFence()) {
@@ -5633,6 +5642,7 @@ const App = struct {
             },
             .forward => |forwarded| {
                 InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
+                InputAppRuntime.noteReplyHoldPrefixReleased(self, forwarded.replay_prefix_len);
                 const batch = forwarded.slice();
                 if (batch.len > 0 and batch[0] != 0x1b) {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);

@@ -994,8 +994,7 @@ pub const Runtime = struct {
     pub fn orphanDiscardHintActive(self: *const Runtime) bool {
         return self.terminal_action_decoder.orphanDiscardHintActive() or
             self.cpr_fence_hint_active or
-            self.decision_dropped_input_guard or
-            self.osc11_active_decision_guard;
+            self.decision_dropped_input_guard;
     }
 
     /// Sticky affirmative-submission gate for decision surfaces (`RULES.md`
