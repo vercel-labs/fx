@@ -5730,6 +5730,15 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                     return;
                 }
+                // A request waiting on a timed retry countdown ends on one Esc
+                // so the user can stop a repeating or failing retry immediately.
+                if (recoveryWaitsForRetry(app)) {
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .esc });
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "recovery_waiting");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
                 const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
@@ -5800,6 +5809,12 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        /// Whether the status row shows a timed retry countdown for a failed model request.
+        fn recoveryWaitsForRetry(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().waitsForRetry();
         }
 
         fn recoveryTakesContinue(app: *App) bool {
@@ -22507,6 +22522,28 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
         // The worker keeps the same decision for the turn's saved end.
         try std.testing.expectEqual(@as(?types.CancelQuestion, if (case.asks) .ask else .none), app.agent().worker.cancel_question);
+    }
+}
+
+test "a single Escape cancels a timed retry countdown immediately without cancelling safety review or active retries" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { status: types.RouteRecoveryStatus, cancels_on_first: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .failure = .dropped, .text = types.testRecoveryText("The model repeated itself · retrying in 4s (try 2)") }, .cancels_on_first = true },
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .cancels_on_first = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .failure = .dropped, .own_resend = true, .text = types.testRecoveryText("The model repeated itself · retrying (try 2)") }, .cancels_on_first = false },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(case.status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expectEqual(case.cancels_on_first, app.agent().worker.cancel_requested);
+        if (!case.cancels_on_first) {
+            try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+            try std.testing.expect(app.agent().worker.cancel_requested);
+        }
     }
 }
 

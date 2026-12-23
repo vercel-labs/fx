@@ -256,9 +256,14 @@ const output_limit_continue_text =
     "Its text is above. Continue exactly where it stopped, without repeating it. If you planned to use tools, call them now, one small step at a time.";
 const output_limit_act_now =
     "Think less and take one small step now: one or two tool calls, or a short answer.";
-// Bounded auto-heal after streaming repetition (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
-const repetition_max_auto_heals: usize = 2;
-const repetition_phrase = "The model repeated itself";
+// Status labels and ephemeral retry guidance when a gateway stream is cut for
+// repetition or aggregate size (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+const repetition_cause_text = "The model repeated itself";
+const stream_too_large_cause_text = "Reply exceeded 64 MiB";
+const repetition_retry_guidance =
+    "Last reply repeated and was discarded. " ++ output_limit_smaller_steps;
+const stream_too_large_retry_guidance =
+    "Last reply exceeded the 64 MiB stream limit and was discarded. " ++ output_limit_smaller_steps;
 
 /// The output limit a step's request asks for: fx's raised limit after a cut
 /// reply, or the model's own.
@@ -6836,6 +6841,9 @@ fn settledAttemptToolEvidence(
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
 ) resend_strategy.ToolEvidence {
     const evidence = effectiveRecoveryToolEvidence(preserved, completion, stream_ctx);
+    // Once a prior attempt left an unresolved uncertain call, a later read-only
+    // provider call cannot downgrade it to `.repeatable` (RULES.md R3.3).
+    if (preserved == .uncertain) return .uncertain;
     if (disposition != .interrupted and disposition != .provider_failure) return evidence;
     if (evidence != .uncertain) return evidence;
     const calls: []const types.ToolCall = if (completion) |value| value.tool_calls else &.{};
@@ -13671,8 +13679,6 @@ fn processQueuedPromptLoop(
     // a cut starts the count again
     // (`tests/tla/agent_runtime/OutputLimit.tla` EveryCutGetsNote).
     var output_limit_cuts: usize = 0;
-    // Turn-scoped auto-heal count for streaming repetition (`RepetitionBreaker.tla`).
-    var repetition_auto_heals: usize = 0;
     // The text of replies cut before any tool call, which the reply that
     // finishes the answer completes.
     var continued_answer: ContinuedAnswer = .{};
@@ -14038,6 +14044,10 @@ fn processQueuedPromptLoop(
         var image_refusal_resent_routes: std.ArrayList([]const u8) = .empty;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
+        // Ephemeral per-step guidance after cutting a repetitive or oversized
+        // gateway stream; kept out of `within_turn_suffix` so unbounded retries
+        // never stack duplicate messages or bloat saved sessions.
+        var pending_retry_guidance: ?[]const u8 = null;
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
@@ -14273,6 +14283,12 @@ fn processQueuedPromptLoop(
                 &gateway_messages,
                 recovery_strategy,
             );
+            if (pending_retry_guidance) |guidance| {
+                try gateway_messages.append(overlay_arena, .{
+                    .role = .user,
+                    .content = guidance,
+                });
+            }
             for (gateway_messages.items, 0..) |*message, index| message.request_source = @intCast(index);
             const recovery_source_messages = gateway_messages.items;
             // One image decision per request, read from one capability
@@ -15204,6 +15220,13 @@ fn processQueuedPromptLoop(
                     }
                     break :blk evidence;
                 } else null;
+                const stream_guard_abort = err == error.GatewayStreamRepetition or err == error.GatewayStreamTooLarge;
+                const stream_guard_cause_text: ?[]const u8 = if (err == error.GatewayStreamRepetition)
+                    repetition_cause_text
+                else if (err == error.GatewayStreamTooLarge)
+                    stream_too_large_cause_text
+                else
+                    null;
                 const failure_cause: types.ModelRecoveryCause = if (network_failure) |evidence|
                     switch (evidence.cause) {
                         // Saved sessions name only causes every version reads.
@@ -15211,6 +15234,8 @@ fn processQueuedPromptLoop(
                         .connectivity_lost => .connectivity_lost,
                         .stream_stalled => .provider_stream_timeout,
                     }
+                else if (stream_guard_abort)
+                    .network_interrupted
                 else
                     recovery_cause;
                 const unnamed_os_error = if (gateway_attempt_evidence.network_failure) |evidence|
@@ -15245,6 +15270,8 @@ fn processQueuedPromptLoop(
                         },
                         failure_tool_evidence,
                     )
+                else if (stream_guard_abort)
+                    resend_strategy.select(.possibly_sent, failure_tool_evidence)
                 else
                     null;
                 const replay_safe = network_failure != null and streamReplaySafe(&stream_ctx);
@@ -15260,6 +15287,7 @@ fn processQueuedPromptLoop(
                 // failure is not fx's own, also one whose retry limit ended
                 // the request, and neither is running out of memory.
                 const not_sent = gateway_attempt_evidence.network_failure == null and
+                    !stream_guard_abort and
                     err != error.OutOfMemory and
                     !cancel_requested and
                     gateway_delivery.load() == .definitely_unsent and
@@ -15271,7 +15299,10 @@ fn processQueuedPromptLoop(
                 // turn's error notice did before.
                 const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
                 const not_sent_reason = connection_words orelse failure_diagnostic.humanText(&not_sent_words);
-                const failure_cause_text = if (not_sent) notSentCause(&cause_text_buf, not_sent_reason) else cause_text;
+                const failure_cause_text = if (not_sent)
+                    notSentCause(&cause_text_buf, not_sent_reason)
+                else
+                    stream_guard_cause_text orelse cause_text;
                 // The status line cuts a long reason, and a narrow one shows
                 // none, so the transcript keeps it whole, as the turn's error
                 // notice did before.
@@ -15281,6 +15312,12 @@ fn processQueuedPromptLoop(
                 // thrown error keeps its terminal path.
                 const failure_kind: ?runtime_request_recovery.Failure.Kind = if (network_failure) |evidence|
                     if (evidence.cause == .unreadable_reply) .unreadable else runtime_request_recovery.failureKind(failure_cause)
+                else if (stream_guard_abort)
+                    // Reuse `.dropped` so repetition and 64 MiB cuts share the
+                    // network backoff table and retry status line without
+                    // `.unreadable`'s 3-reply cap or a new saved-record byte
+                    // (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+                    .dropped
                 else if (not_sent)
                     .not_sent
                 else
@@ -15306,80 +15343,9 @@ fn processQueuedPromptLoop(
                         if (will_auto_retry) "true" else "false",
                     },
                 );
-                if (err == error.GatewayStreamRepetition and !cancel_requested) {
-                    const saw_tool = stream_ctx.saw_tool_start;
-                    const saw_provider_tool = stream_ctx.saw_provider_tool_start;
-                    // Never auto-heal or clear `.reconcile_tool` while recovering an uncertain call (RULES.md R3.3).
-                    const reconciling = recovery_strategy == .reconcile_tool or preserved_tool_evidence == .uncertain;
-                    const can_heal = !reconciling and
-                        !reconciliation_tool_violation and
-                        failure_tool_evidence != .uncertain and
-                        repetition_auto_heals < repetition_max_auto_heals;
-                    if (can_heal) {
-                        if (saw_tool) recovery_has_unexecuted_tool_start = true;
-                        try stream_ctx.discardRepetitiveAttempt();
-                        runtime_assistant_stream.endToolsPhase(&stream_ctx);
-                        repetition_auto_heals += 1;
-                        try deps.push_text(deps.ctx, .{ .operational = try arena.print("{s}. Asking the model for smaller steps.\n", .{repetition_phrase}) });
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = try arena.print("Last reply repeated and was discarded. {s}", .{output_limit_smaller_steps}),
-                            .recovery_prompt = true,
-                        });
-                        recovery_strategy = null;
-                        reset_stream_for_next_attempt = false;
-                        call_rows.beginAttempt(&request_recovery);
-                        continue :attempt;
-                    }
+                if (stream_guard_abort) {
                     try stream_ctx.discardRepetitiveAttempt();
                     runtime_assistant_stream.endToolsPhase(&stream_ctx);
-                    if (reconciling) {
-                        try persistRecoveryCheckpoint(
-                            deps,
-                            finalization,
-                            job,
-                            within_turn_suffix.items,
-                            "",
-                            gateway_model,
-                            selected_fast_mode,
-                            attempt_fast_mode,
-                            consumed_attempts,
-                            false,
-                            failure_cause,
-                            recovery_strategy orelse .reconcile_tool,
-                            .uncertain,
-                            step_ctx,
-                            .keep,
-                        );
-                        if (reconciliation_tool_violation) {
-                            try finishUncertainToolReview(
-                                deps,
-                                &request_recovery,
-                                finalization,
-                                &stream_ctx,
-                                arena,
-                                &finish_trace,
-                                failure_diagnostic,
-                            );
-                            return;
-                        }
-                    } else if (!recovery_has_unexecuted_tool_start and saw_tool and !saw_provider_tool) {
-                        try stream_ctx.provisional_statuses.finishUnmatchedRecoveryStarts(deps, stream_ctx.alloc, arena, turn_id, &.{});
-                    }
-                    try finishFailedTurnWithNotice(
-                        deps,
-                        finalization,
-                        arena,
-                        job,
-                        within_turn_suffix.items,
-                        &summary_accumulator,
-                        stop_state,
-                        &finish_trace,
-                        try arena.print("{s}, so fx stopped the turn.", .{repetition_phrase}),
-                        "repetition",
-                        null,
-                    );
-                    return;
                 }
                 if (stop_state.retained_candidate != null) {
                     try copyLatestStopPartial(
@@ -15458,8 +15424,21 @@ fn processQueuedPromptLoop(
                         if (resendFollowsUnexecutedCalls(recovery_strategy)) {
                             recovery_has_unexecuted_tool_start = true;
                         }
+                        if (stream_guard_abort) {
+                            pending_retry_guidance = if (err == error.GatewayStreamRepetition)
+                                repetition_retry_guidance
+                            else
+                                stream_too_large_retry_guidance;
+                        }
+                    } else {
+                        pending_retry_guidance = null;
                     }
-                    reset_stream_for_next_attempt = true;
+                    if (stream_guard_abort) {
+                        reset_stream_for_next_attempt = false;
+                        call_rows.beginAttempt(&request_recovery);
+                    } else {
+                        reset_stream_for_next_attempt = true;
+                    }
                     continue;
                 }
                 if (reconciliation_tool_violation) {

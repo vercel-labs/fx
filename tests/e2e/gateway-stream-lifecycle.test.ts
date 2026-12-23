@@ -21537,14 +21537,16 @@ test("shellResult parses a tool result after a mid-turn <fx-context-update>", as
 describe("streaming repetition breaker", () => {
   const ENCODER = new TextEncoder();
   const STEP_TIMEOUT_MS = 25_000;
+  const LONG_STEP_TIMEOUT_MS = 65_000;
   const TEST_TIMEOUT_MS = 40_000;
+  const LONG_TEST_TIMEOUT_MS = 95_000;
   const DEFAULT_PACED_CHUNKS = 32_000;
   const MAX_EARLY_ABORT_CHUNKS = DEFAULT_PACED_CHUNKS / 4;
   const RECOVERY_NOTE_PATTERN = /small|step|retry|again|repeat|repetit|loop|part|chunk|split/i;
-  const STOP_NOTICE_PATTERN = /repeat|repetit|loop|stuck|stop|abort|halt/i;
 
   type RepetitionRequestBody = {
     maxOutputTokens?: number;
+    toolChoice?: { type?: string };
     prompt: PromptMessage[];
   };
 
@@ -21749,48 +21751,18 @@ describe("streaming repetition breaker", () => {
     expect(note).toMatch(RECOVERY_NOTE_PATTERN);
   }
 
-  function isOperationalOrBannerLine(line: string): boolean {
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed === "Done." || trimmed === "Done") return true;
-    if (
-      /Full access enabled:|Restarted the answer|\basking the model\b|\brestarting\b|\btry \d+\b|\bReadFailed\b/i.test(
-        trimmed,
-      )
-    ) {
-      return true;
-    }
-    if (
-      /\bretry(?:ing)?\b/i.test(trimmed) &&
-      !/\b(?:cannot|can't|will not|won't|not|no more|no further|without|stopped)\s+retry(?:ing)?\b|\bretry\s+limit\b/i.test(
-        trimmed,
-      )
-    ) {
-      return true;
-    }
-    return false;
-  }
-
-  function expectStopNotice(stderr: string, errorField: string | undefined): void {
-    const notice = [stderr, errorField ?? ""]
-      .join("\n")
-      .split("\n")
-      .filter((line) => !isOperationalOrBannerLine(line))
-      .join("\n")
-      .trim();
-    expect(notice.length).toBeGreaterThan(0);
-    expect(notice.toLowerCase()).not.toContain("cancelled by user");
-    expect(notice).toMatch(STOP_NOTICE_PATTERN);
-  }
-
-  function expectNotTransportRetryOrCancel(trace: string, stderr: string): void {
-    expect(trace).not.toContain("recovery=retry_request");
-    expect(trace).not.toContain("retry=true");
+  function expectNotTransportRetryOrCancel(
+    trace: string,
+    stderr: string,
+    expectedReason = "The model repeated itself",
+  ): void {
     expect(trace).not.toContain("event=stale_connection_retry");
     expect(trace).not.toContain("cancel_requested=true");
     expect(trace).not.toContain("cause=cancellation");
     expect(trace).not.toContain("err=Cancelled");
     expect(trace).not.toContain("outcome_kind=interrupted");
-    expect(stderr).not.toMatch(/retrying in \d+s/i);
+    expect(stderr).not.toContain("stopped the turn");
+    expect(stderr).toMatch(new RegExp(`^\\[notice\\] ${expectedReason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} · retrying in \\d+s \\(try 2\\)$`, "m"));
   }
 
   test("unique payloads over 100 KiB on text and edit_file tool input complete without aborting", async () => {
@@ -22362,57 +22334,66 @@ describe("streaming repetition breaker", () => {
     }
   }, TEST_TIMEOUT_MS);
 
-  test("auto-heal stops after two attempts when a third stream also repeats", async () => {
-    const root = createFixtureRoot("rep-cap-three");
+  test("retries five repeating streams with increasing backoff and completes on the sixth good reply", async () => {
+    const root = createFixtureRoot("rep-six-recover");
     const tracePath = join(root.root, "trace.log");
     const streams: PacedStreamState[] = [];
     let step = 0;
     const gateway = startRepetitionGateway(() => {
       step += 1;
-      if (step <= 3) {
-        const unit = makeUnit(`REP_CAP_SENTINEL_${step}_`, 64);
-        const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: `t_cap_${step}`, unit });
+      if (step <= 5) {
+        const unit = makeUnit(`REP_SIX_SENTINEL_${step}_`, 64);
+        const stream = createRepeatedDeltaStream({ eventType: "text-delta", id: `t_six_${step}`, unit });
         streams.push(stream.state);
         return stream.response;
       }
-      return fakeGatewayFinalText("FOURTH_REQUEST_SENTINEL");
+      return fakeGatewayFinalText("SIXTH_REPLY_SUCCEEDED");
     }, { context_window: 1_000_000 });
     try {
       const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Keep trying."], {
         cwd: root.workspace,
         env: repetitionEnv(root, gateway, tracePath),
-        timeoutMs: STEP_TIMEOUT_MS,
+        timeoutMs: LONG_STEP_TIMEOUT_MS,
       });
-      expect(gateway.requestCount()).toBe(3);
-      expect(streams).toHaveLength(3);
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(6);
+      expect(streams).toHaveLength(5);
       for (const stream of streams) {
         await expectAbortedEarly(stream);
       }
-      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(3);
-      expect(result.code).not.toBe(0);
-      expect(result.code).not.toBe(130);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(6);
       const bodies = parsedBodies(gateway);
-      expect(bodies.map((body) => body.maxOutputTokens)).toEqual([undefined, undefined, undefined]);
-      expectRecoveryNote(bodies[0]!, bodies[1]!, "Keep trying.");
-      expectRecoveryNote(bodies[0]!, bodies[2]!, "Keep trying.");
-      expect(JSON.stringify(bodies[1]!.prompt)).not.toContain("REP_CAP_SENTINEL_1");
-      expect(JSON.stringify(bodies[2]!.prompt)).not.toContain("REP_CAP_SENTINEL_1");
-      expect(JSON.stringify(bodies[2]!.prompt)).not.toContain("REP_CAP_SENTINEL_2");
-      expect(result.stdout.trim()).not.toBe("");
+      expect(bodies.map((body) => body.maxOutputTokens)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined]);
+      for (let i = 1; i <= 5; i += 1) {
+        expectRecoveryNote(bodies[0]!, bodies[i]!, "Keep trying.");
+        const serialized = JSON.stringify(bodies[i]!.prompt);
+        expect(serialized).not.toContain("REP_SIX_SENTINEL_");
+        expect(serialized.split("Last reply repeated and was discarded.").length - 1).toBe(1);
+      }
+      const waits: number[] = [];
+      for (let attempt = 2; attempt <= 6; attempt += 1) {
+        const match = result.stderr.match(
+          new RegExp(`^\\[notice\\] The model repeated itself · retrying in (\\d+)s \\(try ${attempt}\\)$`, "m"),
+        );
+        expect(match, `missing wait notice for try ${attempt} in:\n${result.stderr}`).not.toBeNull();
+        waits.push(Number(match![1]));
+      }
+      // Network backoff table is 1, 2, 4, 8, 16s with 80-100% jitter.
+      expect(waits[0]!).toBe(1);
+      expect(waits[2]!).toBeGreaterThan(waits[0]!);
+      expect(waits[4]!).toBeGreaterThan(waits[2]!);
+      expect(waits[4]!).toBeGreaterThanOrEqual(10);
       const json = parseAskJson(result.stdout);
-      expect(json.final_output ?? "").not.toContain("FOURTH_REQUEST_SENTINEL");
-      expect(json.final_output ?? "").not.toContain("REP_CAP_SENTINEL_");
-      expect(json.output ?? "").not.toContain("FOURTH_REQUEST_SENTINEL");
-      expect(json.output ?? "").not.toContain("REP_CAP_SENTINEL_");
-      expectStopNotice(result.stderr, json.error);
+      expect(json.final_output).toBe("SIXTH_REPLY_SUCCEEDED");
+      expect(json.output).not.toContain("REP_SIX_SENTINEL_");
       expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
-  }, TEST_TIMEOUT_MS);
+  }, LONG_TEST_TIMEOUT_MS);
 
-  test("repetition after an unrepeatable provider tool started aborts without auto-healing", async () => {
+  test("repetition after an unrepeatable provider tool retries with tools disabled and finishes cleanly", async () => {
     const root = createFixtureRoot("rep-provider-tool");
     const tracePath = join(root.root, "trace.log");
     const sentinel = "REP_PROV_TOOL_SENTINEL";
@@ -22441,7 +22422,7 @@ describe("streaming repetition breaker", () => {
         stream1 = stream.state;
         return stream.response;
       }
-      return fakeGatewayFinalText("UNEXPECTED_AUTOHEAL_AFTER_PROVIDER_TOOL");
+      return fakeGatewayFinalText("RECONCILED_WITHOUT_TOOLS");
     });
     try {
       const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run provider code."], {
@@ -22450,24 +22431,93 @@ describe("streaming repetition breaker", () => {
         timeoutMs: STEP_TIMEOUT_MS,
       });
       await expectAbortedEarly(stream1);
-      expect(gateway.requestCount()).toBe(1);
-      expect(result.code).not.toBe(0);
-      expect(result.code).not.toBe(130);
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(2);
+      const bodies = parsedBodies(gateway);
+      expect(bodies[1]!.toolChoice).toEqual({ type: "none" });
+      const retryPrompt = JSON.stringify(bodies[1]!.prompt);
+      expect(retryPrompt).toContain("Reconcile the available tool evidence");
+      expect(retryPrompt).not.toContain(sentinel);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).not.toContain("malformed_provider_result");
       expectNotTransportRetryOrCancel(trace, result.stderr);
-      expect(result.stdout.trim()).not.toBe("");
       const json = parseAskJson(result.stdout);
-      expect(json.final_output ?? "").not.toContain(sentinel);
-      expect(json.final_output ?? "").not.toContain("UNEXPECTED_AUTOHEAL_AFTER_PROVIDER_TOOL");
-      expect(json.output ?? "").not.toContain(sentinel);
-      expect(json.output ?? "").not.toContain("UNEXPECTED_AUTOHEAL_AFTER_PROVIDER_TOOL");
-      expectStopNotice(result.stderr, json.error);
+      expect(json.final_output).toBe("RECONCILED_WITHOUT_TOOLS");
+      expect(json.output).not.toContain(sentinel);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TEST_TIMEOUT_MS);
+
+  test("reply larger than 64 MiB waits, retries, and finishes on the next good reply", async () => {
+    const root = createFixtureRoot("rep-over-64mib");
+    const tracePath = join(root.root, "trace.log");
+    const sentinel = "HUGE_STREAM_OVERFLOW_SENTINEL";
+    // Each 1,000-byte segment carries a unique 16-byte tag so no contiguous
+    // 8 KiB run repeats; 4,500 frames of 16 KiB exceed the 64 MiB wire cap.
+    const filler = "a".repeat(984);
+    const segmentsPerFrame = 16;
+    const totalFrames = 4_500;
+    let stream1!: PacedStreamState;
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (step === 1) {
+        const stream = createPacedSseStream({
+          opening: [
+            { type: "text-start", id: "t_huge" },
+            { type: "text-delta", id: "t_huge", delta: `${sentinel}\n` },
+          ],
+          totalChunks: totalFrames,
+          frameAt: (frameIndex) => {
+            let delta = "";
+            const base = frameIndex * segmentsPerFrame;
+            for (let s = 0; s < segmentsPerFrame; s += 1) {
+              delta += `${(base + s).toString(36).padStart(15, "0")}_${filler}`;
+            }
+            return sseFrame({ type: "text-delta", id: "t_huge", delta });
+          },
+          closing: [
+            { type: "text-end", id: "t_huge" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
+          yieldEveryPull: false,
+        });
+        stream1 = stream.state;
+        return stream.response;
+      }
+      return fakeGatewayFinalText("RECOVERED_AFTER_64MIB");
+    }, { context_window: 1_000_000 });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Produce a huge reply."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: LONG_STEP_TIMEOUT_MS,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      if (!stream1.cancelled && !stream1.closed) {
+        await Promise.race([stream1.settled, waitUntil(() => stream1.cancelled || stream1.closed, 5_000)]);
+      }
+      expect(stream1.cancelled || stream1.closed).toBe(true);
+      expect(gateway.completionConnectionCount()).toBeGreaterThanOrEqual(2);
+      expect(gateway.requestCount()).toBe(2);
+      const bodies = parsedBodies(gateway);
+      const retryPrompt = JSON.stringify(bodies[1]!.prompt);
+      expect(retryPrompt).toContain("Last reply exceeded the 64 MiB stream limit and was discarded.");
+      expect(retryPrompt).not.toContain(sentinel);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("termination cause=stream_too_large");
+      expect(trace).not.toContain("termination cause=repetition");
+      expectNotTransportRetryOrCancel(trace, result.stderr, "Reply exceeded 64 MiB");
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("RECOVERED_AFTER_64MIB");
+      expect(json.output).not.toContain(sentinel);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, LONG_TEST_TIMEOUT_MS);
 
   test("large repeated unit reaching 8 KiB in fewer than 16 repetitions after 16 KiB aborts and auto-heals", async () => {
     const root = createFixtureRoot("rep-large-unit");

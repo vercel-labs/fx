@@ -16844,3 +16844,82 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     TIMEOUT * 4,
   );
 });
+
+describe.skipIf(!tmuxAvailable())("TUI streaming repetition recovery", () => {
+  test(
+    "a single Escape cancels a repeating-reply retry wait immediately",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeatingResponse = (attempt: number): Response => {
+        const unit = `TUI_REP_ESC_${attempt}_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH`;
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_${attempt}`, delta: unit.repeat(2) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_${attempt}` })}\n\n`));
+          },
+          pull(controller) {
+            if (cancelled || sent >= 8_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-rep-esc-wait-",
+        [
+          // Three repeats reach the 4s backoff slot (try 4) so Escape lands cleanly during the wait.
+          () => makeRepeatingResponse(1),
+          () => makeRepeatingResponse(2),
+          () => makeRepeatingResponse(3),
+          (body) => {
+            if (body.includes("Follow up after cancel.")) {
+              return fakeGatewayFinalText("FOLLOW_UP_AFTER_ESC_OK");
+            }
+            return fakeGatewayFinalText("SHOULD_NOT_SEND_AFTER_ESC");
+          },
+        ],
+        { width: 100 },
+      );
+
+      await session!.sendText("Start a repeating reply.");
+      await session!.waitForText(/The model repeated itself · retrying in \d+s \(try 4\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+
+      // One Escape stops the timed retry countdown without needing a second press.
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) =>
+          pane.includes("Cancelled") &&
+          !pane.includes("The model repeated itself · retrying in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+      const paneAfterEsc = await session!.capturePane();
+      expect(paneAfterEsc).not.toContain("SHOULD_NOT_SEND_AFTER_ESC");
+      expect(paneAfterEsc).not.toContain("TUI_REP_ESC_3_");
+
+      await session!.sendText("Follow up after cancel.");
+      const paneAfterFollowUp = await session!.waitForReplyAndTurnEnd("FOLLOW_UP_AFTER_ESC_OK", TIMEOUT);
+      expect(paneAfterFollowUp).not.toContain("SHOULD_NOT_SEND_AFTER_ESC");
+      expect(queuedGateway.requests).toHaveLength(4);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+});

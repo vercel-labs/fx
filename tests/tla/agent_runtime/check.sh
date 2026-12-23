@@ -135,9 +135,11 @@ ResponseLanguage response-language-mutation-retry-twice OneCorrection
 ResponseLanguage response-language-mutation-tools-reject CallsKept
 RepetitionBreaker repetition-breaker -
 RepetitionBreaker repetition-breaker-today NoUnboundedRepetition
-RepetitionBreaker repetition-breaker-mutation-no-cap HealsCapped
-RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool NoHealAfterUnrepeatableTool
-RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoHealWhileReconciling
+RepetitionBreaker repetition-breaker-mutation-stops-on-cap NeverStopsOnRepetitionOrSize
+RepetitionBreaker repetition-breaker-mutation-stops-too-large NeverStopsOnRepetitionOrSize
+RepetitionBreaker repetition-breaker-mutation-hot-retry WaitsBeforeRetry
+RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool ToolsOffWhileReconciling
+RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoRetryAfterToolViolation
 RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
 RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
 

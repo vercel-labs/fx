@@ -2999,6 +2999,8 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             if (err == error.GatewayStreamRepetition) {
                 traceSseTermination(.{ .requested_model = model, .ctx = trace_ctx }, "repetition", null);
+            } else if (err == error.GatewayStreamTooLarge) {
+                traceSseTermination(.{ .requested_model = model, .ctx = trace_ctx }, "stream_too_large", null);
             }
             const body_error = transportErrorDetail(req, &response, err);
             if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);

@@ -21449,46 +21449,123 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
     }
 }
 
-test "streaming repetition breaker: auto-heals twice then stops keeping maxOutputTokens unchanged" {
+test "streaming repetition breaker: retries past five repeats with backoff and completes keeping maxOutputTokens unchanged" {
+    const alloc = std.testing.allocator;
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "anthropic/claude-opus-4.6",
+        .capabilities = model_capabilities.resolveCapabilities("anthropic/claude-opus-4.6", .{ .context_window = 200_000, .max_output_tokens = 16_000 }),
+    }};
+    for ([_]usize{ 5, 12 }) |repeats| {
+        const completions = try alloc.alloc(FakeCompletion, repeats + 1);
+        defer alloc.free(completions);
+        for (0..repeats) |i| {
+            completions[i] = .{
+                .chunks = &.{"REP_DRAFT_SENTINEL"},
+                .stream_error_after_chunks = error.GatewayStreamRepetition,
+            };
+        }
+        completions[repeats] = .{ .content = "CLEAN_RECOVERY_REPLY" };
+        var gateway = FakeGateway.init(alloc, completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(repeats + 1, gateway.request_bodies.items.len);
+        for (0..repeats + 1) |i| try expectBodyContains(&gateway, i, "\"maxOutputTokens\":16000");
+        for (1..repeats + 1) |i| {
+            try expectBodyNotContains(&gateway, i, "REP_DRAFT_SENTINEL");
+            const body = gateway.request_bodies.items[i];
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "Last reply repeated and was discarded."));
+        }
+        try std.testing.expect(!fixture.cancel_flag.load(.seq_cst));
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        try expectAnyModuleStatus(&hooks, .waiting, "The model repeated itself · retrying in ");
+        try expectAnyModuleStatus(&hooks, .retrying, "The model repeated itself · retrying (try 6)");
+        if (repeats >= 12) {
+            try expectAnyModuleStatus(&hooks, .retrying, "The model repeated itself · retrying (try 13)");
+        }
+        const statuses = hooks.route_recovery_statuses.items;
+        try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.recovered, statuses[statuses.len - 1].kind);
+        for (hooks.texts.items) |t| {
+            try std.testing.expect(std.mem.find(u8, t, "stopped the turn") == null);
+            try std.testing.expect(std.mem.find(u8, t, "REP_DRAFT_SENTINEL") == null);
+        }
+    }
+}
+
+test "streaming repetition breaker: cancels during backoff wait without sending another request" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
-        .{ .chunks = &.{"REP_DRAFT_1"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
-        .{ .chunks = &.{"REP_DRAFT_2"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
-        .{ .chunks = &.{"REP_DRAFT_3"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
-        .{ .content = "SHOULD_NOT_SEND_4" },
+        .{ .chunks = &.{"REP_WAIT_1"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .chunks = &.{"REP_WAIT_2"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .content = "SHOULD_NOT_SEND_3" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
-    const overrides = [_]ModelCapabilityOverride{.{
-        .model = "anthropic/claude-opus-4.6",
-        .capabilities = model_capabilities.resolveCapabilities("anthropic/claude-opus-4.6", .{ .context_window = 200_000, .max_output_tokens = 16_000 }),
-    }};
-    hooks.available_capability_overrides = &overrides;
-    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.cancel_on_auto_retry_attempt = 2;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    try expectAnyModuleStatus(&hooks, .waiting, "The model repeated itself · retrying in ");
+    for (hooks.texts.items) |t| {
+        try std.testing.expect(std.mem.find(u8, t, "SHOULD_NOT_SEND_3") == null);
+    }
+}
+
+test "streaming repetition breaker: GatewayStreamTooLarge waits and completes on next good reply" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"HUGE_DRAFT_1"}, .stream_error_after_chunks = error.GatewayStreamTooLarge },
+        .{ .chunks = &.{"HUGE_DRAFT_2"}, .stream_error_after_chunks = error.GatewayStreamTooLarge },
+        .{ .content = "SMALL_RECOVERY_REPLY" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
     var fixture = PromptFixture{};
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-    for (0..3) |i| try expectBodyContains(&gateway, i, "\"maxOutputTokens\":16000");
-    try expectBodyNotContains(&gateway, 1, "REP_DRAFT_1");
-    try expectBodyNotContains(&gateway, 2, "REP_DRAFT_1");
-    try expectBodyNotContains(&gateway, 2, "REP_DRAFT_2");
-    try std.testing.expect(!fixture.cancel_flag.load(.seq_cst));
-    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
-    var saw_stop = false;
-    for (hooks.texts.items) |t| {
-        if (std.mem.find(u8, t, "stopped") != null) {
-            saw_stop = true;
-            try std.testing.expect(std.mem.find(u8, t, "repeated") != null);
-            try std.testing.expect(std.mem.find(u8, t, "retry") == null);
-            try std.testing.expect(std.mem.findScalar(u8, t, '\n') == null);
-        }
-    }
-    try std.testing.expect(saw_stop);
+    try expectBodyNotContains(&gateway, 1, "HUGE_DRAFT_1");
+    try expectBodyNotContains(&gateway, 2, "HUGE_DRAFT_2");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[2], "Last reply exceeded the 64 MiB stream limit and was discarded."));
+    try expectAnyModuleStatus(&hooks, .waiting, "Reply exceeded 64 MiB · retrying in ");
+    try expectAnyModuleStatus(&hooks, .retrying, "Reply exceeded 64 MiB · retrying (try 3)");
+    const statuses = hooks.route_recovery_statuses.items;
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.recovered, statuses[statuses.len - 1].kind);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
-test "streaming repetition breaker: blocks auto-heal after provider_tool_result and allows exa_search" {
+test "streaming repetition breaker: respects retry_budget_ms on budgeted hosts" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"REP_BUDGET_1"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .chunks = &.{"REP_BUDGET_2"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+        .{ .chunks = &.{"REP_BUDGET_3"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    var exhausted = false;
+    config.recovery_retry_budget_ms = 1_500;
+    config.recovery_retry_budget_exhausted = &exhausted;
+    try std.testing.expectError(error.GatewayStreamRepetition, runFakePrompt(&gateway, &hooks, config, fixture.job()));
+    try std.testing.expect(exhausted);
+    try std.testing.expect(gateway.request_bodies.items.len <= 2);
+}
+
+test "streaming repetition breaker: retries uncertain provider tool with toolChoice none and keeps exa_search tools" {
     const alloc = std.testing.allocator;
     var exa_call = toolCall("p_exa", "exa_search", "{}");
     exa_call.provenance = .provider_executed;
@@ -21506,6 +21583,7 @@ test "streaming repetition breaker: blocks auto-heal after provider_tool_result 
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
         try expectBodyNotContains(&gateway, 1, "REP_EXA");
+        try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     }
     var prov_call = toolCall("p_code", "code_execution", "{\"code\":\"1\"}");
@@ -21527,33 +21605,52 @@ test "streaming repetition breaker: blocks auto-heal after provider_tool_result 
                 .chunks_after_tool_starts = &.{"REP_CODE"},
                 .stream_error_after_tool_starts = error.GatewayStreamRepetition,
             },
-            .{ .content = "SHOULD_NOT_HEAL" },
+            .{ .chunks = &.{"REP_RECON_AGAIN"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+            .{ .content = "RECONCILED_TEXT_ONLY" },
         };
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.enable_recovery_checkpoint = true;
         defer hooks.deinit();
         var fixture = PromptFixture{};
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
-        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-        try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
+        try expectBodyContains(&gateway, 1, "Reconcile the available tool evidence");
+        try expectBodyContains(&gateway, 2, "\"toolChoice\":{\"type\":\"none\"}");
+        try expectBodyNotContains(&gateway, 2, "REP_CODE");
+        try expectBodyNotContains(&gateway, 2, "REP_RECON_AGAIN");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     }
 }
 
-test "streaming repetition breaker: does not auto-heal or re-enable tools during uncertain-call reconciliation" {
+test "streaming repetition breaker: keeps tools off on clean repeat and pauses with uncertain checkpoint on reconciliation tool violation" {
     const alloc = std.testing.allocator;
     const local_starts = [_]ToolCall{toolCall("local_1", "write_file", "{\"path\":\"a.txt\"}")};
-    for ([_]bool{ true, false }) |with_local_start| {
+    var exa_call = toolCall("p_exa", "exa_search", "{}");
+    exa_call.provenance = .provider_executed;
+    const exa_starts = [_]ToolCall{exa_call};
+    const cases = [_]struct {
+        starts: []const ToolCall,
+        expect_pause: bool,
+    }{
+        .{ .starts = &local_starts, .expect_pause = true },
+        .{ .starts = &exa_starts, .expect_pause = true },
+        .{ .starts = &.{}, .expect_pause = false },
+    };
+    for (cases) |case| {
         const completions = [_]FakeCompletion{
-            if (with_local_start) .{
-                .streamed_tool_starts = &local_starts,
+            if (case.starts.len > 0) .{
+                .streamed_tool_starts = case.starts,
                 .chunks_after_tool_starts = &.{"REP_RECON_TOOL"},
                 .stream_error_after_tool_starts = error.GatewayStreamRepetition,
             } else .{
                 .chunks = &.{"REP_RECON_TEXT"},
                 .stream_error_after_chunks = error.GatewayStreamRepetition,
             },
-            .{ .content = "SHOULD_NOT_SEND_TOOLS" },
+            .{ .content = "RECONCILED_OK" },
         };
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
@@ -21564,16 +21661,22 @@ test "streaming repetition breaker: does not auto-heal or re-enable tools during
         var job = fixture.job();
         job.resumed.checkpoint = resumedCheckpoint(job, "", .uncertain);
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-        // Must not send a second request (which would re-enable tools after clearing reconcile_tool).
-        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
         try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
         try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
-        const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
-        try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
-        if (with_local_start) {
+        if (case.expect_pause) {
+            const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
+            try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
             try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
         } else {
-            try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+            var saw_uncertain = false;
+            for (hooks.recovery_checkpoints.items) |cp| {
+                if (cp.tool_state == .uncertain) saw_uncertain = true;
+            }
+            try std.testing.expect(saw_uncertain);
+            try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+            try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
+            try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
         }
     }
 }
