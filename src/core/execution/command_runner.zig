@@ -94,7 +94,11 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
         .agent_rule => _ = env_secrets.removeFrom(environment),
         .keep_all => {},
     }
-    try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
+    const tell_identity = experiments.on(.child_cooperation);
+    try child_env.apply(environment, cfg.identity, .{
+        .identity = tell_identity,
+        .agent = tell_identity or experiments.on(.walkie_talkie),
+    });
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
@@ -4703,10 +4707,14 @@ test "command environment clears inherited FX_SESSION_ID unless session_id is no
     try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
 }
 
-test "while child_cooperation is off, a command learns no chat, agent, outer chat, or fx path, not even inherited ones" {
+test "while child_cooperation is off, a command learns no chat, outer chat, or fx path, and learns FX_AGENT only while walkie_talkie is on" {
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const prev_child = experiments.on(.child_cooperation);
+    const prev_wt = experiments.on(.walkie_talkie);
+    defer experiments.forceForTest(.child_cooperation, prev_child);
+    defer experiments.forceForTest(.walkie_talkie, prev_wt);
     experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
+    experiments.forceForTest(.walkie_talkie, false);
 
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
@@ -4731,6 +4739,22 @@ test "while child_cooperation is off, a command learns no chat, agent, outer cha
         &environment,
     );
     try std.testing.expectEqualStrings("unset/unset/unset/unset fx", result.stdout);
+
+    experiments.forceForTest(.walkie_talkie, true);
+    const wt_result = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{
+            .session_id = "chat-1",
+            .agent = "reviewer",
+            .parent_session_id = "outer-session",
+            .executable = "/opt/fx/bin/fx",
+        } },
+        &.{ "/bin/sh", "-c", "printf '%s/%s/%s/%s %s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\" \"${FX_BIN-unset}\" \"${AI_AGENT-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset/reviewer/unset/unset fx", wt_result.stdout);
 }
 
 test "authorized command executes exactly once" {

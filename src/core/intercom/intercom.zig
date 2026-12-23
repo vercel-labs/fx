@@ -83,6 +83,7 @@ pub const unlinkOfferStem = contacts.unlinkOfferStem;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
 pub const scan = contacts.scan;
+pub const hasBusyLockForId = contacts.hasBusyLockForId;
 pub const DoctorReport = contacts.DoctorReport;
 pub const auditOrRepair = contacts.auditOrRepair;
 
@@ -112,6 +113,7 @@ pub const DrainSession = spool.DrainSession;
 pub const hasPendingMail = spool.hasPendingMail;
 pub const spoolEnqueue = spool.enqueue;
 pub const readAck = spool.readAck;
+pub const matchPendingBody = spool.matchPendingBody;
 pub const saveWatches = spool.saveWatches;
 pub const loadWatches = spool.loadWatches;
 pub const watcherAlive = spool.watcherAlive;

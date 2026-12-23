@@ -141,6 +141,14 @@ const ReadAckResult = union(enum) {
     read_error,
 };
 
+const PendingBodyMatch = enum {
+    match,
+    mismatch,
+    not_found,
+    invalid,
+    read_error,
+};
+
 const DecodeError = error{ Invalid, Incompatible, OutOfMemory };
 
 const WireMessage = struct {
@@ -727,6 +735,61 @@ pub fn readAck(
     };
     if (!std.mem.eql(u8, ack.msg_id, msg_id)) return .invalid;
     return .{ .found = ack };
+}
+
+/// Checks whether a pending `<scope_dir>/inbox/<hash64>/new/` entry for
+/// `msg_id` has the expected `source` and `expected_body` (used to distinguish
+/// idempotent retries from conflicting bodies without modifying the spool).
+pub fn matchPendingBody(
+    arena: Allocator,
+    io: Io,
+    scope_dir: Io.Dir,
+    session_id: []const u8,
+    msg_id: []const u8,
+    source: Source,
+    expected_body: []const u8,
+) Allocator.Error!PendingBodyMatch {
+    if (comptime !sys.supported) return .read_error;
+    if (!validSessionId(session_id) or !validMsgId(msg_id)) return .invalid;
+    var hash_buf: [inbox_hash_bytes]u8 = undefined;
+    const hash_name = inboxDirHash(session_id, &hash_buf);
+    const inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer inbox_root.close(io);
+    const inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer inbox.close(io);
+    const new_dir = sys.openPrivateDirAt(inbox, new_dir_name) catch |err| return switch (err) {
+        error.FileNotFound => .not_found,
+        else => .read_error,
+    };
+    defer new_dir.close(io);
+    var it = new_dir.iterate();
+    while (it.next(io) catch return .read_error) |entry| {
+        const parsed = parseFileName(entry.name) orelse continue;
+        if (!std.mem.eql(u8, &parsed.msg_id, msg_id)) continue;
+        const file = sys.openRegularAt(new_dir, entry.name, false) catch |err| return switch (err) {
+            error.FileNotFound => .not_found,
+            else => .read_error,
+        };
+        defer file.close(io);
+        var raw_buf: [max_message_bytes + 1]u8 = undefined;
+        const raw = sys.readFileLimited(file, &raw_buf, max_message_bytes) catch |err| return switch (err) {
+            error.StreamTooLong => .invalid,
+            error.ReadFailed => .read_error,
+        };
+        const msg = decodeMessageEnvelope(arena, raw) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Invalid, error.Incompatible => .invalid,
+        };
+        if (!std.mem.eql(u8, msg.msg_id, msg_id)) return .invalid;
+        return if (msg.source == source and std.mem.eql(u8, msg.body, expected_body)) .match else .mismatch;
+    }
+    return .not_found;
 }
 
 fn writeAckOnce(io: Io, tmp_dir: Io.Dir, ack_dir: Io.Dir, ack: AckRecord) !AckWriteResult {
@@ -3012,6 +3075,40 @@ fn fuzzSpoolState(ctx: SpoolStateContext, smith: *std.testing.Smith) anyerror!vo
     }
 
     try verifySpoolModel(io, &arena_state, scope_dir, &targets);
+}
+
+test "matchPendingBody distinguishes matching, mismatched, and missing pending messages" {
+    if (comptime !sys.supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "home", .fromMode(0o700));
+    const home = try tmp.dir.openDir(io, "home", .{ .iterate = true });
+    defer home.close(io);
+    const dirs = try contacts.openScopeFolder(io, home, "scope1");
+    defer dirs.close(io);
+
+    const msg_id = "0123456789abcdef0123456789abcdef";
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(PendingBodyMatch.not_found, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .cli, "hello"));
+    try testing.expectEqual(EnqueueResult.queued, try enqueue(io, dirs.scope, .{
+        .msg_id = msg_id,
+        .source = .cli,
+        .from_id = "cli",
+        .from_name = "cli",
+        .from_mode = .ask,
+        .to_id = "recv-1",
+        .sent_ms = 100,
+        .hop = 0,
+        .host = "studio",
+        .body = "hello",
+    }, 100));
+    try testing.expectEqual(PendingBodyMatch.match, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .cli, "hello"));
+    try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .cli, "different"));
+    try testing.expectEqual(PendingBodyMatch.mismatch, try matchPendingBody(arena, io, dirs.scope, "recv-1", msg_id, .intercom, "hello"));
 }
 
 test "Intercom spool operations preserve queue caps, write-once acks, stamps, and retirement on fuzzed sequences" {
