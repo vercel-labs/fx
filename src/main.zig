@@ -9222,7 +9222,7 @@ test "real Esc during an outstanding probe cancels approval once and works on mo
     }
 }
 
-test "untrusted ESC never cancels command approval file approval or question while trusted Esc cancels once" {
+test "held lone Esc cancels decision surface fail-safely while untrusted affirmative input stays blocked" {
     const InputAppRuntime = App.InputAppRuntime;
     const input_limits = App.input_limits;
     const alloc = std.testing.allocator;
@@ -9303,7 +9303,16 @@ test "untrusted ESC never cancels command approval file approval or question whi
             app.shell.render_requests.request(.modal);
             try flushFrameForTest(&app);
 
-            // 1. Untrusted ESC arrives (from reply-hold release or timed-out CPR).
+            // 1. Untrusted affirmative digit '1' and Enter MUST stay blocked.
+            try app.handleTerminalInputByteWithReplay('1', true);
+            try app.handleTerminalInputByteWithReplay('\r', true);
+            switch (surface) {
+                .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+            }
+
+            // 2. Held lone ESC (from reply-hold or timed-out cursor probe) cancels
+            //    fail-safely on the first press without approving or leaving a hint.
             switch (source) {
                 .direct_reply_hold => {
                     try app.handleTerminalInputByteWithReplay(0x1b, true);
@@ -9318,9 +9327,6 @@ test "untrusted ESC never cancels command approval file approval or question whi
                         std.debug.assert(probe.consumeDeferredInputDispatch());
                         try app.handleCursorDeferredInputByte(deferred);
                     }
-                    // Expire `.discarding_late` so the subsequent trusted Esc test runs cleanly.
-                    _ = probe.poll(probe.deadline_ms);
-                    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
                 },
             }
             try InputAppRuntime.routeQuietTerminalAction(
@@ -9330,51 +9336,15 @@ test "untrusted ESC never cancels command approval file approval or question whi
                 input_limits,
                 max_prompt_history,
             );
-
-            // Surface MUST remain active and log the untrusted-action drop trace.
             switch (surface) {
-                .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
-                .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
-            }
-            const trace_after_untrusted = try trace_log.read(alloc);
-            defer alloc.free(trace_after_untrusted);
-            try std.testing.expectEqual(
-                @as(usize, 1),
-                std.mem.count(u8, trace_after_untrusted, "dropped replayed control-string action surface=decision_prompt action=escape"),
-            );
-            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace_after_untrusted, "cancel approval operation"));
-            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace_after_untrusted, "approval response submitted"));
-
-            // 2. After the DA1 fence clears (when a probe ran), trusted user Esc
-            //    cancels the decision surface ONCE.
-            if (source == .timed_out_probe_esc) {
-                app.terminal_input_runtime.terminal_theme_monitor.start();
-                if (!app.terminal_input_runtime.terminal_theme_monitor.cprFencePending()) {
-                    app.terminal_input_runtime.commitPasteEventsTransition(.fence_only);
-                }
-                for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
-            }
-            try app.handleTerminalInputByte(0x1b);
-            try InputAppRuntime.routeQuietTerminalAction(
-                &app,
-                io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
-                input_escape_timeout_ms,
-                input_limits,
-                max_prompt_history,
-            );
-            switch (surface) {
-                .command_approval, .file_approval => {
-                    try std.testing.expect(!app.main_agent.approval_prompt.isActive());
-                    const trace_after_trusted = try trace_log.read(alloc);
-                    defer alloc.free(trace_after_trusted);
-                    // No additional untrusted-action drop; approval cancelled once.
-                    try std.testing.expectEqual(
-                        @as(usize, 1),
-                        std.mem.count(u8, trace_after_trusted, "dropped replayed control-string action surface=decision_prompt action=escape"),
-                    );
-                },
+                .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                 .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
             }
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            const trace = try trace_log.read(alloc);
+            defer alloc.free(trace);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "action=escape"));
         }
     }
 }
@@ -10415,6 +10385,7 @@ test "launch cursor fence draining held CPR bytes on an open approval or questio
             app.shell.has_committed_frame = true;
             app.shell.footer_viewport.has_frame = true;
             app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+            app.main_agent.stream.active = true;
             app.terminal_input_runtime.terminal_theme_monitor.start();
             app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
             app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
@@ -10494,13 +10465,24 @@ test "launch cursor fence draining held CPR bytes on an open approval or questio
 
             const trace = try trace_log.read(alloc);
             defer alloc.free(trace);
-            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
-            switch (surface) {
-                .command_approval, .file_approval => {
-                    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "decision=once"));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "decision=always"));
+            switch (shape) {
+                .lone_esc_before_da1_then_quiet, .esc_before_da1_then_cpr_tail => {
+                    // Fail-safe cancel: lone ESC closes the decision surface without
+                    // approving, and any following `[21;1R` tail is absorbed without
+                    // leaking into the composer (`RULES.md` R4.1, R3.8).
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+                    }
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
                 },
-                .question => {
-                    try std.testing.expect(app.main_agent.question_prompt.isActive());
+                .c1_cpr_before_da1 => {
+                    switch (surface) {
+                        .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                        .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                    }
                 },
             }
         }
@@ -11321,6 +11303,145 @@ test "decision fence clearing mid-CSI before CPR fence clears latches sticky gua
         try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
         try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
     }
+}
+
+test "late CPR probe timeout releases lone Esc to cancel approval or question while discarding late CPR tail" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const Tail = enum { full_late_cpr, orphan_csi_tail, user_typing_after_cancel };
+
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for ([_]Tail{ .full_late_cpr, .orphan_csi_tail, .user_typing_after_cancel }) |tail| {
+            errdefer std.debug.print("late cpr esc fail surface={} tail={}\n", .{ surface, tail });
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+            defer trace_log.deinit(alloc);
+
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.stdin_fd = idle_stdin[0];
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            try app.shell.enableShadowVt(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+            app.main_agent.stream.active = true;
+
+            // Start an in-flight native-clear cursor probe (400 ms timeout).
+            try app.handleAfterLaunchCursorByte('a');
+            try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+            switch (surface) {
+                .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                    .label = "shell.run echo hi",
+                })),
+                .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                    .label = "edit note.txt",
+                    .file = .{
+                        .kind = .edit,
+                        .intent = .mutation,
+                        .preview = .{
+                            .path = "note.txt",
+                            .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                            .additions = 1,
+                            .deletions = 0,
+                            .truncated = false,
+                        },
+                        .scope = .workspace_files,
+                    },
+                })),
+                .question => {
+                    const options = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = "" },
+                        .{ .label = "No", .description = "" },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &options },
+                    };
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+            }
+            app.shell.render_requests.request(.modal);
+            try flushFrameForTest(&app);
+
+            // User presses Esc once while CPR is 600 ms late; probe holds it and
+            // times out at +400 ms, then replayed Esc flushes after 30 ms.
+            try app.handleAfterLaunchCursorByte(0x1b);
+            const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+            const deadline = probe.deadline_ms;
+            try std.testing.expectEqual(cursor_probe.PollResult.probe_timed_out, probe.poll(deadline));
+            app.terminal_input_runtime.native_clear_probe.disable(true);
+            while (probe.takeDeferredByte()) |deferred| {
+                std.debug.assert(probe.consumeDeferredInputDispatch());
+                try app.handleCursorDeferredInputByte(deferred);
+            }
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+
+            // Single Esc MUST cancel/close the decision surface with zero hint and zero approval.
+            switch (surface) {
+                .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
+                .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
+            }
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(!app.terminal_input_runtime.cpr_fence_hint_active);
+
+            const trace = try trace_log.read(alloc);
+            defer alloc.free(trace);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "action=escape"));
+
+            // Now deliver the late reply tail (or normal composer typing) and verify no leak.
+            switch (tail) {
+                .full_late_cpr => {
+                    for ("\x1b[6;1R\x1b[6;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                },
+                .orphan_csi_tail => {
+                    for ("[6;1R") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+                },
+                .user_typing_after_cancel => {
+                    for ("hi") |byte| try app.handleAfterLaunchCursorByte(byte);
+                    try std.testing.expectEqualStrings("ahi", app.input_runtime.edit_state.input.items);
+                },
+            }
+        }
+    }
+
+    // Hint text for a dropped user key (guard active without active orphan discard)
+    // must not blame "terminal data".
+    var rt = ui_input.Runtime{};
+    defer rt.deinit(alloc);
+    rt.decision_dropped_input_guard = true;
+    const hint = rt.orphanDiscardHintText();
+    try std.testing.expect(hint.len > 0);
+    try std.testing.expect(std.mem.find(u8, hint, "Press an arrow key to continue.") != null);
+    try std.testing.expect(std.mem.find(u8, hint, "terminal data") == null);
 }
 
 test "aborted paste marker ESC[2 followed by trusted bare Esc cancels open approval and keeps later split paste in composer" {

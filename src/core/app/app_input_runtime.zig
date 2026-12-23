@@ -1205,14 +1205,16 @@ pub fn Runtime(comptime App: type) type {
 
         fn isUntrustedDecisionBlockedAction(action: input_action.Action) bool {
             return switch (action) {
-                // Bracketed-paste framing and no-op ignore stay intact so a
-                // paste whose `ESC[200` prefix passed through a cursor probe is
-                // still framed as a paste. Every other untrusted action,
-                // including `.escape`, is dropped with a trace on decision and
-                // auth surfaces so no terminal reply byte (such as a late ST
-                // `ESC \` or timed-out CPR `ESC`) can ever approve, answer, or
-                // cancel a prompt (`RULES.md` R4.1).
-                .paste_start, .paste_end, .ignore => false,
+                // Bracketed-paste framing, no-op ignore, and fail-safe cancel
+                // (`.escape` / Kitty `Ctrl+C`) stay allowed on decision and
+                // auth surfaces (`RULES.md` R4.1, R3.8): a lone `ESC` held by
+                // an in-flight cursor probe or fence and released on timeout
+                // cancels/denies rather than being swallowed, while any later
+                // CPR tail (`[6;1R`) is absorbed by `LateMarker.origin_untrusted`
+                // and the probe's late window. All affirmative and navigation
+                // actions remain blocked when untrusted.
+                .paste_start, .paste_end, .ignore, .escape => false,
+                .remapped_byte => |byte| byte != 0x03,
                 else => true,
             };
         }
@@ -1385,7 +1387,12 @@ pub fn Runtime(comptime App: type) type {
         /// due deadline waits while terminal bytes wait.
         pub fn syncOrphanDiscardHint(app: *App) void {
             const rt = &app.terminal_input_runtime;
-            const show = decisionOrAuthSurfaceVisible(app) and rt.orphanDiscardHintActive();
+            const visible = decisionOrAuthSurfaceVisible(app);
+            if (!visible) {
+                rt.cpr_fence_hint_active = false;
+                rt.decision_dropped_input_guard = false;
+            }
+            const show = visible and rt.orphanDiscardHintActive();
             if (rt.orphan_discard_hint_shown == show) return;
             rt.orphan_discard_hint_shown = show;
             app.shell.render_requests.request(.footer);
@@ -2239,10 +2246,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             // Replayed bytes from an unclosed or malformed control string
-            // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never answer an auth picker
-            // or any decision/confirmation prompt (R4.1, R3.8); they remain
-            // text only when the composer or a search filter owns input.
-            if (raw.from_control_string_replay) {
+            // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never affirm an auth picker
+            // or any decision/confirmation prompt (R4.1, R3.8); cancel-direction
+            // `Ctrl+C` (`0x03`, after `dropLatePasteEvent` already filtered
+            // stalled paste bytes) stays fail-safe.
+            if (raw.from_control_string_replay and byte != 0x03) {
                 if (comptime runtime_profile.allows(App, .native_auth)) {
                     if (authPickerShows(app, agent)) {
                         if (cprFenceActive(app, agent)) app.terminal_input_runtime.cpr_fence_hint_active = true;

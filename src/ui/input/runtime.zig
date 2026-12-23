@@ -975,13 +975,18 @@ pub const Runtime = struct {
         self.terminal_action_decoder.enterOrphanIfInControlString(now_ms);
     }
 
-    /// One-line recovery hint shown on a decision or auth surface while orphan
-    /// control-string discard is ignoring bytes so input is never dropped
-    /// silently (R1.8, R3.8).
+    /// One-line recovery hints shown on a decision or auth surface so input is
+    /// never dropped silently (`RULES.md` R1.8, R3.8). Distinguishes active
+    /// orphan terminal-sequence discard from the sticky dropped-input guard so
+    /// the footer does not blame "terminal data" when a user key was ignored
+    /// while terminal input was settling.
     const orphan_control_string_hint = "Ignoring terminal data. Press an arrow key to continue.";
+    const dropped_input_guard_hint = "Input ignored while settling. Press an arrow key to continue.";
 
     pub fn orphanDiscardHintText(self: *const Runtime) []const u8 {
-        return if (self.orphanDiscardHintActive()) orphan_control_string_hint else "";
+        if (self.terminal_action_decoder.orphanDiscardHintActive()) return orphan_control_string_hint;
+        if (self.cpr_fence_hint_active or self.decision_dropped_input_guard) return dropped_input_guard_hint;
+        return "";
     }
 
     pub fn clearOrphanControlString(self: *Runtime, reason: []const u8) bool {
