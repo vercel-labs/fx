@@ -108,6 +108,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Cached test-only POSIX file mode bypass probe shared across fx and standalone modules.
+    const testing_permissions = b.createModule(.{
+        .root_source_file = b.path("src/core/shared/testing_permissions.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const exe = b.addExecutable(.{
         .name = "fx",
@@ -130,7 +136,9 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("build_options", build_options.createModule());
     exe.root_module.addImport("fuzz_corpus", fuzz_corpus);
     exe.root_module.addImport("fuzz_seed", fuzz_seed);
+    exe.root_module.addImport("testing_permissions", testing_permissions);
     const session_manager = addSessionManager(b, exe.root_module, target, optimize, null, fuzz_corpora);
+    session_manager.addImport("testing_permissions", testing_permissions);
     session_manager.sanitize_thread = sanitize_thread;
 
     attachColdBlobs(b, exe.root_module);
@@ -157,7 +165,9 @@ pub fn build(b: *std.Build) void {
     watcher_check.root_module.addImport("build_options", build_options.createModule());
     watcher_check.root_module.addImport("fuzz_corpus", fuzz_corpus);
     watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
-    _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    watcher_check.root_module.addImport("testing_permissions", testing_permissions);
+    const watcher_session_manager = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    watcher_session_manager.addImport("testing_permissions", testing_permissions);
     attachColdBlobs(b, watcher_check.root_module);
     attachProtocol(b, watcher_check.root_module);
     watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
@@ -211,6 +221,7 @@ pub fn build(b: *std.Build) void {
     const session_manager_hook_tests = b.addTest(.{
         .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
     });
+    session_manager_hook_tests.root_module.addImport("testing_permissions", testing_permissions);
     session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
     const session_manager_hook_surface_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -264,6 +275,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
     test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);
+    test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = testing_permissions })).step);
     // The protocol module's tests (attachProtocol). Zig runs a test only in
     // the build whose root module holds its file, so fx's own tests skip them.
     const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -283,7 +295,7 @@ pub fn build(b: *std.Build) void {
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
     );
     const build_options_module = build_options.createModule();
-    const fuzz_root = createFuzzFxRoot(b, target, optimize, build_options_module, fuzz_corpus, fuzz_seed, session_manager, test_paths_module);
+    const fuzz_root = createFuzzFxRoot(b, target, optimize, build_options_module, fuzz_corpus, fuzz_seed, testing_permissions, session_manager, test_paths_module);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
         .session_manager = session_manager,
@@ -298,6 +310,7 @@ pub fn build(b: *std.Build) void {
         "Install the coverage-instrumented fuzz replay test binaries",
     );
     const fuzz_coverage_session_manager = sessionManagerModule(b, target, optimize, null, false, fuzz_corpora);
+    fuzz_coverage_session_manager.addImport("testing_permissions", testing_permissions);
     const fuzz_coverage_fx_root = createFuzzFxRoot(
         b,
         target,
@@ -305,6 +318,7 @@ pub fn build(b: *std.Build) void {
         build_options_module,
         fuzz_corpus,
         fuzz_seed,
+        testing_permissions,
         session_manager,
         test_paths_module,
     );
@@ -352,6 +366,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    flight_recorder_lab.root_module.addImport("testing_permissions", testing_permissions);
     const install_flight_recorder_lab = b.addInstallArtifact(flight_recorder_lab, .{});
     const flight_recorder_lab_step = b.step(
         "flight-recorder-lab",
@@ -1147,6 +1162,7 @@ fn createFuzzFxRoot(
     build_options_module: *std.Build.Module,
     fuzz_corpus: *std.Build.Module,
     fuzz_seed: *std.Build.Module,
+    testing_permissions: *std.Build.Module,
     session_manager: *std.Build.Module,
     test_paths_module: *std.Build.Module,
 ) *std.Build.Module {
@@ -1161,6 +1177,7 @@ fn createFuzzFxRoot(
     fuzz_root.addImport("build_options", build_options_module);
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
+    fuzz_root.addImport("testing_permissions", testing_permissions);
     fuzz_root.addImport("session_manager", session_manager);
     fuzz_root.addImport("test_paths", test_paths_module);
     return fuzz_root;
