@@ -1590,8 +1590,7 @@ fn writeTokenPassJson(j: *JsonOut, shown: ?usage.token_pass.Usage) !void {
     try j.endObj();
 }
 
-/// Tokens by period, then records, habits and the most used plugins and
-/// skills. Missing numbers read `-`.
+/// Tokens by period, then records and habits. Missing numbers read `-`.
 fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usage.Snapshot, p: usage.codex.Profile) !void {
     try writer.writeAll("Tokens        ");
     const periods = [_]struct { value: ?u64, label: []const u8 }{

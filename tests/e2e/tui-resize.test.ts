@@ -697,20 +697,6 @@ function numericTraceField(line: string, field: string): number {
   return Number.parseInt(match[1], 10);
 }
 
-function cursorTraceField(
-  line: string,
-  field: string,
-): { row: number; col: number } {
-  const match = line.match(new RegExp(`(?:^|\\s)${field}=(\\d+),(\\d+)`));
-  if (!match?.[1] || !match[2]) {
-    throw new Error(`Missing cursor trace field ${field}: ${line}`);
-  }
-  return {
-    row: Number.parseInt(match[1], 10),
-    col: Number.parseInt(match[2], 10),
-  };
-}
-
 async function waitForLiveScrollbackText(
   s: TmuxSession,
   needle: string,
@@ -2232,14 +2218,22 @@ describe.skipIf(SKIP)("tui: resize", () => {
       // A launch starts no server: the first `/mcp` command starts `slow`.
       await session.sendText("/mcp list");
       // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
+      // `sendText` returns before fx processes the queued keys, so early polls may show the empty composer before
+      // typing or the open `/mcp list` completion popup (where `findFooterBlocks` expects the closed composer spacer);
+      // require the single closed footer once `» mcp:` proves `/mcp list` ran and closed the popup.
       let wrong = "";
+      let submitted = false;
       await session.waitForPane((pane) => {
         const rows = pane.replace(/\n$/, "").split("\n");
+        if (!submitted && pane.includes("» mcp:") && !pane.includes("/mcp list") && !pane.includes("configured servers")) {
+          submitted = true;
+        }
         const fine = !/MCP: connecting|Connecting \d+ MCP server/.test(pane) && rows.length === 30 &&
-          rows.at(-1)!.trim() !== "" && findFooterBlocks(rows).length === 1 && pane.includes(markers.at(-1)!);
+          rows.at(-1)!.trim() !== "" && (!submitted || findFooterBlocks(rows).length === 1) && pane.includes(markers.at(-1)!);
         if (!fine && wrong === "") wrong = pane;
         return listed();
       }, 15_000);
+      expect(submitted).toBe(true);
       expect(wrong).toBe("");
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
@@ -4385,10 +4379,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendKeys("-l 'resize-marker-alpha'");
-      await new Promise((r) => setTimeout(r, 200));
+      await session.waitForText("resize-marker-alpha", 5_000);
       await session.resizeWindow(80, 30);
 
-      const grid = await session.capturePaneGrid();
+      const grid = await waitForSettledFooter(session);
       const combined = grid.join("\n");
       expect(combined).toContain("resize-marker-alpha");
       expect(findFooter(grid)).not.toBeNull();
@@ -4401,10 +4395,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendKeys("-l 'resize-footer-alpha resize-footer-beta resize-footer-gamma resize-footer-delta resize-footer-epsilon'");
-      await new Promise((r) => setTimeout(r, 200));
+      await session.waitForText("resize-footer-epsilon", 5_000);
       await session.resizeWindow(70, 24);
 
-      const grid = await session.capturePaneGrid();
+      const grid = await waitForSettledFooter(session);
       const combined = grid.join("\n");
       expect(combined).toContain("resize-footer");
       expect(findFooterBlocks(grid)).toHaveLength(1);
@@ -4822,9 +4816,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.resizeWindow(80, 30);
-      await new Promise((r) => setTimeout(r, 300));
 
-      const grid = await session.capturePaneGrid();
+      const grid = await waitForSettledFooter(session);
       expect(session.paneSize()).toEqual({ cols: 80, rows: 30 });
       const footer = findFooter(grid);
       expect(footer).not.toBeNull();

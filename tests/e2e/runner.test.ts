@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -4200,13 +4200,15 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
 
   test("a pending name whose folder became a link in the sandbox brings back nothing from outside the repository (V9)", async () => {
     const repo = makeRepo("pending-link");
+    const linkTarget = join(runRoot, "pending-link-target");
+    const quotedTarget = shellQuote(linkTarget);
     try {
       expect((await runRemote(repo, "mkdir -p d && for i in $(seq 1 2100); do : > d/f$i; done")).code).toBe(0);
       const manifest = JSON.parse(readFileSync(join(stateOf(repo), "manifest.json"), "utf8")) as { pending_back: string[] };
       expect(manifest.pending_back.length).toBeGreaterThan(0);
       const second = await runRemote(
         repo,
-        "rm -rf d && mkdir -p /tmp/fx-link-target && for i in $(seq 1 2100); do echo leak > /tmp/fx-link-target/f$i; done && ln -s /tmp/fx-link-target d",
+        `rm -rf d && mkdir -p ${quotedTarget} && for i in $(seq 1 2100); do echo leak > ${quotedTarget}/f$i; done && ln -s ${quotedTarget} d`,
       );
       expect(second.code).toBe(0);
       // The link `d` is itself a walked entry that is not a regular file, so it counts once more.
@@ -4219,7 +4221,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       }
     } finally {
       discardRepo(repo);
-      rmSync("/tmp/fx-link-target", { recursive: true, force: true });
+      rmSync(linkTarget, { recursive: true, force: true });
     }
   }, TIMEOUT * 4);
 
