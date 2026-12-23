@@ -37,6 +37,33 @@ export function hashFile(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+const CARRIED_CONTEXT_NOTE =
+  /\s*<(fx-context-update|scoped-rules|project-rules(?:-update)?|global-rules(?:-update)?|fx-skill-used)\b[^>]*>[\s\S]*?<\/\1>/g;
+
+export function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(contentText).join("");
+  if (content && typeof content === "object") {
+    const value = content as Record<string, unknown>;
+    return [contentText(value.text), contentText(value.value), contentText(value.content)].join("");
+  }
+  return "";
+}
+
+/// Strips runtime context updates and rule blocks fx appends to a tool result
+/// or user message (`carryContextNotes` in `src/core/agent/stream_provider.zig`,
+/// D93/D94), leaving escaped tags inside tool data untouched.
+export function stripCarriedContextNotes(text: string): string {
+  return text.replace(CARRIED_CONTEXT_NOTE, "");
+}
+
+/// Parses a JSON tool-result payload after stripping any carried context-note
+/// blocks fx appended when runtime context changed mid-turn (for example,
+/// `date_utc` rolling over at UTC midnight).
+export function parseToolResultJson(output: unknown): Record<string, any> {
+  return JSON.parse(stripCarriedContextNotes(contentText(output)));
+}
+
 /// A minimal environment for an fx process under test: no inherited
 /// credentials, sound, keychain, upgrade check, or dotenv.
 export function testEnvironment(values: Record<string, string>, inherited = process.env): Record<string, string> {
