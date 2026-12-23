@@ -12389,6 +12389,22 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       // Held before its second request: that request has not gone out yet.
       expect(soloBodies()).toHaveLength(1);
+      // Wait for `draft_saver` (`quiet_ms = 300`) to persist `"draft held"` so
+      // `kill -9` always lands in one deterministic state and `-c` restores it.
+      const draftSaved = () => {
+        const sessionsRoot = join(home, ".fx", "sessions", "v2");
+        if (!existsSync(sessionsRoot)) return false;
+        return readdirSync(sessionsRoot).some((id) => {
+          const path = join(sessionsRoot, id, "draft.json");
+          if (!existsSync(path)) return false;
+          try {
+            return JSON.parse(readFileSync(path, "utf8")).text === "draft held";
+          } catch {
+            return false;
+          }
+        });
+      };
+      await waitForCondition(draftSaved, "draft.json to hold the saved draft before kill -9", UPGRADE_TIMEOUT);
 
       const pid = active.processPid();
       const requestsAtKill = gateway.requests.length;
@@ -12412,16 +12428,11 @@ test.skipIf(!tmuxAvailable())(
         width: 110,
         height: 32,
       });
-      // `draft_saver` persists `"draft held"` after `quiet_ms` (300 ms), so
-      // depending on whether `kill -9` landed before or after that write, `-c`
-      // restores either an empty composer or `"draft held"`.
-      await active.waitForPane(
-        (pane) =>
-          pane.includes("MAIN_SAW_REPORT") &&
-          (hasEmptyComposer(pane) || composerContains(pane, "draft held")) &&
-          turnSettled(pane),
+      const resumedPane = await active.waitForPane(
+        (pane) => pane.includes("MAIN_SAW_REPORT") && composerText(pane) === "draft held" && turnSettled(pane),
         UPGRADE_TIMEOUT,
       );
+      expect(composerBlockLines(resumedPane)).toEqual(["draft held"]);
 
       const solo = soloBodies();
       const soloAfterKill = gateway.requests.slice(requestsAtKill).map((request) => request.body).filter(isSoloSubagentRequest);
