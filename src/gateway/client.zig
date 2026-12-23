@@ -31,6 +31,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const open_job = @import("../core/shared/open_job.zig");
+const net_steps = @import("../core/net_steps/net_steps.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const served_model = @import("../core/config/served_model.zig");
@@ -1830,7 +1831,18 @@ const RequestOpenOperation = struct {
     /// Set by `run` when the request reuses an idle pooled connection.
     reused: bool = false,
 
+    /// Opens the request, timed as an `open` step for `/trace`.
     fn run(self: *@This()) anyerror!std.http.Client.Request {
+        const zio = io_mod.getIo();
+        var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = if (std.Io.net.HostName.fromUri(self.uri, &host_buffer)) |name| name.bytes else |_| "";
+        const step = net_steps.begin(zio, .open, host);
+        const result = self.open();
+        net_steps.finish(zio, step, if (result) |_| null else |err| err);
+        return result;
+    }
+
+    fn open(self: *@This()) anyerror!std.http.Client.Request {
         if (self.request_open_override) |request_open| {
             return request_open.run(
                 request_open.ctx,

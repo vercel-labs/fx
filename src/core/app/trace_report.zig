@@ -259,6 +259,16 @@
 //!   `EINVAL`, when the call left one; a `lookup` has none. A request that
 //!   failed with the error `Unexpected` in one of those calls has an
 //!   `os_error` near the time it ended.
+//!   The `network` record also has `net_steps`, the connection open steps
+//!   begun this session. Then a `net_step` per kept one, at most 32, oldest
+//!   first: `kind` (`lookup`, a DNS lookup; `connect`, one TCP connect;
+//!   `open`, a request's whole connection open, with any proxy tunnel and
+//!   TLS), `target` (the host name, or for a `connect` the IP address and
+//!   port), `started_at`, `duration_ms`, and `result` (`ok`, an error name,
+//!   or `running` for a step that had not ended when the trace was taken,
+//!   whose `duration_ms` is its time so far). When an `open` lasts much
+//!   longer than the `connect` that started with it, the rest of its time
+//!   went to the proxy tunnel or to TLS.
 //! - `model_catalog`: `cache` {`state`, `entries`, `last_attempt_age_ms`, and
 //!   after a failure `failure`, `retryable`, `http_status`,
 //!   `anonymous_fallback`}; `selected_model` {`model`, `image_input`,
@@ -2674,6 +2684,7 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         .turns_evicted = optU64(if (lifetime) |totals| totals.evicted_turns else null),
         .kept_failures = kept_count,
         .os_errors = diagnostics.osErrorCount(),
+        .net_steps = diagnostics.netStepCount(),
     });
     try r.end();
 
@@ -2697,12 +2708,27 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
+    try writeNetSteps(r);
     if (comptime !diagnostics.os_errors_kept) return;
     var notes: [diagnostics.os_error_capacity]diagnostics.OsError = undefined;
     for (notes[0..diagnostics.snapshotOsErrors(&notes)]) |note| {
         try r.begin("os_error");
         try writeOsErrorFields(r, note);
         try r.end();
+    }
+}
+
+fn writeNetSteps(r: *Records) !void {
+    if (comptime !diagnostics.net_steps_kept) return;
+    const buf = try r.arena.alloc(diagnostics.NetStep, diagnostics.net_step_capacity);
+    for (buf[0..diagnostics.snapshotNetSteps(buf)]) |*step| {
+        try r.writeRecord("net_step", .{
+            .kind = @tagName(step.kind),
+            .target = step.target(),
+            .started_at = timeMs(step.started_at_ms),
+            .duration_ms = step.duration_ms,
+            .result = step.result.name(),
+        });
     }
 }
 
@@ -8062,6 +8088,52 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 400), try testInt(problem_call, "status"));
     try std.testing.expectEqualStrings("zai/glm-5.2-fast", try testString(problem_call, "model"));
     try std.testing.expectEqualStrings("gateway", try testString(problem_call, "kind"));
+}
+
+test "trace network writes each connection open step, a running one too" {
+    if (comptime !diagnostics.net_steps_kept) return error.SkipZigTest;
+    const net_steps = @import("../net_steps/net_steps.zig");
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    const io = io_mod.getIo();
+    const lookup = net_steps.begin(io, .lookup, "gateway.example");
+    net_steps.finish(io, lookup, null);
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(8443) };
+    const connect = net_steps.beginConnect(io, &address);
+    net_steps.finish(io, connect, error.ConnectionRefused);
+    _ = net_steps.begin(io, .open, "gateway.example");
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try std.testing.expectEqual(@as(i64, 3), try testInt(try trace.one("network"), "net_steps"));
+    try std.testing.expectEqual(@as(usize, 3), trace.count("net_step"));
+    const first = try trace.nth("net_step", 0);
+    try std.testing.expectEqualStrings("lookup", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("gateway.example", try testString(first, "target"));
+    try std.testing.expectEqualStrings("ok", try testString(first, "result"));
+    try std.testing.expect(try testInt(first, "started_at_ms") > 0);
+    try std.testing.expect(try testInt(first, "duration_ms") >= 0);
+    const second = try trace.nth("net_step", 1);
+    try std.testing.expectEqualStrings("connect", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("127.0.0.1:8443", try testString(second, "target"));
+    try std.testing.expectEqualStrings("ConnectionRefused", try testString(second, "result"));
+    const third = try trace.nth("net_step", 2);
+    try std.testing.expectEqualStrings("open", try testString(third, "kind"));
+    try std.testing.expectEqualStrings("running", try testString(third, "result"));
+
+    diagnostics.resetSession();
+    const after = try TestWriter.create();
+    defer after.destroy();
+    try writeNetwork(&after.records, 0, false);
+    var cleared = try after.trace();
+    defer cleared.deinit();
+    try std.testing.expectEqual(@as(usize, 0), cleared.count("net_step"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try cleared.one("network"), "net_steps"));
 }
 
 test "trace network names the OS error behind a call that failed as Unexpected" {

@@ -598,6 +598,7 @@ test {
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
+    _ = @import("core/net_steps/net_steps.zig");
     _ = @import("core/shared/packed_words.zig");
     _ = @import("core/shared/pgso_inflate.zig");
     _ = @import("core/shared/poll_once.zig");
