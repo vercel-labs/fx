@@ -5073,6 +5073,20 @@ pub fn Runtime(comptime App: type) type {
             // close writes the cancel's mark itself (`Session.markClosing`).
             end_saved = save_failure == null;
             committed = turn;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                switch (turn) {
+                    .assistant => agent.session_persistence.title_generation.markFirstTurnCompleted(),
+                    .interrupted => |entry| if (entry.terminal_reason == .cancelled and !entry.steering_handoff) {
+                        agent.session_persistence.title_generation.cancelForTurn();
+                    } else {
+                        agent.session_persistence.title_generation.markFirstTurnCompleted();
+                    },
+                    .compacted_summary => {},
+                }
+                _ = applyGeneratedTitle(app, agent) catch |err| {
+                    debug_trace.logf("session", "event=title_generation_apply result=failed err={s}", .{@errorName(err)});
+                };
+            }
             if (comptime agents.hasAgentField(App, "child_run")) {
                 @import("app_agents_runtime.zig").Runtime(App).commitChildTurn(app, agent, finished);
             }
@@ -6212,6 +6226,11 @@ pub fn Runtime(comptime App: type) type {
             const task = agent.session_persistence.title_generation.takeCompleted() orelse return false;
             defer task.destroy();
             agent.session_persistence.title_generation.recordFinished(task);
+            if (task.isCancelled()) {
+                debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+                agent.session_persistence.title_generation.recordDropped(.cancelled, "");
+                return false;
+            }
             const title = task.takeTitle() orelse {
                 debug_trace.logf("session", "event=title_generation_apply result=unavailable session={s}", .{task.session_id});
                 return false;
@@ -18361,6 +18380,40 @@ test "title generation load retains spawn failures and apply-time drops" {
     load.recordDropped(.user_title_present, "");
     try std.testing.expectEqual(TitleGenerationLoad.Status.dropped, load.last.status);
     try std.testing.expectEqual(session_title_generation.FailureReason.user_title_present, load.last.reason.?);
+}
+
+test "applyGeneratedTitle drops a finished title task that was cancelled and keeps startedFor" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initTitleTestSession(&app, alloc, paths.workspace);
+
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    const task = app.agent().session_persistence.title_generation.task orelse return error.TestExpectedTitleTask;
+    task.join();
+    try std.testing.expect(task.isDone());
+    // Cancel arrives before polling drains the already-finished title task.
+    app.agent().session_persistence.title_generation.cancelForTurn();
+    try std.testing.expect(task.isCancelled());
+
+    const changed = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(&app, (&app).agent());
+    try std.testing.expect(!changed);
+    try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+    try std.testing.expect(Runtime(TitleGenerationFakeApp).cachedSessionTitle((&app).agent()) == null);
+    const last = &app.agent().session_persistence.title_generation.last;
+    try std.testing.expectEqual(TitleGenerationLoad.Status.dropped, last.status);
+    try std.testing.expectEqual(session_title_generation.FailureReason.cancelled, last.reason.?);
+    try std.testing.expect(app.agent().session_persistence.title_generation.startedFor(app.agent().session_persistence.v2.?.id()));
 }
 
 test "terminal title shows the session title once cached and falls back to build and workspace" {
