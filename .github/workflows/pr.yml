@@ -238,6 +238,7 @@ jobs:
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
             tests/tla/session_usage/check.sh
+            tests/tla/shell_command/check.sh
             tests/tla/subagent/check.sh
             tests/tla/submit_gate/check.sh
             tests/tla/talker/check.sh
