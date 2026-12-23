@@ -22,7 +22,7 @@ OLDER = "c" * 40
 def run_record(sha: str, **changes: object) -> dict[str, object]:
     record: dict[str, object] = {
         "head_sha": sha,
-        "path": ".github/workflows/ci.yml",
+        "path": ".github/workflows/pr.yml",
         "event": "push",
         "head_branch": "main",
         "status": "completed",
@@ -131,7 +131,7 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(calls[0], git_command(os.curdir, "rev-list", "--first-parent", "--max-count=500", "origin/main"))
         self.assertEqual(
             calls[1],
-            ["gh", "api", "repos/vercel-labs/fx/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100"],
+            ["gh", "api", "repos/vercel-labs/fx/actions/workflows/pr.yml/runs?branch=main&event=push&status=success&per_page=100"],
         )
 
     def test_an_answer_that_is_not_a_run_list_fails(self) -> None:

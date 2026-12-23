@@ -8,12 +8,7 @@ stateDiagram-v2
   Building --> Waiting: coordinator offline
   Waiting --> Building: coordinator connects
   Imported --> Checked: all four builds done, both targets accepted, natives passed
-  Checked --> Discarded: dry run only, GitHub discards the run's own draft
-  Checked --> Signed: release run, apple-signing approved, both receipts verified
-  Signed --> Verified: Intel verification passes
-  Signed --> Failed: signing fails, draft kept
-  Verified --> Cleaned: publish approved, GitHub discards the run's draft
-  Cleaned --> Published: version tag and release, after cleanup
+  Checked --> Discarded: GitHub discards the run's own draft
   Failed --> Retained: draft kept for inspection
   Building --> Stopped: cancelled, expired or disk full
   Stopped --> Retained: draft kept
@@ -21,21 +16,18 @@ stateDiagram-v2
   Building --> EarlyCheck: check needs only the two macOS builds
   Building --> MissingUpload: check passes without the external imports
   Building --> UntrustedAccepted: a bad bundle is accepted
-  Building --> ReleaseAccepted: a bundle of the other mode is accepted
-  Building --> OtherSignerAccepted: a bundle signed by the other run's key is accepted
+  Building --> ReleaseAccepted: a bundle whose mode is not dry-run is accepted
+  Building --> OtherSignerAccepted: a bundle signed by another key is accepted
   Refused --> OtherTargetLost: a retry discards the other target's accepted import
   Building --> DraftDeleted: a refused upload deletes the draft
   Failed --> DraftDiscarded: GitHub discards a failed run's draft
-  Building --> EarlySign: signing starts before the check passes
-  Checked --> EarlyCleanup: cleanup runs before signing and verification
   classDef violation fill:#ffe7e7,color:#600,stroke:#900
-  class EarlyCheck,MissingUpload,UntrustedAccepted,ReleaseAccepted,OtherSignerAccepted,OtherTargetLost,RerunImported,DraftDeleted,DraftDiscarded,EarlySign,EarlyCleanup violation
+  class EarlyCheck,MissingUpload,UntrustedAccepted,ReleaseAccepted,OtherSignerAccepted,OtherTargetLost,RerunImported,DraftDeleted,DraftDiscarded violation
   %% Each violation state is reached by the planted fault that names its rule in check.sh:
   %% early-advance, skip-upload, trust-upload, accept-release, shared-retry, rerun,
-  %% coordinator-delete, discard-failed, shared-signers, ignore-native, sign-early,
-  %% skip-gates, cleanup-early.
-  %% Receipts report signing_eligible=false in both modes. A receipt is never authority to sign.
-  %% The command line refuses the other run's mode and a rerun attempt, which the driver checks.
+  %% coordinator-delete, discard-failed, shared-signers, ignore-native.
+  %% Receipts report signing_eligible=false. A receipt is never authority to sign.
+  %% The command line refuses --mode release and a rerun attempt, which the driver checks.
   %% Events the chart leaves out: the size limits of the inbox download (the inbox unit
   %% tests cover them, not this model), the wait for a signature before the timeout,
   %% and reconnects that happen while an import runs.

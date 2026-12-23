@@ -44,6 +44,14 @@ STRICT_VERSION_LINE = re.compile(r'^pub const version = "(0|[1-9][0-9]*)\.(0|[1-
 # from the v0.0.19 tag, try src/version.zig first and fall back to
 # src/main.zig, and the tests that build such old trees.
 FALLBACK_LINES = frozenset({
+    (".github/release-draft/release.yml",
+     "# A push from before src/version.zig existed kept it in src/main.zig."),
+    (".github/release-draft/release.yml",
+     '''PREVIOUS=$({ git show "${BEFORE_SHA}:src/version.zig" 2>/dev/null || git show "${BEFORE_SHA}:src/main.zig" 2>/dev/null; } | grep 'pub const version' | head -1 | sed 's/.*"\\(.*\\)".*/\\1/' || true)'''),
+    (".github/release-draft/release.yml",
+     "# A tag from before src/version.zig existed, such as v0.0.19, keeps the version in src/main.zig."),
+    (".github/release-draft/release.yml",
+     "if [ -f src/version.zig ]; then VERSION_FILE=src/version.zig; else VERSION_FILE=src/main.zig; fi"),
     (".github/workflows/publish-libfx.yml",
      "# A tag from before src/version.zig existed, such as v0.0.19, keeps the version in src/main.zig."),
     (".github/workflows/publish-libfx.yml",

@@ -4655,6 +4655,11 @@ fn buildProjectionWithResolver(
     };
 }
 
+const LiveTail = struct {
+    entries: []const transcript_blocks.TranscriptEntry = &.{},
+    last_line: transcript_blocks.LastLine = .live,
+};
+
 /// Builds the projection and polls `checkpoint` as it goes, so the page
 /// worker's build stops at its next checkpoint once its page is no longer
 /// wanted (R2.1).
@@ -4669,6 +4674,32 @@ pub fn buildProjectionWithDiffResolverInterruptible(
     full_diff_resolver: ?FullDiffResolver,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjectionWithDiffResolverAndTailInterruptible(
+        alloc,
+        entries,
+        details,
+        command_blocks,
+        styles,
+        cols,
+        anchor_entry_id,
+        full_diff_resolver,
+        .{},
+        checkpoint,
+    );
+}
+
+pub fn buildProjectionWithDiffResolverAndTailInterruptible(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    details: []const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    anchor_entry_id: ?u32,
+    full_diff_resolver: ?FullDiffResolver,
+    tail: LiveTail,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     var group_projection = try tool_group_projection.buildExpandedStyledInterruptible(
         alloc,
         entries,
@@ -4677,7 +4708,7 @@ pub fn buildProjectionWithDiffResolverInterruptible(
         checkpoint,
     );
     defer group_projection.deinit(alloc);
-    return buildProjectionWithEntryActionsInterruptible(
+    return buildProjectionWithEntryActionsAndTailInterruptible(
         alloc,
         entries,
         details,
@@ -4687,11 +4718,12 @@ pub fn buildProjectionWithDiffResolverInterruptible(
         anchor_entry_id,
         full_diff_resolver,
         group_projection.entry_actions.items,
+        tail,
         checkpoint,
     );
 }
 
-pub fn buildProjectionWithEntryActionsInterruptible(
+fn buildProjectionWithEntryActionsInterruptible(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -4703,12 +4735,147 @@ pub fn buildProjectionWithEntryActionsInterruptible(
     entry_actions: []const transcript_blocks.EntryRenderAction,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjectionWithEntryActionsAndTailInterruptible(
+        alloc,
+        entries,
+        details,
+        command_blocks,
+        styles,
+        cols,
+        anchor_entry_id,
+        full_diff_resolver,
+        entry_actions,
+        .{},
+        checkpoint,
+    );
+}
+
+const StepOrderedEntries = struct {
+    entries: []const transcript_blocks.TranscriptEntry,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    owned_entries: ?[]transcript_blocks.TranscriptEntry = null,
+    owned_actions: ?[]transcript_blocks.EntryRenderAction = null,
+
+    fn deinit(self: *StepOrderedEntries, alloc: Allocator) void {
+        if (self.owned_entries) |slice| alloc.free(slice);
+        if (self.owned_actions) |slice| alloc.free(slice);
+        self.* = undefined;
+    }
+};
+
+fn isToolStatusEntry(entry: transcript_blocks.TranscriptEntry) bool {
+    return switch (entry) {
+        .raw_bytes => |raw| raw.class == .tool_status,
+        else => false,
+    };
+}
+
+/// Orders `.tool_status` entries sharing a `step_order.step_id` by ascending
+/// `ordinal` so non-provisional calls (such as unknown tools appended after
+/// provisional sibling rows) render in model call order in Ctrl+O, matching
+/// compact view and session resume (UI-5.4, UI-4.2). Zero-copy fast path when
+/// every step is already in order.
+fn orderEntriesByStepOrder(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    details: []const ToolDetailRecord,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !StepOrderedEntries {
+    var order_by_entry: std.AutoHashMapUnmanaged(u32, types.ToolStepOrder) = .empty;
+    defer order_by_entry.deinit(alloc);
+    for (details) |detail| {
+        try build_checkpoint.tick(checkpoint);
+        if (detail.step_order) |order| {
+            try order_by_entry.put(alloc, detail.entry_id, order);
+        }
+    }
+    if (order_by_entry.count() == 0) {
+        return .{ .entries = entries, .entry_actions = entry_actions };
+    }
+
+    var max_ordinal_by_step: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer max_ordinal_by_step.deinit(alloc);
+    var needs_reorder = false;
+    for (entries) |entry| {
+        try build_checkpoint.tick(checkpoint);
+        if (!isToolStatusEntry(entry)) continue;
+        const order = order_by_entry.get(entry.id()) orelse continue;
+        const gop = try max_ordinal_by_step.getOrPut(alloc, order.step_id);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = order.ordinal;
+        } else if (order.ordinal < gop.value_ptr.*) {
+            needs_reorder = true;
+            break;
+        } else {
+            gop.value_ptr.* = order.ordinal;
+        }
+    }
+    if (!needs_reorder) {
+        return .{ .entries = entries, .entry_actions = entry_actions };
+    }
+
+    const owned_entries = try alloc.dupe(transcript_blocks.TranscriptEntry, entries);
+    errdefer alloc.free(owned_entries);
+    const owned_actions = try alloc.dupe(transcript_blocks.EntryRenderAction, entry_actions);
+    errdefer alloc.free(owned_actions);
+
+    var i: usize = 0;
+    while (i < owned_entries.len) : (i += 1) {
+        try build_checkpoint.tick(checkpoint);
+        const entry = owned_entries[i];
+        if (!isToolStatusEntry(entry)) continue;
+        const order = order_by_entry.get(entry.id()) orelse continue;
+        var target: ?usize = null;
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            const earlier = owned_entries[j];
+            if (!isToolStatusEntry(earlier)) continue;
+            const earlier_order = order_by_entry.get(earlier.id()) orelse continue;
+            if (earlier_order.step_id == order.step_id and earlier_order.ordinal > order.ordinal) {
+                target = j;
+                break;
+            }
+        }
+        if (target) |dest| {
+            const moved_entry = owned_entries[i];
+            const moved_action = owned_actions[i];
+            @memmove(owned_entries[dest + 1 .. i + 1], owned_entries[dest..i]);
+            @memmove(owned_actions[dest + 1 .. i + 1], owned_actions[dest..i]);
+            owned_entries[dest] = moved_entry;
+            owned_actions[dest] = moved_action;
+        }
+    }
+
+    return .{
+        .entries = owned_entries,
+        .entry_actions = owned_actions,
+        .owned_entries = owned_entries,
+        .owned_actions = owned_actions,
+    };
+}
+
+pub fn buildProjectionWithEntryActionsAndTailInterruptible(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    details: []const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    anchor_entry_id: ?u32,
+    full_diff_resolver: ?FullDiffResolver,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    tail: LiveTail,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     std.debug.assert(entry_actions.len == entries.len);
+    var ordered = try orderEntriesByStepOrder(alloc, entries, entry_actions, details, checkpoint);
+    defer ordered.deinit(alloc);
     var builder = ProjectionBuilder.init(alloc, styles, cols);
     errdefer builder.deinit();
     var source_index = try ProjectionSourceIndex.build(
         alloc,
-        entries,
+        ordered.entries,
         details,
         command_blocks,
         full_diff_resolver,
@@ -4722,9 +4889,9 @@ pub fn buildProjectionWithEntryActionsInterruptible(
     var context = ProjectionComposeContext{
         .alloc = alloc,
         .builder = &builder,
-        .entries = entries,
+        .entries = ordered.entries,
         .source_index = &source_index,
-        .entry_actions = entry_actions,
+        .entry_actions = ordered.entry_actions,
         .anchor_entry_id = anchor_entry_id,
         .emitted_command_blocks = emitted_command_blocks,
         .full_diff_resolver = full_diff_resolver,
@@ -4740,9 +4907,11 @@ pub fn buildProjectionWithEntryActionsInterruptible(
         .append_detail = ProjectionComposeContext.appendDetail,
         .attaches_below = ProjectionComposeContext.attachesBelow,
     };
-    try transcript_blocks.renderEntriesForFullPresentationInterruptible(
+    try transcript_blocks.renderEntriesWithTailForFullPresentationInterruptible(
         alloc,
-        entries,
+        ordered.entries,
+        tail.entries,
+        tail.last_line,
         cols,
         builder.styles(),
         &sink,
@@ -14141,4 +14310,119 @@ test "full projection attributes interleaved parallel shells, cancelled calls, a
     try std.testing.expect(he < de and de < hc);
     try std.testing.expect(hc < oc and oc < h2);
     try std.testing.expect(h2 < o2a and o2a < o2b and o2b < e2);
+}
+
+test "Ctrl+O unknown tool call orders by step_order instead of late notebook entry position" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    // Case 1: u1 (ord 0), u3 (ord 2), u4 (ord 3) had provisional rows created
+    // first, followed by u3's command output and late prose, and then u2
+    // (unknown tool, ord 1) appended last when the step ran.
+    {
+        var entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = @constCast("● Couldn't run shell\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = @constCast("● Exited 1 echo VALID-1; exit 1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = @constCast("● Exited 3 echo VALID-2; exit 3\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = @constCast("VALID-1\n"), .class = .command_output } },
+            .{ .raw_bytes = .{ .id = 5, .bytes = @constCast("FINAL_PROSE\n"), .class = .unknown_raw } },
+            .{ .raw_bytes = .{ .id = 6, .bytes = @constCast("● Couldn't run no_such_tool\n"), .class = .tool_status } },
+        };
+        var block = command_output_runtime.CommandOutputBlock{
+            .lifecycle_id = .{ .turn_id = 1, .step_id = 1, .call_id = try alloc.dupe(u8, "u3") },
+            .entry_id = 4,
+        };
+        defer block.deinit(alloc);
+        try block.live_entry_ids.append(alloc, 4);
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "VALID-1"), .record_ordinal = 0, .entry_id = 4, .terminated = true });
+        block.total_lines = 1;
+        const blocks = [_]command_output_runtime.CommandOutputBlock{block};
+
+        var details = [_]ToolDetailRecord{
+            .{
+                .entry_id = 1,
+                .tool_name = try alloc.dupe(u8, "shell"),
+                .outcome = .failed,
+                .step_order = .{ .step_id = 1, .ordinal = 0 },
+            },
+            .{
+                .entry_id = 2,
+                .tool_name = try alloc.dupe(u8, "shell"),
+                .captured_command = true,
+                .activity_kind = .command,
+                .lifecycle_id = .{ .turn_id = 1, .step_id = 1, .call_id = try alloc.dupe(u8, "u3") },
+                .command_output_entry_id = 4,
+                .command_process_presentation = .{ .exit_code = 1 },
+                .outcome = .failed,
+                .step_order = .{ .step_id = 1, .ordinal = 2 },
+            },
+            .{
+                .entry_id = 3,
+                .tool_name = try alloc.dupe(u8, "shell"),
+                .outcome = .failed,
+                .step_order = .{ .step_id = 1, .ordinal = 3 },
+            },
+            .{
+                .entry_id = 6,
+                .tool_name = try alloc.dupe(u8, "no_such_tool"),
+                .outcome = .failed,
+                .result = try alloc.dupe(u8, "Unsupported tool: no_such_tool"),
+                .step_order = .{ .step_id = 1, .ordinal = 1 },
+            },
+        };
+        defer for (&details) |*d| d.deinit(alloc);
+
+        var proj = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer proj.deinit(alloc);
+        const out = try paintProjectionRowsForTest(alloc, &proj, 80);
+        defer alloc.free(out);
+        errdefer std.debug.print("CTRL+O ORDER:\n{s}\n", .{out});
+
+        const h1 = std.mem.find(u8, out, "● Couldn't run shell") orelse return error.TestExpectedH1;
+        const h2 = std.mem.find(u8, out, "● Couldn't run no_such_tool") orelse return error.TestExpectedH2;
+        const h2_err = std.mem.find(u8, out, "Unsupported tool: no_such_tool") orelse return error.TestExpectedH2Err;
+        const h3 = std.mem.find(u8, out, "● Exited 1 echo VALID-1; exit 1") orelse return error.TestExpectedH3;
+        const h3_out = std.mem.find(u8, out, "VALID-1") orelse return error.TestExpectedH3Out;
+        const h3_exit = std.mem.find(u8, out, "exit code 1") orelse return error.TestExpectedH3Exit;
+        const h4 = std.mem.find(u8, out, "● Exited 3 echo VALID-2; exit 3") orelse return error.TestExpectedH4;
+        const prose = std.mem.find(u8, out, "FINAL_PROSE") orelse return error.TestExpectedProse;
+        try std.testing.expect(h1 < h2 and h2 < h2_err and h2_err < h3);
+        try std.testing.expect(h3 < h3_out and h3_out < h3_exit and h3_exit < h4);
+        try std.testing.expect(h4 < prose);
+    }
+
+    // Case 2: Two interleaved unknown tools (ordinals 0 and 2) appended after provisional calls (ordinals 1 and 3).
+    {
+        var entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 10, .bytes = @constCast("● Ran first_known\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 11, .bytes = @constCast("● Ran second_known\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 12, .bytes = @constCast("● Couldn't run unk_zero\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 13, .bytes = @constCast("● Couldn't run unk_two\n"), .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            .{ .entry_id = 10, .tool_name = try alloc.dupe(u8, "shell"), .outcome = .completed, .step_order = .{ .step_id = 2, .ordinal = 1 } },
+            .{ .entry_id = 11, .tool_name = try alloc.dupe(u8, "shell"), .outcome = .completed, .step_order = .{ .step_id = 2, .ordinal = 3 } },
+            .{ .entry_id = 12, .tool_name = try alloc.dupe(u8, "unk_zero"), .outcome = .failed, .step_order = .{ .step_id = 2, .ordinal = 0 } },
+            .{ .entry_id = 13, .tool_name = try alloc.dupe(u8, "unk_two"), .outcome = .failed, .step_order = .{ .step_id = 2, .ordinal = 2 } },
+        };
+        defer for (&details) |*d| d.deinit(alloc);
+
+        var proj = try buildProjection(alloc, &entries, &details, &.{}, styles, 80, null);
+        defer proj.deinit(alloc);
+        const out = try paintProjectionRowsForTest(alloc, &proj, 80);
+        defer alloc.free(out);
+        errdefer std.debug.print("INTERLEAVED:\n{s}\n", .{out});
+
+        const p0 = std.mem.find(u8, out, "● Couldn't run unk_zero") orelse return error.TestExpectedP0;
+        const p1 = std.mem.find(u8, out, "● Ran first_known") orelse return error.TestExpectedP1;
+        const p2 = std.mem.find(u8, out, "● Couldn't run unk_two") orelse return error.TestExpectedP2;
+        const p3 = std.mem.find(u8, out, "● Ran second_known") orelse return error.TestExpectedP3;
+        try std.testing.expect(p0 < p1 and p1 < p2 and p2 < p3);
+    }
 }

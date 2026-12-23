@@ -19,6 +19,16 @@ pub const Detection = struct {
     known: bool = false,
 };
 
+const LaunchThemeProbe = struct {
+    detection: Detection,
+    /// Whether startup wrote `theme_background_query_with_fence` for the event
+    /// loop's theme monitor to collect asynchronously.
+    probe_asked: bool = false,
+    /// True when writing `theme_background_query_with_fence` returned an error
+    /// so the interactive DA1 ledger must start unknown (fail closed, R4.1).
+    probe_write_uncertain: bool = false,
+};
+
 const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
@@ -27,6 +37,34 @@ pub fn explicitThemeOverride() ?bool {
         .light => true,
         .dark => false,
         else => null,
+    };
+}
+
+/// Starts background detection for an interactive launch without waiting for
+/// any terminal reply (`RULES.md` R2.1). Writes OSC 11 plus its DA1 fence so
+/// `theme_monitor.Monitor` owns the reply asynchronously, and returns the
+/// immediate initial theme from `FX_THEME`, `COLORFGBG`, or the dark fallback.
+pub fn beginLaunchThemeDetection(terminal_state: *shell_runtime.TerminalState) LaunchThemeProbe {
+    if (explicitThemeOverride()) |light| return .{ .detection = .{ .light = light, .rgb = null } };
+    if (comptime builtin.target.os.tag == .wasi) return .{ .detection = .{ .light = false, .rgb = null } };
+    var probe_asked = false;
+    var probe_write_uncertain = false;
+    if (terminal_state.requestThemeBackground()) |_| {
+        probe_asked = true;
+    } else |_| {
+        probe_write_uncertain = true;
+    }
+    if (environmentMode()) |light| {
+        return .{
+            .detection = .{ .light = light, .rgb = null, .known = true },
+            .probe_asked = probe_asked,
+            .probe_write_uncertain = probe_write_uncertain,
+        };
+    }
+    return .{
+        .detection = .{ .light = false, .rgb = null },
+        .probe_asked = probe_asked,
+        .probe_write_uncertain = probe_write_uncertain,
     };
 }
 
@@ -66,7 +104,10 @@ pub fn environmentMode() ?bool {
 /// only for terminals that answer neither.
 fn queryTerminalBackground(terminal_state: *shell_runtime.TerminalState, launch: ?*launch_cursor.LaunchCursor) ?TerminalBackground {
     var stdout_file = std.Io.File.stdout();
-    stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch return null;
+    stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch {
+        if (launch) |owner| owner.startup_da1_write_uncertain = true;
+        return null;
+    };
     return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200, launch);
 }
 
@@ -104,7 +145,13 @@ fn readBackgroundReplyUntilDeadline(
 fn tellLaunchCursor(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     handOn(owner, read, reply);
     // The fence came after every byte handed on, an answer included.
-    if (reply.fence_start != null) owner.noteFence();
+    if (reply.fence_start != null) {
+        owner.noteFence();
+    } else {
+        // The startup DA1 fence query was written, and its reply has not yet
+        // arrived; carry it into the interactive DA1 ledger (R1.8, R4.1).
+        owner.startup_da1_outstanding = true;
+    }
     // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.
     if (read.continues and reply.fence_start == null) owner.owed.oweBackground(reply.osc == null);
 }
@@ -496,9 +543,9 @@ test "the startup background query ends at its deadline when nothing waits" {
     };
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 test "the startup background query reads at most its buffer past its deadline" {

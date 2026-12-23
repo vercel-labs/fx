@@ -3,10 +3,11 @@
 The fx candidate's only behavior check is the E2E corpus. This step builds the
 unit test executable (`zig build install-test`) through the candidate's IR
 passes, outliners, and code generation, without a profile, and runs it.
-Every function is marked `minsize` first, so the size-only paths, the AArch64
-homogeneous prologue and epilogue, and both outliners reach as much code as
-they can. The executable is relinked with Zig's own link of the control test
-executable, the way scripts/pgso/linux.py relinks the fx candidate.
+Every function is marked `minsize` and `cold` first, so the size-only paths,
+the AArch64 homogeneous prologue and epilogue, and both outliners (including
+the x86_64 `conservative-pgo` MachineOutliner) reach as much code as they can.
+The executable is relinked with Zig's own link of the control test executable,
+the way scripts/pgso/linux.py relinks the fx candidate.
 """
 from __future__ import annotations
 
@@ -49,9 +50,11 @@ TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET)
 OUTLINE_PARTS = 4
 
 # The fx candidate's profile-use passes without the profile, after every
-# function is marked `minsize`.
+# function is marked `minsize` and `cold` so x86_64 `conservative-pgo`
+# MachineOutliner outlines the transformed unit tests too.
 OPTIMIZE_FLAGS = (
     "-force-attribute=minsize",
+    "-force-attribute=cold",
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 

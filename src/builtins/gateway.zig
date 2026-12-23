@@ -1177,6 +1177,11 @@ fn fetchCredits(
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
     }
+    // A custom connection's key belongs to the endpoint the person named for
+    // it, so it never goes to AI Gateway, as in `streamAgentCompletion`.
+    if (input.credential_source == .configured) {
+        return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a custom provider connection.");
+    }
     // While gateway_endpoint is set, no other credential goes to the
     // Gateway, such as a saved login's team check.
     if (input.credential != null and credentials.gatewayEndpointRefuses(input.credential_source)) {
@@ -1952,11 +1957,15 @@ fn normalizeGatewayCompletion(
                             try content.append(alloc, .{ .error_text = try alloc.print("provider search result decode failed: {s}", .{@errorName(err)}) });
                             break :map_result;
                         };
-                        errdefer deinitHits(alloc, hits);
-                        try content.append(alloc, .{ .search = .{
-                            .tool_use_id = try alloc.dupe(u8, call.id),
-                            .content = hits,
-                        } });
+                        {
+                            errdefer deinitHits(alloc, hits);
+                            const tool_use_id = try alloc.dupe(u8, call.id);
+                            errdefer alloc.free(tool_use_id);
+                            try content.append(alloc, .{ .search = .{
+                                .tool_use_id = tool_use_id,
+                                .content = hits,
+                            } });
+                        }
                         if (on_progress) |progress| progress(progress_ctx orelse return error.MissingProgressContext, .{
                             .results_received = .{
                                 .query = request.query,
@@ -1974,15 +1983,23 @@ fn normalizeGatewayCompletion(
     }
 
     if (completion.finish_reason == null) {
+        const stop_reason = try alloc.dupe(u8, "missing_provider_finish");
+        errdefer alloc.free(stop_reason);
+        const message = try alloc.dupe(u8, "private web search worker stopped before completion");
+        errdefer alloc.free(message);
         try content.append(alloc, .{ .terminal_incomplete = .{
-            .stop_reason = try alloc.dupe(u8, "missing_provider_finish"),
-            .message = try alloc.dupe(u8, "private web search worker stopped before completion"),
+            .stop_reason = stop_reason,
+            .message = message,
         } });
     } else if (completion.finish_reason == .provider_error or completion.finish_reason == .content_filter) {
         const reason = completion.finish_reason.?;
+        const stop_reason = try alloc.dupe(u8, reason.label());
+        errdefer alloc.free(stop_reason);
+        const message = try alloc.dupe(u8, "private web search worker reported an unsuccessful completion");
+        errdefer alloc.free(message);
         try content.append(alloc, .{ .terminal_incomplete = .{
-            .stop_reason = try alloc.dupe(u8, reason.label()),
-            .message = try alloc.dupe(u8, "private web search worker reported an unsuccessful completion"),
+            .stop_reason = stop_reason,
+            .message = message,
         } });
     }
 
@@ -2787,6 +2804,29 @@ test "built-in credits provider rejects ChatGPT credentials before Gateway I/O" 
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(
         "AI Gateway credits are unavailable for a ChatGPT subscription.",
+        snapshot.err_message.?,
+    );
+}
+
+test "built-in credits provider never sends a custom connection's key to AI Gateway" {
+    const alloc = std.testing.allocator;
+    // Any request would fail at its lookup, so the test reaches no network.
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ gateway_base_url.env_name, "https://credits.stuck-lookup.test" }});
+    defer env.deinit();
+    var lookup = @import("../gateway/stuck_lookup_testing.zig").StuckLookups.install();
+    defer lookup.deinit();
+    lookup.release();
+
+    // As `streamAgentCompletion` refuses it, the credits lookup refuses a key
+    // the person gave a custom provider connection before any Gateway I/O.
+    var snapshot = fetchCredits(null, alloc, .{
+        .credential = "custom-connection-secret",
+        .credential_source = .configured,
+        .tenant = null,
+    });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "AI Gateway credits are unavailable for a custom provider connection.",
         snapshot.err_message.?,
     );
 }

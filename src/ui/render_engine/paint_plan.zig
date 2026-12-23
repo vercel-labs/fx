@@ -80,11 +80,12 @@ pub const FrameInvalidationReason = enum {
 
 fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
     return switch (reason) {
-        .reserved_gap_clear => 0,
+        // Keep scroll below every full-repaint reason so collapsing invalidations
+        // cannot mask an external clear, viewport reanchor, or resize.
+        .reserved_gap_clear, .terminal_scroll => 0,
         .external_clear, .toggle_command_output, .screen_recolor => 1,
         .owned_band_change => 2,
         .viewport_reanchor => 2,
-        .terminal_scroll => 3,
         .resize => 4,
         .partial_write => 5,
         .shadow_feed_failure => 6,
