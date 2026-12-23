@@ -7014,6 +7014,13 @@ pub const TranscriptNotebook = struct {
     /// syncs every block; otherwise only the stale ones
     /// (`command_output_runtime.syncCommandOutputBlockEntriesAt`).
     command_entries_sync_key: ?u64 = null,
+    /// Lookup state for `command_output_blocks` (lifecycle and canonical entry
+    /// ids, override candidates). Rebuilt lazily when a direct edit leaves it
+    /// out of sync.
+    command_output_index: command_output_runtime.BlockIndex = .{},
+    /// False while a mutation may have left orphaned command state that a
+    /// prune must clean before an append may skip pruning.
+    command_output_state_clean: bool = true,
     full_transcript_content_revision: u64 = 0,
     compact_transcript_source_cache: CompactTranscriptSourceCache = .{},
     /// Structured-entry store used to regenerate transcript bytes at the
@@ -7103,6 +7110,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
+    "preparation_read_only",
     "shadow_reply_follows",
     "transcript_window",
     "transcript_archive_available",
@@ -7475,6 +7483,9 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
+    /// A preparation overlay passed to `source_preparation` that must not
+    /// change the live memo, frozen prefix, block caches, or retained state.
+    preparation_read_only: bool = false,
     /// A mutation shadow projects its source's reply without owning the tail.
     /// Late output keeps the reply; a handoff or turn boundary clears it.
     shadow_reply_follows: bool = false,
@@ -7667,6 +7678,7 @@ pub const TranscriptRuntime = struct {
         self.notebook.folded_command_blocks.deinit(alloc);
         for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
         self.notebook.command_output_blocks.deinit(alloc);
+        self.notebook.command_output_index.deinit(alloc);
         for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
         self.notebook.entries.deinit(alloc);
         self.transcript_commit_state.deinit(alloc);
@@ -8421,6 +8433,19 @@ pub const TranscriptRuntime = struct {
         command_output_entry_id: u32,
     ) void {
         const id = lifecycle_id orelse return;
+        if (self.notebook.lifecycle_state.record(id)) |record| {
+            const search = self.toolDetailSearch(record.entry_id);
+            if (search.found) {
+                const detail = &self.notebook.tool_details.items[search.index];
+                if (command_output_runtime.sameLifecycleId(detail.lifecycle_id, id)) {
+                    if (detail.command_output_entry_id != command_output_entry_id) {
+                        derived.noteEntryId(&self.notebook, detail.entry_id);
+                    }
+                    detail.command_output_entry_id = command_output_entry_id;
+                    return;
+                }
+            }
+        }
         for (self.notebook.tool_details.items) |*detail| {
             if (!command_output_runtime.sameLifecycleId(detail.lifecycle_id, id)) continue;
             if (detail.command_output_entry_id != command_output_entry_id) derived.noteEntryId(&self.notebook, detail.entry_id);
@@ -9387,24 +9412,62 @@ pub const TranscriptRuntime = struct {
             if (activity_kind == .command and
                 (detail.command_artifact_handle != null or has_stored_replay))
             {
-                for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
-                    const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail.*);
-                    const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
-                    if (same_entry or same_lifecycle) {
-                        // A trim that fails leaves its block marked stale, so
-                        // the next sync renders it. Tests stop at a block the
-                        // trim's sync found out of sync.
-                        _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
-                            if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
-                                std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
-                            }
-                            debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
-                        };
-                        break;
-                    }
+                if (self.commandOutputBlockIndexForDetail(detail.*, id)) |block_index| {
+                    // A trim that fails leaves its block marked stale, so
+                    // the next sync renders it. Tests stop at a block the
+                    // trim's sync found out of sync.
+                    _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                        if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
+                            std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
+                        }
+                        debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
+                    };
                 }
             }
         }
+    }
+
+    /// The block a finished command's detail settles: its lifecycle's block,
+    /// else the block whose canonical entry the detail names, else the legacy
+    /// ownership scan for hand-built blocks.
+    fn commandOutputBlockIndexForDetail(
+        self: *const TranscriptRuntime,
+        detail: ToolDetailRecord,
+        lifecycle_id: types.ToolLifecycleId,
+    ) ?usize {
+        const blocks = self.notebook.command_output_blocks.items;
+        if (blocks.len == 0) return null;
+        if (detail.lifecycle_id) |detail_lifecycle| {
+            for (blocks, 0..) |block, index| {
+                if (!command_output_runtime.sameLifecycleId(block.lifecycle_id, detail_lifecycle)) continue;
+                if (command_output_runtime.sameLifecycleId(block.lifecycle_id, detail_lifecycle) or
+                    command_output_runtime.commandBlockOwnsDetailOutput(block, detail))
+                {
+                    return index;
+                }
+            }
+        }
+        for (blocks, 0..) |block, index| {
+            if (command_output_runtime.sameLifecycleId(block.lifecycle_id, lifecycle_id)) return index;
+        }
+        if (detail.command_output_entry_id) |entry_id| {
+            if (command_output_runtime.commandOutputBlockIndexForEntryId(self, entry_id)) |index| {
+                if (blocks[index].entry_id == entry_id or
+                    command_output_runtime.commandBlockOwnsDetailOutput(blocks[index], detail))
+                {
+                    return index;
+                }
+            }
+            for (blocks, 0..) |block, index| {
+                if (block.entry_id == entry_id) return index;
+            }
+        }
+        for (blocks, 0..) |block, index| {
+            const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail);
+            const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, lifecycle_id);
+            if (same_entry or same_lifecycle) return index;
+        }
+        return null;
     }
 
     fn applyTurnFinishedLifecycle(
@@ -10413,12 +10476,8 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
         lifecycle_id: ?types.ToolLifecycleId,
     ) ?u32 {
-        const id = lifecycle_id orelse return null;
-        for (self.notebook.command_output_blocks.items) |block| {
-            if (!command_output_runtime.sameLifecycleId(block.lifecycle_id, id)) continue;
-            return command_output_runtime.commandBlockEntryId(block);
-        }
-        return null;
+        const index = command_output_runtime.commandOutputBlockIndexForLifecycle(self, lifecycle_id) orelse return null;
+        return command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]);
     }
 
     fn prepareCommandProcessPresentationEntry(
@@ -10436,7 +10495,11 @@ pub const TranscriptRuntime = struct {
         const line_text = try alloc.alloc(u8, 0);
         var line_text_owned = true;
         errdefer if (line_text_owned) alloc.free(line_text);
-        pending.block = .{ .entry_id = pending.entry_id };
+        pending.block = .{
+            .entry_id = pending.entry_id,
+            .override_relevance = .none,
+            .entry_id_order = .ordered,
+        };
         const block = &pending.block.?;
         if (lifecycle_id) |id| {
             const call_id = try alloc.dupe(u8, id.call_id);
@@ -10456,6 +10519,7 @@ pub const TranscriptRuntime = struct {
         try block.source_entry_ids.append(alloc, pending.entry_id);
         try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
         try self.notebook.command_output_blocks.ensureUnusedCapacity(alloc, 1);
+        try command_output_runtime.prepareBlockIndexAppend(self, alloc);
         return pending;
     }
 
@@ -10477,6 +10541,7 @@ pub const TranscriptRuntime = struct {
         pending.bytes = null;
         self.notebook.command_output_blocks.appendAssumeCapacity(pending.block.?);
         pending.block = null;
+        command_output_runtime.registerAppendedBlock(self, self.notebook.command_output_blocks.items.len - 1);
         // Its entry is empty until a sync renders its process row.
         command_output_runtime.noteBlockEntriesStale(self, self.notebook.command_output_blocks.items.len - 1);
         self.markTranscriptContentDirtyFrom(pending.entry_id);
@@ -17527,9 +17592,13 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn recomputeCursorFromTranscript(self: *TranscriptRuntime) void {
+        self.recomputeCursorFromText(self.notebook.transcript.items);
+    }
+
+    pub fn recomputeCursorFromText(self: *TranscriptRuntime, text: []const u8) void {
         self.resetCursorTracking();
-        if (self.notebook.transcript.items.len == 0) return;
-        _ = self.advanceCursor(self.notebook.transcript.items);
+        if (text.len == 0) return;
+        _ = self.advanceCursor(text);
     }
 
     pub fn prepareTranscriptSurfacePaint(

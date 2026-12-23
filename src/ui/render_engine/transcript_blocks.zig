@@ -4609,6 +4609,9 @@ const RenderEntriesOptions = struct {
     finality_entry_floor_bytes: []?usize = &.{},
     omitted_entry_id: ?u32 = null,
     entry_actions: []const EntryRenderAction = &.{},
+    /// When nonzero, `entry_actions` covers `entries[entry_actions_start..]`
+    /// only; entries before it are supplied by `resume_from`.
+    entry_actions_start: usize = 0,
     summary_entry_ids: []const ?u32 = &.{},
     summary_transcript_indices: []usize = &.{},
     line_provenance: ?*std.ArrayList(LineProvenance) = null,
@@ -4644,8 +4647,10 @@ const RenderEntriesOptions = struct {
     ) bool {
         if (self.omitted_entry_id == entry.id()) return true;
         if (self.entry_actions.len == 0) return false;
-        std.debug.assert(self.entry_actions.len > entry_index);
-        return self.entry_actions[entry_index] == .hide;
+        if (entry_index < self.entry_actions_start) return false;
+        const action_index = entry_index - self.entry_actions_start;
+        std.debug.assert(self.entry_actions.len > action_index);
+        return self.entry_actions[action_index] == .hide;
     }
 
     fn overrideForEntry(
@@ -4653,9 +4658,10 @@ const RenderEntriesOptions = struct {
         entry_index: usize,
         entry: TranscriptEntry,
     ) ?EntryRenderOverride {
-        if (self.entry_actions.len > 0) {
-            std.debug.assert(self.entry_actions.len > entry_index);
-            return switch (self.entry_actions[entry_index]) {
+        if (self.entry_actions.len > 0 and entry_index >= self.entry_actions_start) {
+            const action_index = entry_index - self.entry_actions_start;
+            std.debug.assert(self.entry_actions.len > action_index);
+            return switch (self.entry_actions[action_index]) {
                 .override => |override| .{
                     .entry_id = entry.id(),
                     .kind = override.kind,
@@ -4973,7 +4979,8 @@ fn renderEntriesInterruptible(
     std.debug.assert(options.finality_entry_ids.len == options.finality_entry_floor_bytes.len);
     options.resetSummaryIndices();
     if (options.entry_actions.len > 0) {
-        std.debug.assert(options.entry_actions.len == entries.len);
+        std.debug.assert(options.entry_actions_start <= entries.len);
+        std.debug.assert(options.entry_actions.len == entries.len - options.entry_actions_start);
     }
 
     var builder: RenderEntriesBuilder = .{ .record_marks = options.capture_at != null };
@@ -5244,6 +5251,28 @@ pub fn renderEntriesWithProjectionToBytesResumable(
         .resume_from = resume_from,
         .capture_at = capture_at,
         .captured = captured,
+    })).bytes;
+}
+
+/// Renders from `resume_from` with actions only for `entries[actions_start..]`,
+/// so a read-only preparation can reuse a kept projection prefix without
+/// copying its actions.
+pub fn renderEntriesWithProjectionSuffixToBytesResumable(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    entry_actions: []const EntryRenderAction,
+    actions_start: usize,
+    resume_from: *const PreparationResume,
+) ![]u8 {
+    var line_provenance: std.ArrayList(LineProvenance) = .empty;
+    defer line_provenance.deinit(alloc);
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .entry_actions = entry_actions,
+        .entry_actions_start = actions_start,
+        .resume_from = resume_from,
+        .line_provenance = if (resume_from.has_provenance) &line_provenance else null,
     })).bytes;
 }
 

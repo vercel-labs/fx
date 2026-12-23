@@ -75,6 +75,10 @@ const RecentLines = struct {
 };
 
 pub const FrozenPrefix = struct {
+    /// A preparation overlay borrows the live store through a shallow copy
+    /// with this set: it may resume from a valid slot but never capture,
+    /// attach, or change counters or streaming caches.
+    read_only: bool = false,
     slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
     /// for tests and traces.
@@ -108,12 +112,23 @@ pub const FrozenPrefix = struct {
         const slot = &(self.slots[@backingInt(mode)] orelse return null);
         const count = slot.state.entry_count;
         if (count > limit or count > entries.len) return null;
-        if (slot.key != key(mode, entries[0..count], actionsFor(actions, count), cols, styles)) return null;
+        const prefix_actions = if (actions.len == 0)
+            &.{}
+        else if (actions.len < count)
+            return null
+        else
+            actions[0..count];
+        if (slot.key != key(mode, entries[0..count], prefix_actions, cols, styles)) return null;
         return &slot.state;
     }
 
     /// Takes ownership of `state`, captured with `alloc`, replacing the slot.
     pub fn store(self: *FrozenPrefix, mode: Mode, slot_key: u64, state: PreparationResume, alloc: Allocator) void {
+        if (self.read_only) {
+            var discarded = state;
+            discarded.deinit(alloc);
+            return;
+        }
         const slot = &self.slots[@backingInt(mode)];
         clear(slot);
         slot.* = .{
@@ -149,6 +164,7 @@ pub const FrozenPrefix = struct {
         starts: []const usize,
         visual_rows: []const u16,
     ) !void {
+        if (self.read_only) return;
         const slot = &(self.slots[@backingInt(mode)] orelse return);
         if (slot.lines != null) return;
         const prefix = slot.state.bytes;
@@ -171,11 +187,13 @@ pub const FrozenPrefix = struct {
     }
 
     pub fn discard(self: *FrozenPrefix, mode: Mode) void {
+        if (self.read_only) return;
         clear(&self.slots[@backingInt(mode)]);
         if (mode == .prepared) self.clearStreamingCaches();
     }
 
     pub fn clearStreamingCaches(self: *FrozenPrefix) void {
+        if (self.read_only) return;
         self.assistant_wrap_cache.clear();
         if (self.recent_lines) |recent| {
             recent.alloc.free(recent.lines.starts);
@@ -222,6 +240,7 @@ pub const FrozenPrefix = struct {
         visual_rows: []const u16,
         alloc: Allocator,
     ) !void {
+        if (self.read_only) return;
         const last_newline = std.mem.findScalarLast(u8, bytes, '\n') orelse return;
         const complete_end = last_newline + 1;
         const slot_end = if (self.lines(.prepared)) |slot_lines| slot_lines.complete_end else 0;
@@ -294,10 +313,6 @@ fn lastTurnEnd(entries: []const TranscriptEntry) usize {
         }
     }
     return 0;
-}
-
-fn actionsFor(actions: []const EntryRenderAction, count: usize) []const EntryRenderAction {
-    return if (actions.len == 0) &.{} else actions[0..count];
 }
 
 /// The content key of a prefix: its entries, their render actions, the width,
