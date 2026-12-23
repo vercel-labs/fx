@@ -96,6 +96,9 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     }
     try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
+    if (cfg.secrets != .keep_all and environment.get("PYTHONUNBUFFERED") == null) {
+        try environment.put("PYTHONUNBUFFERED", "1");
+    }
 }
 
 test "a command the bridge did not register loses the inherited bridge names, and a registered one gets its own" {
@@ -146,6 +149,30 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .secrets = .keep_all });
     try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
+}
+
+test "captured command environment sets PYTHONUNBUFFERED only when unset under agent_rule" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .secrets = .keep_all });
+    try std.testing.expect(environment.get("PYTHONUNBUFFERED") == null);
+
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
+    try std.testing.expectEqualStrings("1", environment.get("PYTHONUNBUFFERED").?);
+
+    try environment.put("PYTHONUNBUFFERED", "0");
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
+    try std.testing.expectEqualStrings("0", environment.get("PYTHONUNBUFFERED").?);
+
+    try environment.put("PYTHONUNBUFFERED", "");
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
+    try std.testing.expectEqualStrings("", environment.get("PYTHONUNBUFFERED").?);
+
+    _ = environment.swapRemove("PYTHONUNBUFFERED");
+    const extra = [_]EnvironmentVariable{.{ .name = "PYTHONUNBUFFERED", .value = "0" }};
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &extra });
+    try std.testing.expectEqualStrings("0", environment.get("PYTHONUNBUFFERED").?);
 }
 
 const CallbackProjection = enum {
