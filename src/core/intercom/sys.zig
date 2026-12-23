@@ -15,6 +15,29 @@ pub const supported = builtin.target.os.tag == .linux or builtin.target.os.tag =
 pub const max_scope_bytes = 64;
 const max_name_bytes = 255;
 
+pub const DirStamp = struct {
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+
+    pub fn eql(a: DirStamp, b: DirStamp) bool {
+        return a.ino == b.ino and a.size == b.size and a.mtime_ns == b.mtime_ns and a.ctime_ns == b.ctime_ns;
+    }
+};
+
+/// Returns `(ino, size, mtime_ns, ctime_ns)` for `dir` without inspecting `nlink`.
+pub fn dirStamp(dir: Io.Dir) ?DirStamp {
+    const info = statFd(dir.handle) catch return null;
+    if (!isDirOwned(info)) return null;
+    return .{
+        .ino = info.ino,
+        .size = info.size,
+        .mtime_ns = info.mtime_ns,
+        .ctime_ns = info.ctime_ns,
+    };
+}
+
 const FileInfo = struct {
     dev: u64,
     ino: u64,
@@ -340,6 +363,39 @@ pub fn scopeId(buf: *[max_scope_bytes]u8) ?[]const u8 {
     } else {
         return null;
     }
+}
+
+/// Opens or creates a regular read-write file at `name` in `dir` with
+/// `O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifying it is a
+/// regular, UID-owned, single-link file.
+pub fn openOrCreateRegularAt(dir: Io.Dir, name: []const u8, mode: posix.mode_t) OpenError!Io.File {
+    if (comptime !supported) return error.Unsupported;
+    var z_buf: [max_name_bytes + 1]u8 = undefined;
+    const z = toPosixName(&z_buf, name) orelse return error.NameTooLong;
+    const flags: posix.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    };
+    const fd = try rawOpenAt(dir.handle, z, flags, mode);
+    const info = statFd(fd) catch {
+        _ = system.close(fd);
+        return error.NotRegular;
+    };
+    if (!isRegularOwnedSingleLink(info)) {
+        _ = system.close(fd);
+        return error.NotRegular;
+    }
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// Writes 32 lowercase hexadecimal random characters into `out`.
+pub fn randomHex32(io: Io, out: *[32]u8) void {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    out.* = std.fmt.bytesToHex(bytes, .lower);
 }
 
 /// Writes 16 lowercase hexadecimal random characters into `out`.

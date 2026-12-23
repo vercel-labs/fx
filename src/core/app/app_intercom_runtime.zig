@@ -27,6 +27,7 @@ pub const supported = intercom.supported;
 /// Retry interval (awake clock) after a busy lock, write error, or failed open.
 const retry_after_ms = 1000;
 const max_folder_backoff_ms = 30_000;
+const inbox_poll_interval_ms = 250;
 const max_chats = cli_surface.max_instances;
 
 /// Owned by this runtime; `App.intercom` holds it (compiled to `void` when
@@ -35,6 +36,8 @@ pub const State = struct {
     /// `experimental.walkie_talkie`, read once at startup.
     enabled: bool = false,
     folder: ?std.Io.Dir = null,
+    /// Parent `<fx_home>/intercom/v2` directory used for zero-alloc inbox polling.
+    v2_dir: ?std.Io.Dir = null,
     folder_retry_at_ms: i64 = 0,
     folder_backoff_ms: i64 = retry_after_ms,
     host_buf: [intercom.max_host_bytes]u8 = undefined,
@@ -55,6 +58,8 @@ const OfferSlot = struct {
     offer: intercom.Offer = undefined,
     record: intercom.RecordState = .{},
     retry_at_ms: i64 = 0,
+    inbox_next_poll_ms: i64 = 0,
+    inbox_stamp: ?intercom.DirStamp = null,
 };
 
 /// A chat currently open in this process.
@@ -108,25 +113,41 @@ pub fn Runtime(comptime App: type) type {
                     var title_buf: [intercom.max_title_bytes]u8 = undefined;
                     const clean_title = intercom.recordTitle(chat.title, &title_buf);
                     slot.record.update(clean_title, chat.mode, chat.state, null, now);
-                    if (!slot.record.dirty) continue;
-                    if (awake_now < slot.retry_at_ms) continue;
+                    if (slot.record.dirty and awake_now >= slot.retry_at_ms) {
+                        slot.offer.write(io, dir, .{
+                            .id = chat.id,
+                            .title = clean_title,
+                            .folder = app.workspace_root,
+                            .mode = chat.mode,
+                            .state = chat.state,
+                            .activity_ms = slot.record.activity_ms,
+                            .pid = intercom.processId(),
+                            .started_ms = state.started_ms,
+                            .host = state.host(),
+                        }) catch |err| {
+                            slot.retry_at_ms = awake_now + retry_after_ms;
+                            debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
+                            continue;
+                        };
+                        slot.record.dirty = false;
+                    }
 
-                    slot.offer.write(io, dir, .{
-                        .id = chat.id,
-                        .title = clean_title,
-                        .folder = app.workspace_root,
-                        .mode = chat.mode,
-                        .state = chat.state,
-                        .activity_ms = slot.record.activity_ms,
-                        .pid = intercom.processId(),
-                        .started_ms = state.started_ms,
-                        .host = state.host(),
-                    }) catch |err| {
-                        slot.retry_at_ms = awake_now + retry_after_ms;
-                        debug_trace.logf("intercom", "event=offer_failed session={s} err={s}", .{ chat.id, @errorName(err) });
-                        continue;
-                    };
-                    slot.record.dirty = false;
+                    if (state.v2_dir) |v2_dir| {
+                        if (awake_now >= slot.inbox_next_poll_ms) {
+                            slot.inbox_next_poll_ms = awake_now + inbox_poll_interval_ms;
+                            const stamp = intercom.pollInboxStamp(io, v2_dir, chat.id);
+                            const stamp_changed = if (stamp) |cur|
+                                if (slot.inbox_stamp) |prev| !cur.eql(prev) else true
+                            else
+                                slot.inbox_stamp != null;
+                            if (stamp_changed) {
+                                slot.inbox_stamp = stamp;
+                                if (stamp != null) {
+                                    debug_trace.logf("intercom", "event=inbox_changed session={s}", .{chat.id});
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -172,6 +193,10 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc.destroy(slots);
                 state.slots = null;
             }
+            if (state.v2_dir) |v2_dir| {
+                v2_dir.close(io);
+                state.v2_dir = null;
+            }
             if (dir_opt) |dir| {
                 dir.close(io);
                 state.folder = null;
@@ -214,15 +239,16 @@ pub fn Runtime(comptime App: type) type {
                 };
                 state.scope_len = scope.len;
             }
-            const dir = openScopeFolder(app.alloc, state.scope_buf[0..state.scope_len]) catch |err| {
+            const opened = openScopeFolder(app.alloc, state.scope_buf[0..state.scope_len]) catch |err| {
                 scheduleFolderRetry(state, awake_now, @errorName(err));
                 return null;
             };
             state.host_len = intercom.hostName(&state.host_buf).len;
             state.started_ms = io_mod.milliTimestamp();
-            state.folder = dir;
+            state.folder = opened.scope_dir;
+            state.v2_dir = opened.v2_dir;
             state.folder_backoff_ms = retry_after_ms;
-            return dir;
+            return opened.scope_dir;
         }
     };
 }
@@ -319,7 +345,12 @@ pub fn removeFilesForClose() void {
     close_snapshot.count = 0;
 }
 
-fn openScopeFolder(alloc: Allocator, scope: []const u8) !std.Io.Dir {
+const OpenedFolders = struct {
+    scope_dir: std.Io.Dir,
+    v2_dir: std.Io.Dir,
+};
+
+fn openScopeFolder(alloc: Allocator, scope: []const u8) !OpenedFolders {
     // Prefer `fxHomeParent()` so `$FX_HOME` works even when `HOME` is unset.
     const parent = profile_paths.fxHomeParent() orelse io_mod.homeDir() orelse return error.NoHome;
     const root_path = try profile_paths.rootDir(alloc, parent);
@@ -327,7 +358,10 @@ fn openScopeFolder(alloc: Allocator, scope: []const u8) !std.Io.Dir {
     const io = io_mod.getIo();
     var root = try std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{ .permissions = .fromMode(0o700) });
     defer root.close(io);
-    return intercom.openScopeFolder(io, root, scope);
+    const scope_dir = try intercom.openScopeFolder(io, root, scope);
+    errdefer scope_dir.close(io);
+    const v2_dir = try root.openDir(io, "intercom/v2", .{ .iterate = true });
+    return .{ .scope_dir = scope_dir, .v2_dir = v2_dir };
 }
 
 fn findChat(chats: []const Chat, id: []const u8) ?Chat {
