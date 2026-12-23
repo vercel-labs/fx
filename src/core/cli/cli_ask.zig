@@ -1386,6 +1386,11 @@ const AskContext = struct {
                 restored.permission_state orelse .{},
             );
             updateStaleShellHandles(self, restored.history);
+            if (restored.cycle_cut) {
+                try self.writeStderr("fx ask: notice: ");
+                try self.writeLine(session_adapter.open_cut_notice);
+                recordNotice(self, "session", "information", session_adapter.open_cut_notice);
+            }
             if (restored.preferences) |preferences| {
                 self.v2_preferences = preferences;
                 restored.preferences = null;
