@@ -41,30 +41,34 @@ const WatchdogState = struct {
 
     fn arm(self: *WatchdogState, io: Io, test_name: []const u8, timeout_s: u64) void {
         const gen = self.generation.load(.monotonic);
-        self.name_ptr.store(@intFromPtr(test_name.ptr), .monotonic);
-        self.name_len.store(test_name.len, .monotonic);
-        self.timeout_s.store(timeout_s, .monotonic);
+        // Release-store metadata so any reader acquire-load that observes a
+        // newer test's field synchronizes after the preceding disarm's seq_cst
+        // store, forcing the reader's final generation re-check to mismatch.
+        self.name_ptr.store(@intFromPtr(test_name.ptr), .release);
+        self.name_len.store(test_name.len, .release);
+        self.timeout_s.store(timeout_s, .release);
         const budget_ms: i64 = @intCast(@min(timeout_s, std.math.maxInt(i64) / 1000) * 1000);
-        self.deadline_ms.store(nowMs(io) +| budget_ms, .monotonic);
-        self.generation.store(gen + 1, .release);
+        self.deadline_ms.store(nowMs(io) +| budget_ms, .release);
+        self.generation.store(gen + 1, .seq_cst);
     }
 
     fn disarm(self: *WatchdogState) void {
         const gen = self.generation.load(.monotonic);
-        self.generation.store(gen + 1, .release);
+        self.generation.store(gen + 1, .seq_cst);
     }
 
     fn run(self: *WatchdogState, io: Io) void {
         while (!self.stop.load(.acquire)) {
             const gen = self.generation.load(.acquire);
             if ((gen & 1) == 1) {
-                const deadline = self.deadline_ms.load(.monotonic);
-                const ptr_int = self.name_ptr.load(.monotonic);
-                const len = self.name_len.load(.monotonic);
-                const seconds = self.timeout_s.load(.monotonic);
-                // Re-read generation after loading metadata so a disarm/re-arm
-                // cycle cannot fire with a stale deadline or torn name slice.
-                if (nowMs(io) >= deadline and self.generation.load(.acquire) == gen) {
+                // Acquire-load each metadata field before the seq_cst generation
+                // re-check so ARM64/C11 cannot reorder any metadata read past
+                // the re-check or observe a torn disarm/re-arm snapshot.
+                const deadline = self.deadline_ms.load(.acquire);
+                const ptr_int = self.name_ptr.load(.acquire);
+                const len = self.name_len.load(.acquire);
+                const seconds = self.timeout_s.load(.acquire);
+                if (nowMs(io) >= deadline and self.generation.load(.seq_cst) == gen) {
                     var msg_buf: [1024]u8 = undefined;
                     const name: []const u8 = if (ptr_int != 0 and len > 0)
                         @as([*]const u8, @ptrFromInt(ptr_int))[0..@min(len, 768)]
