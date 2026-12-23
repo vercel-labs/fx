@@ -124,10 +124,19 @@ pub fn prepareWithin(arena: Allocator, cwd: []const u8, limits: Limits) Allocato
 
 const CheckError = Allocator.Error || error{TimeoutExpired};
 
+const CheckOutput = union(enum) {
+    exited: struct {
+        code: u8,
+        stdout: []const u8,
+    },
+    failed,
+};
+
 /// Runs one of `prepare`'s own git checks, `argv` in `cwd`, in safe git's
-/// environment. Returns its standard output when it exited 0, or null when
-/// it could not start, failed, or printed more than `output_limit` bytes.
-/// Memory belongs to `arena`.
+/// environment. Returns its exit code and standard output when the process
+/// exited normally within `output_limit` bytes, or `.failed` when it could not
+/// start, was terminated by a signal, or exceeded `output_limit`. Memory
+/// belongs to `arena`.
 const CheckRunner = struct {
     context: ?*const anyopaque = null,
     run: *const fn (
@@ -136,7 +145,20 @@ const CheckRunner = struct {
         argv: []const []const u8,
         cwd: []const u8,
         output_limit: usize,
-    ) CheckError!?[]const u8,
+    ) CheckError!CheckOutput,
+
+    fn runOk(
+        self: CheckRunner,
+        arena: Allocator,
+        argv: []const []const u8,
+        cwd: []const u8,
+        output_limit: usize,
+    ) CheckError!?[]const u8 {
+        return switch (try self.run(self.context, arena, argv, cwd, output_limit)) {
+            .exited => |res| if (res.code == 0) res.stdout else null,
+            .failed => null,
+        };
+    }
 };
 
 /// Checks that stop at `limits`' deadline and its cancel flag, both of which
@@ -145,7 +167,7 @@ fn boundedChecks(limits: *const Limits) CheckRunner {
     return .{ .context = limits, .run = runCheckBounded };
 }
 
-fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!?[]const u8 {
+fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!CheckOutput {
     const limits: *const Limits = @ptrCast(@alignCast(context.?));
     const io = io_mod.getIo();
     if (limits.deadline) |at| {
@@ -159,11 +181,13 @@ fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const [
     // and its plan runs these bounded probes there.
     const known = input_loop_guard.beginKnownWait(.safe_git_check, &.{.process_spawn});
     defer known.end();
-    return switch (try runBounded(arena, argv, cwd, &env, null, null, probe)) {
-        .ok => |stdout| stdout,
+    const run = try runBoundedWithStderr(arena, argv, cwd, &env, null, null, probe);
+    return switch (run.result) {
+        .ok => |stdout| .{ .exited = .{ .code = 0, .stdout = stdout } },
         .failed => |failure| switch (failure) {
             .timeout, .cancelled => error.TimeoutExpired,
-            else => null,
+            .exited_nonzero => .{ .exited = .{ .code = run.exit_code.?, .stdout = run.stdout } },
+            else => .failed,
         },
     };
 }
@@ -183,20 +207,35 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
         .unknown => return refuse(.git_version_unknown, cwd),
     }
     const use_show_scope = try versionCheckAtLeast(arena, executable, scope_flag_minimum_minor, checks) == .supported;
+    const dirs: RepoDirs = .{
+        .worktree_root = filters.worktree_root,
+        .git_dir = filters.git_dir,
+        .common_dir = filters.common_dir,
+    };
+    // When `git_config.zig` stopped on a raw null byte, validate every declared
+    // repository include with `--no-includes` before `rev-parse` or `--list`
+    // can open a FIFO, device, or symlink (pinned by
+    // "safe git prepare refuses non-regular, nested, cyclic, and tilde includes behind a null byte").
+    if (filters.git_dir != null and filters.has_null_byte) {
+        if (!try validateIncludeGraph(arena, executable, dirs, io_mod.getenv("HOME"), checks)) {
+            return refuse(.repo_config_unavailable, cwd);
+        }
+    }
     var ready: Ready = .{ .executable = executable, .filter_names = &.{}, .git_dir = filters.git_dir };
     if (!try sameRepository(arena, ready, cwd, filters.git_dir, checks)) return refuse(.repository_mismatch, cwd);
     // Ask git itself for both hook names (all scopes) and repository filter
     // names (`local` and `worktree` scopes) for every repository so fx and git
     // never disagree on config parsing (including raw null bytes), while global
     // and system filters stay enabled.
-    const config_names = switch (try collectConfigNames(arena, executable, cwd, .{
-        .worktree_root = filters.worktree_root,
-        .git_dir = filters.git_dir,
-        .common_dir = filters.common_dir,
-    }, use_show_scope, checks)) {
+    const config_names = switch (try collectConfigNames(arena, executable, cwd, dirs, use_show_scope, checks)) {
         .ok => |names| names,
         .refused => |reason| return refuse(reason, cwd),
     };
+    if (filters.git_dir != null and !filters.has_null_byte and config_names.saw_include) {
+        if (!try validateIncludeGraph(arena, executable, dirs, io_mod.getenv("HOME"), checks)) {
+            return refuse(.repo_config_unavailable, cwd);
+        }
+    }
     ready.filter_names = config_names.filter_names;
     ready.hook_names = config_names.hook_names;
     return .{ .ready = ready };
@@ -381,7 +420,7 @@ fn versionCheckAtLeast(arena: Allocator, executable: []const u8, min_minor: u32,
     if (cached_version) |*cached| {
         if (std.mem.eql(u8, cached.executable, executable)) return classifyVersionAtLeast(cached.output[0..cached.len], min_minor);
     }
-    const output = try checks.run(checks.context, arena, &.{ executable, "--version" }, "/", max_probe_output) orelse return .unknown;
+    const output = try checks.runOk(arena, &.{ executable, "--version" }, "/", max_probe_output) orelse return .unknown;
     var entry: @TypeOf(cached_version.?) = .{ .executable = executable, .output = undefined, .len = @min(output.len, 64) };
     @memcpy(entry.output[0..entry.len], output[0..entry.len]);
     cached_version = entry;
@@ -413,7 +452,7 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
     var argv: std.ArrayList([]const u8) = .empty;
     try appendCommand(arena, &argv, ready, .rev_parse);
     try argv.append(arena, "--absolute-git-dir");
-    const output = try checks.run(checks.context, arena, argv.items, cwd, max_probe_output);
+    const output = try checks.runOk(arena, argv.items, cwd, max_probe_output);
     const expected_dir = expected orelse return output == null;
     const reported = std.mem.trimEnd(u8, output orelse return false, "\r\n");
     const expected_real = io_mod.realpathAlloc(arena, expected_dir) catch |err| switch (err) {
@@ -517,6 +556,13 @@ const StoreScope = struct {
 
 /// Most bytes a `git config --name-only --list` reply may have.
 const max_config_output: usize = 1 << 20;
+/// Matches git's `MAX_INCLUDE_DEPTH` (`config.c`) and `git_config.zig`.
+const max_include_depth: usize = 10;
+/// Maximum distinct repository config and include paths inspected per `prepare`.
+const max_include_files: usize = 64;
+/// Largest regular config or include file validated before passing `--file` to git.
+const max_include_file_bytes: u64 = max_config_output;
+const include_path_regexp = "^(include|includeif\\..*)\\.path$";
 
 const ExtractedName = union(enum) {
     none,
@@ -524,10 +570,15 @@ const ExtractedName = union(enum) {
     unsupported,
 };
 
-fn appendUnique(arena: Allocator, list: *std.ArrayList([]const u8), item: []const u8) Allocator.Error!void {
-    for (list.items) |seen| {
-        if (std.mem.eql(u8, seen, item)) return;
+fn containsString(list: []const []const u8, item: []const u8) bool {
+    for (list) |seen| {
+        if (std.mem.eql(u8, seen, item)) return true;
     }
+    return false;
+}
+
+fn appendUnique(arena: Allocator, list: *std.ArrayList([]const u8), item: []const u8) Allocator.Error!void {
+    if (containsString(list.items, item)) return;
     try list.append(arena, item);
 }
 
@@ -589,12 +640,34 @@ fn statRegularNoFollow(path: []const u8) RegularFileStatus {
     return if (stat.kind == .file) .regular else .unsafe;
 }
 
+const RealpathStatus = union(enum) {
+    ok: []const u8,
+    missing,
+    failed,
+};
+
+fn realpathStatus(arena: Allocator, path: []const u8) Allocator.Error!RealpathStatus {
+    const resolved = io_mod.realpathAlloc(arena, path) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileNotFound, error.NotDir => .missing,
+        else => .failed,
+    };
+    return .{ .ok = resolved };
+}
+
 fn realpathOrNull(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
-    return io_mod.realpathAlloc(arena, path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+    return switch (try realpathStatus(arena, path)) {
+        .ok => |resolved| resolved,
+        .missing, .failed => null,
     };
 }
+
+const IncludeFileStatus = union(enum) {
+    /// Canonical path of the verified regular file.
+    regular: []const u8,
+    missing,
+    unsafe,
+};
 
 fn isPathSep(c: u8) bool {
     return c == '/' or (builtin.target.os.tag == .windows and c == '\\');
@@ -679,21 +752,44 @@ const OriginChecker = struct {
     }
 
     /// Confirms `origin` is a `file:` regular file by walking it component by
-    /// component without lexically collapsing `..`. Tracks the canonical parent
-    /// via `realpath` so OS-level aliases above the repository (such as
-    /// `/tmp` -> `/private/tmp`) resolve while every component at or beneath a
-    /// canonical repository anchor — plus the final component itself — is
-    /// verified with `NOFOLLOW`. Returns null when invalid or unreadable;
-    /// otherwise whether the resolved file matches `common_dir/config`.
+    /// component without lexically collapsing `..`. Returns null when invalid
+    /// or unreadable; otherwise whether the resolved file matches
+    /// `common_dir/config`.
     fn verify(self: *OriginChecker, arena: Allocator, origin: []const u8) Allocator.Error!?bool {
         for (self.seen.items) |entry| {
             if (std.mem.eql(u8, entry.origin, origin)) return entry.is_main_config;
         }
-        if (!self.anchors_ok) return null;
-        if (self.dirs.git_dir != null and self.anchor_len == 0) return null;
         if (!std.mem.startsWith(u8, origin, "file:")) return null;
-        const raw = origin["file:".len..];
-        if (raw.len == 0 or isPathSep(raw[raw.len - 1])) return null;
+        const cur_real = switch (try self.verifyPath(arena, origin["file:".len..], null)) {
+            .regular => |real| real,
+            .missing, .unsafe => return null,
+        };
+        const is_main_config = if (self.common_config_real) |common_real|
+            std.mem.eql(u8, cur_real, common_real)
+        else
+            false;
+        try self.seen.append(arena, .{ .origin = origin, .is_main_config = is_main_config });
+        return is_main_config;
+    }
+
+    /// Confirms an absolute repository config or include path is either missing
+    /// or a bounded regular file, without opening it. Rejects symlinks (live or
+    /// broken), FIFOs, devices, sockets, directories, descriptor-backed `/dev/fd`
+    /// paths, and files exceeding `max_include_file_bytes`.
+    fn verifyInclude(self: *const OriginChecker, arena: Allocator, resolved_path: []const u8) Allocator.Error!IncludeFileStatus {
+        if (!std.Io.Dir.path.isAbsolute(resolved_path)) return .unsafe;
+        return self.verifyPath(arena, resolved_path, max_include_file_bytes);
+    }
+
+    /// Walks `raw` component by component without lexically collapsing `..`.
+    /// Tracks the canonical parent via `realpath` so OS-level aliases above the
+    /// repository (such as `/tmp` -> `/private/tmp`) resolve while every
+    /// component at or beneath a canonical repository anchor — plus the final
+    /// component itself — is verified with `NOFOLLOW`.
+    fn verifyPath(self: *const OriginChecker, arena: Allocator, raw: []const u8, max_bytes: ?u64) Allocator.Error!IncludeFileStatus {
+        if (!self.anchors_ok) return .unsafe;
+        if (self.dirs.git_dir != null and self.anchor_len == 0) return .unsafe;
+        if (raw.len == 0 or isPathSep(raw[raw.len - 1]) or std.mem.findScalar(u8, raw, 0) != null) return .unsafe;
 
         var cur_real: []const u8 = undefined;
         var rel_slice: []const u8 = undefined;
@@ -707,8 +803,8 @@ const OriginChecker = struct {
         } else {
             const base = self.dirs.worktree_root orelse
                 (if (self.dirs.git_dir) |gd| std.Io.Dir.path.dirname(gd) else null) orelse
-                return null;
-            cur_real = try realpathOrNull(arena, base) orelse return null;
+                return .unsafe;
+            cur_real = try realpathOrNull(arena, base) orelse return .unsafe;
             rel_slice = raw;
         }
 
@@ -724,7 +820,7 @@ const OriginChecker = struct {
         }
         if (components.items.len == 0 or
             std.mem.eql(u8, last_non_empty, ".") or
-            std.mem.eql(u8, last_non_empty, "..")) return null;
+            std.mem.eql(u8, last_non_empty, "..")) return .unsafe;
 
         for (components.items, 0..) |comp, idx| {
             const is_final = idx + 1 == components.items.len;
@@ -733,8 +829,19 @@ const OriginChecker = struct {
                 continue;
             }
             const next = try std.Io.Dir.path.join(arena, &.{ cur_real, comp });
+            // On macOS `fdescfs`, `lstat("/dev/fd/0")` reports `.file` when
+            // stdin is redirected from a regular file, even though each process
+            // sees its own descriptor table; refuse `/dev/fd` traversal outright.
+            if (builtin.target.os.tag != .windows and
+                (std.mem.eql(u8, cur_real, "/dev/fd") or std.mem.eql(u8, next, "/dev/fd")))
+            {
+                return .unsafe;
+            }
             if (is_final or self.isAtOrUnderAnyAnchor(cur_real)) {
-                const stat = io_mod.statFile(std.Io.Dir.cwd(), next, .{ .follow_symlinks = false }) catch return null;
+                const stat = io_mod.statFile(std.Io.Dir.cwd(), next, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+                    error.FileNotFound, error.NotDir => .missing,
+                    else => .unsafe,
+                };
                 if (stat.kind == .sym_link) {
                     // Allow traversing the repository's own `.git` symlink when
                     // `layout.discover` and `sameRepository` already accepted it
@@ -745,31 +852,169 @@ const OriginChecker = struct {
                         self.worktree_root_real != null and
                         self.git_dir_real != null and
                         std.mem.eql(u8, cur_real, self.worktree_root_real.?);
-                    if (!is_root_git_link) return null;
-                    const resolved = try realpathOrNull(arena, next) orelse return null;
-                    if (!std.mem.eql(u8, trimTrailingSep(resolved), self.git_dir_real.?)) return null;
-                    const target_stat = io_mod.statFile(std.Io.Dir.cwd(), resolved, .{ .follow_symlinks = false }) catch return null;
-                    if (target_stat.kind != .directory) return null;
+                    if (!is_root_git_link) return .unsafe;
+                    const resolved = try realpathOrNull(arena, next) orelse return .unsafe;
+                    if (!std.mem.eql(u8, trimTrailingSep(resolved), self.git_dir_real.?)) return .unsafe;
+                    const target_stat = io_mod.statFile(std.Io.Dir.cwd(), resolved, .{ .follow_symlinks = false }) catch return .unsafe;
+                    if (target_stat.kind != .directory) return .unsafe;
                     cur_real = resolved;
                     continue;
                 }
                 if (is_final) {
-                    if (stat.kind != .file) return null;
+                    if (stat.kind != .file) return .unsafe;
+                    if (max_bytes) |limit| if (stat.size > limit) return .unsafe;
                 } else if (stat.kind != .directory) {
-                    return null;
+                    return .unsafe;
                 }
+                cur_real = try realpathOrNull(arena, next) orelse return .unsafe;
+            } else {
+                cur_real = switch (try realpathStatus(arena, next)) {
+                    .ok => |resolved| resolved,
+                    .missing => return .missing,
+                    .failed => return .unsafe,
+                };
             }
-            cur_real = try realpathOrNull(arena, next) orelse return null;
         }
-
-        const is_main_config = if (self.common_config_real) |common_real|
-            std.mem.eql(u8, cur_real, common_real)
-        else
-            false;
-        try self.seen.append(arena, .{ .origin = origin, .is_main_config = is_main_config });
-        return is_main_config;
+        return .{ .regular = cur_real };
     }
 };
+
+fn isIncludePathKey(key: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(key, "include.path")) return true;
+    return std.ascii.startsWithIgnoreCase(key, "includeif.") and
+        std.ascii.endsWithIgnoreCase(key, ".path") and
+        key.len >= "includeif.".len + ".path".len;
+}
+
+/// Concatenates `dir` and `rel` without lexically collapsing `..`, so symlinks
+/// in `dir` (such as a repository's own `.git` symlink) resolve before `..`,
+/// matching POSIX and git.
+fn joinWithoutCollapsing(arena: Allocator, dir: []const u8, rel: []const u8) Allocator.Error![]const u8 {
+    if (dir.len > 0 and isPathSep(dir[dir.len - 1])) {
+        return fmt_rt.allocPrint(arena, "{s}{s}", .{ dir, rel });
+    }
+    return fmt_rt.allocPrint(arena, "{s}{c}{s}", .{ dir, std.Io.Dir.path.sep, rel });
+}
+
+/// Resolves an `include.path` or `includeIf.*.path` value per git-config rules:
+/// `~/` expands against `home` (failing closed when unset, empty, or relative),
+/// other `~...` forms fail closed, absolute paths stay unchanged, and relative
+/// paths resolve against the directory of `declaring_file`.
+fn resolveIncludePath(arena: Allocator, value: []const u8, declaring_file: []const u8, home: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (value.len == 0 or std.mem.findScalar(u8, value, 0) != null) return null;
+    if (value[0] == '~') {
+        if (!std.mem.startsWith(u8, value, "~/")) return null;
+        const home_dir = home orelse return null;
+        if (home_dir.len == 0 or !std.Io.Dir.path.isAbsolute(home_dir)) return null;
+        const suffix = value["~/".len..];
+        if (suffix.len == 0) return null;
+        return try joinWithoutCollapsing(arena, home_dir, suffix);
+    }
+    if (std.Io.Dir.path.isAbsolute(value)) return value;
+    const dir = std.Io.Dir.path.dirname(declaring_file) orelse return null;
+    return try joinWithoutCollapsing(arena, dir, value);
+}
+
+const IncludeQueueItem = struct {
+    /// Raw path as git sees it, used as the base for relative includes.
+    raw_path: []const u8,
+    depth: usize,
+};
+
+/// Validates `common_dir/config`, `git_dir/config.worktree`, and every file
+/// reachable through `include.path` or `includeIf.*.path` (including unmatched
+/// conditions and empty files) using `git config --file --no-includes` so git
+/// never opens an unvalidated target. Fails closed (`false`) on any non-regular
+/// existing target, unresolvable path, parse error, malformed output, or depth
+/// / file-count overflow.
+fn validateIncludeGraph(
+    arena: Allocator,
+    executable: []const u8,
+    dirs: RepoDirs,
+    home: ?[]const u8,
+    checks: CheckRunner,
+) CheckError!bool {
+    const git_dir = dirs.git_dir orelse return true;
+    const common_dir = dirs.common_dir orelse git_dir;
+    const origins = try OriginChecker.init(arena, dirs);
+    var visited_real: std.ArrayList([]const u8) = .empty;
+    var seen_missing: std.ArrayList([]const u8) = .empty;
+    var queue: std.ArrayList(IncludeQueueItem) = .empty;
+    var files_inspected: usize = 0;
+
+    const roots = [_][]const u8{
+        try std.Io.Dir.path.join(arena, &.{ common_dir, "config" }),
+        try std.Io.Dir.path.join(arena, &.{ git_dir, "config.worktree" }),
+    };
+    for (roots) |root_path| {
+        switch (try origins.verifyInclude(arena, root_path)) {
+            .missing => continue,
+            .unsafe => return false,
+            .regular => |real| {
+                if (containsString(visited_real.items, real)) continue;
+                if (files_inspected >= max_include_files) return false;
+                files_inspected += 1;
+                try visited_real.append(arena, real);
+                try queue.append(arena, .{ .raw_path = root_path, .depth = 0 });
+            },
+        }
+    }
+
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const item = queue.items[head];
+        const output = try checks.run(
+            checks.context,
+            arena,
+            &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "--file", item.raw_path, "--no-includes", "-z", "--get-regexp", include_path_regexp },
+            "/",
+            max_config_output,
+        );
+        const stdout = switch (output) {
+            .failed => return false,
+            .exited => |res| switch (res.code) {
+                0 => blk: {
+                    if (res.stdout.len == 0 or res.stdout[res.stdout.len - 1] != 0) return false;
+                    break :blk res.stdout[0 .. res.stdout.len - 1];
+                },
+                1 => {
+                    if (res.stdout.len != 0) return false;
+                    continue;
+                },
+                else => return false,
+            },
+        };
+        var entries = std.mem.splitScalar(u8, stdout, 0);
+        while (entries.next()) |entry| {
+            const nl = std.mem.findScalar(u8, entry, '\n') orelse return false;
+            if (!isIncludePathKey(entry[0..nl])) return false;
+            const value = entry[nl + 1 ..];
+            const resolved = try resolveIncludePath(arena, value, item.raw_path, home) orelse return false;
+            if (containsString(seen_missing.items, resolved)) {
+                if (item.depth >= max_include_depth) return false;
+                continue;
+            }
+            switch (try origins.verifyInclude(arena, resolved)) {
+                .unsafe => return false,
+                .missing => {
+                    if (item.depth >= max_include_depth) return false;
+                    if (files_inspected >= max_include_files) return false;
+                    files_inspected += 1;
+                    try seen_missing.append(arena, resolved);
+                },
+                .regular => |real| {
+                    if (containsString(visited_real.items, real)) continue;
+                    if (item.depth >= max_include_depth) return false;
+                    if (files_inspected >= max_include_files) return false;
+                    files_inspected += 1;
+                    try visited_real.append(arena, real);
+                    try queue.append(arena, .{ .raw_path = resolved, .depth = item.depth + 1 });
+                },
+            }
+        }
+    }
+    return true;
+}
 
 fn isKnownConfigScope(scope: []const u8) bool {
     // Include `"unknown"` because Apple Git prints it for its vendor-level
@@ -790,6 +1035,7 @@ fn parseOriginKeyListing(
     listing: []const u8,
     origins: *OriginChecker,
     filter_names: *std.ArrayList([]const u8),
+    saw_include: *bool,
 ) Allocator.Error!OriginKeyResult {
     if (listing.len == 0) return .{ .ok = false };
     if (listing[listing.len - 1] != 0) return .{ .refused = .repo_config_unavailable };
@@ -801,6 +1047,7 @@ fn parseOriginKeyListing(
         if (is_main_config and std.ascii.eqlIgnoreCase(key, "extensions.worktreeconfig")) {
             saw_worktree_config = true;
         }
+        if (isIncludePathKey(key)) saw_include.* = true;
         switch (extractFilterName(key)) {
             .none => {},
             .unsupported => return .{ .refused = .unsupported_filter_name },
@@ -814,6 +1061,7 @@ const ConfigNames = union(enum) {
     ok: struct {
         filter_names: []const []const u8,
         hook_names: []const []const u8,
+        saw_include: bool = false,
     },
     refused: Refusal,
 };
@@ -828,11 +1076,11 @@ fn collectConfigNames(
 ) CheckError!ConfigNames {
     var filter_names: std.ArrayList([]const u8) = .empty;
     var hook_names: std.ArrayList([]const u8) = .empty;
+    var saw_include = false;
     var origins = try OriginChecker.init(arena, dirs);
 
     if (use_show_scope) {
-        const listing = try checks.run(
-            checks.context,
+        const listing = try checks.runOk(
             arena,
             &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "-z", "--show-scope", "--show-origin", "--name-only", "--list" },
             cwd,
@@ -853,6 +1101,7 @@ fn collectConfigNames(
             if (std.mem.eql(u8, scope, "local") or std.mem.eql(u8, scope, "worktree")) {
                 if (dirs.git_dir == null) return .{ .refused = .repository_mismatch };
                 if (try origins.verify(arena, origin) == null) return .{ .refused = .repo_config_unavailable };
+                if (isIncludePathKey(key)) saw_include = true;
                 switch (extractFilterName(key)) {
                     .none => {},
                     .unsupported => return .{ .refused = .unsupported_filter_name },
@@ -860,14 +1109,13 @@ fn collectConfigNames(
                 }
             }
         }
-        return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = hook_names.items } };
+        return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = hook_names.items, .saw_include = saw_include } };
     }
 
     // Git 2.25.x lacks `--show-scope`: query all hooks first, then `--local`
     // (and `--worktree` only when `extensions.worktreeConfig` is `true` and
     // `config.worktree` exists as a regular file, avoiding exit 128).
-    const all_listing = try checks.run(
-        checks.context,
+    const all_listing = try checks.runOk(
         arena,
         &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "-z", "--name-only", "--list" },
         cwd,
@@ -887,22 +1135,20 @@ fn collectConfigNames(
         .unsafe => return .{ .refused = .repo_config_unavailable },
         .regular => {},
     }
-    const local_listing = try checks.run(
-        checks.context,
+    const local_listing = try checks.runOk(
         arena,
         &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "--local", "--includes", "-z", "--show-origin", "--name-only", "--list" },
         cwd,
         max_config_output,
     ) orelse return .{ .refused = .repo_config_unavailable };
-    const saw_worktree_config = switch (try parseOriginKeyListing(arena, local_listing, &origins, &filter_names)) {
+    const saw_worktree_config = switch (try parseOriginKeyListing(arena, local_listing, &origins, &filter_names, &saw_include)) {
         .ok => |saw| saw,
         .refused => |reason| return .{ .refused = reason },
     };
     if (saw_worktree_config) {
         // Git's `read_repository_format` ignores includes for `extensions.*`,
         // so omit `--includes` when reading `extensions.worktreeConfig`.
-        const raw_bool = try checks.run(
-            checks.context,
+        const raw_bool = try checks.runOk(
             arena,
             &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "--local", "--bool", "--get", "extensions.worktreeConfig" },
             cwd,
@@ -915,14 +1161,13 @@ fn collectConfigNames(
                 .missing => {},
                 .unsafe => return .{ .refused = .repo_config_unavailable },
                 .regular => {
-                    const wt_listing = try checks.run(
-                        checks.context,
+                    const wt_listing = try checks.runOk(
                         arena,
                         &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "config", "--worktree", "--includes", "-z", "--show-origin", "--name-only", "--list" },
                         cwd,
                         max_config_output,
                     ) orelse return .{ .refused = .repo_config_unavailable };
-                    switch (try parseOriginKeyListing(arena, wt_listing, &origins, &filter_names)) {
+                    switch (try parseOriginKeyListing(arena, wt_listing, &origins, &filter_names, &saw_include)) {
                         .ok => {},
                         .refused => |reason| return .{ .refused = reason },
                     }
@@ -932,7 +1177,7 @@ fn collectConfigNames(
             return .{ .refused = .repo_config_unavailable };
         }
     }
-    return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = parsed_hooks } };
+    return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = parsed_hooks, .saw_include = saw_include } };
 }
 
 /// Appends `-c hook.<name>.enabled=false` for each of `names`.
@@ -1796,6 +2041,10 @@ fn runBounded(
 
 const BoundedRun = struct {
     result: Outcome,
+    /// Exit status when the child exited normally; null on early failure or signal.
+    exit_code: ?u8 = null,
+    /// Buffered standard output, owned by the arena; empty on early failure.
+    stdout: []const u8 = "",
     /// Buffered standard error, owned by the arena; empty on early failure.
     stderr: []const u8 = "",
 };
@@ -1911,7 +2160,7 @@ fn runBoundedWithStderr(
     const stdout = try reader.toOwnedSlice(0);
     const stderr = try reader.toOwnedSlice(1);
     switch (term) {
-        .exited => |code| if (code == 0) return .{ .result = .{ .ok = stdout }, .stderr = stderr },
+        .exited => |code| if (code == 0) return .{ .result = .{ .ok = stdout }, .exit_code = 0, .stdout = stdout, .stderr = stderr },
         else => {},
     }
     debug_trace.logf("core", "capture git failed command={s} term={t} stderr={s}", .{
@@ -1919,7 +2168,15 @@ fn runBoundedWithStderr(
         term,
         stderr[0..@min(stderr.len, 512)],
     });
-    return .{ .result = .{ .failed = if (term == .exited) .exited_nonzero else .terminated }, .stderr = stderr };
+    return .{
+        .result = .{ .failed = if (term == .exited) .exited_nonzero else .terminated },
+        .exit_code = switch (term) {
+            .exited => |code| code,
+            else => null,
+        },
+        .stdout = stdout,
+        .stderr = stderr,
+    };
 }
 
 /// `input_failed`, or `cancelled` when a cancel request ended the write.
@@ -2019,7 +2276,7 @@ test "safe git environment keeps only fixed values and user config locations" {
 test "a git check that times out ends safe git's preparation with no decision" {
     const TimedOut = struct {
         var calls: usize = 0;
-        fn run(_: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
+        fn run(_: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
             calls += 1;
             return error.TimeoutExpired;
         }
@@ -3819,11 +4076,11 @@ fn checkCollectConfigOom(
         local: []const u8,
         use_scope: bool,
         calls: usize = 0,
-        fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
+        fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
             const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
             defer self.calls += 1;
-            if (self.use_scope) return self.scoped;
-            return if (self.calls == 0) "hook.pre.command\x00" else self.local;
+            if (self.use_scope) return .{ .exited = .{ .code = 0, .stdout = self.scoped } };
+            return .{ .exited = .{ .code = 0, .stdout = if (self.calls == 0) "hook.pre.command\x00" else self.local } };
         }
     };
     for ([_]bool{ true, false }) |use_scope| {
@@ -3868,12 +4125,12 @@ test "git config null byte prepares direct safe git across scoped and 2.25 paths
         fake_version: ?[]const u8 = null,
         calls: std.ArrayList([]const []const u8) = .empty,
 
-        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!?[]const u8 {
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!CheckOutput {
             const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
             const copy = try self.repo.arena.dupe([]const u8, argv);
             try self.calls.append(self.repo.arena, copy);
             if (self.fake_version) |ver| {
-                if (argv.len == 2 and std.mem.eql(u8, argv[1], "--version")) return ver;
+                if (argv.len == 2 and std.mem.eql(u8, argv[1], "--version")) return .{ .exited = .{ .code = 0, .stdout = ver } };
             }
             var real_argv = try alloc.dupe([]const u8, argv);
             real_argv[0] = self.git_bin;
@@ -3886,11 +4143,11 @@ test "git config null byte prepares direct safe git across scoped and 2.25 paths
                 .stderr_limit = .limited(output_limit),
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
+                else => return .failed,
             };
             return switch (res.term) {
-                .exited => |code| if (code == 0) res.stdout else null,
-                else => null,
+                .exited => |code| .{ .exited = .{ .code = code, .stdout = res.stdout } },
+                else => .failed,
             };
         }
 
@@ -4042,8 +4299,8 @@ test "git config null byte prepares direct safe git across scoped and 2.25 paths
     // Malformed / truncated / unknown-scope NUL-separated listings and missing git_dir fail closed.
     const StaticRunner = struct {
         out: []const u8,
-        fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
-            return @as(*const @This(), @ptrCast(@alignCast(ctx.?))).out;
+        fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
+            return .{ .exited = .{ .code = 0, .stdout = @as(*const @This(), @ptrCast(@alignCast(ctx.?))).out } };
         }
     };
     for ([_][]const u8{
@@ -4058,8 +4315,9 @@ test "git config null byte prepares direct safe git across scoped and 2.25 paths
     const local_no_repo: StaticRunner = .{ .out = "local\x00file:.git/config\x00core.bare\x00" };
     try std.testing.expectEqual(Refusal.repository_mismatch, (try collectConfigNames(arena, repo.git, repo.repo, .{}, true, .{ .context = &local_no_repo, .run = StaticRunner.run })).refused);
     var dummy_filters: std.ArrayList([]const u8) = .empty;
+    var dummy_include = false;
     for ([_][]const u8{ "file:.git/config", "file:.git/config\x00", "file:.git/config\x00a" }) |bad| {
-        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try parseOriginKeyListing(arena, bad, &origins, &dummy_filters)).refused);
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try parseOriginKeyListing(arena, bad, &origins, &dummy_filters, &dummy_include)).refused);
     }
 
     // 2.25 path: linked worktree with `extensions.worktreeConfig` OFF, `false`, `true` (missing),
@@ -4134,16 +4392,18 @@ test "git config null byte prepares direct safe git across scoped and 2.25 paths
     for ([_]?[]const u8{ null, "maybe\n" }) |get_reply| {
         const BoolMock = struct {
             reply: ?[]const u8,
-            fn run(ctx: ?*const anyopaque, _: Allocator, call_argv: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
+            fn run(ctx: ?*const anyopaque, _: Allocator, call_argv: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
                 const self: *const @This() = @ptrCast(@alignCast(ctx.?));
                 for (call_argv) |arg| {
-                    if (std.mem.eql(u8, arg, "--get")) return self.reply;
+                    if (std.mem.eql(u8, arg, "--get")) {
+                        return if (self.reply) |reply| .{ .exited = .{ .code = 0, .stdout = reply } } else .failed;
+                    }
                     if (std.mem.eql(u8, arg, "--list")) {
-                        for (call_argv) |a2| if (std.mem.eql(u8, a2, "--local")) return "file:.git/config\x00extensions.worktreeconfig\x00";
-                        return "extensions.worktreeconfig\x00";
+                        for (call_argv) |a2| if (std.mem.eql(u8, a2, "--local")) return .{ .exited = .{ .code = 0, .stdout = "file:.git/config\x00extensions.worktreeconfig\x00" } };
+                        return .{ .exited = .{ .code = 0, .stdout = "extensions.worktreeconfig\x00" } };
                     }
                 }
-                return null;
+                return .failed;
             }
         };
         const bm: BoolMock = .{ .reply = get_reply };
@@ -4191,7 +4451,7 @@ test "git config null byte prepares direct safe git across scoped and 2.25 paths
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/config", .data = "[filter \"z\x00\"]\n\tclean = /bin/true\n" });
     try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("outside.inc"), try repo.path("repo/.git/config.worktree"), .{});
     const never_run: CheckRunner = .{ .run = struct {
-        fn run(_: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!?[]const u8 {
+        fn run(_: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
             return error.TimeoutExpired;
         }
     }.run };
@@ -4263,32 +4523,306 @@ test "safe_git packed argument and path tables match source lists" {
     }
 }
 
-test "safe git prepare times out on a FIFO include behind a null byte" {
+test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes behind a null byte" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-    const fifo_c = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-    };
+    const testing_fifo = @import("../shared/testing_fifo.zig");
+    const testing_allocator = @import("../shared/testing_allocator.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = try SentinelRepo.init(arena, tmp.dir);
-
-    const fifo_path = try repo.path("repo/.git/hang.fifo");
-    const fifo_z = try arena.dupeSentinel(u8, fifo_path, 0);
-    if (fifo_c.mkfifo(fifo_z.ptr, 0o600) != 0) return error.SkipZigTest;
-
+    const git_dir = try repo.path("repo/.git");
+    const dirs: RepoDirs = .{ .worktree_root = repo.repo, .git_dir = git_dir, .common_dir = git_dir };
     const cfg_path = try repo.path("repo/.git/config");
     const base_cfg = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, cfg_path, arena, .limited(64 * 1024));
+    const init_limits: Limits = .{ .timeout_ms = default_prepare_timeout_ms };
+
+    const writeCfg = struct {
+        fn call(alloc: Allocator, base: []const u8, path: []const u8, suffix: []const u8) !void {
+            const merged = try std.mem.concat(alloc, u8, &.{ base, suffix });
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = merged });
+        }
+    }.call;
+
+    // Key matcher parity with `include_path_regexp`.
+    try std.testing.expect(isIncludePathKey("include.path"));
+    try std.testing.expect(isIncludePathKey("INCLUDE.PATH"));
+    try std.testing.expect(isIncludePathKey("includeif.onbranch:main.path"));
+    try std.testing.expect(isIncludePathKey("includeif..path"));
+    try std.testing.expect(!isIncludePathKey("includeif.path"));
+    try std.testing.expect(!isIncludePathKey("include.foo.path"));
+    try std.testing.expect(!isIncludePathKey("core.bare"));
+
+    // `/dev/stdin`, `/dev/fd/0`, and `/dev/null` behind a null byte are refused.
+    const origins = try OriginChecker.init(arena, dirs);
+    try std.testing.expectEqual(IncludeFileStatus.unsafe, try origins.verifyInclude(arena, "/dev/stdin"));
+    try std.testing.expectEqual(IncludeFileStatus.unsafe, try origins.verifyInclude(arena, "/dev/fd/0"));
+    try std.testing.expectEqual(IncludeFileStatus.unsafe, try origins.verifyInclude(arena, "/dev/null"));
+    try std.testing.expectEqual(IncludeFileStatus.unsafe, try origins.verifyInclude(arena, "relative.inc"));
+    for ([_][]const u8{
+        "\n# n\x00\n[include]\n\tpath = /dev/stdin\n",
+        "\n[include \"path\x00\"]\n\ta = /dev/stdin\n",
+        "\n# n\x00\n[include]\n\tpath = /dev/fd/0\n",
+        "\n[include \"path\x00\"]\n\ta = /dev/fd/0\n",
+        "\n# n\x00\n[include]\n\tpath = /dev/null\n",
+    }) |suffix| {
+        try writeCfg(arena, base_cfg, cfg_path, suffix);
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+    }
+
+    // Named pipe (FIFO) behind a null byte is refused immediately (no writer).
+    const fifo_path = try repo.path("repo/.git/hang.fifo");
+    const fifo_z = try arena.dupeSentinel(u8, fifo_path, 0);
+    testing_fifo.makeFifo(fifo_z.ptr) catch return error.SkipZigTest;
     for ([_][]const u8{
         "\n# comment \x00\n[include]\n\tpath = hang.fifo\n",
         "\n[include \"path\x00\"]\n\ta = hang.fifo\n",
     }) |suffix| {
-        const merged = try std.mem.concat(arena, u8, &.{ base_cfg, suffix });
-        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = merged });
-        const result = try prepareWithin(arena, repo.repo, .{ .timeout_ms = 200 });
-        try std.testing.expectEqual(Refusal.timed_out, result.refused);
+        try writeCfg(arena, base_cfg, cfg_path, suffix);
+        const started = io_mod.milliTimestamp();
+        const result = try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 });
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, result.refused);
+        try std.testing.expect(io_mod.milliTimestamp() - started < 1_500);
     }
+
+    // FIFO with an active writer is never opened and refuses immediately.
+    const FifoWriter = struct {
+        fifo: [*:0]const u8,
+        payload: []const u8,
+        stop: std.atomic.Value(bool) = .init(false),
+        opened: std.atomic.Value(bool) = .init(false),
+        exited: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            defer self.exited.store(true, .release);
+            if (self.stop.load(.acquire)) return;
+            const fd = std.c.open(self.fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+            if (fd < 0) return;
+            defer _ = std.c.close(fd);
+            if (self.stop.load(.acquire)) return;
+            self.opened.store(true, .release);
+            _ = std.c.write(fd, self.payload.ptr, self.payload.len);
+        }
+    };
+    {
+        try writeCfg(arena, base_cfg, cfg_path, "\n# comment \x00\n[include]\n\tpath = hang.fifo\n");
+        const payload = try arena.print("[filter \"x\"]\n\tclean = {s}\n", .{repo.sentinel});
+        var writer: FifoWriter = .{ .fifo = fifo_z.ptr, .payload = payload };
+        const thread = try std.Thread.spawn(.{}, FifoWriter.run, .{&writer});
+        defer {
+            writer.stop.store(true, .release);
+            while (!writer.exited.load(.acquire)) {
+                const rfd = std.c.open(fifo_z.ptr, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, @as(c_uint, 0));
+                if (rfd >= 0) _ = std.c.close(rfd);
+                std.Thread.yield() catch {};
+            }
+            thread.join();
+        }
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+        try std.testing.expect(!writer.opened.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+    }
+
+    // Nested include pointing to `/dev/stdin`, FIFO, live symlink, or broken symlink.
+    try repo.write("outside.inc", "[core]\n\tbare = false\n");
+    try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("outside.inc"), try repo.path("repo/.git/sym.inc"), .{});
+    try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("repo/.git/does-not-exist.inc"), try repo.path("repo/.git/broken.inc"), .{});
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try repo.path("repo/.git/sub"));
+    const nested_targets = [_][]const u8{ "/dev/stdin", "../hang.fifo", "../sym.inc", "../broken.inc" };
+    for (nested_targets) |target| {
+        try repo.write("repo/.git/sub/a.inc", try arena.print("[include]\n\tpath = {s}\n", .{target}));
+        try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[include]\n\tpath = sub/a.inc\n");
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+    }
+    // Zero byte placed inside the nested include itself.
+    for ([_][]const u8{ "/dev/stdin", "../hang.fifo" }) |target| {
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "repo/.git/sub/a.inc",
+            .data = try arena.print("# n\x00\n[include]\n\tpath = {s}\n", .{target}),
+        });
+        try writeCfg(arena, base_cfg, cfg_path, "\n[include]\n\tpath = sub/a.inc\n");
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+    }
+
+    // Unmatched `includeIf` pointing to a nested `/dev/stdin` or FIFO is refused.
+    for ([_][]const u8{ "/dev/stdin", "hang.fifo" }) |target| {
+        try repo.write("repo/.git/other.inc", try arena.print("[include]\n\tpath = {s}\n", .{target}));
+        try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[includeIf \"onbranch:other\"]\n\tpath = other.inc\n");
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+    }
+
+    // Missing include is allowed; broken symlink include is refused.
+    try writeCfg(arena, base_cfg, cfg_path, "\n[include \"path\x00\"]\n\ta = does-not-exist.inc\n");
+    try std.testing.expect((try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })) == .ready);
+    try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[include]\n\tpath = broken.inc\n");
+    try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+
+    // `config.worktree` with a null byte and `/dev/stdin` include is refused even without `worktreeConfig`.
+    try writeCfg(arena, base_cfg, cfg_path, "");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "repo/.git/config.worktree",
+        .data = "# n\x00\n[include]\n\tpath = /dev/stdin\n",
+    });
+    try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, try repo.path("repo/.git/config.worktree"));
+
+    // Regular nested include collects the filter and prevents the sentinel from running.
+    try repo.write("repo/.git/info/attributes", "a.txt filter=x\n");
+    try repo.write("repo/.git/sub/a.inc", "[include]\n\tpath = b.inc\n");
+    try repo.write("repo/.git/sub/b.inc", try arena.print("[filter \"x\"]\n\tclean = {s}\n", .{repo.sentinel}));
+    try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[include]\n\tpath = sub/a.inc\n");
+    const ready = (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).ready;
+    try expectStringSet(ready.filter_names, &.{"x"});
+    try repo.write("repo/a.txt", "nested-two\n");
+    var argv: std.ArrayList([]const u8) = .empty;
+    try appendCommand(arena, &argv, ready, .status);
+    try argv.append(arena, "--short");
+    var env = try repo.childEnvironment(.{ .safe = null });
+    const status_res = try std.process.run(arena, std.testing.io, .{ .argv = argv.items, .cwd = .{ .path = repo.repo }, .environ_map = &env });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, status_res.term);
+    try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+
+    // Self-include cycle terminates cleanly via canonical deduplication (and git refuses the cycle).
+    try repo.write("repo/.git/cycle.inc", "[include]\n\tpath = config\n");
+    try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[include]\n\tpath = cycle.inc\n");
+    const CountingRunner = struct {
+        inner: CheckRunner,
+        calls: usize = 0,
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, call_argv: []const []const u8, cwd: []const u8, limit: usize) CheckError!CheckOutput {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            self.calls += 1;
+            return self.inner.run(self.inner.context, alloc, call_argv, cwd, limit);
+        }
+    };
+    {
+        var counter: CountingRunner = .{ .inner = boundedChecks(&init_limits) };
+        try std.testing.expect(try validateIncludeGraph(arena, repo.git, dirs, repo.home, .{ .context = &counter, .run = CountingRunner.run }));
+        try std.testing.expectEqual(@as(usize, 2), counter.calls);
+    }
+    try std.testing.expect((try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })) == .refused);
+
+    // Depth 10 succeeds; depth 11 is refused with `.repo_config_unavailable`.
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try repo.path("repo/.git/depth"));
+    for (1..max_include_depth + 1) |i| {
+        const name = try arena.print("repo/.git/depth/d{d}.inc", .{i});
+        if (i < max_include_depth) {
+            try repo.write(name, try arena.print("[include]\n\tpath = d{d}.inc\n", .{i + 1}));
+        } else {
+            try repo.write(name, "[core]\n\tbare = false\n");
+        }
+    }
+    try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[include]\n\tpath = depth/d1.inc\n");
+    try std.testing.expect(try validateIncludeGraph(arena, repo.git, dirs, repo.home, boundedChecks(&init_limits)));
+    try repo.write(try arena.print("repo/.git/depth/d{d}.inc", .{max_include_depth}), try arena.print("[include]\n\tpath = d{d}.inc\n", .{max_include_depth + 1}));
+    try repo.write(try arena.print("repo/.git/depth/d{d}.inc", .{max_include_depth + 1}), "[core]\n\tbare = false\n");
+    try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+
+    // Oversized regular include file (`max_include_file_bytes + 1`) is refused.
+    const big_bytes = try arena.alloc(u8, @as(usize, @intCast(max_include_file_bytes)) + 1);
+    @memset(big_bytes, ' ');
+    try repo.write("repo/.git/big.inc", big_bytes);
+    try writeCfg(arena, base_cfg, cfg_path, "\n# n\x00\n[include]\n\tpath = big.inc\n");
+    try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWithin(arena, repo.repo, .{ .timeout_ms = 2_000 })).refused);
+
+    // `~/` resolution against FIFO, symlink, missing, regular, and invalid HOME / `~user`.
+    const home_fifo = try repo.path("home/h.fifo");
+    const home_fifo_z = try arena.dupeSentinel(u8, home_fifo, 0);
+    testing_fifo.makeFifo(home_fifo_z.ptr) catch return error.SkipZigTest;
+    try repo.write("home/h.inc", "[core]\n\tbare = false\n");
+    try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("home/h.inc"), try repo.path("home/h-sym.inc"), .{});
+    const tilde_cases = [_]struct { value: []const u8, home: ?[]const u8, ok: bool }{
+        .{ .value = "~/h.inc", .home = repo.home, .ok = true },
+        .{ .value = "~/missing.inc", .home = repo.home, .ok = true },
+        .{ .value = "~/h.fifo", .home = repo.home, .ok = false },
+        .{ .value = "~/h-sym.inc", .home = repo.home, .ok = false },
+        .{ .value = "~/h.inc", .home = null, .ok = false },
+        .{ .value = "~/h.inc", .home = "", .ok = false },
+        .{ .value = "~/h.inc", .home = "relative-home", .ok = false },
+        .{ .value = "~user/h.inc", .home = repo.home, .ok = false },
+        .{ .value = "~", .home = repo.home, .ok = false },
+        .{ .value = "~/", .home = repo.home, .ok = false },
+    };
+    for (tilde_cases) |tc| {
+        try writeCfg(arena, base_cfg, cfg_path, try arena.print("\n# n\x00\n[include]\n\tpath = {s}\n", .{tc.value}));
+        try std.testing.expectEqual(tc.ok, try validateIncludeGraph(arena, repo.git, dirs, tc.home, boundedChecks(&init_limits)));
+    }
+
+    // Exit codes and malformed `--get-regexp -z` replies fail closed.
+    try writeCfg(arena, base_cfg, cfg_path, "");
+    const ReplyRunner = struct {
+        reply: CheckOutput,
+        fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
+            return @as(*const @This(), @ptrCast(@alignCast(ctx.?))).reply;
+        }
+    };
+    const reply_cases = [_]struct { reply: CheckOutput, ok: bool }{
+        .{ .reply = .{ .exited = .{ .code = 1, .stdout = "" } }, .ok = true },
+        .{ .reply = .{ .exited = .{ .code = 1, .stdout = "extra" } }, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 2, .stdout = "" } }, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 128, .stdout = "" } }, .ok = false },
+        .{ .reply = .failed, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 0, .stdout = "" } }, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 0, .stdout = "include.path\nmissing.inc" } }, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 0, .stdout = "include.path\x00" } }, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 0, .stdout = "include.path\n\x00" } }, .ok = false },
+        .{ .reply = .{ .exited = .{ .code = 0, .stdout = "core.bare\nfalse\x00" } }, .ok = false },
+    };
+    for (reply_cases) |rc| {
+        const rr: ReplyRunner = .{ .reply = rc.reply };
+        try std.testing.expectEqual(rc.ok, try validateIncludeGraph(arena, repo.git, dirs, repo.home, .{ .context = &rr, .run = ReplyRunner.run }));
+    }
+
+    // `max_include_files` cap (64 distinct files allowed including `config`, 65th refused).
+    {
+        var many: std.ArrayList(u8) = .empty;
+        for (0..max_include_files - 1) |i| {
+            try many.print(arena, "include.path\nmiss-{d}.inc\x00", .{i});
+        }
+        const ok_rr: ReplyRunner = .{ .reply = .{ .exited = .{ .code = 0, .stdout = many.items } } };
+        try std.testing.expect(try validateIncludeGraph(arena, repo.git, dirs, repo.home, .{ .context = &ok_rr, .run = ReplyRunner.run }));
+        try many.print(arena, "include.path\nmiss-{d}.inc\x00", .{max_include_files});
+        const over_rr: ReplyRunner = .{ .reply = .{ .exited = .{ .code = 0, .stdout = many.items } } };
+        try std.testing.expect(!try validateIncludeGraph(arena, repo.git, dirs, repo.home, .{ .context = &over_rr, .run = ReplyRunner.run }));
+    }
+
+    // Non-NUL repos run 0 extra probes when there are no includes, and validate when an include exists.
+    _ = try versionCheck(arena, repo.git, boundedChecks(&init_limits));
+    try writeCfg(arena, base_cfg, cfg_path, "");
+    var clean_counter: CountingRunner = .{ .inner = boundedChecks(&init_limits) };
+    try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &clean_counter, .run = CountingRunner.run })) == .ready);
+    try writeCfg(arena, base_cfg, cfg_path, "\n[include]\n\tpath = sub/b.inc\n");
+    var inc_counter: CountingRunner = .{ .inner = boundedChecks(&init_limits) };
+    try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &inc_counter, .run = CountingRunner.run })) == .ready);
+    try std.testing.expectEqual(clean_counter.calls + 2, inc_counter.calls);
+
+    // Allocation failures propagate cleanly during `validateIncludeGraph`.
+    const oomFn = struct {
+        fn check(alloc: Allocator, d: RepoDirs, g: []const u8, h: []const u8) !void {
+            var calls: usize = 0;
+            const Seq = struct {
+                calls: *usize,
+                fn run(ctx: ?*const anyopaque, _: Allocator, _: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
+                    const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+                    const idx = self.calls.*;
+                    self.calls.* += 1;
+                    return if (idx == 0)
+                        .{ .exited = .{ .code = 0, .stdout = "include.path\nsub/b.inc\x00include.path\nabsent.inc\x00" } }
+                    else
+                        .{ .exited = .{ .code = 1, .stdout = "" } };
+                }
+            };
+            const seq: Seq = .{ .calls = &calls };
+            var local_arena = std.heap.ArenaAllocator.init(alloc);
+            defer local_arena.deinit();
+            try std.testing.expect(try validateIncludeGraph(local_arena.allocator(), g, d, h, .{ .context = &seq, .run = Seq.run }));
+        }
+    }.check;
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, oomFn, .{ dirs, repo.git, repo.home });
+
+    // `prepareWithin` still reports `.timed_out` when a probe hits the deadline.
+    const past: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
+    try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(arena, repo.repo, .{ .deadline = past })).refused);
     try std.testing.expect(default_prepare_timeout_ms > 0);
 }
