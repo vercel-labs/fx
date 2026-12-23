@@ -7974,74 +7974,85 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
     // The trap sits inside single quotes, so a quoted path would end them at a
     // quote in the checkout path. The command names its files relative to `workspace`.
     const term_name = "tie.term";
-    const ready_name = "tie.ready";
     const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, term_name });
     defer alloc.free(term_path);
-    const ready_path = try std.Io.Dir.path.join(alloc, &.{ workspace, ready_name });
-    defer alloc.free(ready_path);
     // `wait` lets the trap run as soon as TERM arrives. A shell defers it
     // while a foreground `sleep` runs, and a `sleep` that starts after
     // fx's last look at the process tree outlasts the grace period.
     const command = try alloc.print(
-        "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf READY > {s}; while :; do sleep 1 & wait $!; done",
-        .{ term_name, ready_name },
+        "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf 'READY\\n'; while :; do sleep 1 & wait $!; done",
+        .{term_name},
     );
     defer alloc.free(command);
 
-    const CancelNearDeadline = struct {
-        fn run(flag: *std.atomic.Value(bool), fired_at_ms: *std.atomic.Value(i64), request_at_ms: i64) void {
-            while (io_mod.milliTimestamp() < request_at_ms) {
+    // Hold output delivery once the shell prints READY (after installing its
+    // TERM trap) until `deadline_ms`, then set `cancel` synchronously before
+    // returning into `updateTerminationSignal`. That guarantees
+    // `updateTerminationSignal` observes `cancel_requested == true` at
+    // `now_ms >= deadline_ms` inside the 200 ms supervisor handoff margin.
+    const CancelAtDeadline = struct {
+        cancel: *std.atomic.Value(bool),
+        deadline_ms: i64,
+        seen: bool = false,
+        fired: bool = false,
+        fired_at_ms: i64 = 0,
+
+        fn onChunk(ctx: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, chunk: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.seen or std.mem.find(u8, chunk, "READY") == null) return;
+            self.seen = true;
+            while (io_mod.milliTimestamp() < self.deadline_ms) {
                 io_mod.sleep(std.time.ns_per_ms);
             }
-            fired_at_ms.store(io_mod.milliTimestamp(), .seq_cst);
-            flag.store(true, .seq_cst);
+            self.cancel.store(true, .seq_cst);
+            self.fired = true;
+            self.fired_at_ms = io_mod.milliTimestamp();
         }
     };
-    // A cancel comes 250 ms before the deadline, well inside the 700 ms grace
-    // window so graceful cancellation still crosses the timeout deadline while
-    // tolerating ordinary macOS scheduler jitter. A run with no ready file, or
-    // where a host stall delayed the cancel thread past the deadline, checks
-    // nothing (`testing_timeout`).
-    const cancel_lead_ms: i64 = 250;
     const Run = struct {
         workspace: []const u8,
         command: []const u8,
         term_path: []const u8,
-        ready_path: []const u8,
 
         fn attempt(self: *@This(), timeout_ms: usize) !bool {
             try deleteAbsoluteFileForTest(self.term_path);
-            try deleteAbsoluteFileForTest(self.ready_path);
             const started_ms = io_mod.milliTimestamp();
             const deadline_ms = started_ms + @as(i64, @intCast(timeout_ms));
+            const fallback_deadline_ms = deadline_ms + foreground_supervisor_handoff_ms;
             var cancel = std.atomic.Value(bool).init(false);
-            var fired_at_ms = std.atomic.Value(i64).init(std.math.maxInt(i64));
-            const thread = try std.Thread.spawn(
-                .{},
-                CancelNearDeadline.run,
-                .{ &cancel, &fired_at_ms, deadline_ms - cancel_lead_ms },
-            );
-            defer thread.join();
+            var hook: CancelAtDeadline = .{
+                .cancel = &cancel,
+                .deadline_ms = deadline_ms,
+            };
             const outcome = executeCommand(.{
                 .max_command_output_bytes = 4096,
                 .cancel_flag = &cancel,
+                .output_chunk_ctx = @ptrCast(&hook),
+                .on_output_chunk = CancelAtDeadline.onChunk,
                 .timeout_ms = timeout_ms,
                 .timeout_started_ms = started_ms,
             }, std.testing.allocator, self.command, self.workspace);
+            const finished_ms = io_mod.milliTimestamp();
             defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
-            // A slow start ends before the trap: the cancel comes before the
-            // shell runs, or late, after the deadline. Any other error is real.
-            if (!absoluteFileExists(self.ready_path)) {
+            // A slow start never printed READY before the deadline; an early
+            // TimeoutExpired before `deadline_ms` is a real bug and fails now.
+            if (!hook.seen) {
                 if (outcome) |_| {} else |err| switch (err) {
-                    error.Cancelled, error.CancelledBeforeExecution, error.TimeoutExpired => {},
+                    error.TimeoutExpired => if (finished_ms < deadline_ms) return err,
+                    error.Cancelled, error.CancelledBeforeExecution => {},
                     else => return err,
                 }
                 return false;
             }
-            // If a host stall delayed the cancel thread past the timeout
-            // deadline, timeout legitimately won before cancellation was asked.
+            // Only retry a TimeoutExpired if a severe host stall held the
+            // callback past the 200 ms supervisor handoff margin, where the
+            // fallback timeout legitimately wins.
             if (outcome) |_| {} else |err| {
-                if (err == error.TimeoutExpired and fired_at_ms.load(.seq_cst) >= deadline_ms) {
+                if (err == error.TimeoutExpired and
+                    finished_ms >= fallback_deadline_ms and
+                    hook.fired and
+                    hook.fired_at_ms >= fallback_deadline_ms)
+                {
                     return false;
                 }
             }
@@ -8051,7 +8062,7 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
             } else |err| {
                 try std.testing.expectEqual(error.Cancelled, err);
             }
-            try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
+            try std.testing.expect(finished_ms - started_ms >= @as(i64, @intCast(timeout_ms)));
             try std.testing.expect(absoluteFileExists(self.term_path));
             const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);
             defer std.testing.allocator.free(term_text);
@@ -8059,9 +8070,9 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
             return true;
         }
     };
-    var run: Run = .{ .workspace = workspace, .command = command, .term_path = term_path, .ready_path = ready_path };
-    for (0..10) |_| {
-        _ = try testing_timeout.doubleUntilStarted(2000, 8000, &run, Run.attempt);
+    var run: Run = .{ .workspace = workspace, .command = command, .term_path = term_path };
+    for (0..3) |_| {
+        _ = try testing_timeout.doubleUntilStarted(1000, 8000, &run, Run.attempt);
     }
 }
 
