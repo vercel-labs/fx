@@ -841,6 +841,7 @@ fn streamAgentCompletion(
         .stopped_receipt = &request.attempt_evidence.stopped_receipt,
         .stage = request.stage,
         .attempt_evidence = request.attempt_evidence,
+        .relaxed_repetition_limit = request.relaxed_repetition_limit,
     };
     request.attempt_evidence.request_bytes = @intCast(@min(payload.len, std.math.maxInt(u32)));
     if (std.Uri.parse(stream_request.chat_url)) |parsed_uri| {

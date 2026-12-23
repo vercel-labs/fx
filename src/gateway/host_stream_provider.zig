@@ -249,6 +249,10 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         request.credential.secret(),
         request.model,
+        .{
+            .relaxed = request.relaxed_repetition_limit,
+            .fingerprint_out = &request.attempt_evidence.repetition_fingerprint,
+        },
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,

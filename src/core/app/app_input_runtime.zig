@@ -22547,6 +22547,29 @@ test "a single Escape cancels a timed retry countdown immediately without cancel
     }
 }
 
+test "two quick Escapes during a retry wait cancel the turn without clearing the composer draft" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_still_active| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(.{
+            .kind = .waiting,
+            .attempt = 1,
+            .failure = .dropped,
+            .text = types.testRecoveryText("The model repeated itself · in 4s (try 2)"),
+        });
+        try app.input_runtime.textReplacementState().replace(alloc, "keep this draft");
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), second_still_active, 101);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "automatic compaction cancellation is silent only while compaction is active" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |settled| {

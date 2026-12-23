@@ -21674,7 +21674,11 @@ describe("streaming repetition breaker", () => {
             controller.enqueue(opts.frameAt(state.chunksSent));
             state.chunksSent += 1;
             if (yieldEveryPull) {
-              await new Promise<void>((resolve) => setImmediate(resolve));
+              if (state.chunksSent % 32 === 0) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 1));
+              } else {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
             }
             return;
           }
@@ -22064,6 +22068,61 @@ describe("streaming repetition breaker", () => {
     }
   }, TEST_TIMEOUT_MS);
 
+  test("requested file with 20 KB of zeros completes without cutting and retrying forever", async () => {
+    const root = createFixtureRoot("rep-zeros-20k");
+    const tracePath = join(root.root, "trace.log");
+    const targetPath = join(root.workspace, "zeros-20k.txt");
+    const content = "0".repeat(20 * 1024);
+    const args = { path: "zeros-20k.txt", content };
+    const serialized = JSON.stringify(args);
+    const chunkSize = 512;
+    const totalChunks = Math.ceil(serialized.length / chunkSize);
+    let step = 0;
+    const gateway = startRepetitionGateway(() => {
+      step += 1;
+      if (existsSync(targetPath)) return fakeGatewayFinalText("ZEROS_20K_WRITTEN");
+      const stream = createPacedSseStream({
+        opening: [{ type: "tool-input-start", id: `w_z20_${step}`, toolName: "write_file" }],
+        totalChunks,
+        frameAt: (i) =>
+          sseFrame({
+            type: "tool-input-delta",
+            id: `w_z20_${step}`,
+            delta: serialized.slice(i * chunkSize, (i + 1) * chunkSize),
+          }),
+        closing: [
+          { type: "tool-input-end", id: `w_z20_${step}` },
+          { type: "tool-call", toolCallId: `w_z20_${step}`, toolName: "write_file", input: args },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ],
+        yieldEveryPull: false,
+      });
+      return stream.response;
+    });
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Create zeros-20k.txt containing 20 KB of zeros."], {
+        cwd: root.workspace,
+        env: repetitionEnv(root, gateway, tracePath),
+        timeoutMs: STEP_TIMEOUT_MS,
+      });
+      expect(result.code, `requests=${gateway.requestCount()} wrote=${existsSync(targetPath)}\n${result.stderr}`).toBe(0);
+      // Tries 1 and 2 cut identically at 8 KiB; try 3 uses 64 KiB and writes the file; try 4 returns final text.
+      expect(gateway.requestCount()).toBe(4);
+      expect(existsSync(targetPath)).toBe(true);
+      expect(readFileSync(targetPath, "utf8")).toBe(content);
+      expect(parseAskJson(result.stdout).final_output).toBe("ZEROS_20K_WRITTEN");
+      const trace = readFileSync(tracePath, "utf8");
+      const limits = [...trace.matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map((m) => Number(m[1]));
+      expect(limits).toEqual([8192, 8192]);
+      const retryPrompt = JSON.stringify(parsedBodies(gateway)[1]!.prompt);
+      expect(retryPrompt).toContain("small command");
+      expect(retryPrompt).toContain("pieces under 8 KiB");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TEST_TIMEOUT_MS);
+
   test("good file with repeated equal fixture rows under 8 KiB past 16 KiB completes cleanly", async () => {
     const root = createFixtureRoot("rep-good-rows");
     const tracePath = join(root.root, "trace.log");
@@ -22387,7 +22446,10 @@ describe("streaming repetition breaker", () => {
       const json = parseAskJson(result.stdout);
       expect(json.final_output).toBe("SIXTH_REPLY_SUCCEEDED");
       expect(json.output).not.toContain("REP_SIX_SENTINEL_");
-      expectNotTransportRetryOrCancel(readFileSync(tracePath, "utf8"), result.stderr);
+      const trace = readFileSync(tracePath, "utf8");
+      expectNotTransportRetryOrCancel(trace, result.stderr);
+      const cutLimits = [...trace.matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map((m) => Number(m[1]));
+      expect(cutLimits).toEqual([8192, 8192, 8192, 8192, 8192]);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

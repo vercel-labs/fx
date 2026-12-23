@@ -150,9 +150,19 @@ pub const Reader = struct {
 pub const RepetitionDetector = struct {
     pub const min_channel_bytes: usize = 16 * 1024;
     pub const min_repeat_bytes: usize = 8 * 1024;
+    pub const extended_repeat_bytes: usize = 64 * 1024;
     pub const window_bytes: usize = 16 * 1024;
     pub const max_period_bytes: usize = 8 * 1024;
     const hash_window_bytes: usize = 32;
+
+    pub const Options = struct {
+        relaxed: bool = false,
+        fingerprint_out: ?*?[32]u8 = null,
+    };
+
+    pub fn repeatLimitBytes(relaxed: bool) u32 {
+        return if (relaxed) extended_repeat_bytes else min_repeat_bytes;
+    }
     const table_len: usize = 4096;
     const table_mask: usize = table_len - 1;
     const hash_base: u64 = 1315423911;
@@ -193,6 +203,10 @@ pub const RepetitionDetector = struct {
     /// Leaves `last_pos` unallocated below `min_channel_bytes`, priming
     /// `full[0..prev_len]` when the slice first crosses `min_channel_bytes`.
     pub fn feedSlice(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize) std.mem.Allocator.Error!bool {
+        return self.feedSliceWithLimit(alloc, full, prev_len, min_repeat_bytes);
+    }
+
+    pub fn feedSliceWithLimit(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize, repeat_limit: u32) std.mem.Allocator.Error!bool {
         std.debug.assert(prev_len <= full.len);
         if (full.len < min_channel_bytes) return false;
         const start = if (self.last_pos == null) blk: {
@@ -205,9 +219,35 @@ pub const RepetitionDetector = struct {
             break :blk 0;
         } else prev_len;
         for (start..full.len) |idx| {
-            if (self.step(full[idx], full, false)) return true;
+            if (self.step(full[idx], full, false, repeat_limit)) return true;
         }
         return false;
+    }
+
+    /// SHA-256 fingerprint of the cut channel kind, label (e.g. tool name), cut
+    /// offset, detected period, and ordered trailing window bytes. Called only
+    /// on the error path when repetition triggers so non-repeating streams pay
+    /// no hashing cost and chunking differences produce the same digest.
+    pub noinline fn cutFingerprint(self: *const RepetitionDetector, channel_tag: u8, label: []const u8, buf: []const u8, is_ring: bool) [32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(&.{channel_tag});
+        hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, label.len)));
+        hasher.update(label);
+        hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, self.total_bytes)));
+        hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u16, self.active_period)));
+        const keep: usize = @intCast(@min(self.total_bytes, window_bytes));
+        if (is_ring) {
+            const head: usize = @intCast((self.total_bytes - keep) & (window_bytes - 1));
+            const first = @min(keep, window_bytes - head);
+            hasher.update(buf[head .. head + first]);
+            if (first < keep) hasher.update(buf[0 .. keep - first]);
+        } else {
+            const end: usize = @intCast(self.total_bytes);
+            hasher.update(buf[end - keep .. end]);
+        }
+        var out: [32]u8 = undefined;
+        hasher.final(&out);
+        return out;
     }
 
     inline fn byteAt(buf: []const u8, comptime is_ring: bool, pos: u64) u8 {
@@ -215,7 +255,7 @@ pub const RepetitionDetector = struct {
         return buf[index];
     }
 
-    inline fn step(self: *RepetitionDetector, byte: u8, buf: []const u8, comptime is_ring: bool) bool {
+    inline fn step(self: *RepetitionDetector, byte: u8, buf: []const u8, comptime is_ring: bool, repeat_limit: u32) bool {
         const pos = self.total_bytes;
         const end_pos = pos + 1;
         self.total_bytes = end_pos;
@@ -266,7 +306,7 @@ pub const RepetitionDetector = struct {
         }
         return end_pos >= min_channel_bytes and
             self.active_period != 0 and
-            self.active_run >= min_repeat_bytes and
+            self.active_run >= repeat_limit and
             self.active_run >= @as(u32, self.active_period) * 2;
     }
 };
@@ -288,6 +328,10 @@ pub const RepetitionChannel = struct {
     }
 
     pub fn feed(self: *RepetitionChannel, alloc: std.mem.Allocator, delta: []const u8) std.mem.Allocator.Error!bool {
+        return self.feedWithLimit(alloc, delta, RepetitionDetector.min_repeat_bytes);
+    }
+
+    pub fn feedWithLimit(self: *RepetitionChannel, alloc: std.mem.Allocator, delta: []const u8, repeat_limit: u32) std.mem.Allocator.Error!bool {
         if (delta.len == 0) return false;
         const ring = self.ring orelse blk: {
             const allocated = try alloc.create([RepetitionDetector.window_bytes]u8);
@@ -305,15 +349,19 @@ pub const RepetitionChannel = struct {
             try self.detector.allocTable(alloc);
             self.buffered = 0;
             for (0..buffered) |idx| {
-                _ = self.detector.step(ring[idx], ring, true);
+                _ = self.detector.step(ring[idx], ring, true, repeat_limit);
             }
         }
         for (delta) |byte| {
             const pos: usize = @intCast(self.detector.total_bytes & (RepetitionDetector.window_bytes - 1));
             ring[pos] = byte;
-            if (self.detector.step(byte, ring, true)) return true;
+            if (self.detector.step(byte, ring, true, repeat_limit)) return true;
         }
         return false;
+    }
+
+    pub noinline fn cutFingerprint(self: *const RepetitionChannel, channel_tag: u8) [32]u8 {
+        return self.detector.cutFingerprint(channel_tag, "", self.ring.?[0..], true);
     }
 };
 
@@ -710,4 +758,49 @@ test "streaming repetition breaker: fuzzes chunk-invariant repetition detection"
 
 test "every saved input of the sse_repetition fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sse_repetition, sse_repetition_buffer_bytes);
+}
+
+test "streaming repetition breaker: extended 64 KiB limit allows 20 KiB zeros and cutFingerprint is chunk-independent" {
+    const alloc = std.testing.allocator;
+    const zeros_20k = try alloc.alloc(u8, 20 * 1024);
+    defer alloc.free(zeros_20k);
+    @memset(zeros_20k, '0');
+
+    var strict: RepetitionDetector = .{};
+    defer strict.deinit(alloc);
+    try std.testing.expect(try strict.feedSlice(alloc, zeros_20k, 0));
+    try std.testing.expectEqual(@as(u64, RepetitionDetector.min_channel_bytes), strict.total_bytes);
+
+    var relaxed: RepetitionDetector = .{};
+    defer relaxed.deinit(alloc);
+    try std.testing.expect(!try relaxed.feedSliceWithLimit(alloc, zeros_20k, 0, RepetitionDetector.extended_repeat_bytes));
+
+    const zeros_80k = try alloc.alloc(u8, 80 * 1024);
+    defer alloc.free(zeros_80k);
+    @memset(zeros_80k, '0');
+    var relaxed_long: RepetitionDetector = .{};
+    defer relaxed_long.deinit(alloc);
+    try std.testing.expect(try relaxed_long.feedSliceWithLimit(alloc, zeros_80k, 0, RepetitionDetector.extended_repeat_bytes));
+    try std.testing.expectEqual(@as(u64, RepetitionDetector.extended_repeat_bytes), relaxed_long.total_bytes);
+
+    // Fingerprint matches across different chunking and between channel and slice detectors.
+    var ch_a: RepetitionChannel = .{};
+    defer ch_a.deinit(alloc);
+    var ch_b: RepetitionChannel = .{};
+    defer ch_b.deinit(alloc);
+    var off: usize = 0;
+    while (off < zeros_20k.len) : (off += 512) {
+        if (try ch_a.feed(alloc, zeros_20k[off..@min(off + 512, zeros_20k.len)])) break;
+    }
+    off = 0;
+    while (off < zeros_20k.len) : (off += 137) {
+        if (try ch_b.feed(alloc, zeros_20k[off..@min(off + 137, zeros_20k.len)])) break;
+    }
+    const fp_a = ch_a.cutFingerprint('t');
+    const fp_b = ch_b.cutFingerprint('t');
+    const fp_slice = strict.cutFingerprint('t', "", zeros_20k, false);
+    const fp_tool = strict.cutFingerprint('i', "write_file", zeros_20k, false);
+    try std.testing.expectEqualSlices(u8, &fp_a, &fp_b);
+    try std.testing.expectEqualSlices(u8, &fp_a, &fp_slice);
+    try std.testing.expect(!std.mem.eql(u8, &fp_a, &fp_tool));
 }

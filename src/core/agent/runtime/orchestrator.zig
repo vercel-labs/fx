@@ -261,7 +261,7 @@ const output_limit_act_now =
 const repetition_cause_text = "The model repeated itself";
 const stream_too_large_cause_text = "Reply exceeded 64 MiB";
 const repetition_retry_guidance =
-    "Last reply repeated and was discarded. " ++ output_limit_smaller_steps;
+    "Last reply repeated and was discarded. If long repeated text was asked for, make it with a small command, or in pieces under 8 KiB. " ++ output_limit_smaller_steps;
 const stream_too_large_retry_guidance =
     "Last reply exceeded the 64 MiB stream limit and was discarded. " ++ output_limit_smaller_steps;
 
@@ -14083,6 +14083,12 @@ fn processQueuedPromptLoop(
         // gateway stream; kept out of `within_turn_suffix` so unbounded retries
         // never stack duplicate messages or bloat saved sessions.
         var pending_retry_guidance: ?[]const u8 = null;
+        // After two consecutive 8 KiB repetition cuts with identical bytes, the
+        // next attempt runs with a 64 KiB repeat limit; if cut again, it drops
+        // back to 8 KiB and restarts the streak (`RepetitionBreaker.tla`).
+        var last_repetition_fingerprint: ?[32]u8 = null;
+        var same_repetition_streak: u8 = 0;
+        var next_repetition_relaxed = false;
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
@@ -15225,6 +15231,7 @@ fn processQueuedPromptLoop(
                 .admission = .{ .context = &provider_admission, .admit_fn = ProviderAdmission.admit },
                 .cancel_flag = config.cancel_flag,
                 .provider_attempt_owner = .agent,
+                .relaxed_repetition_limit = next_repetition_relaxed,
             };
             send: while (true) {
                 request_recovery.beginSend();
@@ -15479,8 +15486,38 @@ fn processQueuedPromptLoop(
                                 else
                                     stream_too_large_retry_guidance;
                             }
+                            if (err == error.GatewayStreamRepetition) {
+                                if (next_repetition_relaxed) {
+                                    last_repetition_fingerprint = null;
+                                    same_repetition_streak = 0;
+                                    next_repetition_relaxed = false;
+                                } else if (gateway_attempt_evidence.repetition_fingerprint) |fp| {
+                                    if (last_repetition_fingerprint) |prev| {
+                                        if (std.mem.eql(u8, &prev, &fp)) {
+                                            same_repetition_streak +|= 1;
+                                        } else {
+                                            last_repetition_fingerprint = fp;
+                                            same_repetition_streak = 1;
+                                        }
+                                    } else {
+                                        last_repetition_fingerprint = fp;
+                                        same_repetition_streak = 1;
+                                    }
+                                    if (same_repetition_streak >= 2) next_repetition_relaxed = true;
+                                } else {
+                                    last_repetition_fingerprint = null;
+                                    same_repetition_streak = 0;
+                                }
+                            } else if (err == error.GatewayStreamTooLarge) {
+                                last_repetition_fingerprint = null;
+                                same_repetition_streak = 0;
+                                next_repetition_relaxed = false;
+                            }
                         } else {
                             pending_retry_guidance = null;
+                            last_repetition_fingerprint = null;
+                            same_repetition_streak = 0;
+                            next_repetition_relaxed = false;
                         }
                         if (stream_guard_abort) {
                             reset_stream_for_next_attempt = false;
