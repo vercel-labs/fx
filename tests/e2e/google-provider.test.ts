@@ -478,6 +478,63 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
 
+  describe("a model that is not made for chat", () => {
+    const IMAGE_MODEL = "gemini-3.1-flash-image";
+    const onlyImage = (bytes: number, text?: string) => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_image", status: "in_progress", object: "interaction", model: IMAGE_MODEL } }],
+      ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+      ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "image", mime_type: "image/png", data: Buffer.alloc(bytes, 7).toString("base64") } }],
+      ...(text ? [["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text } }] as SseEvent] : []),
+      ["step.stop", { event_type: "step.stop", index: 0 }],
+      ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_image", status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 1290 } } }],
+      ["done", "[DONE]"],
+    ]);
+    const ask = (f: ReturnType<typeof createGeminiFixture>) =>
+      runFx(["ask", "--json", "--provider", "google", "--model", IMAGE_MODEL, "--no-save", "Draw a cat"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+
+    test("and answers with only an image ends the turn on a clear error after one request", async () => {
+      // A real image is larger than any text event; 3 MB is a common size.
+      for (const bytes of [64, 3_000_000]) {
+        const f = createGeminiFixture(() => onlyImage(bytes));
+        const result = await ask(f);
+        expect(f.requests).toHaveLength(1);
+        expect(result.code).toBe(1);
+        const shown = result.stdout + result.stderr;
+        expect(shown).toContain(`${IMAGE_MODEL} answered with only an image or other media, which fx cannot show. Choose a chat model.`);
+        expect(shown).not.toContain("Done.");
+        expect(JSON.parse(result.stdout).usage).toMatchObject({ input_tokens: 12, output_tokens: 1290 });
+      }
+    }, TIMEOUT);
+
+    test("keeps the text of an answer that also has an image", async () => {
+      const f = createGeminiFixture(() => onlyImage(64, "Here is a cat."));
+      const result = await ask(f);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).final_output).toBe("Here is a cat.");
+    }, TIMEOUT);
+
+    test("and is refused by Google gives a clear error after one request", async () => {
+      for (const message of ["Function calling is not enabled for this model.", "Request contains an invalid argument."]) {
+        const f = createGeminiFixture(() => Response.json({ error: { code: "invalid_request", message } }, { status: 400 }));
+        const result = await ask(f);
+        expect(f.requests).toHaveLength(1);
+        expect(result.code).toBe(1);
+        expect(result.stdout + result.stderr).toContain(`Google refused the request (HTTP 400): ${IMAGE_MODEL} is not made for chat with tools. Choose a chat model.`);
+      }
+    }, TIMEOUT);
+  });
+
+  test("a chat model's refusal shows Google's own sentence, without the key", async () => {
+    for (const message of ["Invalid value for thinking_level: high", "Request blocked due to safety violations (harmful content)."]) {
+      const f = createGeminiFixture(() => Response.json({ error: { code: "invalid_request", message: `${message} key=${TEST_API_KEY}` } }, { status: 400 }));
+      const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+      expect(result.code).toBe(1);
+      expect(f.requests).toHaveLength(1);
+      expect(result.stderr).toContain(`Gemini request failed (HTTP 400). ${message}`);
+      expect(result.stderr).not.toContain(TEST_API_KEY);
+    }
+  }, TIMEOUT);
+
   describe("a refused request with a new image", () => {
     const refused = (code: string, message: string, status = 400) => () => Response.json({ error: { code, message } }, { status });
     const streamed = (event: Record<string, unknown>) => () => sseResponse([

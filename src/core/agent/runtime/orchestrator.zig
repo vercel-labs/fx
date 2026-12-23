@@ -17348,6 +17348,7 @@ fn processQueuedPromptLoop(
             const has_content =
                 std.mem.trim(u8, answer, " \t\r\n").len > 0;
             const empty_other = finish_reason == .other and !has_content;
+            const only_media = completion.only_media and !has_content;
             if (!empty_other) empty_reply_nudged = false;
             const needs_continuation =
                 disposition == .completed and
@@ -17376,7 +17377,7 @@ fn processQueuedPromptLoop(
             // (`tests/e2e/gateway-stream-lifecycle.test.ts` "an empty reply that
             // stops for another reason gives way to a subagent's report, with no
             // Done.").
-            const raw_final = if (has_content) answer else if (empty_other) "" else empty_final;
+            const raw_final = if (has_content) answer else if (empty_other or only_media) "" else empty_final;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
             const history_text = try arena.dupe(u8, raw_final);
@@ -17416,6 +17417,24 @@ fn processQueuedPromptLoop(
                     try endReply(deps);
                     continue;
                 }
+            }
+
+            // Asking again would get another image, so the turn ends on why.
+            if (only_media) {
+                try finishFailedTurnWithNotice(
+                    deps,
+                    finalization,
+                    arena,
+                    job,
+                    within_turn_suffix.items,
+                    &summary_accumulator,
+                    stop_state,
+                    &finish_trace,
+                    try arena.print("{f} answered with only an image or other media, which fx cannot show. Choose a chat model.", .{text_utils.terminalSafe(gateway_model)}),
+                    "media_only_reply",
+                    null,
+                );
+                return;
             }
 
             if (empty_other) {

@@ -347,6 +347,7 @@ fn resendWaitsForServerError(route: Route, status: std.http.Status) ?[]const u32
 pub fn classifyHttpFailure(
     alloc: Allocator,
     route: Route,
+    model: []const u8,
     status: std.http.Status,
     raw_body: []const u8,
     retry_after_header: ?[]const u8,
@@ -392,8 +393,8 @@ pub fn classifyHttpFailure(
         },
         .model_unavailable => |unavail| .{
             .kind = .invalid_request,
-            .message = if (unavail.model) |model|
-                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{model})
+            .message = if (unavail.model) |named|
+                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{named})
             else
                 try alloc.dupe(u8, "This Gemini model is unavailable on this route. Switch to a supported Gemini model."),
             .retry_after_seconds = parsed_retry_after,
@@ -428,8 +429,10 @@ pub fn classifyHttpFailure(
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
                 try alloc.dupe(u8, "Gemini request exceeds the context window.")
+            else if (kind == .invalid_request and !other.blocked and google_gemini_models.isNonChat(model))
+                try alloc.print("Google refused the request (HTTP {d}): {s} is not made for chat with tools. Choose a chat model.", .{ other.status, model })
             else
-                try alloc.print("Gemini request failed (HTTP {d}).", .{other.status});
+                try formatFailedRequestMessage(alloc, status_code, body, credential_secret);
             break :blk .{
                 .kind = kind,
                 .message = message,
@@ -515,6 +518,22 @@ fn refusedApiKeyFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.E
         .interactive_message = interactive_message,
         .retry_after_seconds = retry_after_seconds,
     };
+}
+
+/// Google's own sentence follows only when fx holds the credential and can
+/// mask it; a host's key could be quoted in it (RULES.md R4.8).
+fn formatFailedRequestMessage(
+    alloc: Allocator,
+    status_code: u16,
+    body: []const u8,
+    credential_secret: ?[]const u8,
+) Allocator.Error![]u8 {
+    if (credential_secret != null) {
+        const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret);
+        defer if (detail) |text| secret.zeroAndFree(alloc, text);
+        if (detail) |text| return secret.allocPrint(alloc, "Gemini request failed (HTTP {d}). {s}", .{ status_code, text });
+    }
+    return alloc.print("Gemini request failed (HTTP {d}).", .{status_code});
 }
 
 fn formatRefusedApiKeyMessage(
@@ -794,6 +813,7 @@ pub fn streamPrepared(
         const plan = try classifyHttpFailure(
             alloc,
             route,
+            request.model,
             response.head.status,
             body orelse "",
             retry_after_str,
@@ -1707,7 +1727,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
 
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s} route, {s}, {s}\n", .{ @tagName(case.route), @tagName(case.status), case.body });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, case.body, case.retry_after, case.secret_value);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, case.body, case.retry_after, case.secret_value);
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
         try std.testing.expectEqual(case.kind, plan.kind);
@@ -1727,7 +1747,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             try std.testing.expect(plan.interactive_message == null);
         }
     }
-    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
+    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
@@ -1890,7 +1910,7 @@ test "a Gemini 429 allowance message shows no piece of a key with a space that i
         "{\"error\":{\"message\":\"You've reached today's limit for \\u0041Iza-hostile kqx-0123456789abcdef\"}}",
     };
     for (bodies) |body| for ([_]Route{ .api_key, .plan }) |route| {
-        const plan = try classifyHttpFailure(alloc, route, .too_many_requests, body, null, key);
+        const plan = try classifyHttpFailure(alloc, route, "gemini-4-hydrogen", .too_many_requests, body, null, key);
         defer secret.zeroAndFree(alloc, plan.message);
         defer if (plan.interactive_message) |text| secret.zeroAndFree(alloc, text);
         try std.testing.expect(plan.daily_limit);
@@ -2306,7 +2326,7 @@ test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other f
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, unavailable_body, "30", null);
         defer alloc.free(plan.message);
         try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
         try std.testing.expectEqualSlices(u32, case.waits orelse &.{}, plan.resend_waits_ms orelse &.{});
@@ -2332,7 +2352,7 @@ test "a project permission 403 on the plan route says Google is still setting up
     const body =
         \\{"error":{"message":"Caller does not have required permission to use project example-project-123. Grant the caller the roles/serviceusage.serviceUsageConsumer role, or a custom role with the serviceusage.services.use permission, by visiting https://console.developers.google.com/iam-admin/iam?project=example-project-123 and then retry. Propagation of the new permission may take a few minutes.","code":"permission_denied"}}
     ;
-    const plan = try classifyHttpFailure(alloc, .plan, .forbidden, body, null, null);
+    const plan = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, body, null, null);
     defer alloc.free(plan.message);
     defer if (plan.interactive_message) |msg| alloc.free(msg);
     try std.testing.expectEqualStrings("Google is still setting up your plan for fx. Try again in a few minutes.", plan.message);

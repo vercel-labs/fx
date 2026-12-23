@@ -125,6 +125,7 @@ fn mapHttpError(
     const plan = try google_gemini.classifyHttpFailure(
         alloc,
         route,
+        request.model,
         opened.status,
         if (body.len > google_gemini.max_error_body_bytes) "" else body,
         retry_after_str,

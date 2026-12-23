@@ -435,11 +435,15 @@ fn runsTextChat(model: ListedModel, id: []const u8) bool {
     for (model.supportedGenerationMethods) |method| {
         if (std.mem.eql(u8, method, text_generation_method)) generates = true;
     }
-    if (!generates) return false;
+    return generates and !isNonChat(id);
+}
+
+/// Whether `id` names a model that cannot run fx's text chat with tools.
+pub fn isNonChat(id: []const u8) bool {
     for (non_chat_markers) |marker| {
-        if (std.mem.find(u8, id, marker) != null) return false;
+        if (std.mem.find(u8, id, marker) != null) return true;
     }
-    return true;
+    return false;
 }
 
 /// Listed, but refused with 404 "no longer available to new users"

@@ -21,7 +21,8 @@ pub const Classification = union(enum) {
     unauthenticated,
     server_error,
     request_too_large,
-    other: struct { status: u16, image: ImageRefusal },
+    /// `blocked`: a policy or safety block.
+    other: struct { status: u16, image: ImageRefusal, blocked: bool },
 };
 
 const body_max_bytes: usize = 8 * 1024;
@@ -153,7 +154,7 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     if (status == status_unauthorized) return .unauthenticated;
     if (status == status_not_found) return .project_not_allowlisted;
     if (status >= status_server_error_min and status <= status_server_error_max) return .server_error;
-    return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message) } };
+    return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message), .blocked = isBlock(codeText(err), message) } };
 }
 
 fn classifyTooManyRequests(
@@ -194,7 +195,7 @@ fn classifyBadRequest(err: ErrorObject, message: []const u8) Classification {
     if (containsAny(message, &stateless_phrases)) return .stateless_required;
     if (containsAny(message, &unsupported_feature_phrases)) return .{ .model_unavailable = .{ .model = null } };
     if (containsAny(message, &too_large_phrases)) return .request_too_large;
-    return .{ .other = .{ .status = status_bad_request, .image = imageRefusal(codeText(err), message) } };
+    return .{ .other = .{ .status = status_bad_request, .image = imageRefusal(codeText(err), message), .blocked = isBlock(codeText(err), message) } };
 }
 
 fn codeText(err: ErrorObject) ?[]const u8 {
@@ -202,11 +203,16 @@ fn codeText(err: ErrorObject) ?[]const u8 {
     return if (code == .string) code.string else null;
 }
 
+fn isBlock(code: ?[]const u8, message: []const u8) bool {
+    if (code) |name| if (blocked_codes.has(name)) return true;
+    return containsIgnoreCase(message, input_blocked_phrase);
+}
+
 /// What a refusal with `code` and `message` says about the request's images.
 /// Google documents no code for a refused image, so its words decide.
 pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
-    if (code) |name| if (blocked_codes.has(name) or other_cause_codes.has(name)) return .other_cause;
-    if (containsIgnoreCase(message, input_blocked_phrase)) return .other_cause;
+    if (isBlock(code, message)) return .other_cause;
+    if (code) |name| if (other_cause_codes.has(name)) return .other_cause;
     const names_image = containsAny(message, &image_phrases);
     const names_other = containsAny(message, &other_cause_phrases);
     if (names_image and !names_other) return .named;

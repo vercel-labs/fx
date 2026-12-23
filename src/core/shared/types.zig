@@ -3518,6 +3518,9 @@ pub const ModelCompletion = struct {
     finish_reason: ?ProviderFinishReason = null,
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
+    /// The reply held no text and no tool call, only an image, sound, or
+    /// video, which fx cannot show.
+    only_media: bool = false,
     usage: Usage = .{},
     /// Prompt token count of the first request when the provider automatically
     /// continued one reply across multiple hops (for example Gemini 4 long
