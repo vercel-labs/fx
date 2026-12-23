@@ -349,15 +349,14 @@ pub const CapabilityResolver = struct {
         const requested = model_catalog.AccessMetadata.init(input.access);
         if (!self.loadDue(provider, requested, now)) return;
         const io = io_mod.getIo();
-        var to_free: ?*CatalogLoad = null;
         const generation = blk: {
+            var to_free: ?*CatalogLoad = null;
+            defer discardLoadList(alloc, to_free);
             self.load_mutex.lockUncancelable(io);
             defer self.load_mutex.unlock(io);
             self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
             break :blk self.latest_generation;
         };
-        discardLoadList(alloc, to_free);
-        to_free = null;
 
         var result = model_catalog.fetchWithPublicFallback(provider, alloc, input);
         switch (result) {
@@ -366,12 +365,10 @@ pub const CapabilityResolver = struct {
         }
         var adopted = false;
         defer if (!adopted) freeFetchResult(alloc, &result);
-        defer discardLoadList(alloc, to_free);
         self.load_mutex.lockUncancelable(io);
         defer self.load_mutex.unlock(io);
         if (generation != self.latest_generation) return;
         self.abandonPendingLoadLocked();
-        self.collectEndedAbandonedLocked(&to_free);
         _ = self.nextGenerationLocked();
         adopted = true;
         try self.adopt(alloc, provider, requested, now, result);
@@ -777,7 +774,7 @@ pub const CapabilityResolver = struct {
     }
 
     fn leaveLoadForOtherAccessLocked(self: *CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess, to_free: *?*CatalogLoad) void {
-        defer self.collectEndedAbandonedLocked(to_free);
+        self.collectEndedAbandonedLocked(to_free);
         const pending = self.pending_load orelse return;
         if (pending.serves(provider, access)) return;
         const kind: []const u8 = if (self.isIdle()) "first load" else "refresh";
@@ -918,7 +915,6 @@ pub const CapabilityResolver = struct {
         defer self.load_mutex.unlock(io);
         self.leaveLoadForOtherAccessLocked(provider, access, &to_free);
         self.abandonPendingLoadLocked();
-        self.collectEndedAbandonedLocked(&to_free);
         _ = self.nextGenerationLocked();
         self.lockAdoption();
         defer self.unlockAdoption();
@@ -1892,6 +1888,34 @@ test "a catalog that loads on the caller's thread, or one the owner hands in, fr
     const second = resolver.abandoned_loads.?;
     try std.testing.expect(loadEndedForTest(second));
     // A catalog the owner hands in frees the second.
+    var owned: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    resolver.adoptOwnedCatalog(alloc, inline_provider, inputs[1].access, &owned);
+    try std.testing.expect(resolver.abandoned_loads == null);
+}
+
+test "refreshIfDue and startLoad keep a just-left finished load until the next call frees it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true, .released = .init(true) };
+    var ready = FakeCatalog{ .outcome = .ready };
+    const inline_provider: model_catalog.Provider = .{ .context = &ready, .fetch_fn = FakeCatalog.fetch };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const inputs = [_]model_catalog.FetchInput{
+        .{ .endpoint = "/v1/models" },
+        .{ .endpoint = "/v1/models", .access = .host_managed },
+    };
+
+    resolver.startLoad(alloc, gated.provider(), inputs[0]);
+    const first = resolver.pending_load.?;
+    try std.testing.expect(loadEndedForTest(first));
+    resolver.startLoad(alloc, gated.provider(), inputs[1]);
+    try std.testing.expect(resolver.abandoned_loads == first);
+    const second = resolver.pending_load.?;
+    try std.testing.expect(loadEndedForTest(second));
+    try resolver.refreshIfDue(alloc, inline_provider, inputs[0]);
+    try std.testing.expect(!abandonedHoldsForTest(&resolver, first));
+    try std.testing.expect(resolver.abandoned_loads == second);
     var owned: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
     resolver.adoptOwnedCatalog(alloc, inline_provider, inputs[1].access, &owned);
     try std.testing.expect(resolver.abandoned_loads == null);
