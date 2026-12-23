@@ -891,6 +891,17 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertTrue(control_fx.is_file())
         self.assertEqual(ir_fx.read_bytes(), control_fx.read_bytes())
 
+    def test_readme_lists_every_required_pass(self) -> None:
+        readme = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        line = next(
+            (entry for entry in readme.splitlines() if "skips the module, so none of those passes" in entry),
+            "",
+        )
+        self.assertTrue(line, "expected REQUIRED_PASSES sentence in scripts/pgso/README.md")
+        for pass_name in unit_tests.REQUIRED_PASSES:
+            with self.subTest(pass_name=pass_name):
+                self.assertIn(f"`{pass_name}`", line)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1784,9 +1784,13 @@ pub const Runtime = struct {
             {
                 continue;
             }
+            const execution_id = try alloc.dupe(u8, entry.execution_id);
+            errdefer alloc.free(execution_id);
+            const command = try alloc.dupe(u8, entry.command);
+            errdefer alloc.free(command);
             try result.append(alloc, .{
-                .execution_id = try alloc.dupe(u8, entry.execution_id),
-                .command = try alloc.dupe(u8, entry.command),
+                .execution_id = execution_id,
+                .command = command,
                 .state = entry.statusSnapshot(),
                 .backend = entry.backend(),
                 .persistence = entry.persistence(),

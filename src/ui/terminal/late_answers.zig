@@ -492,8 +492,8 @@ test "input that never stops ends the read soon after its deadline, and within a
         /// Writes keys, never a reply, until the read ended or 3 s passed.
         fn keys(write_fd: std.posix.fd_t, done: *const std.atomic.Value(bool)) void {
             const chunk: [256]u8 = @splat('k');
-            const started = io_mod.milliTimestamp();
-            while (!done.load(.acquire) and io_mod.milliTimestamp() - started < 3_000) {
+            const started = io_mod.awakeMilliTimestamp();
+            while (!done.load(.acquire) and io_mod.awakeMilliTimestamp() - started < 3_000) {
                 var out = [_]std.posix.pollfd{.{ .fd = write_fd, .events = std.posix.POLL.OUT, .revents = 0 }};
                 // A failed poll only tries once more.
                 const ready = std.posix.poll(&out, 10) catch 0;
