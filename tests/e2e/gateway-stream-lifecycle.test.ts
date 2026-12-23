@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { processAlive as isProcessAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   chmodSync,
@@ -991,7 +992,7 @@ function toolboxSkillSearch(text: string): {
   skills: Array<{ name: string; description: string; location: string }>;
   counts: { skills: number; mcp_tools: number };
 } {
-  return JSON.parse(text);
+  return parseToolResultJson(text);
 }
 
 // A provider's prompt cache covers a request only up to the first message that
@@ -1036,7 +1037,7 @@ type ShellResult = {
 };
 
 function shellResult(body: string, callId: string): ShellResult {
-  return JSON.parse(toolResultOutput(body, callId)) as ShellResult;
+  return parseToolResultJson<ShellResult>(toolResultOutput(body, callId));
 }
 
 /** The text of tool result `callId` anywhere in the request, or null. */
@@ -6626,7 +6627,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = JSON.parse(observedFailure);
+      const observedSnapshot = parseToolResultJson(observedFailure);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         termination_indeterminate: true,
@@ -6708,7 +6709,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      expect(JSON.parse(observedFailure)).toMatchObject({
+      expect(parseToolResultJson(observedFailure)).toMatchObject({
         state: "completed",
         exit_code: 0,
         output_incomplete: true,
@@ -6790,7 +6791,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = JSON.parse(observedResult);
+      const observedSnapshot = parseToolResultJson(observedResult);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         exit_code: 0,
@@ -6870,7 +6871,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = JSON.parse(observedResult);
+      const observedSnapshot = parseToolResultJson(observedResult);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         exit_code: 0,
@@ -7463,7 +7464,7 @@ describe("gateway stream lifecycle", () => {
         case 1: {
           const rejection = toolResultOutput(body, "invalid_shell");
           expect(rejection).not.toContain("MUST_NOT_EXECUTE");
-          const error = JSON.parse(rejection).error;
+          const error = parseToolResultJson(rejection).error;
           expect(error.message).toContain("Tool arguments ended before the JSON was complete");
           expect(error.details).toEqual({
             failure: "truncated",
@@ -7539,7 +7540,7 @@ describe("gateway stream lifecycle", () => {
           });
         case 1: {
           expect(existsSync(marker)).toBe(false);
-          const correction = JSON.parse(toolResultOutput(body, "zero_timeout")).error;
+          const correction = parseToolResultJson(toolResultOutput(body, "zero_timeout")).error;
           expect(correction.code).toBe("invalid_shell_request");
           expect(correction.executed).toBe(false);
           expect(correction.retry_with).toBeUndefined();
@@ -7550,7 +7551,7 @@ describe("gateway stream lifecycle", () => {
         }
         case 2: {
           expect(existsSync(marker)).toBe(false);
-          const correction = JSON.parse(toolResultOutput(body, "repair_invalid")).error;
+          const correction = parseToolResultJson(toolResultOutput(body, "repair_invalid")).error;
           expect(correction.code).toBe("invalid_shell_request");
           expect(correction.executed).toBe(false);
           expect(correction.problems).toContain("Put the action fields at the top level; shell takes no request wrapper.");
@@ -7601,7 +7602,7 @@ describe("gateway stream lifecycle", () => {
       const batch = ++step;
       if (batch > 2) return new Response("unexpected third request", { status: 500 });
       if (batch === 2) {
-        expect(JSON.parse(toolResultOutput(body, "invalid_1")).error.code).toBe("invalid_shell_request");
+        expect(parseToolResultJson(toolResultOutput(body, "invalid_1")).error.code).toBe("invalid_shell_request");
         expect(toolResultOutput(body, "neighbor_1")).toContain("NEIGHBOR_OK");
       }
       return fakeGatewaySse([
@@ -8118,7 +8119,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (gatewayObservationError) throw gatewayObservationError;
       expect(json.output).toContain("Combined timeout cleanup complete.");
       expect(gateway.requestCount()).toBe(3);
-      expect(JSON.parse(timeoutOutput)).toMatchObject({
+      expect(parseToolResultJson(timeoutOutput)).toMatchObject({
         state: "stopped",
         error: "TimeoutExpired",
       });
@@ -10484,7 +10485,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             yield_time_ms: 1000,
           });
         case 1: {
-          const correction = JSON.parse(toolResultOutput(body, "text_with_extra")).error;
+          const correction = parseToolResultJson(toolResultOutput(body, "text_with_extra")).error;
           expect(correction.code).toBe("invalid_shell_request");
           expect(correction.executed).toBe(false);
           expect(correction.problems).toContain("Put the action fields at the top level; shell takes no request wrapper.");
@@ -10494,7 +10495,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           });
         }
         case 2: {
-          const correction = JSON.parse(toolResultOutput(body, "text_too_deep")).error;
+          const correction = parseToolResultJson(toolResultOutput(body, "text_too_deep")).error;
           expect(correction.code).toBe("invalid_shell_request");
           expect(correction.executed).toBe(false);
           expect(correction.retry_with).toBeUndefined();
@@ -10539,7 +10540,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               request: { action: "run", command: `printf '${marker} found\\377\\n'`, profile: "clean", yield_time_ms: 30000 },
             });
           case 1: {
-            const source = JSON.parse(toolResultOutput(body, "read-text-source"));
+            const source = parseToolResultJson(toolResultOutput(body, "read-text-source"));
             expect(source.output_terminal_safe).toBe(true);
             expect(source.full_output_handle).toBeString();
             return fakeGatewayToolCall("read-text-page", "read_tool_result", {
@@ -10610,7 +10611,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               request: { action: "run", command: `printf '${marker} found\\377\\n'`, profile: "clean", yield_time_ms: 30000 },
             });
           case 1: {
-            const source = JSON.parse(toolResultOutput(body, "read-long-source"));
+            const source = parseToolResultJson(toolResultOutput(body, "read-long-source"));
             expect(source.output_terminal_safe).toBe(true);
             expect(source.full_output_handle).toBeString();
             return fakeGatewayToolCall("read-long-page", "read_tool_result", {
@@ -10712,7 +10713,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
                 request: { action: "run", command: "printf 'once\\n' >> effects.txt; cat source.txt", profile: "clean", yield_time_ms: 30000 },
               });
             case 1: {
-              const source = JSON.parse(toolResultOutput(body, "retrieval-source"));
+              const source = parseToolResultJson(toolResultOutput(body, "retrieval-source"));
               expect(source.exit_code).toBe(0);
               expect(source.full_output_handle).toBeString();
               sourceHandle = source.full_output_handle;
@@ -12757,7 +12758,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         return parentFinal("SEARCH_RECOVERY_COMPLETE");
       }
       if (hasCurrentToolResult(body, "recover-child")) {
-        expect(JSON.parse(toolResultOutput(body, "recover-child")).ok).toBe(true);
+        expect(parseToolResultJson(toolResultOutput(body, "recover-child")).ok).toBe(true);
         return parentFinal("SEARCH_RECOVERY_SENT");
       }
       if (!body.includes('"name":"subagent"')) {
@@ -12892,7 +12893,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayFinalText("MAIN_SAW_SEARCHER_READY");
       }
       if (hasCurrentToolResult(body, "approval-child")) {
-        expect(JSON.parse(toolResultOutput(body, "approval-child")).ok).toBe(true);
+        expect(parseToolResultJson(toolResultOutput(body, "approval-child")).ok).toBe(true);
         return fakeGatewayFinalText("APPROVAL_SEARCH_SENT");
       }
       // An interactive subagent is offered the subagent tool too, so its
@@ -12991,7 +12992,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       if (hasCurrentToolResult(body, "approval-approve")) return fakeGatewayFinalText("APPROVAL_ANSWERED");
       if (hasCurrentToolResult(body, "approval-child")) {
-        expect(JSON.parse(toolResultOutput(body, "approval-child")).ok).toBe(true);
+        expect(parseToolResultJson(toolResultOutput(body, "approval-child")).ok).toBe(true);
         return fakeGatewayFinalText("APPROVAL_SEARCH_SENT");
       }
       // An interactive subagent is offered the subagent tool too, so its
@@ -13495,7 +13496,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const parts = prompt.slice(lastUser + 1).flatMap((message) => Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>;
       const result = parts.find((part) => part.type === "tool-result" && part.toolCallId === `replayed_${delegation}`);
       if (result) {
-        seen[delegation].push(JSON.parse(contentText(result.output)));
+        seen[delegation].push(parseToolResultJson(result.output));
         await hold.childAsked();
         return fakeGatewayFinalText("REPLAY_PARENT_DONE");
       }
@@ -13569,7 +13570,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayFinalText("TERMINAL_SUBAGENT_OK");
       }
       if (hasCurrentToolResult(body, "terminal_result")) {
-        const result = JSON.parse(toolResultOutput(body, "terminal_result")) as {
+        const result = parseToolResultJson(toolResultOutput(body, "terminal_result")) as {
           ok: boolean;
           result?: string;
           error_code?: string;
@@ -13703,7 +13704,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "<no trace>";
         throw new Error(`idle subagent flow failed: code=${run.code}\nstdout=${run.stdout}\nstderr=${run.stderr}\ntrace=${trace}`);
       }
-      const answer = (id: string) => String(JSON.parse(results[id]!).result);
+      const answer = (id: string) => String(parseToolResultJson(results[id]!).result);
       // The first subagent starts with no other: its answer is as before.
       expect(answer("idle_first")).toBe("Sent to first, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.");
       // A new subagent's start names the idle one.
@@ -13865,7 +13866,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       if (stage === 2) {
         stage = 3;
-        waitText = String(JSON.parse(toolResultAnywhere(body, "join_wait") ?? "{}").result);
+        waitText = String(parseToolResultJson(toolResultAnywhere(body, "join_wait") ?? "{}").result);
         joined = latestReport(body);
         return fakeGatewayFinalText(joined ? "JOIN_SEEN_IN_TURN" : "JOIN_MISSING");
       }
@@ -13920,7 +13921,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayToolCall("mistaken_wait", "subagent", { request: { action: "wait" } });
       },
       (body) => {
-        waitResult = JSON.parse(toolResultOutput(body, "mistaken_wait")) as Record<string, unknown>;
+        waitResult = parseToolResultJson<Record<string, unknown>>(toolResultOutput(body, "mistaken_wait"));
         writeFileSync(releasePath, "");
         return fakeGatewayToolCall("mistaken_wait_interact", "shell", {
           request: { action: "interact", session_id: sessionId, yield_time_ms: 20_000 },
@@ -14011,11 +14012,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       if (runBodies.length === 1) return calls(["team_status", { action: "status" }]);
       if (runBodies.length === 2) {
-        statusText = String(JSON.parse(toolResultAnywhere(body, "team_status") ?? "{}").result);
+        statusText = String(parseToolResultJson(toolResultAnywhere(body, "team_status") ?? "{}").result);
         return calls(["team_fixer", { action: "message", agent: "fixer", message: fixerTask }]);
       }
       if (runBodies.length === 3) {
-        fixerText = String(JSON.parse(toolResultAnywhere(body, "team_fixer") ?? "{}").result);
+        fixerText = String(parseToolResultJson(toolResultAnywhere(body, "team_fixer") ?? "{}").result);
         return fakeGatewayFinalText("TEAM_TURN_TWO");
       }
       return fakeGatewayFinalText("TEAM_REPORT_READ");
@@ -14290,7 +14291,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         return fakeGatewayFinalText("PARENT_FIRST_COMPLETE");
       }
       if (hasCurrentToolResult(body, "persistent_resume_two")) {
-        const result = JSON.parse(toolResultOutput(body, "persistent_resume_two")) as {
+        const result = parseToolResultJson(toolResultOutput(body, "persistent_resume_two")) as {
           ok: boolean;
           result?: string;
         };
@@ -14315,7 +14316,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         });
       }
       if (hasCurrentToolResult(body, "persistent_resume_one")) {
-        const result = JSON.parse(toolResultOutput(body, "persistent_resume_one")) as {
+        const result = parseToolResultJson(toolResultOutput(body, "persistent_resume_one")) as {
           ok: boolean;
           result?: string;
         };
@@ -15998,10 +15999,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         case 0:
           return run("same-a", "printf 'SAME_OUTPUT\\377\\n'");
         case 1:
-          handles.push(JSON.parse(toolResultOutput(body, "same-a")).full_output_handle);
+          handles.push(parseToolResultJson(toolResultOutput(body, "same-a")).full_output_handle);
           return run("same-b", "printf '%s\\377\\n' SAME_OUTPUT");
         case 2:
-          handles.push(JSON.parse(toolResultOutput(body, "same-b")).full_output_handle);
+          handles.push(parseToolResultJson(toolResultOutput(body, "same-b")).full_output_handle);
           return fakeGatewayFinalText("DISTINCT_HANDLES_RECORDED");
         case 3:
           return read("read-a", handles[0]!);
@@ -21217,3 +21218,51 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
     }
   }
 }, 90_000);
+
+test("shellResult parses a tool result after a mid-turn <fx-context-update>", async () => {
+  const root = createFixtureRoot("e2e-mid-turn-context-update");
+  const tracePath = join(root.root, "trace.log");
+  Bun.spawnSync(["git", "init", "-b", "main"], { cwd: root.workspace });
+  Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: root.workspace });
+  Bun.spawnSync(["git", "config", "user.name", "Test"], { cwd: root.workspace });
+  writeFileSync(join(root.workspace, "a.txt"), "hi\n");
+  Bun.spawnSync(["git", "add", "."], { cwd: root.workspace });
+  Bun.spawnSync(["git", "commit", "-m", "init"], { cwd: root.workspace });
+
+  let step = 0;
+  let observedRaw = "";
+  let observedParsed: ShellResult | null = null;
+  let gatewayError: unknown = null;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (step === 0) {
+      step += 1;
+      return fakeGatewayToolCall("branch_switch", "shell", {
+        request: { action: "run", command: "git checkout -b mid-turn-update", profile: "clean", yield_time_ms: 10_000 },
+      });
+    }
+    observedRaw = toolResultOutput(body, "branch_switch");
+    try {
+      observedParsed = shellResult(body, "branch_switch");
+    } catch (err) {
+      gatewayError = err;
+    }
+    return fakeGatewayFinalText("BRANCH_SWITCH_DONE");
+  }, {
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+
+  try {
+    const result = await runFx(["ask", "--yolo", "--json", "--", "Switch git branch."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(observedRaw).toContain("<fx-context-update>");
+    if (gatewayError) throw gatewayError;
+    expect(observedParsed).toMatchObject({ state: "completed", exit_code: 0 });
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
