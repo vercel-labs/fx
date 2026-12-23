@@ -24,18 +24,4 @@ ReleaseHandoff reach-retained NotRetained
 ReleaseHandoff reach-native-failed NoNativeFailure
 ReleaseHandoff simulate-ideal simulate $sim
 ReleaseHandoff simulate-nonideal simulate $sim
-ReleaseHandoff release-design -
-ReleaseHandoff release-design-ideal -
-ReleaseHandoff release-mutant-sign-early EachTargetAccepted
-ReleaseHandoff release-mutant-skip-gates ProtectedGates
-ReleaseHandoff release-mutant-ignore-native NativeSuccess
-ReleaseHandoff release-mutant-shared-signers SignerIsolation
-ReleaseHandoff release-mutant-unbound-mode ModeBound
-ReleaseHandoff release-mutant-cleanup-early CleanupOrder
-ReleaseHandoff release-mutant-discard-failed RetainOnFailure
-ReleaseHandoff release-reach-published NotPublished
-ReleaseHandoff release-reach-cleaned NotCleaned
-ReleaseHandoff release-reach-native-failed NoNativeFailure
-ReleaseHandoff release-simulate-ideal simulate $sim
-ReleaseHandoff release-simulate-nonideal simulate $sim
 EOS

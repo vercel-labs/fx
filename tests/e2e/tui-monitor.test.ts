@@ -6,6 +6,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { ignoresFileModes } from "./file-modes";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
@@ -4020,7 +4021,10 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   await fourth.quit();
 });
 
-test.skipIf(!tmuxAvailable())("monitor recovery refuses false stop success on read-only snapshot with two reminders across slash, menu, and tool stops", async () => {
+if (tmuxAvailable() && ignoresFileModes()) {
+  console.log("tui-monitor: this process ignores file permissions, so the read-only snapshot stop test skips");
+}
+test.skipIf(!tmuxAvailable() || ignoresFileModes())("monitor recovery refuses false stop success on read-only snapshot with two reminders across slash, menu, and tool stops", async () => {
   const profile = new Profile("monitor-recovery-ro-stop", FX_BIN);
   let passed = false;
   let readOnlyFile: string | null = null;
@@ -4354,22 +4358,26 @@ test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule 
     expect(profile.gateway.requests.length).toBe(reqsBefore2);
 
     // Failed save on user start: lock file 0444 and start mon-4 -> explicit temporary-only warning, no false durability.
-    const snapshotBeforeRoStart = readFileSync(file, "utf8");
-    chmodSync(file, 0o444);
-    readOnlyFile = file;
-    profile.script("Start temporary reminder on read-only store.", [
-      () => fakeGatewayToolCall("o4", "monitor", { action: "start", every: "30d", prompt: "Temporary only", label: "temp-rem" }),
-      () => fakeGatewayFinalText("TEMP_START_DONE"),
-    ]);
-    await third.session.sendText("Start temporary reminder on read-only store.");
-    await third.session.waitForReplyAndTurnEnd("TEMP_START_DONE", 30_000);
-    const startRes = toolResult(profile, "o4");
-    expect(startRes).toContain("AccessDenied");
-    expect(startRes).toContain("temporary");
-    expect(readFileSync(file, "utf8")).toBe(snapshotBeforeRoStart);
+    if (!ignoresFileModes()) {
+      const snapshotBeforeRoStart = readFileSync(file, "utf8");
+      chmodSync(file, 0o444);
+      readOnlyFile = file;
+      profile.script("Start temporary reminder on read-only store.", [
+        () => fakeGatewayToolCall("o4", "monitor", { action: "start", every: "30d", prompt: "Temporary only", label: "temp-rem" }),
+        () => fakeGatewayFinalText("TEMP_START_DONE"),
+      ]);
+      await third.session.sendText("Start temporary reminder on read-only store.");
+      await third.session.waitForReplyAndTurnEnd("TEMP_START_DONE", 30_000);
+      const startRes = toolResult(profile, "o4");
+      expect(startRes).toContain("AccessDenied");
+      expect(startRes).toContain("temporary");
+      expect(readFileSync(file, "utf8")).toBe(snapshotBeforeRoStart);
 
-    chmodSync(file, 0o644);
-    readOnlyFile = null;
+      chmodSync(file, 0o644);
+      readOnlyFile = null;
+    } else {
+      console.log("tui-monitor: this process ignores file permissions, so the read-only store temporary-start check skips");
+    }
     await third.quit();
     expect(processAlive(pid3)).toBe(false);
     passed = true;

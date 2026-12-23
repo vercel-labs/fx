@@ -13313,10 +13313,13 @@ async function startDelegatingSession() {
 // exact last request, as the child's, linked to main.
 test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's cache with its trace headers", async () => {
   const { host, mainId } = await startDelegatingSession();
-  const childTurn = host.requests.find((request) =>
+  const findChildTurn = () => host.requests.find((request) =>
     request.body.includes("You are the subagent") && JSON.parse(request.body).maxOutputTokens !== 1);
-  expect(childTurn).toBeDefined();
-  const childId = childTurn!.headers.get("x-session-id");
+  // `subagent` message returns as soon as the child is queued; wait for the
+  // child's own turn request to reach the fake gateway before inspecting it.
+  await waitForCondition(() => findChildTurn() !== undefined, "the subagent's first request", TIMEOUT);
+  const childTurn = findChildTurn()!;
+  const childId = childTurn.headers.get("x-session-id");
   expect(childId).toBeTruthy();
   expect(childId).not.toBe(mainId);
 
@@ -13324,7 +13327,7 @@ test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
   await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
   expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
-  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn!.body), maxOutputTokens: 1 });
+  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn.body), maxOutputTokens: 1 });
 }, 60_000);
 
 // A person can type on a subagent's own screen. That turn keeps the child's
