@@ -93,6 +93,7 @@ export function eventsOf(log: string): string[] {
   const events: string[] = [];
   for (const line of log.split("\n")) {
     if (line.includes("event=auto_review_send ")) events.push("send");
+    else if (line.includes("event=auto_review_auth_refresh ")) events.push("refresh");
     else if (line.includes("event=auto_review_transport_retry ")) events.push("fail_temporary");
     else if (line.includes("event=auto_review_unavailable_prompt ")) events[events.length - 1] = "ask";
     else if (line.includes("event=auto_review_result ")) {

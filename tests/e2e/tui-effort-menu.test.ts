@@ -5,10 +5,9 @@
 // `fx replay`, and the highlight from the bytes fx wrote for it, so these
 // tests check what the terminal showed, not the live pane alone.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { keystrokeFrames, lastTranscriptRow, replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import { createConfiguredProviderFixture as configuredProvider } from "./fixtures/chat-completions";
@@ -96,7 +95,7 @@ async function launch(options: {
   /// Changes to fx's environment, such as `FX_MODEL: undefined`.
   env?: Record<string, string | undefined>;
 } = {}): Promise<Shell> {
-  const root = options.reuse?.root ?? mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
+  const root = options.reuse?.root ?? makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   if (!options.reuse) {
@@ -779,7 +778,7 @@ test.skipIf(!tmuxAvailable())("a /model choice wins over the launch's --model an
   await current.session.waitForPane((pane) => pane.includes("· plain"), 10_000);
   // This launch saved no turn yet, so the picker lists the first session only.
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -885,7 +884,7 @@ test.skipIf(!tmuxAvailable())("a /fast off choice wins over the launch's --fast 
   await current.session.sendText("/fast off");
   await current.session.waitForText("fast: off", 10_000);
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -924,7 +923,7 @@ async function resumedSpeedAfter(saveArgs: string, args: string, command: string
   await current.session.waitForText(notice, 10_000);
   // This launch saved no turn yet, so the picker lists the first session only.
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);

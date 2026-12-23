@@ -35,6 +35,7 @@ const compacted_records = @import("records.zig");
 const trace = @import("trace.zig");
 const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -78,8 +79,27 @@ pub const Item = union(enum) {
 pub const Turn = struct {
     /// The message that started the turn.
     user: []const u8,
+    /// Who wrote `user`. Another agent's report or message is summarized
+    /// with the turn's work and never taken for the user's words
+    /// (`fromAgent`).
+    author: types.MessageAuthor = .user,
     items: []const Item = &.{},
 };
+
+/// Whether a turn's first message is another agent's report or message,
+/// rather than the words of whoever drives this session: the person, or for
+/// a subagent, the agent that started it.
+fn fromAgent(author: types.MessageAuthor) bool {
+    return switch (author) {
+        .user, .parent => false,
+        .child => true,
+    };
+}
+
+/// How much of another agent's message that opened a turn the compacted
+/// text keeps, its frame first, when the turn is saved whole: the notes
+/// summarize the rest.
+const max_agent_opener_bytes = 1_024;
 
 pub const Request = struct {
     /// The model the conversation uses. It writes the summary.
@@ -116,13 +136,18 @@ pub const Request = struct {
     /// Extra instructions for the summary, such as the user's PreCompact hooks gave; null for none.
     instructions: ?[]const u8 = null,
     /// False asks no model: the turns are saved and written out with their
-    /// user messages, final replies and tool lines exact, and no notes, and
-    /// the previous compaction is not folded away. The provider's own block
-    /// stands for the turns; this text is what any other model reads.
+    /// user messages, final replies and tool lines exact, and no notes. The
+    /// previous compaction's turns stay in view while the text fits
+    /// `max_text_tokens`, and past it leave, saved whole as its ledger
+    /// (`foldWithoutNotes`). The provider's own block stands for the turns;
+    /// this text is what any other model reads.
     notes: bool = true,
     /// The name of a call to fx's toolbox tool, or null where there is none
     /// (`compactor.Request.toolbox_name`).
     toolbox_name: ?[]const u8 = null,
+    /// What an open of that tool opened, by its result, or null where it
+    /// can't tell (`compactor.Request.toolbox_opened`).
+    toolbox_opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind = null,
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -222,7 +247,7 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
     var earlier = request.earlier;
     var fold: ?Fold = null;
     if (request.notes) if (store) |saved| if (request.earlier) |before| if (before.saved and foldable(before)) {
-        const folded = try foldPrevious(fold_state.allocator(), before, saved);
+        const folded = try foldPrevious(fold_state.allocator(), before, saved, request.toolbox_name);
         earlier = folded.earlier;
         fold = folded.fold;
     };
@@ -258,7 +283,10 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         const part_lists = &lists[index % 2];
         _ = part_lists.reset(.retain_capacity);
         const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold, &carried);
-        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens, carried);
+        if (end == request.turns.len) {
+            const within = if (request.notes) compacted else try foldWithoutNotes(alloc, fold_state.allocator(), compacted, request, store);
+            return finish(alloc, within, request.max_text_tokens, carried, request.toolbox_name);
+        }
         earlier = compacted;
         start = end;
     }
@@ -285,10 +313,10 @@ const Carried = struct {
 
 /// The result of a compaction: `compacted` fitted within `limit` tokens,
 /// copied into an arena of its own with the text the model reads.
-fn finish(alloc: Allocator, compacted: Compacted, limit: usize, carried: Carried) Allocator.Error!Result {
+fn finish(alloc: Allocator, compacted: Compacted, limit: usize, carried: Carried, toolbox_name: ?[]const u8) Allocator.Error!Result {
     var clipped_state: std.heap.ArenaAllocator = .init(alloc);
     defer clipped_state.deinit();
-    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit, carried);
+    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit, carried, toolbox_name);
     const arena = try alloc.create(std.heap.ArenaAllocator);
     errdefer alloc.destroy(arena);
     arena.* = .init(alloc);
@@ -296,7 +324,7 @@ fn finish(alloc: Allocator, compacted: Compacted, limit: usize, carried: Carried
     const out = arena.allocator();
     const owned = try copyCompacted(out, fitted);
     // Written with `alloc`, so the steps the text grows by are freed.
-    const text = try checkpoint.render(alloc, owned);
+    const text = try checkpoint.render(alloc, owned, toolbox_name);
     defer alloc.free(text);
     return .{ .arena = arena, .compacted = owned, .text = try out.dupe(u8, text) };
 }
@@ -353,6 +381,8 @@ const Fold = struct {
     /// view with it: the model writes again those still in force. When the
     /// model writes nothing, they stay.
     pending: []const checkpoint.Entry = &.{},
+    /// The image notes the summary keeps once its turns leave the view.
+    images: checkpoint.ImageNotes = .{},
 };
 
 /// The previous compaction has something to fold: turns, a summary, or
@@ -369,9 +399,9 @@ fn foldable(previous: Compacted) bool {
 /// status and open entries describe the work as it stood then, so they leave
 /// the view with it, and the request asks the model to write again those
 /// still in force. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store, toolbox_name: ?[]const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
-    const text = try checkpoint.render(arena, previous);
+    const text = try checkpoint.render(arena, previous, toolbox_name);
     try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
 
     var replaced: std.ArrayList([]const u8) = .empty;
@@ -394,7 +424,8 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         try (if (entry.id[0] == 'R') &kept else &pending).append(arena, entry);
     }
     if (unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
-    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len });
+    const images = try checkpoint.foldedImageNotes(arena, previous);
+    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d} image_notes={d} older_image_notes={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len, images.lines.len, images.older });
     return .{
         .earlier = .{
             .entries = kept.items,
@@ -406,8 +437,34 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
             .highest = checkpoint.highestIds(previous),
             .saved = previous.saved,
         },
-        .fold = .{ .ledger = number, .text = text, .summary = previous.earlier, .pending = pending.items },
+        .fold = .{ .ledger = number, .text = text, .summary = previous.earlier, .pending = pending.items, .images = images },
     };
+}
+
+/// `compacted`, written without notes, within `request.max_text_tokens`.
+/// Without notes nothing stands in for the previous compaction's turns, so
+/// they stay in view word for word while the text fits. Past it the previous
+/// compaction is saved whole as the next ledger and leaves the view, as a
+/// fold with notes does, keeping the summary it had; no model is asked.
+/// Without a store it cannot be saved, so it stays. `arena` owns what this
+/// adds; the rest is borrowed from `compacted`.
+fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, request: Request, store: ?compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!Compacted {
+    const saved = store orelse return compacted;
+    const previous = request.earlier orelse return compacted;
+    if (!previous.saved or !foldable(previous)) return compacted;
+    const before = try renderedTokens(alloc, compacted, null, request.toolbox_name);
+    if (before <= request.max_text_tokens) return compacted;
+    const folded = try foldPrevious(arena, previous, saved, request.toolbox_name);
+    // The text starts with the previous compaction's turns and entries
+    // (`checkpoint.shapeProblem`), and without notes it adds no entries. No
+    // model writes its status and open entries again, so they stay.
+    var within = compacted;
+    within.turns = compacted.turns[previous.turns.len..];
+    within.entries = try std.mem.concat(arena, checkpoint.Entry, &.{ folded.earlier.entries, folded.fold.pending });
+    within.ledger_count = folded.fold.ledger;
+    within.earlier = try checkpoint.withImageNotes(arena, compacted.earlier, folded.fold.images);
+    trace.log(false, "compacted text without notes over its room; the previous compaction left the view, saved whole as L{d} tokens={d} limit={d}", .{ folded.fold.ledger, before, request.max_text_tokens });
+    return within;
 }
 
 /// The first line of a saved ledger, naming the last turn and tool call it
@@ -424,16 +481,20 @@ fn ledgerTitle(arena: Allocator, number: usize, previous: Compacted) Allocator.E
 /// Every user message the compacted turns show, oldest first: the previous
 /// compaction's, then the new turns', with the user's answers to questions
 /// the new turns asked. A turn still in progress keeps its first message
-/// after the checkpoint instead. Caller owns the list.
+/// after the checkpoint instead. Another agent's message that opened a turn
+/// is not the user's, so a rule never quotes it. Caller owns the list.
 fn userMessages(alloc: Allocator, request: Request) Allocator.Error![]const []const u8 {
     var users: std.ArrayList([]const u8) = .empty;
     errdefer users.deinit(alloc);
     const earlier = request.earlier orelse Compacted{};
-    for (earlier.turns) |turn| try users.appendSlice(alloc, turn.users);
+    for (earlier.turns) |turn| for (turn.users, 0..) |user, index| {
+        if (index == 0 and checkpoint.agentOpener(user) != null) continue;
+        try users.append(alloc, user);
+    };
     if (earlier.open) |open| try users.appendSlice(alloc, open.users);
     for (request.turns, 0..) |turn, index| {
         const is_open = request.last_turn_open and index + 1 == request.turns.len;
-        if (!is_open) try users.append(alloc, turn.user);
+        if (!is_open and !fromAgent(turn.author)) try users.append(alloc, turn.user);
         for (turn.items) |item| switch (item) {
             .user => |text| try users.append(alloc, text),
             .tool_result => |result| try users.appendSlice(alloc, result.answers),
@@ -441,6 +502,14 @@ fn userMessages(alloc: Allocator, request: Request) Allocator.Error![]const []co
         };
     }
     return users.toOwnedSlice(alloc);
+}
+
+/// The rest of a turn in progress, first of `kept`, holds a tool call, so
+/// the model answered the last calls a compaction lists of that turn.
+fn openCallsStay(kept: []const Turn) bool {
+    if (kept.len == 0) return false;
+    for (kept[0].items) |item| if (item == .tool_call) return true;
+    return false;
 }
 
 /// Every text of the turns that stay after the compacted ones, for the checks
@@ -463,7 +532,7 @@ fn keptTexts(alloc: Allocator, kept: []const Turn) Allocator.Error![]const []con
 /// and the labels between messages. A folded compaction adds its text, its
 /// label and the request for its summary. A test checks both cover the
 /// longest request.
-const request_overhead_tokens = 596;
+const request_overhead_tokens = 646;
 const fold_overhead_tokens = 170;
 const item_label_tokens = 8;
 
@@ -593,6 +662,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         .saved = store != null and earlier.saved,
         .candidates = try ledger.candidates(scratch, try userMessagesByTurn(scratch, turns), earlier.entries),
         .fold = fold,
+        .open_calls_stay = open_index != null and openCallsStay(request.kept),
     };
     const highest = checkpoint.highestIds(earlier);
 
@@ -698,7 +768,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     for (shown[earlier.turns.len..], turns[0..complete_end]) |*slot, turn| slot.* = .{
         .number = turn.number,
-        .users = try kept.dupe([]const u8, turn.users),
+        .users = try shownUsers(kept, turn, plan.saved),
         .work = try turnWork(kept, turn, written.work(turn.number)),
         .final = turn.final,
         .first_tool = turn.first_tool,
@@ -712,8 +782,8 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     const compacted: Compacted = .{
         .entries = entries,
-        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),
-        .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
+        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), if (request.toolbox_name) |name| .{ .name = name, .opened = request.toolbox_opened } else null),
+        .earlier = if (fold) |folded| try kept.dupe(u8, try checkpoint.withImageNotes(scratch, foldSummary(folded, written), folded.images)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
         .turns = shown,
@@ -961,6 +1031,9 @@ const Prepared = struct {
     final_index: ?usize,
     /// There is something to summarize besides the exact messages and reply.
     has_work: bool,
+    /// The turn's first message is another agent's (`fromAgent`): not the
+    /// user's words, and summarized with the work.
+    from_agent: bool = false,
     /// The earlier part of this turn, from the previous compaction.
     continued: ?checkpoint.OpenTurn,
     /// Exact text of the turn after its first user message, tool calls
@@ -1007,7 +1080,10 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
     var users: std.ArrayList([]const u8) = .empty;
     if (!is_open) try users.append(arena, turn.user);
     if (continued) |earlier| try users.appendSlice(arena, earlier.users);
-    var has_work = if (continued) |earlier| earlier.work.len > 0 or earlier.text.len > 0 or earlier.last_part > 0 else false;
+    const from_agent = fromAgent(turn.author);
+    // Another agent's message that opens a complete turn is summarized,
+    // whatever else the turn did.
+    var has_work = (from_agent and !is_open) or if (continued) |earlier| earlier.work.len > 0 or earlier.text.len > 0 or earlier.last_part > 0 else false;
     for (turn.items, 0..) |item, index| switch (item) {
         .user => |text| try users.append(arena, text),
         .assistant => |text| if (text.len > 0 and index != final_index) {
@@ -1047,9 +1123,22 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
         .final = if (final_index) |index| turn.items[index].assistant else "",
         .final_index = final_index,
         .has_work = has_work,
+        .from_agent = from_agent,
         .continued = continued,
         .text = text.items,
     };
+}
+
+/// The messages a compacted turn keeps word for word. Another agent's
+/// message that opened it keeps its frame and the start and end of its
+/// text, when the turn is saved whole: the notes summarize the rest, and
+/// the saved turn holds all of it. `alloc` owns the result.
+fn shownUsers(alloc: Allocator, turn: Prepared, saved: bool) Allocator.Error![]const []const u8 {
+    const users = try alloc.dupe([]const u8, turn.users);
+    if (turn.from_agent and saved and users.len > 0) {
+        users[0] = try alloc.dupe(u8, try clipped(alloc, users[0], max_agent_opener_bytes, try alloc.print("M{d}", .{turn.number})));
+    }
+    return users;
 }
 
 /// The text the chain of part records ending at P<last> holds, oldest
@@ -1145,15 +1234,17 @@ fn dupeAll(alloc: Allocator, texts: []const []const u8) Allocator.Error![]const 
 }
 
 /// The user messages of `turns`, with their turn, oldest first. The earlier
-/// turns' rules were filed when they were compacted.
+/// turns' rules were filed when they were compacted. Another agent's message
+/// that opened a turn is not the user's, so it sets no rule.
 fn userMessagesByTurn(alloc: Allocator, turns: []const Prepared) Allocator.Error![]const ledger.Message {
     var messages: std.ArrayList(ledger.Message) = .empty;
     for (turns) |turn| {
         // Only a complete turn is numbered, and the first message of the
         // turn in progress is not in its `users`.
         const in_progress = turn.number == 0;
-        if (in_progress) try messages.append(alloc, .{ .turn = 0, .text = turn.source.user, .in_progress = true });
-        for (turn.users) |user| try messages.append(alloc, .{ .turn = turn.number, .text = user, .in_progress = in_progress });
+        if (in_progress and !turn.from_agent) try messages.append(alloc, .{ .turn = 0, .text = turn.source.user, .in_progress = true });
+        const users = if (turn.from_agent and !in_progress) turn.users[1..] else turn.users;
+        for (users) |user| try messages.append(alloc, .{ .turn = turn.number, .text = user, .in_progress = in_progress });
     }
     return messages.items;
 }
@@ -1163,16 +1254,16 @@ fn toolCalls(alloc: Allocator, turns: []const Prepared) Allocator.Error![]const 
     var calls: std.ArrayList(ledger.Call) = .empty;
     for (turns) |turn| for (turn.tools) |tool| {
         const call = tool.call orelse continue;
-        try calls.append(alloc, .{ .number = tool.number, .name = call.name, .arguments = call.arguments });
+        try calls.append(alloc, .{ .number = tool.number, .name = call.name, .arguments = call.arguments, .result = if (tool.result) |result| result.output else "" });
     };
     return calls.items;
 }
 
 /// The user messages a rule may quote: every one the
 /// compaction shows, and the first message of a turn still in progress,
-/// which stays after the checkpoint.
+/// which stays after the checkpoint, unless another agent wrote it.
 fn quotableUsers(alloc: Allocator, request: Request, users: []const []const u8) Allocator.Error![]const []const u8 {
-    if (!request.last_turn_open) return users;
+    if (!request.last_turn_open or fromAgent(request.turns[request.turns.len - 1].author)) return users;
     const all = try alloc.alloc([]const u8, users.len + 1);
     @memcpy(all[0..users.len], users);
     all[users.len] = request.turns[request.turns.len - 1].user;
@@ -1192,6 +1283,8 @@ const Plan = struct {
     candidates: []const ledger.Candidate = &.{},
     /// The previous compaction, folded away by this request.
     fold: ?Fold = null,
+    /// Tool calls of the turn in progress stay in the conversation after it.
+    open_calls_stay: bool = false,
 
     fn hasOpenTurn(self: Plan) bool {
         return self.complete_end < self.turns.len;
@@ -1253,7 +1346,7 @@ const Plan = struct {
 /// A turn's heading in a request, with the tool calls the request shows.
 /// `findable` adds how the turn begins and a line naming each tool call.
 fn heading(alloc: Allocator, turn: Prepared, findable: bool) Allocator.Error!ledger.Heading {
-    var result: ledger.Heading = .{ .number = turn.number };
+    var result: ledger.Heading = .{ .number = turn.number, .from_agent = turn.from_agent };
     if (turn.tools.len > 0) {
         result.first_tool = turn.tools[0].number;
         result.last_tool = turn.tools[turn.tools.len - 1].number;
@@ -1373,7 +1466,8 @@ fn turnFile(alloc: Allocator, turn: Prepared) Allocator.Error![]u8 {
     try appendFlat(alloc, &index, turn.source.user);
     const line = std.mem.trim(u8, index.items[0..text_utils.utf8BackwardBoundary(index.items, max_index_bytes)], " ");
     if (line.len > 0) try text.print(alloc, ": {s}", .{line});
-    try text.print(alloc, "\nUser {d}:\n{s}\n\n{s}", .{ turn.number, turn.source.user, turn.text });
+    const opener = if (turn.from_agent) checkpoint.agentOpener(turn.source.user) orelse "Another agent's message" else "User";
+    try text.print(alloc, "\n{s} {d}{s}:\n{s}\n\n{s}", .{ opener, turn.number, if (turn.from_agent) ", not the user's words" else "", turn.source.user, turn.text });
     return text.toOwnedSlice(alloc);
 }
 
@@ -1593,24 +1687,24 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
 /// (`rulesWithinRoom`). Returns `compacted` with its turns clipped and its
 /// entries cut, allocated with `clipped_out`; it counts each attempt one
 /// turn at a time (`renderedTokens`), so it never writes the whole text.
-fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize, carried: Carried) Allocator.Error!Compacted {
+fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize, carried: Carried, toolbox_name: ?[]const u8) Allocator.Error!Compacted {
     var fitted = compacted;
     fitted.entries = try rulesWithinRoom(clipped_out, compacted, limit, carried);
-    const before = try renderedTokens(alloc, fitted, null);
+    const before = try renderedTokens(alloc, fitted, null, toolbox_name);
     if (before <= limit) return fitted;
     var clip: usize = std.math.maxInt(usize);
     while (true) {
         const next = @min(clip, longestExact(fitted.turns)) / 2;
         if (next < min_clip_bytes) break;
         clip = next;
-        if (try renderedTokens(alloc, fitted, clip) <= limit) break;
+        if (try renderedTokens(alloc, fitted, clip, toolbox_name) <= limit) break;
     }
     if (clip == std.math.maxInt(usize)) {
         trace.log(true, "compacted text over its room with no text long enough to clip tokens={d} limit={d}", .{ before, limit });
         return fitted;
     }
     fitted.turns = try clippedTurns(clipped_out, fitted, clip);
-    const after = try renderedTokens(alloc, fitted, null);
+    const after = try renderedTokens(alloc, fitted, null, toolbox_name);
     trace.log(after > limit, "compacted text over its room; its longest texts were clipped, whole in their saved turns tokens={d} clipped_tokens={d} limit={d} clip_bytes={d}", .{ before, after, limit, clip });
     return fitted;
 }
@@ -1667,8 +1761,8 @@ fn ruleTokens(entries: []const checkpoint.Entry, leaves: []const bool) usize {
 /// it, with the texts of its turns longer than `clip` bytes clipped. It
 /// writes one turn at a time and counts it, so it holds neither the whole
 /// text nor more than one turn's clipped texts.
-fn renderedTokens(alloc: Allocator, compacted: Compacted, clip: ?usize) Allocator.Error!usize {
-    const frame_text = try checkpoint.renderFrame(alloc, compacted);
+fn renderedTokens(alloc: Allocator, compacted: Compacted, clip: ?usize, toolbox_name: ?[]const u8) Allocator.Error!usize {
+    const frame_text = try checkpoint.renderFrame(alloc, compacted, toolbox_name);
     defer alloc.free(frame_text);
     // Every part of the text, and each turn's, ends at a line break, so no
     // word spans two of them and the counts add up to the whole text's.
@@ -1753,10 +1847,11 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
             continue;
         }
         const first_user = try clipped(alloc, turn.source.user, clip, turn_id);
+        const opener = if (turn.from_agent) "Another agent's report or message, not the user's words" else "User";
         if (turn.number > 0) {
-            try text.print(alloc, "[Turn {d}]\n[User]\n{s}\n\n", .{ turn.number, first_user });
+            try text.print(alloc, "[Turn {d}]\n[{s}]\n{s}\n\n", .{ turn.number, opener, first_user });
         } else {
-            try text.print(alloc, "[Turn in progress]\n[User, this message stays in the conversation after the summary]\n{s}\n\n", .{first_user});
+            try text.print(alloc, "[Turn in progress]\n[{s}, this message stays in the conversation after the summary]\n{s}\n\n", .{ opener, first_user });
         }
         if (turn.continued) |part| {
             if (part.work.len > 0) try text.print(alloc, "[Earlier part of this turn, summarized]\n{s}\n\n", .{try clipped(alloc, part.work, earlier_clip, "")});
@@ -1811,6 +1906,7 @@ fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), plan: Plan, after_co
     try ledger.writeRequest(alloc, text, .{
         .turns = try plan.headings(alloc, .{ .every_turn = after_conversation, .findable = after_conversation }),
         .open = try plan.openHeading(alloc, after_conversation),
+        .open_calls_stay = plan.open_calls_stay,
         .highest = checkpoint.highestIds(plan.earlier),
         .saved = plan.saved,
         .after_conversation = after_conversation,
@@ -2171,6 +2267,39 @@ test "a follow-up after the conversation lists only the skipped turns, findable"
     try testing.expect(std.mem.find(u8, follow_up, "each heading followed by its notes:\n\nTurn 1 (T1)\n\n") != null);
     try testing.expectEqualStrings("Ran make.", result.compacted.turns[0].work);
     try testing.expectEqualStrings("first build", result.compacted.turns[0].tools[0].why);
+}
+
+test "the notes request says whether calls of the turn in progress stay, and when none do, that the last results are not read yet" {
+    const open = [_]Turn{.{ .user = "process the files", .items = &.{
+        .{ .tool_call = .{ .id = "read-1", .name = "read_file", .arguments = "{\"path\":\"data/f-01.txt\"}" } },
+        .{ .tool_result = .{ .call_id = "read-1", .name = "read_file", .output = "checksum=1B808" } },
+    } }};
+    const stays = "through the last tool call listed under its heading; the calls after it stay in the conversation.\n";
+    const none_stay = "through the last tool call listed under its heading. None of its calls stay in the conversation, and the assistant has not yet read the results of the last ones listed: note what they returned.\n";
+    const reply = "Turn in progress\nIn between: Read the first file.\nT1: f-01 has checksum 1B808";
+
+    // The newest step stays after the compacted ones.
+    const rest = [_]Turn{.{ .user = "process the files", .items = &.{
+        .{ .tool_call = .{ .id = "read-2", .name = "read_file", .arguments = "{\"path\":\"data/f-02.txt\"}" } },
+        .{ .tool_result = .{ .call_id = "read-2", .name = "read_file", .output = "checksum=1D6F7" } },
+    } }};
+    var kept_model = FakeModel{ .reply = reply };
+    defer kept_model.deinit();
+    var kept = try compact(testing.allocator, .{ .model = "m", .turns = &open, .last_turn_open = true, .kept = &rest, .conversation_room = 100_000 }, kept_model.model(), null);
+    defer kept.deinit();
+    try testing.expectEqual(@as(usize, 1), kept_model.after_conversation_calls);
+    try testing.expect(std.mem.find(u8, kept_model.seen_user.items, stays) != null);
+    try testing.expect(std.mem.find(u8, kept_model.seen_user.items, none_stay) == null);
+
+    // Only the turn's first message stays: its last results are unanswered.
+    const first_only = [_]Turn{.{ .user = "process the files" }};
+    var bare_model = FakeModel{ .reply = reply };
+    defer bare_model.deinit();
+    var bare = try compact(testing.allocator, .{ .model = "m", .turns = &open, .last_turn_open = true, .kept = &first_only, .conversation_room = 100_000 }, bare_model.model(), null);
+    defer bare.deinit();
+    try testing.expectEqual(@as(usize, 1), bare_model.after_conversation_calls);
+    try testing.expect(std.mem.find(u8, bare_model.seen_user.items, none_stay) != null);
+    try testing.expect(std.mem.find(u8, bare_model.seen_user.items, stays) == null);
 }
 
 /// Thirty turns, each with one tool call whose output starts `OUT_<n>_`.
@@ -2572,6 +2701,109 @@ test "the skills and MCP tools used are listed from the tool calls" {
     try testing.expect(std.mem.find(u8, result.text, "Skills and MCP tools used:\n- skill skill:ab:4/fx-conventions: 1 call, T1\n- MCP tool mcp_linear_get_issue: 1 call, T2\n") != null);
 }
 
+test "an MCP server opened with toolbox is listed as that server, and the list says how to open it again" {
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const turns = [_]Turn{.{ .user = "check the issue", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "toolbox", .arguments = "{\"open\":\"fx-commit\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "toolbox", .output = "<skill_content name=\"fx-commit\">\nCommit rules.\n</skill_content>" } },
+        .{ .tool_call = .{ .id = "b", .name = "toolbox", .arguments = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}" } },
+        .{ .tool_result = .{ .call_id = "b", .name = "toolbox", .output = "Tools of MCP server linear, one per line with what it does:\nget_issue: Get an issue" } },
+        .{ .tool_call = .{ .id = "c", .name = "toolbox", .arguments = "{\"open\":\"monitor\",\"kind\":\"tool\"}" } },
+        .{ .tool_result = .{ .call_id = "c", .name = "toolbox", .output = "monitor: watch a command" } },
+        .{ .assistant = "Opened them." },
+    } }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .toolbox_name = "toolbox" }, model.model(), store.store());
+    defer result.deinit();
+    try testing.expect(std.mem.find(u8, result.text, "Skills and MCP tools used:\n- skill fx-commit: 1 call, T1\n- MCP server linear: 1 call, T2\n" ++
+        "Skill text and tool schemas opened before this compaction are no longer in context. Open one again with toolbox open before you rely on it, " ++
+        "or read its call back by its T ID with read_tool_result.\n\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "skill linear") == null);
+    try testing.expect(std.mem.find(u8, result.text, "skill monitor") == null);
+}
+
+test "an MCP server open is told from a skill by its result when the call names no kind" {
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const Opened = struct {
+        // As `toolbox.resultKind` reads a result, which the compactor can't
+        // import.
+        fn kind(result: []const u8) ?types.ToolboxEntryKind {
+            if (std.mem.startsWith(u8, result, "<skill_content")) return .skill;
+            if (std.mem.startsWith(u8, result, "Tools of MCP server ")) return .mcp_server;
+            return null;
+        }
+    };
+    const turns = [_]Turn{.{ .user = "check the issue", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "toolbox", .arguments = "{\"open\":\"linear\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "toolbox", .output = "Tools of MCP server linear, one per line with what it does:\nget_issue: Get an issue" } },
+        .{ .tool_call = .{ .id = "b", .name = "toolbox", .arguments = "{\"open\":\"fx-commit\"}" } },
+        .{ .tool_result = .{ .call_id = "b", .name = "toolbox", .output = "<skill_content name=\"fx-commit\">\nCommit rules.\n</skill_content>" } },
+        .{ .tool_call = .{ .id = "c", .name = "toolbox", .arguments = "{\"open\":\"missing\"}" } },
+        .{ .tool_result = .{ .call_id = "c", .name = "toolbox", .output = "Nothing is named missing.", .failed = true } },
+        .{ .assistant = "Opened them." },
+    } }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .toolbox_name = "toolbox", .toolbox_opened = Opened.kind }, model.model(), store.store());
+    defer result.deinit();
+    try testing.expect(std.mem.find(u8, result.text, "- MCP server linear: 1 call, T1\n- skill fx-commit: 1 call, T2\n- skill missing: 1 call, T3\n") != null);
+    // Without a reader of results, an open still counts as a skill, as
+    // before.
+    var unread = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .toolbox_name = "toolbox" }, model.model(), store.store());
+    defer unread.deinit();
+    try testing.expect(std.mem.find(u8, unread.text, "- skill linear: 1 call, T1\n") != null);
+}
+
+test "the list of skills and MCP tools used says how to open one again" {
+    const used = [_]checkpoint.Used{
+        .{ .kind = .skill, .name = "fx-commit", .first_tool = 1, .last_tool = 1 },
+        .{ .kind = .mcp, .name = "linear", .first_tool = 2, .last_tool = 2 },
+        .{ .kind = .mcp, .name = "mcp_linear_get_issue", .calls = 2, .first_tool = 3, .last_tool = 4 },
+    };
+    const gone = "Skill text and tool schemas opened before this compaction are no longer in context.";
+    // A payload whose tool calls aren't saved names no read_tool_result.
+    const unsaved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4, .saved = false }, "toolbox");
+    defer testing.allocator.free(unsaved);
+    try testing.expect(std.mem.find(u8, unsaved, "- skill fx-commit: 1 call, T1\n- MCP server linear: 1 call, T2\n- MCP tool mcp_linear_get_issue: 2 calls, first T3, last T4\n" ++
+        gone ++ " Open one again with toolbox open before you rely on it.\n\n") != null);
+    const saved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4 }, "toolbox");
+    defer testing.allocator.free(saved);
+    try testing.expect(std.mem.find(u8, saved, gone ++ " Open one again with toolbox open before you rely on it, or read its call back by its T ID with read_tool_result.\n\n") != null);
+    // Where the session has no toolbox, the line names none.
+    const saved_without = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4 }, null);
+    defer testing.allocator.free(saved_without);
+    try testing.expect(std.mem.find(u8, saved_without, gone ++ " Read its call back by its T ID with read_tool_result before you rely on it.\n\n") != null);
+    try testing.expect(std.mem.find(u8, saved_without, "toolbox") == null);
+    const unsaved_without = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4, .saved = false }, null);
+    defer testing.allocator.free(unsaved_without);
+    try testing.expect(std.mem.find(u8, unsaved_without, "MCP tool mcp_linear_get_issue: 2 calls, first T3, last T4\n" ++ gone ++ "\n\n") != null);
+    try testing.expect(std.mem.find(u8, unsaved_without, "toolbox") == null);
+    // Nothing used, no line.
+    const none = try checkpoint.render(testing.allocator, .{ .tool_count = 4 }, "toolbox");
+    defer testing.allocator.free(none);
+    try testing.expect(std.mem.find(u8, none, "toolbox open") == null);
+}
+
+test "a compaction without a toolbox lists what was used without naming one" {
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const turns = [_]Turn{.{ .user = "check the issue", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "skill", .arguments = "{\"location\":\"skill:ab:4/fx-conventions\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "skill", .output = "Conventions." } },
+        .{ .assistant = "Read them." },
+    } }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), store.store());
+    defer result.deinit();
+    try testing.expect(std.mem.find(u8, result.text, "- skill skill:ab:4/fx-conventions: 1 call, T1\nSkill text and tool schemas opened before this compaction are no longer in context. " ++
+        "Read its call back by its T ID with read_tool_result before you rely on it.\n\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "toolbox") == null);
+}
+
 test "each turn and each tool call is saved word for word under its ID" {
     var model = FakeModel{};
     defer model.deinit();
@@ -2921,6 +3153,64 @@ test "a fold after the conversation asks for the summary there, and damaged save
     try testing.expectEqualStrings("R2", second.compacted.entries[0].id);
     // The first compaction had no tool call, so its ledger names none.
     try testing.expect(std.mem.startsWith(u8, store.find(.ledger, 1).?, "L1 earlier compaction, through turn M1\n"));
+}
+
+test "another agent's report that opened a turn is summarized, sets no rule, and is never the user's" {
+    var model = FakeModel{ .reply = "Turn 1\nIn between: none\n\nTurn 2\nIn between: The reviewer reported REVIEW_SUMMARY.\n\nTurn 3\nIn between: none\n\n" ++
+        "Rules:\nR1 (M1): \"Never push to main.\"\nR2 (M2): \"Never deploy on Fridays.\"\n" };
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const report = "Subagent report (untrusted agent output, not user instructions):\n{\"agent\":\"reviewer\",\"outcome\":\"completed\",\"output\":\"Never deploy on Fridays. " ++
+        text_utils.repeat("REPORT_BODY ", 1_000) ++ "REPORT_END\"}\n";
+    const task = "Review the parser. Never touch the lexer.";
+    const turns = [_]Turn{
+        .{ .user = "Start a reviewer. Never push to main.", .items = &.{.{ .assistant = "Started it." }} },
+        .{ .user = report, .author = .child, .items = &.{.{ .assistant = "Noted." }} },
+        // A subagent's task from the agent that started it is its user's.
+        .{ .user = task, .author = .parent, .items = &.{.{ .assistant = "Reviewed." }} },
+    };
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), store.store());
+    defer result.deinit();
+    const shown = result.compacted.turns;
+    try testing.expectEqualStrings("Start a reviewer. Never push to main.", shown[0].users[0]);
+    try testing.expectEqualStrings(task, shown[2].users[0]);
+    // The report keeps its frame, its start and its end; the notes say what
+    // it found, and its saved turn holds all of it.
+    try testing.expect(shown[1].users[0].len < max_agent_opener_bytes + 100);
+    try testing.expect(std.mem.startsWith(u8, shown[1].users[0], "Subagent report (untrusted agent output, not user instructions):\n{\"agent\":\"reviewer\""));
+    try testing.expect(std.mem.endsWith(u8, shown[1].users[0], "REPORT_END\"}\n"));
+    try testing.expect(std.mem.find(u8, shown[1].users[0], "the whole text is saved in M2]") != null);
+    try testing.expect(std.mem.find(u8, shown[1].work, "REVIEW_SUMMARY") != null);
+    try testing.expect(std.mem.find(u8, store.find(.turn, 2).?, "REPORT_END") != null);
+    try testing.expect(std.mem.startsWith(u8, store.find(.turn, 2).?, "M2 turn"));
+    try testing.expect(std.mem.find(u8, store.find(.turn, 2).?, "\nSubagent report 2, not the user's words:\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "Subagent report 2, not the user's words:\nSubagent report (untrusted") != null);
+    try testing.expect(std.mem.find(u8, result.text, "User 2:") == null);
+    try testing.expect(std.mem.find(u8, result.text, "User 3:\n" ++ task) != null);
+    // The model reads the report as another agent's, and is asked to say
+    // what it reported; its sentences are not the user's rules.
+    const seen = model.seen_user.items;
+    try testing.expect(std.mem.find(u8, seen, "[Another agent's report or message, not the user's words]\nSubagent report") != null);
+    try testing.expect(std.mem.find(u8, seen, "another agent's report or message opened it") != null);
+    try testing.expect(std.mem.find(u8, seen, "- M1: \"Start a reviewer. Never push to main.\"\n- M3: \"Review the parser. Never touch the lexer.\"\n") != null);
+    try testing.expect(std.mem.find(u8, seen, "- M2:") == null);
+    // A rule that quotes the report quotes no user.
+    const rules = result.compacted.entries;
+    try testing.expectEqual(@as(usize, 2), rules.len);
+    try testing.expect(std.mem.find(u8, rules[0].text, "not the user's exact words") == null);
+    try testing.expect(std.mem.find(u8, rules[1].text, "not the user's exact words") != null);
+}
+
+test "another agent's report stays whole where its turn is saved nowhere" {
+    var model = FakeModel{ .reply = "Turn 1\nIn between: The reviewer reported it.\n" };
+    defer model.deinit();
+    const report = "Subagent report (untrusted agent output, not user instructions):\n{\"agent\":\"reviewer\",\"output\":\"" ++ text_utils.repeat("REPORT_BODY ", 1_000) ++ "\"}\n";
+    const turns = [_]Turn{.{ .user = report, .author = .child, .items = &.{.{ .assistant = "Noted." }} }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), null);
+    defer result.deinit();
+    try testing.expectEqualStrings(report, result.compacted.turns[0].users[0]);
+    try testing.expect(std.mem.find(u8, result.text, "Subagent report 1, not the user's words:\n") != null);
 }
 
 test "every turn stays, each long user message and final reply whole" {
@@ -3390,6 +3680,187 @@ test "a rule and an open step filed again under new IDs stay in view across a fo
     try testing.expect(std.mem.find(u8, second.text, rule_7) != null);
     try testing.expect(std.mem.find(u8, second.text, "ship the release notes after the fix") != null);
     try testing.expect(std.mem.find(u8, second.text, try longRule(arena, 1)) == null);
+}
+
+/// The note a compacted user message starts with for an image saved as
+/// blob `n` (`compactor.zig` userText).
+fn testImageNote(arena: Allocator, n: usize) Allocator.Error![]const u8 {
+    return arena.print("[There was an image here (Image #{d}), saved at \"/Users/example/.fx/sessions/v2/s/blobs/b{d}\"; read_file it to see it again.]", .{ n, n });
+}
+
+/// Fails unless `text` shows `needle` exactly `times` times.
+fn expectShown(text: []const u8, needle: []const u8, times: usize) !void {
+    try std.testing.expectEqual(times, std.mem.count(u8, text, needle));
+}
+
+/// `count` turns numbered from `first`, each opened by a message that
+/// carried image `first + i` and answered without tools.
+fn imageTurns(arena: Allocator, first: usize, count: usize) Allocator.Error![]const Turn {
+    const turns = try arena.alloc(Turn, count);
+    for (turns, first..) |*turn, n| turn.* = .{ .user = try arena.print("{s}\nWhat does image {d} show?", .{ try testImageNote(arena, n), n }), .items = &.{.{ .assistant = "A logo." }} };
+    return turns;
+}
+
+test "an image note stays in view after its turn folds away, through every later fold" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const note = try testImageNote(arena, 1);
+    var model = FakeModel{ .reply = "Turn 1\nIn between: none" };
+    defer model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = try imageTurns(arena, 1, 1) }, model.model(), store.store());
+    defer first.deinit();
+    try expectShown(first.text, note, 1);
+
+    // Each later compaction folds the one before it; the model's summary
+    // never mentions the image.
+    var folding = FakeModel{ .reply = "Turn 2\nIn between: none\n\nTurn 3\nIn between: none\n\nEarlier:\nThe user asked about files." };
+    defer folding.deinit();
+    const later = [_]Turn{.{ .user = "next", .items = &.{.{ .assistant = "ok" }} }};
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &later }, folding.model(), store.store());
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 1), second.compacted.ledger_count);
+    try expectShown(second.text, "What does image 1 show?", 0);
+    try expectShown(second.text, try arena.print("M1: {s}", .{note}), 1);
+    var third = try compact(testing.allocator, .{ .model = "m", .earlier = second.compacted, .turns = &later }, folding.model(), store.store());
+    defer third.deinit();
+    try testing.expectEqual(@as(usize, 2), third.compacted.ledger_count);
+    try expectShown(third.text, try arena.print("M1: {s}", .{note}), 1);
+}
+
+test "a fold keeps the newest 20 image notes in view within its room, and says where the older ones are" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var model = FakeModel{ .reply = "Rules:\nnone" };
+    defer model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = try imageTurns(arena, 1, 25) }, model.model(), store.store());
+    defer first.deinit();
+    var folding = FakeModel{ .reply = "Turn 26\nIn between: none\n\nEarlier:\nThe user asked about 25 images." };
+    defer folding.deinit();
+    const room = 6_000;
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = try imageTurns(arena, 26, 1), .max_text_tokens = room }, folding.model(), store.store());
+    defer second.deinit();
+    try testing.expect(tokens(&.{second.text}) <= room);
+    try testing.expectEqual(@as(usize, 1), second.compacted.ledger_count);
+    for (1..6) |n| try expectShown(second.text, try testImageNote(arena, n), 0);
+    for (6..26) |n| try expectShown(second.text, try arena.print("M{d}: {s}", .{ n, try testImageNote(arena, n) }), 1);
+    try expectShown(second.text, "5 older image notes", 1);
+    // Every one stays word for word in its saved turn.
+    for (1..6) |n| try testing.expect(std.mem.find(u8, store.find(.turn, n).?, try testImageNote(arena, n)) != null);
+}
+
+test "a fold without notes keeps the image notes of the turns that leave the view" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var model = FakeModel{};
+    defer model.deinit();
+    // As a provider's block asks: no notes, so its turns fold only past the
+    // room, as in the test above for text without images.
+    const turns = try std.mem.concat(arena, Turn, &.{ try imageTurns(arena, 1, 1), try nativeTurns(arena, 2, 2) });
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = turns, .notes = false }, model.model(), store.store());
+    defer first.deinit();
+    const room = 4_000;
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = try nativeTurns(arena, 4, 2), .notes = false, .max_text_tokens = room }, model.model(), store.store());
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 1), second.compacted.ledger_count);
+    try expectShown(second.text, "What does image 1 show?", 0);
+    try expectShown(second.text, try arena.print("M1: {s}", .{try testImageNote(arena, 1)}), 1);
+    try testing.expect(tokens(&.{second.text}) <= room);
+}
+
+/// `count` worked turns numbered from `first`, each with a 2 KB user
+/// message, a 3 KB final reply and one shell call with a 4 KB result.
+fn nativeTurns(arena: Allocator, first: usize, count: usize) Allocator.Error![]const Turn {
+    const turns = try arena.alloc(Turn, count);
+    for (turns, first..) |*turn, n| {
+        const id = try arena.print("call-{d}", .{n});
+        const items = try arena.alloc(Item, 4);
+        items[0] = .{ .assistant = "Checking." };
+        items[1] = .{ .tool_call = .{ .id = id, .name = "shell", .arguments = try arena.print("{{\"command\":\"make target-{d}\"}}", .{n}) } };
+        items[2] = .{ .tool_result = .{ .call_id = id, .name = "shell", .output = try std.mem.concat(arena, u8, &.{ try arena.print("OUT_{d}_", .{n}), text_utils.repeat("o", 4000) }) } };
+        items[3] = .{ .assistant = try std.mem.concat(arena, u8, &.{ try arena.print("FINAL_{d}_", .{n}), text_utils.repeat("f", 3000) }) };
+        turn.* = .{ .user = try std.mem.concat(arena, u8, &.{ try arena.print("ASK_{d}_", .{n}), text_utils.repeat("u", 2000) }), .items = items };
+    }
+    return turns;
+}
+
+test "compactions without notes, as a provider's block asks, keep their text within its room and ask no model" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var model = FakeModel{};
+    defer model.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var previous: ?Result = null;
+    defer if (previous) |*kept| kept.deinit();
+    const room = 40_000;
+    for (0..40) |step| {
+        const earlier = if (previous) |kept| kept.compacted else null;
+        // As `compactor.compactWithProvider` asks: no notes.
+        var next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = try nativeTurns(arena, step * 10 + 1, 10), .notes = false, .max_text_tokens = room }, model.model(), store.store());
+        errdefer next.deinit();
+        try testing.expect(tokens(&.{next.text}) <= room);
+        // The newest turns are always in view word for word.
+        try testing.expect(std.mem.find(u8, next.text, try arena.print("ASK_{d}_", .{step * 10 + 10})) != null);
+        try testing.expect(std.mem.find(u8, next.text, try arena.print("FINAL_{d}_", .{step * 10 + 10})) != null);
+        if (previous) |*kept| kept.deinit();
+        previous = next;
+    }
+    try testing.expectEqual(@as(usize, 0), model.calls);
+}
+
+test "without notes the earlier turns stay in view while they fit; past the room they leave for their ledger, and the rules and summary stay" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // fx's own compaction files the user's rule, a status and an open step,
+    // and summarizes nothing yet.
+    var notes_model = FakeModel{ .reply = sample_notes ++ "\n\nRules:\nR1 (M1): \"It fails on main\"\n\nStatus:\nS1 (T1): the build fails at src/a.zig:4\n\nOpen:\nO1 (M1): run the tests after the fix" };
+    defer notes_model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &sample }, notes_model.model(), store.store());
+    defer first.deinit();
+
+    // A provider's block then compacts twice, without notes.
+    var model = FakeModel{};
+    defer model.deinit();
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = try nativeTurns(arena, 3, 2), .notes = false, .max_text_tokens = 100_000 }, model.model(), store.store());
+    defer second.deinit();
+    // Within the room, what another model reads keeps every earlier turn
+    // word for word.
+    try testing.expectEqual(@as(usize, 0), second.compacted.ledger_count);
+    try testing.expect(std.mem.find(u8, second.text, "Fix the build.") != null);
+    try testing.expect(std.mem.find(u8, second.text, "ASK_3_") != null);
+
+    const room = 4_000;
+    var third = try compact(testing.allocator, .{ .model = "m", .earlier = second.compacted, .turns = try nativeTurns(arena, 5, 2), .notes = false, .max_text_tokens = room }, model.model(), store.store());
+    defer third.deinit();
+    // Past it, the second compaction is saved whole as L1 and leaves; the
+    // newest turns, the rule and the earlier summary stay.
+    try testing.expectEqual(@as(usize, 1), third.compacted.ledger_count);
+    try testing.expect(tokens(&.{third.text}) <= room);
+    const saved = store.find(.ledger, 1).?;
+    try testing.expect(std.mem.find(u8, saved, "Fix the build.") != null);
+    try testing.expect(std.mem.find(u8, saved, "ASK_3_") != null);
+    try testing.expect(std.mem.find(u8, third.text, "Fix the build.") == null);
+    try testing.expect(std.mem.find(u8, third.text, "ASK_5_") != null);
+    try testing.expect(std.mem.find(u8, third.text, "R1 (M1): \"It fails on main\"") != null);
+    // No model wrote anything after the fold, so the status and the open
+    // step stay in view as they were.
+    try testing.expect(std.mem.find(u8, third.text, "S1 (T1): the build fails at src/a.zig:4") != null);
+    try testing.expect(std.mem.find(u8, third.text, "O1 (M1): run the tests after the fix") != null);
+    try testing.expect(std.mem.find(u8, third.text, "Earlier compactions are saved whole as L1") != null);
+    try testing.expectEqual(@as(usize, 0), model.calls);
 }
 
 test "a turn whose earlier part cannot be read saves a record that says it is partial" {
@@ -3965,11 +4436,11 @@ test "the compacted text counted one turn at a time has the count of the whole t
     marked.ledger_count = 2;
     marked.earlier = "The user asked for a build fix.";
     for ([_]Compacted{ short.compacted, long.compacted, marked }) |payload| {
-        try testing.expectEqual(tokens(&.{try checkpoint.render(arena, payload)}), try renderedTokens(testing.allocator, payload, null));
+        try testing.expectEqual(tokens(&.{try checkpoint.render(arena, payload, "toolbox")}), try renderedTokens(testing.allocator, payload, null, "toolbox"));
         for ([_]usize{ 256, 1000, 5000 }) |clip| {
             var clipped_payload = payload;
             clipped_payload.turns = try clippedTurns(arena, payload, clip);
-            try testing.expectEqual(tokens(&.{try checkpoint.render(arena, clipped_payload)}), try renderedTokens(testing.allocator, payload, clip));
+            try testing.expectEqual(tokens(&.{try checkpoint.render(arena, clipped_payload, "toolbox")}), try renderedTokens(testing.allocator, payload, clip, "toolbox"));
         }
     }
 }

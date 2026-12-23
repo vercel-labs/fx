@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -16,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   expectedBuild,
   HELP_COMMAND_COUNT,
@@ -24,7 +23,6 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayRoutedFinalText,
-  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
@@ -92,13 +90,6 @@ test("slash menu selection index ignores the welcome header help hint", () => {
 
 function capturePaneHistory(session: TmuxSession, start = -120): string {
   return session.run(["capture-pane", "-t", session.name, "-p", "-S", String(start)], {
-    stdio: "pipe",
-    encoding: "utf-8",
-  });
-}
-
-function captureViewportEscapes(session: TmuxSession): string {
-  return session.run(["capture-pane", "-t", session.name, "-e", "-p"], {
     stdio: "pipe",
     encoding: "utf-8",
   });
@@ -451,7 +442,7 @@ function fileMarkerCount(path: string, marker: string): number {
 }
 
 function createSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -481,7 +472,7 @@ function createSkillsMenuFixture() {
 }
 
 function createSkillRankingFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skill-rank-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -502,7 +493,7 @@ function createSkillRankingFixture() {
 }
 
 function createLinkedSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -527,7 +518,7 @@ function createLinkedSkillsMenuFixture() {
 }
 
 function createLinkedMetadataSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skill-metadata-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -552,7 +543,7 @@ function createLinkedMetadataSkillsMenuFixture() {
 }
 
 function createUnavailableLinkedSkillFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unavailable-linked-skill-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -705,7 +696,7 @@ function savedTokenPassAnswers(home: string): string[] {
 // not contain the substring "home": a "home" path segment would make the
 // query HOME match every installed skill.
 function createMentionGuardFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mention-guard-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "hq");
   const workspace = join(root, "workspace");
@@ -722,7 +713,7 @@ function createMentionGuardFixture() {
 }
 
 function createExactSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-exact-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -761,7 +752,7 @@ function createExactSkillsMenuFixture() {
 }
 
 function createManySkillsMenuFixture(count: number) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-many-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -872,7 +863,7 @@ const RENAME_MENU_SKILLS: Record<string, string> = {
 /// Starts fx in a workspace whose skills share names with likely session
 /// titles, with a trace log, so /rename can be driven from the slash menu.
 async function startRenameMenuSession(): Promise<{ tracePath: string; stderrPath: string }> {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-rename-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1111,15 +1102,25 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // before "qqqqqqqqqq". Either way the row ends at its last word.
       await s.sendText("/theme aaaa  bbbb");
       await s.waitForPane((pane) => pane.includes("bbbb;"), 5_000);
+      // At 22 columns, the rendered screen ends the notice row right after
+      // "aaaa" with no styled trailing spaces and no stale cells.
+      const aaaaEscapes = await s.capturePaneEscapes();
+      expect(aaaaEscapes.match(/no theme named aaaa *(?:\x1b\[(?:39|0)m)?$/m)?.[0]).toMatch(/^no theme named aaaa(?:\x1b\[(?:39|0)m)?$/);
       await s.resizeWindow(24, 30);
       await s.sendText("/theme zz  qqqqqqqqqq");
       await s.waitForPane((pane) => pane.includes("qqqqqqqqqq;"), 5_000);
+      const zzEscapes = await s.capturePaneEscapes();
+      expect(zzEscapes.match(/no theme named zz *(?:\x1b\[(?:39|0)m)?$/m)?.[0]).toMatch(/^no theme named zz(?:\x1b\[(?:39|0)m)?$/);
       // The tape is complete once fx has ended.
       await s.sendText("/quit");
       await s.waitForSessionEnd(10_000);
       const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
-      expect(drawn.match(/no theme named aaaa *\x1b\[0m/)?.[0]).toBe("no theme named aaaa\x1b[0m");
-      expect(drawn.match(/no theme named zz *\x1b\[0m/)?.[0]).toBe("no theme named zz\x1b[0m");
+      // fx drew each notice, and no frame ever wrote a space after its last
+      // word, whatever bytes follow it.
+      expect(drawn).toContain("no theme named aaaa");
+      expect(drawn).toContain("no theme named zz");
+      expect(drawn).not.toMatch(/no theme named aaaa /);
+      expect(drawn).not.toMatch(/no theme named zz /);
     },
     TIMEOUT,
   );
@@ -2911,7 +2912,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
-      await Bun.sleep(300);
+      await session.waitForComposer(5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(10_000)).toBe(true);
       await session.kill();
@@ -3544,7 +3545,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "slash query lifecycle keeps eligibility projection and submission aligned",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slash-lifecycle-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -4078,6 +4079,21 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "skill fixture roots use digit-only names so temp folder names never match skill queries",
+    () => {
+      const first = makeSkillFixtureRoot();
+      workDirs.push(first);
+      const second = makeSkillFixtureRoot();
+      workDirs.push(second);
+      expect(first).not.toBe(second);
+      for (const dir of [first, second]) {
+        expect(basename(dir)).toMatch(/^[0-9-]+$/);
+      }
+      expect(() => makeSkillFixtureRoot("fx-skills-menu-many-")).toThrow(/digits and hyphens/);
+    },
+  );
+
+  test(
     "command and completion menus stay inline with the composer",
     async () => {
       const fixture = createSkillsMenuFixture();
@@ -4313,10 +4329,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("workspace");
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
-      grid = await session.capturePaneGrid();
-      expect(composerContains(grid.join("\n"), "workspace-menu")).toBe(true);
-      expect(grid.join("\n")).toContain("𝒇x");
-      expect(grid.join("\n")).not.toContain("↑↓ navigate");
+      const selectedSkillPane = await session.waitForPane(
+        (current) => composerContains(current, "workspace-menu") && !current.includes("↑↓ navigate"),
+        5_000,
+      );
+      expect(composerContains(selectedSkillPane, "workspace-menu")).toBe(true);
+      expect(selectedSkillPane).toContain("𝒇x");
+      expect(selectedSkillPane).not.toContain("↑↓ navigate");
       expect(capturePaneHistory(session, -1000)).not.toContain("Unknown command");
       expect(session.isAlive()).toBe(true);
 
@@ -4732,8 +4751,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       await session.sendKeys("Enter");
-      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
-      pane = await session.capturePane();
+      pane = await session.waitForPane(
+        (current) =>
+          current.includes(`» Switched to ${selectedModel}`) &&
+          composerContains(current, "hello drXaft"),
+        5_000,
+      );
       expect(composerContains(pane, "hello drXaft")).toBe(true);
       expect(composerContains(pane, "/model")).toBe(false);
 
@@ -7152,8 +7175,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForSkillsMenu(session, 4);
 
       releaseApproval();
-      await session.waitForText("catalog-approval.txt", 10_000);
-      expect(await session.capturePane()).not.toContain("↑↓ navigate");
+      const approvalPane = await session.waitForPane(
+        (pane) => pane.includes("Apply this change?") && pane.includes("catalog-approval.txt"),
+        10_000,
+      );
+      expect(approvalPane).not.toContain("↑↓ navigate");
 
       await session.sendKeys("3");
       let grid = await waitForSkillsMenu(session, 4);
@@ -7333,7 +7359,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "Up on a finished dollar mention moves the cursor when only a skill description matches it",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
@@ -7390,7 +7416,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   ] as const) test(
     `a pasted skill ${label} opens its menu and is used`,
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
@@ -9155,7 +9181,8 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
     async () => {
       const { fixture, open } = await start();
       await open.sendText("/skills");
-      await open.waitForPane((pane) => pane.includes("long-notes"), 5_000);
+      const opened = await waitForSkillsMenu(open, 3);
+      expect(opened.join("\n")).toContain("long-notes");
       await open.pasteText(longSearch.slice(0, 256));
       await waitForSkillsMenu(open, 1);
       await open.sendLiteralText("zz");

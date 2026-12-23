@@ -18,6 +18,7 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
 import { runTrace } from "./trace-report";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -395,7 +396,7 @@ describe("lean auto mode reliability", () => {
           // Terminals end with the fx process that started them, so the
           // receiver and every input to it share one run.
           (body) => {
-            const result = JSON.parse(toolResultText(body, "start_receiver"));
+            const result = parseToolResultJson(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
             expect(result.output_delta).toContain("Temporary OpenRouter key");
             handle = result.session_id;
@@ -1100,9 +1101,9 @@ describe("lean auto mode reliability", () => {
         [
           cleanTtyCommandCall("printf 'TTY_REVIEWED_OK\\n'", "reviewed_clean_tty"),
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ session_id: string; state: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { session_id: string; state: string };
+            );
             expect(started.state).toBe("running");
             return fakeGatewayToolCall("wait_reviewed_clean_tty", "shell", {
               request: {
@@ -1113,12 +1114,12 @@ describe("lean auto mode reliability", () => {
             });
           },
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ output_delta: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { output_delta: string };
-            const completed = JSON.parse(
+            );
+            const completed = parseToolResultJson<{ state: string; exit_code: number | null; output_delta: string }>(
               toolResultText(body, "wait_reviewed_clean_tty"),
-            ) as { state: string; exit_code: number | null; output_delta: string };
+            );
             expect(completed.state).toBe("completed");
             expect(completed.exit_code).toBe(0);
             expect(typeof started.output_delta).toBe("string");
@@ -1957,9 +1958,9 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "secret_like_output"),
           (body) => {
-            const commandResult = JSON.parse(
+            const commandResult = parseToolResultJson<{ full_output_handle?: string; exit_code?: number }>(
               toolResultText(body, "secret_like_output"),
-            ) as { full_output_handle?: string; exit_code?: number };
+            );
             expect(commandResult.exit_code).toBe(0);
             outputHandle = commandResult.full_output_handle ?? "";
             expect(outputHandle).toMatch(/^fx-command-replay-.+\.bin$/);
@@ -2528,7 +2529,10 @@ describe("lean auto mode reliability", () => {
           (body) => {
             const held = toolResultText(body, "sign_in_failure", "execution-denied");
             expect(held).toContain("transport_permanent");
-            expect(held).toContain("Wait, then try the same action again.");
+            expect(held).toContain(
+              "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
+            );
+            expect(held).not.toContain("Wait, then try the same action again.");
             return fakeGatewayFinalText("Held after the sign-in failure.");
           },
         ],

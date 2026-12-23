@@ -4,7 +4,7 @@
 //! (`RULES.md` R1.8). Each place that starts a program for the agent takes
 //! the list from here: a command's environment map through `apply`, and an
 //! interactive terminal's shell, which a helper process starts, through the
-//! startup text that `shell_resolver.buildBootstrap` writes from `variables`.
+//! startup text that `shell_resolver.buildBootstrapWithPathRestore` writes from `variables`.
 //! Each one says through `Tell` whether the program learns where it runs.
 //!
 //! It also decides which of fx's variables a program loses when the

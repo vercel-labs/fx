@@ -27,7 +27,7 @@ starts fx.
 To run it on a CI runner, start the benchmark workflow on a branch:
 
 ```sh
-gh workflow run bench.yml --ref your-branch -f agent_capacity=true
+gh workflow run nightly.yml --ref your-branch -f suite=agent-capacity
 ```
 
 The `Agent capacity` job writes the table to its summary and uploads

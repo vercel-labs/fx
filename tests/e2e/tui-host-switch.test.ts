@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -667,7 +668,7 @@ async function withFx(
   let bodyFailed = false;
   try {
     home = createIsolatedTestHome();
-    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    workspace = makeSkillFixtureRoot();
     const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
@@ -4084,7 +4085,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     "/compact on a subagent's screen saves to its own session, and its next turns use it, after a restart too",
     async () => {
       const summary = "Facts:\nF1: SWITCH_COMPACT_SUMMARY: the subagent read notes.txt for main.";
-      const history = "history alpha beta gamma delta sample line\n".repeat(1600);
+      // About 117,000 tokens: past the room a compaction leaves the kept
+      // turns on this 256,000-token model (about 90,000), so the subagent's
+      // one turn, a read and a reply, is compacted rather than kept whole.
+      const history = "history alpha beta gamma delta sample line\n".repeat(9000);
       let mainCalls = 0;
       const bodies = await withFx((body) => {
         // The compactor asks for its summary with no tools.
@@ -6271,7 +6275,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(screen).not.toContain("lane4 finished");
         // Main's model hears that lane4 failed and why, so it can recover
         // or tell the user.
-        const fields = JSON.parse(report.slice(report.indexOf("{")));
+        const fields = parseToolResultJson(report.slice(report.indexOf("{")));
         expect(fields.outcome).toBe("failed");
         expect(fields.output).toContain("Repeated shell validation failures stopped the tool loop.");
         // lane4's own screen still says why it stopped.
@@ -6926,7 +6930,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForText("MAIN_DONE", 120_000);
           console.log(`FULL_RESULT: ${fullResult}`);
           console.log(`OTHER_RESULT: ${otherResult}`);
-          const full = JSON.parse(fullResult.slice(fullResult.indexOf("{")));
+          const full = parseToolResultJson(fullResult.slice(fullResult.indexOf("{")));
           expect(full.ok).toBe(false);
           expect(full.result).toContain("lane-a already has 64 unread messages");
           expect(otherResult).toContain("Sent into the subagent's running turn");
@@ -7156,7 +7160,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // The child's first request waits until the list has shown its turn's time.
           childAsked = true;
           await firstChildRequest.promise;
-          return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 300 } });
+          return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 0 } });
         }
         if (body.includes('"main_wait"')) {
           const relayed = userTexts(body).some((text) =>
@@ -7195,11 +7199,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The child's wait ends past the quiet limit while main waits, and
         // fx's note wakes main's wait before the child ends.
         const pane = await session.waitForPane((pane) =>
-          pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 30_000);
+          pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 45_000);
         expect(pane).toContain("TUI_MAIN_SAW_RELAY");
         await until("the child's first wait to finish", () => childWait1Ms >= 0, 15_000);
-        expect(childWait1Ms).toBeGreaterThanOrEqual(5_000);
-        expect(childWait1Ms).toBeLessThanOrEqual(10_000);
+        expect(childWait1Ms).toBeGreaterThanOrEqual(30_000);
+        expect(childWait1Ms).toBeLessThanOrEqual(40_000);
       }, () => {}, false, { FX_TEST_SHELL_QUIET_NOTICE_MS: "3000" });
     },
     TIMEOUT,
@@ -7860,7 +7864,7 @@ function cardDigit(pane: string, label: string): string {
   return digit[1]!;
 }
 
-describe("a subagent's wait shows in the view the person is on", () => {
+describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the person is on", () => {
   test(
     "S1: a refused request shows a card named for the subagent, and its cancel ends only that wait",
     async () => {
@@ -11027,7 +11031,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
       const parentTurn = held();
       let parentTurnAsked = false;
       let probeAsked = false;
-      const traceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-handoff-trace-")));
+      const traceDir = makeSkillFixtureRoot();
       const tracePath = join(traceDir, "trace.log");
       try {
         await withFx(

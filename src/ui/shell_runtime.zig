@@ -155,6 +155,7 @@ pub const TerminalState = struct {
     alternate_screens_opened: u32 = 0,
     alternate_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
     alternate_mouse_tracking_active: bool = false,
+    alternate_kitty_keyboard_active: bool = false,
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
@@ -287,6 +288,8 @@ pub const TerminalState = struct {
     pub fn disableRawMode(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
+            // Best-effort restore on teardown; a tty that has hung up or been
+            // revoked leaves nothing to restore.
             io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
         }
         self.raw_enabled = false;
@@ -872,6 +875,23 @@ pub fn writeTurnCancellation(
     try shell.writeTurnCancellation(alloc, metrics, record, question);
 }
 
+pub fn writeTurnCancellationReturningEntryId(
+    alloc: Allocator,
+    shell: anytype,
+    metrics: *Metrics,
+    record: bool,
+    question: CancelQuestion,
+) !u32 {
+    const Shell = @TypeOf(shell.*);
+    if (comptime @hasDecl(Shell, "writeTurnCancellationReturningEntryId")) {
+        return shell.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+    if (comptime @hasDecl(Shell, "writeTurnCancellation")) {
+        try shell.writeTurnCancellation(alloc, metrics, record, question);
+    }
+    return 0;
+}
+
 pub fn requestRedraw(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1386,9 +1406,9 @@ test "the startup cursor query ends at its deadline when nothing waits" {
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 fn testBytesLeft(fd: std.posix.fd_t) usize {
@@ -1683,9 +1703,9 @@ test "the launch cursor wait ends at its deadline when no answer waits, and hold
 
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp() - 10 * launch_cursor.cursor_reply_deadline_ms);
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     terminal.awaitLaunchCursorAnswer(&launch);
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
     try std.testing.expect(launch.position == null);
     try std.testing.expectEqual(launch_cursor.Miss.no_answer, launch.miss.?);
     try std.testing.expectEqualStrings(bytes, launch.heldBytes());
@@ -1806,9 +1826,9 @@ pub const test_winch = if (builtin.is_test) struct {
 
     /// Yields until the handler has run more than `seen` times. False at the deadline.
     pub fn awaitHandled(seen: u32, timeout_ms: i64) bool {
-        const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + timeout_ms;
         while (count() <= seen) {
-            if (io_mod.milliTimestamp() >= deadline_ms) return false;
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
@@ -1818,12 +1838,12 @@ pub const test_winch = if (builtin.is_test) struct {
     /// Yields until the wake pipe is empty, which means `pollInput` took the
     /// wake. False at the deadline.
     pub fn awaitWakeDrained(wake_fd: std.posix.fd_t, timeout_ms: i64) bool {
-        const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + timeout_ms;
         while (true) {
             var fds = [_]std.posix.pollfd{.{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const ready = std.posix.poll(&fds, 0) catch return false;
             if (ready == 0) return true;
-            if (io_mod.milliTimestamp() >= deadline_ms) return false;
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
@@ -1839,7 +1859,10 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
 
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     terminal.installResizeSignal(test_winch.handler);
-    defer terminal.uninstallResizeSignal();
+    defer {
+        terminal.uninstallResizeSignal();
+        closeWakePipe(&terminal.resize_wake_pipe);
+    }
 
     const Sender = struct {
         fn run(pid: std.c.pid_t, polling: *std.Io.Event) void {
@@ -1853,10 +1876,10 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     var thread = try std.Thread.spawn(.{}, Sender.run, .{ std.c.getpid(), &polling });
     defer thread.join();
 
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     polling.set(io_mod.getIo());
     const poll_result = try terminal.pollInput(test_winch.poll_timeout_ms);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(test_winch.awaitHandled(seen, test_winch.peer_wait_ms));
     try std.testing.expect(!poll_result.readable);
@@ -1879,9 +1902,9 @@ test "pollInputOrWritable wakes when the terminal has room again" {
     defer closeTestPipe(output_pipe);
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.readable);
     try std.testing.expect(!poll_result.closed());
@@ -1898,9 +1921,9 @@ test "a hang-up or error on the output leaves the input open" {
     try std.testing.expectEqual(@as(c_int, 0), std.c.close(output_pipe[0]));
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.hung_up);
     try std.testing.expect(!poll_result.has_error);

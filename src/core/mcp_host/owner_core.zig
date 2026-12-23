@@ -30,7 +30,9 @@ const wire = @import("owner_wire.zig");
 
 const engine = mcp.engine;
 
-/// One socket, numbered by the shell and never reused.
+/// One socket, numbered by the shell. A number goes to a later socket only once
+/// nothing names it: its leave is applied here, and the shell holds none of its
+/// events (`owner.zig` `stepOrHold`, `reapConnections`).
 pub const ClientId = enum(u32) { _ };
 
 /// One call, numbered once and never reused, so a late answer can never reach
@@ -598,6 +600,12 @@ fn endCall(state: *State, call: *Call) void {
             return;
         }
     }
+}
+
+/// Whether the route table knows `id`: it said hello and its leave has not stepped.
+pub fn hasClient(state: *const State, id: ClientId) bool {
+    const index = @backingInt(id);
+    return index != 0 and index <= max_clients and state.clients[index - 1] != null;
 }
 
 fn clientOrRefuse(state: *State, id: ClientId, out: *Output) ?ClientId {

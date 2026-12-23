@@ -38,6 +38,9 @@ pub const Heading = struct {
     /// line naming each tool call, like `T12 shell: zig build test`.
     begins: []const u8 = "",
     tools: []const []const u8 = &.{},
+    /// Another agent's report or message opened the turn: its notes say
+    /// what it reported, since the compacted text keeps only its start.
+    from_agent: bool = false,
 };
 
 /// What one request asks notes for.
@@ -46,6 +49,10 @@ pub const Asked = struct {
     turns: []const Heading = &.{},
     /// A turn still in progress follows them; its number is not used.
     open: ?Heading = null,
+    /// Tool calls of the turn in progress stay in the conversation after the
+    /// ones `open` lists. Without them, the model has not answered the
+    /// results of the last calls listed yet.
+    open_calls_stay: bool = false,
     /// The highest number of each kind of entry so far, in `entry_kinds`
     /// order; new entries are numbered above them.
     highest: [entry_kinds.len]usize = @splat(0),
@@ -83,10 +90,12 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
         try text.appendSlice(alloc, "\nUnder each heading:\n" ++ in_between_label ++
             " one to three sentences on what the assistant did before its final reply: what it looked at, what it found, what it changed or decided. Leave out what the final reply already says. Write \"none\" when there was nothing.\n" ++
             "Then one line for every tool call of the turn, starting with its ID like `T<number>:`, at most 15 words: why it was used and what it showed that matters. Calls with one purpose may share a line that starts `T<first>\u{2013}T<last>:`.\n");
-        if (asked.open != null) try text.appendSlice(alloc, if (asked.after_conversation)
+        if (asked.open != null) try text.appendSlice(alloc, if (!asked.after_conversation)
+            "For the turn in progress, give its notes so far.\n"
+        else if (asked.open_calls_stay)
             "For the turn in progress, give its notes so far, through the last tool call listed under its heading; the calls after it stay in the conversation.\n"
         else
-            "For the turn in progress, give its notes so far.\n");
+            "For the turn in progress, give its notes so far, through the last tool call listed under its heading. None of its calls stay in the conversation, and the assistant has not yet read the results of the last ones listed: note what they returned.\n");
         try text.append(alloc, '\n');
     } else {
         try text.appendSlice(alloc, "\n\n");
@@ -98,7 +107,7 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
     });
     try text.appendSlice(alloc, "Facts:\nF1, F2, ...: facts the work depends on, from these turns: names, paths, values, results, causes.\n\n" ++
         "Decisions:\nD1, D2, ...: each decision and why. When it changes an earlier entry, end with \"replaces\" and that entry's ID.\n\n" ++
-        "Status:\nS1, S2, ...: where each part of the work stands now. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\n" ++
+        "Status:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\n" ++
         "Open:\nO1, O2, ...: questions waiting on the user, and next steps the user asked for.\n\n");
     if (asked.fold > 0) try writeEarlierSection(alloc, text, asked.fold, asked.after_conversation);
     try text.appendSlice(alloc, "Never repeat or rewrite an entry that already exists; add a new one that replaces it. Write \"none\" under a section with nothing new.");
@@ -169,6 +178,7 @@ fn writeHeadingRest(alloc: Allocator, text: *std.ArrayList(u8), turn: Heading) A
         try text.print(alloc, " (T{d}\u{2013}T{d})", .{ turn.first_tool, turn.last_tool });
     }
     if (turn.begins.len > 0) try text.print(alloc, ", which begins \u{201c}{s}\u{201d}", .{turn.begins});
+    if (turn.from_agent) try text.appendSlice(alloc, "; another agent's report or message opened it: its In between says what that reported");
     try text.append(alloc, '\n');
     for (turn.tools) |line| try text.print(alloc, "  {s}\n", .{line});
 }
@@ -897,12 +907,25 @@ pub const Call = struct {
     number: usize,
     name: []const u8,
     arguments: []const u8,
+    /// The call's result as the model read it, or empty when none was
+    /// recorded.
+    result: []const u8 = "",
+};
+
+/// What fx's toolbox tool is in this build, as the list of skills and MCP
+/// tools reads its calls.
+pub const Toolbox = struct {
+    /// The name its calls have (`compactor.Request.toolbox_name`).
+    name: []const u8,
+    /// What an open's result shows it opened, or null when it can't tell
+    /// (`compactor.Request.toolbox_opened`).
+    opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind = null,
 };
 
 /// `earlier` with the skills and MCP tools that `calls` used added, each
-/// counted, in the order first used. `toolbox_name` names a call to fx's
-/// toolbox tool, or is null where there is none. `arena` owns the result.
-pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox_name: ?[]const u8) Allocator.Error![]const checkpoint.Used {
+/// counted, in the order first used. `toolbox` is fx's toolbox tool, or null
+/// where there is none. `arena` owns the result.
+pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox: ?Toolbox) Allocator.Error![]const checkpoint.Used {
     var list: std.ArrayList(checkpoint.Used) = .empty;
     for (earlier) |entry| {
         var copy = entry;
@@ -910,7 +933,7 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
         try list.append(arena, copy);
     }
     for (calls) |call| {
-        const found = try usedBy(arena, call, toolbox_name) orelse continue;
+        const found = try usedBy(arena, call, toolbox) orelse continue;
         const entry = for (list.items) |*existing| {
             if (existing.kind == found.kind and std.mem.eql(u8, existing.name, found.name)) break existing;
         } else {
@@ -927,18 +950,24 @@ const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
 /// The skill or MCP tool a call used: a `skill` call's location (and
 /// resource), an MCP tool by its name, an `mcp_features` call by its server
-/// and action, or what a call to fx's toolbox tool, named `toolbox_name`,
-/// opened or ran.
-fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Error!?Found {
-    if (toolbox_name != null and std.mem.eql(u8, call.name, toolbox_name.?)) {
+/// and action, or what a call to fx's `toolbox` tool opened or ran.
+fn usedBy(arena: Allocator, call: Call, toolbox: ?Toolbox) Allocator.Error!?Found {
+    if (toolbox != null and std.mem.eql(u8, call.name, toolbox.?.name)) {
         if (try stringArgument(arena, call.arguments, "run")) |tool| {
             return if (types.isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
         }
         const opened = try stringArgument(arena, call.arguments, "open") orelse return null;
-        // An MCP tool's definition isn't a use of it. Any other open is
-        // counted as the skill it most often is; a server's name can't be
-        // told apart from a skill's here.
+        // An MCP tool's definition isn't a use of it.
         if (types.isMcpToolName(opened)) return null;
+        // An MCP server is listed by its name, which no MCP tool's name is
+        // (`checkpoint.Used.name`). The open's own kind decides, then what
+        // its result shows it opened. Any other open is counted as the
+        // skill it most often is.
+        const named: ?types.ToolboxEntryKind = if (try stringArgument(arena, call.arguments, "kind")) |kind| std.meta.stringToEnum(types.ToolboxEntryKind, kind) else null;
+        const kind = named orelse if (toolbox.?.opened) |opened_by| opened_by(call.result) else null;
+        if (kind == .mcp_server) return .{ .kind = .mcp, .name = opened };
+        // A built-in tool's definition isn't a use either.
+        if (kind == .tool) return null;
         const resource = try stringArgument(arena, call.arguments, "resource") orelse "";
         const name = if (resource.len == 0) opened else try arena.print("{s} {s}", .{ opened, resource });
         return .{ .kind = .skill, .name = name };
@@ -980,14 +1009,14 @@ test "a toolbox call is used as the skill it opened or the MCP tool it ran" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" }, "toolbox")).?;
+    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" }, .{ .name = "toolbox" })).?;
     try std.testing.expectEqual(checkpoint.Used.Kind.skill, opened.kind);
     try std.testing.expectEqualStrings("fx-commit ship.md", opened.name);
-    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" }, "toolbox")).?;
+    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" }, .{ .name = "toolbox" })).?;
     try std.testing.expectEqual(checkpoint.Used.Kind.mcp, ran.kind);
     try std.testing.expectEqualStrings("mcp_linear_get_issue", ran.name);
-    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }, "toolbox"));
-    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }, "toolbox"));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }, .{ .name = "toolbox" }));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }, .{ .name = "toolbox" }));
 }
 
 test "where fx has no toolbox, a host's own tool named toolbox opens and runs nothing" {
@@ -1001,7 +1030,7 @@ test "where fx has no toolbox, a host's own tool named toolbox opens and runs no
         .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_host_echo\",\"arguments\":{}}" },
     };
     try std.testing.expectEqual(@as(usize, 0), (try addUsed(arena, &.{}, &calls, null)).len);
-    try std.testing.expectEqual(@as(usize, 2), (try addUsed(arena, &.{}, &calls, "toolbox")).len);
+    try std.testing.expectEqual(@as(usize, 2), (try addUsed(arena, &.{}, &calls, .{ .name = "toolbox" })).len);
 }
 
 test "a saved entry with an empty ID is skipped when new IDs are numbered" {
@@ -1225,7 +1254,7 @@ test "skills and MCP tools are listed from their calls, counted in the order fir
         .{ .number = 13, .name = "skill", .arguments = "{\"location\":\"skill:ab:4/zig\",\"resource\":\"references/io.md\"}" },
         .{ .number = 14, .name = "skill", .arguments = "not json" },
     };
-    const used = try addUsed(arena, &earlier, &calls, "toolbox");
+    const used = try addUsed(arena, &earlier, &calls, .{ .name = "toolbox" });
     try testing.expectEqual(@as(usize, 4), used.len);
     try testing.expectEqual(@as(usize, 2), used[0].calls);
     try testing.expectEqual(@as(usize, 9), used[0].last_tool);
@@ -1313,6 +1342,22 @@ test "the request asks only for the new turns and numbers entries after the high
     try testing.expect(std.mem.find(u8, text.items, "will not be available later") != null);
     try testing.expect(std.mem.find(u8, text.items, "in progress") == null);
     try testing.expect(std.mem.find(u8, text.items, "Under each heading") == null);
+}
+
+test "the request asks for status as of the last tool call listed, and a call not acted on yet is not done" {
+    // A summary that wrote a read file as processed made the model skip it:
+    // the assistant had not yet acted on the read when the turn was compacted.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const turns = [_]Heading{.{ .number = 1, .first_tool = 1, .last_tool = 2 }};
+    for ([_]bool{ true, false }) |after_conversation| {
+        text.clearRetainingCapacity();
+        try writeRequest(testing.allocator, &text, .{ .turns = &turns, .open = .{ .number = 0, .first_tool = 3, .last_tool = 4 }, .saved = true, .after_conversation = after_conversation });
+        try testing.expect(std.mem.find(u8, text.items, "\nStatus:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open.") != null);
+        try testing.expect(std.mem.find(u8, text.items, "stands now") == null);
+        // An update still closes the entry it replaces.
+        try testing.expect(std.mem.find(u8, text.items, "or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.") != null);
+    }
 }
 
 test "a heading counts with its tool calls or a title after it, but not inside a sentence" {

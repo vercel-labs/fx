@@ -27,6 +27,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const compactor = @import("../compactor/compactor.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
+const language_script = @import("../shared/language_script.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -223,6 +224,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "notification_max", .reason = "a terminal preference" },
     .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
     .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
+    .{ .field = "theme_background_probe_asked", .reason = "a terminal launch probe flag" },
+    .{ .field = "theme_background_probe_write_uncertain", .reason = "a terminal launch probe flag" },
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
@@ -819,6 +822,9 @@ pub const QuestionPromptSource = enum {
     agent_question,
     route_recovery,
     mcp_elicitation,
+    /// fx asks before a typed `/compact` it runs itself, outside any turn
+    /// (`compaction_note.local_compaction_question`).
+    compaction,
 };
 
 const OwnedQuestionBatch = struct {
@@ -941,6 +947,7 @@ pub const WorkerEvent = union(enum) {
     tool_lifecycle: *const types.ToolLifecycleEvent,
     turn_token_update: types.TurnTokenProgress,
     turn_phase_update: types.TurnPhaseUpdate,
+    turn_held_block_update: *const types.HeldBlockUpdate,
     diff_block: *const diff_mod.DiffEntryPayload,
     context_compaction: *const ContextCompaction,
     finish_prompt: *const types.FinishedPrompt,
@@ -1175,6 +1182,12 @@ pub const WorkerRuntime = struct {
     history_publication_response: HistoryPublicationResponse = .idle,
     /// Guarded by `worker_mutex`.
     worker_events: WorkerEventQueue = .{},
+    /// Raw assistant bytes currently held by the response-language gate while
+    /// streaming. Never painted until accepted; taken only by the exit-flush
+    /// owner (`RenderAppRuntime.flushOwedTranscriptForExit`) so process exit
+    /// resolves held text identically to cancel.
+    held_language_text: std.ArrayList(u8) = .empty,
+    held_language_expected: ?language_script.Script = null,
     /// How far the drain that gave the head events back scanned their
     /// segment; the next take hands it over. Guarded by `worker_mutex`.
     head_segment: ?HeadSegmentProgress = null,
@@ -1270,6 +1283,14 @@ pub const WorkerRuntime = struct {
     /// request; the request's recovery reads and clears it
     /// (`RequestRecovery.model_pick_flag`).
     recovery_model_picked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set while the worker's active request recovery waits for a sign-in
+    /// (`pushEvent` `.route_recovery_status`), and cleared when the wait ends
+    /// or `requestRecoveryContinue` / `requestRecoverySignInClosed` /
+    /// `requestRecoveryEnd` / `markBeganWork` answers it. Checked by
+    /// `agentWaitsForSignIn` and `drainEvents` so a sign-in that finishes
+    /// before a hidden instance's `.need_user` event drains still continues
+    /// that instance and never opens a second sign-in.
+    recovery_sign_in_waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set when the person answers a request that waits for them, and
     /// cleared when the main loop shows the worker's next recovery status, so
     /// a provider switch never reads an old wait on the status row while the
@@ -1323,6 +1344,9 @@ pub const WorkerRuntime = struct {
     steering_unconfirmed: PendingUserPrompts = .{},
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
+    /// Test-only: set and cleared under `worker_mutex` right before a threaded
+    /// `waitForChange` or `waitForChangeTimeout` parks on `worker_cond`.
+    test_entered_wait: if (builtin.is_test) ?*std.Io.Event else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
     /// pushes, and then calls `acknowledgeFinishCommitted` (the app's worker
     /// threads). While a finished turn's commit is unacknowledged, mail, or a
@@ -1577,8 +1601,48 @@ pub const WorkerRuntime = struct {
 
         for (self.worker_events.pending()) |event| freeWorkerEvent(alloc, event);
         self.worker_events.deinit(alloc);
+        self.held_language_text.deinit(alloc);
 
         self.agent_turn_settings.deinit(alloc);
+    }
+
+    pub const HeldLanguageSnapshot = struct {
+        text: []u8,
+        expected: ?language_script.Script,
+    };
+
+    pub fn appendHeldLanguageChunk(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        expected: ?language_script.Script,
+        chunk: []const u8,
+    ) void {
+        if (chunk.len == 0) return;
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        self.held_language_expected = expected;
+        self.held_language_text.appendSlice(alloc, chunk) catch {};
+    }
+
+    pub fn clearHeldLanguageText(self: *WorkerRuntime) void {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        self.held_language_text.clearRetainingCapacity();
+        self.held_language_expected = null;
+    }
+
+    pub fn takeHeldLanguageText(self: *WorkerRuntime, alloc: std.mem.Allocator) ?HeldLanguageSnapshot {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        if (self.held_language_text.items.len == 0) return null;
+        const copy = alloc.dupe(u8, self.held_language_text.items) catch return null;
+        const expected = self.held_language_expected;
+        self.held_language_text.clearRetainingCapacity();
+        self.held_language_expected = null;
+        return .{ .text = copy, .expected = expected };
     }
 
     /// Gives this worker's later turns `settings`, a copy from
@@ -1954,6 +2018,7 @@ pub const WorkerRuntime = struct {
         // Do not queue a second answer while a root missing-model pick is being consumed.
         if (self.missingModelPickPendingLocked()) return;
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
     }
@@ -1979,6 +2044,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_sign_in_closed.store(true, .seq_cst);
     }
 
@@ -1987,6 +2053,7 @@ pub const WorkerRuntime = struct {
     /// was built for the old provider and never resends there. A request
     /// that is not waiting ignores it.
     pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_end_requested.store(true, .seq_cst);
     }
 
@@ -1997,7 +2064,16 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
+    }
+
+    pub fn setRecoverySignInWaiting(self: *WorkerRuntime, waiting: bool) void {
+        self.recovery_sign_in_waiting.store(waiting, .seq_cst);
+    }
+
+    pub fn recoverySignInWaiting(self: *const WorkerRuntime) bool {
+        return self.recovery_sign_in_waiting.load(.seq_cst);
     }
 
     /// Whether the person answered a request that waited for them, and the
@@ -2498,8 +2574,20 @@ pub const WorkerRuntime = struct {
     /// thread to make the change: the app's loop that shows a question,
     /// takes its answer, and stops the turn runs on this stack, so the wait
     /// runs it instead (`waitThroughPulse`).
+    fn signalEnteredWaitForTest(self: *WorkerRuntime) void {
+        if (comptime builtin.is_test) {
+            if (self.test_entered_wait) |event| {
+                self.test_entered_wait = null;
+                event.set(io_mod.getIo());
+            }
+        }
+    }
+
     fn waitForChange(self: *WorkerRuntime) std.Io.Cancelable!void {
-        if (comptime !builtin.single_threaded) return self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex);
+        if (comptime !builtin.single_threaded) {
+            self.signalEnteredWaitForTest();
+            return self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex);
+        }
         self.waitThroughPulse(.none) catch |err| switch (err) {
             error.Canceled => |e| return e,
             error.Timeout => unreachable, // A wait with no limit never runs out.
@@ -2508,7 +2596,10 @@ pub const WorkerRuntime = struct {
 
     /// `waitForChange` until `timeout` passes, then `error.Timeout`.
     fn waitForChangeTimeout(self: *WorkerRuntime, timeout: std.Io.Timeout) WaitError!void {
-        if (comptime !builtin.single_threaded) return self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout);
+        if (comptime !builtin.single_threaded) {
+            self.signalEnteredWaitForTest();
+            return self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout);
+        }
         return self.waitThroughPulse(timeout);
     }
 
@@ -5624,6 +5715,7 @@ pub const WorkerRuntime = struct {
         self.pending_permission_any_time = any_time;
         // The mark before the wake, as a queued event comes before its wake.
         self.permission_request_posted.store(true, .seq_cst);
+        if (comptime builtin.is_test) self.worker_cond.broadcast(io_mod.getIo());
         loop_wake.notify();
 
         if (observer) |value| {
@@ -5815,6 +5907,10 @@ pub const WorkerRuntime = struct {
         return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery);
     }
 
+    pub fn requestCompactionAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .compaction);
+    }
+
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
         return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation);
     }
@@ -5897,8 +5993,12 @@ pub const WorkerRuntime = struct {
         self.pending_question_response = new_response;
         if (answers != null) {
             // A route-recovery picker's answer can end the turn; its asker
-            // marks the one that goes on (`markBeganWork`).
-            if (self.pending_question_shared.?.source != .route_recovery) self.began_work = true;
+            // marks the one that goes on (`markBeganWork`). A /compact's
+            // question belongs to no turn.
+            switch (self.pending_question_shared.?.source) {
+                .route_recovery, .compaction => {},
+                .agent_question, .mcp_elicitation => self.began_work = true,
+            }
             if (on_resume) |observer| observer.run(observer.ctx);
         }
         self.worker_cond.broadcast(io_mod.getIo());
@@ -6005,6 +6105,29 @@ test "an answer to a waiting request stays unread until the next recovery status
     // A picker's retry marks the turn as going on, as Enter does.
     runtime.markBeganWork();
     try std.testing.expect(runtime.recoveryAnswerUnread());
+}
+
+test "recoverySignInWaiting tracks a sign-in wait and clears on any recovery answer" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    try std.testing.expect(runtime.recoverySignInWaiting());
+    runtime.requestRecoveryContinue();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.requestRecoverySignInClosed();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.requestRecoveryEnd();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.markBeganWork();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
 }
 
 test "a copied tool start keeps whether its arguments read" {
@@ -7585,6 +7708,24 @@ fn checkContextCompactionCommitAllocation(
 
 fn discardCompactionForTest(_: *anyopaque, _: ContextCompaction) !void {}
 
+fn waitForPendingCompactionEvent(worker: *WorkerRuntime) !void {
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (worker.worker_events.pending().len == 0) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestExpectedCompactionEvent;
+        worker.waitForChangeTimeout(.{ .duration = .{
+            .raw = .fromMilliseconds(left),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
+    }
+}
+
 test "context compaction callback waits for UI persistence" {
     const Probe = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -7603,21 +7744,16 @@ test "context compaction callback waits for UI persistence" {
     };
     var runtime: WorkerRuntime = .{};
     defer runtime.deinit(std.testing.allocator);
+    var waiting: std.Io.Event = .unset;
+    runtime.test_entered_wait = &waiting;
     var probe: Probe = .{};
     const thread = try std.Thread.spawn(.{}, Probe.run, .{ &probe, &runtime });
     defer {
         runtime.requestShutdown();
         thread.join();
     }
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (true) {
-        var state = try runtime.snapshotState(std.testing.allocator);
-        defer state.deinit(std.testing.allocator);
-        if (state.pending_event_count > 0) break;
-        if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionEvent;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    io_mod.sleep(10 * std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&waiting));
+    try waitForPendingCompactionEvent(&runtime);
     try std.testing.expect(!probe.returned.load(.acquire));
 }
 
@@ -7676,14 +7812,7 @@ test "context compaction acknowledgment commits or fails before worker continuat
             runtime.requestShutdown();
             thread.join();
         };
-        const deadline = io_mod.milliTimestamp() + 5_000;
-        while (true) {
-            var state = try runtime.snapshotState(alloc);
-            defer state.deinit(alloc);
-            if (state.pending_event_count > 0) break;
-            if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionEvent;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        try waitForPendingCompactionEvent(&runtime);
         var events = runtime.takeEvents();
         defer events.deinit(alloc);
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
@@ -7930,7 +8059,7 @@ test "on a one-thread host, a stop ends the hold of a compaction behind a finish
 
 test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
     const Probe = struct {
-        returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        returned: std.Io.Event = .unset,
         failure: ?anyerror = null,
         commits: usize = 0,
 
@@ -7942,7 +8071,7 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
             }, null, null, 8) catch |err| {
                 self.failure = err;
             };
-            self.returned.store(true, .release);
+            self.returned.set(io_mod.getIo());
         }
 
         fn commit(raw: *anyopaque, _: ContextCompaction) !void {
@@ -7961,14 +8090,7 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
             runtime.requestShutdown();
             thread.join();
         };
-        const deadline = io_mod.milliTimestamp() + 5_000;
-        while (true) {
-            var state = try runtime.snapshotState(alloc);
-            defer state.deinit(alloc);
-            if (state.pending_event_count > 0) break;
-            if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionEvent;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        try waitForPendingCompactionEvent(&runtime);
         var events = runtime.takeEvents();
         defer events.deinit(alloc);
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
@@ -7983,10 +8105,7 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
             continue;
         }
         runtime.requestShutdown();
-        while (!probe.returned.load(.acquire)) {
-            if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionCancellation;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        if (!testing_event.setInTime(&probe.returned)) return error.TestExpectedCompactionCancellation;
         thread.join();
         joined = true;
         try std.testing.expectEqual(error.Aborted, probe.failure.?);
@@ -8507,6 +8626,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         },
         .turn_token_update => |update| .{ .turn_token_update = update },
         .turn_phase_update => |update| .{ .turn_phase_update = update },
+        .turn_held_block_update => |held| .{ .turn_held_block_update = try boxOrFree(alloc, try dupeHeldBlockUpdate(alloc, held.*), freeHeldBlockUpdate) },
         .diff_block => |payload| .{ .diff_block = try boxOrFree(alloc, try dupeDiffEntryPayload(alloc, payload.*), diff_mod.freeDiffEntryPayload) },
         .context_compaction => |value| .{ .context_compaction = try boxOrFree(alloc, try dupeContextCompaction(alloc, value.*), freeContextCompaction) },
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
@@ -8514,6 +8634,27 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .prompt_given_back => |given| .{ .prompt_given_back = try dupeGivenBackPrompt(alloc, given) },
     };
+}
+
+pub fn dupeHeldBlockUpdate(alloc: std.mem.Allocator, held: types.HeldBlockUpdate) !types.HeldBlockUpdate {
+    const language: []const u8 = if (held.language.len > 0) try alloc.dupe(u8, held.language) else "";
+    errdefer if (language.len > 0) alloc.free(language);
+    const committed_delta: []const u8 = if (held.committed_delta.len > 0) try alloc.dupe(u8, held.committed_delta) else "";
+    errdefer if (committed_delta.len > 0) alloc.free(committed_delta);
+    const open_line: []const u8 = if (held.open_line.len > 0) try alloc.dupe(u8, held.open_line) else "";
+    return .{
+        .progress = held.progress,
+        .reset = held.reset,
+        .language = language,
+        .committed_delta = committed_delta,
+        .open_line = open_line,
+    };
+}
+
+pub fn freeHeldBlockUpdate(alloc: std.mem.Allocator, held: types.HeldBlockUpdate) void {
+    if (held.language.len > 0) alloc.free(held.language);
+    if (held.committed_delta.len > 0) alloc.free(held.committed_delta);
+    if (held.open_line.len > 0) alloc.free(held.open_line);
 }
 
 fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenBackPrompt {
@@ -8566,6 +8707,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             alloc.free(given.text);
             if (given.session_id) |id| alloc.free(id);
         },
+        .turn_held_block_update => |held| freeBox(alloc, held, freeHeldBlockUpdate),
         else => {},
     }
 }
@@ -11605,18 +11747,38 @@ test "a blocked wait for a post wakes when another thread nudges or posts" {
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
+    var waiting: std.Io.Event = .unset;
+    runtime.test_entered_wait = &waiting;
     var woke: WorkerRuntime.PostWake = .stopped;
     var nudged = try std.Thread.spawn(.{}, Waiter.run, .{ &runtime, &woke });
-    io_mod.sleep(10 * std.time.ns_per_ms);
-    runtime.nudgeWaiter();
-    nudged.join();
+    {
+        var joined = false;
+        defer if (!joined) {
+            runtime.requestStop();
+            nudged.join();
+        };
+        try std.testing.expect(testing_event.setInTime(&waiting));
+        runtime.nudgeWaiter();
+        nudged.join();
+        joined = true;
+    }
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, woke);
 
+    waiting = .unset;
+    runtime.test_entered_wait = &waiting;
     woke = .stopped;
     var posted = try std.Thread.spawn(.{}, Waiter.run, .{ &runtime, &woke });
-    io_mod.sleep(10 * std.time.ns_per_ms);
-    try runtime.postMail(alloc, try makePrompt(alloc, "posted", "model"));
-    posted.join();
+    {
+        var joined = false;
+        defer if (!joined) {
+            runtime.requestStop();
+            posted.join();
+        };
+        try std.testing.expect(testing_event.setInTime(&waiting));
+        try runtime.postMail(alloc, try makePrompt(alloc, "posted", "model"));
+        posted.join();
+        joined = true;
+    }
     try std.testing.expectEqual(WorkerRuntime.PostWake.posted, woke);
 }
 
@@ -12661,6 +12823,8 @@ test "turn start hold rejects busy worker and blocks take while held" {
     try std.testing.expect(!runtime.tryHoldTurnStart());
 
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "held blocked prompt", "model"));
+    var waiting: std.Io.Event = .unset;
+    runtime.test_entered_wait = &waiting;
     var state = PromptTakeThreadState{};
     const thread = try std.Thread.spawn(.{}, runPromptTake, .{ &state, &runtime });
     var joined = false;
@@ -12670,12 +12834,8 @@ test "turn start hold rejects busy worker and blocks take while held" {
         thread.join();
     };
 
-    var attempts: usize = 0;
-    while (!state.started.load(.seq_cst) and attempts < 100) : (attempts += 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    try std.testing.expect(testing_event.setInTime(&waiting));
     try std.testing.expect(state.started.load(.seq_cst));
-    io_mod.sleep(10 * std.time.ns_per_ms);
     try std.testing.expect(!state.finished.load(.seq_cst));
 
     runtime.releaseTurnStartHold();
@@ -12832,7 +12992,7 @@ test "a launch effort rides with its mark until a turn settles it or the person 
 }
 
 const EnqueueThreadState = struct {
-    started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    started: std.Io.Event = .unset,
     err: ?anyerror = null,
 };
 
@@ -12841,7 +13001,7 @@ fn runEnqueuePrompt(state: *EnqueueThreadState, runtime: *WorkerRuntime, text: [
         state.err = err;
         return;
     };
-    state.started.store(true, .seq_cst);
+    state.started.set(io_mod.getIo());
     runtime.enqueuePrompt(std.testing.allocator, prompt) catch |err| {
         freeQueuedPrompt(std.testing.allocator, prompt);
         state.err = err;
@@ -12850,12 +13010,7 @@ fn runEnqueuePrompt(state: *EnqueueThreadState, runtime: *WorkerRuntime, text: [
 }
 
 fn waitForEnqueueThreadStart(state: *EnqueueThreadState) !void {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
-        if (state.started.load(.seq_cst)) return;
-        io_mod.sleep(1 * std.time.ns_per_ms);
-    }
-    return error.TestExpectedEqual;
+    if (!testing_event.setInTime(&state.started)) return error.TestExpectedEqual;
 }
 
 test "enqueuePrompt snapshots settings under the same mutex as sync" {
@@ -12871,12 +13026,18 @@ test "enqueuePrompt snapshots settings under the same mutex as sync" {
     runtime.worker_mutex.lockUncancelable(io_mod.getIo());
     var state = EnqueueThreadState{};
     const thread = try std.Thread.spawn(.{}, runEnqueuePrompt, .{ &state, &runtime, "blocked", "model" });
+    var unlocked = false;
+    defer if (!unlocked) {
+        runtime.worker_mutex.unlock(io_mod.getIo());
+        thread.join();
+    };
     try waitForEnqueueThreadStart(&state);
     io_mod.sleep(10 * std.time.ns_per_ms);
     runtime.agent_turn_settings.fast_mode = true;
     runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
     runtime.worker_mutex.unlock(io_mod.getIo());
     thread.join();
+    unlocked = true;
 
     try std.testing.expect(state.err == null);
     try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
@@ -13799,18 +13960,25 @@ fn submitPermissionDecisionForTest(
 }
 
 fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
-        var snapshot = try worker.snapshotState(std.testing.allocator);
-        defer snapshot.deinit(std.testing.allocator);
-        if (snapshot.pending_permission_request) |request| {
-            try std.testing.expectEqualStrings(expected, request.label);
-            try std.testing.expect(request.id != 0);
-            return request.id;
-        }
-        io_mod.sleep(1 * std.time.ns_per_ms);
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (!worker.permissionRequestAwaitingDecisionLocked()) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestExpectedEqual;
+        worker.waitForChangeTimeout(.{ .duration = .{
+            .raw = .fromMilliseconds(left),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
     }
-    return error.TestExpectedEqual;
+    const request = &worker.pending_permission_request_shared.?;
+    try std.testing.expectEqualStrings(expected, request.label);
+    try std.testing.expect(request.id != 0);
+    return request.id;
 }
 
 fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
@@ -14271,12 +14439,22 @@ fn runRouteRecoveryRequest(state: *QuestionThreadState, runtime: *WorkerRuntime,
 }
 
 fn waitForQuestionSnapshot(worker: *WorkerRuntime) !PendingQuestionBatchSnapshot {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
-        if (try worker.snapshotPendingQuestionBatch(std.testing.allocator)) |snapshot| return snapshot;
-        io_mod.sleep(1 * std.time.ns_per_ms);
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (worker.pending_question_shared == null) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestExpectedEqual;
+        worker.waitForChangeTimeout(.{ .duration = .{
+            .raw = .fromMilliseconds(left),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
     }
-    return error.TestExpectedEqual;
+    return (try worker.snapshotPendingQuestionBatchLocked(std.testing.allocator)).?;
 }
 
 fn freeAnswers(alloc: std.mem.Allocator, answers: ?[][]u8) void {
@@ -16248,10 +16426,6 @@ const GateWaiter = struct {
         }
         self.done.store(true, .release);
     }
-
-    fn settle() void {
-        io_mod.sleep(60 * std.time.ns_per_ms);
-    }
 };
 
 test "a worker held by the commit gate wakes on the acknowledgement" {
@@ -16260,12 +16434,20 @@ test "a worker held by the commit gate wakes on the acknowledgement" {
     defer runtime.deinit(alloc);
     runtime.enableCommitGate();
     try finishedTurnWithMissedMail(alloc, &runtime);
+    var waiting: std.Io.Event = .unset;
+    runtime.test_entered_wait = &waiting;
     var waiter: GateWaiter = .{ .runtime = &runtime };
     const thread = try std.Thread.spawn(.{}, GateWaiter.run, .{&waiter});
-    GateWaiter.settle();
+    var joined = false;
+    defer if (!joined) {
+        runtime.requestShutdown();
+        thread.join();
+    };
+    try std.testing.expect(testing_event.setInTime(&waiting));
     try std.testing.expect(!waiter.done.load(.acquire));
     runtime.acknowledgeFinishCommitted();
     thread.join();
+    joined = true;
     try std.testing.expect(waiter.got_prompt);
 }
 
@@ -16275,12 +16457,20 @@ test "a worker held by the commit gate ends when it is stopped, and the mail sta
     defer runtime.deinit(alloc);
     runtime.enableCommitGate();
     try finishedTurnWithMissedMail(alloc, &runtime);
+    var waiting: std.Io.Event = .unset;
+    runtime.test_entered_wait = &waiting;
     var waiter: GateWaiter = .{ .runtime = &runtime };
     const thread = try std.Thread.spawn(.{}, GateWaiter.run, .{&waiter});
-    GateWaiter.settle();
+    var joined = false;
+    defer if (!joined) {
+        runtime.requestShutdown();
+        thread.join();
+    };
+    try std.testing.expect(testing_event.setInTime(&waiting));
     try std.testing.expect(!waiter.done.load(.acquire));
     runtime.requestShutdown();
     thread.join();
+    joined = true;
     try std.testing.expect(!waiter.got_prompt);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }

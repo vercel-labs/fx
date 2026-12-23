@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   existsSync,
   linkSync,
@@ -377,11 +378,32 @@ function fixtureEnv(root: FixtureRoot, activeGateway: ReturnType<typeof startFak
   };
 }
 
-function startToolGateway(finalText: string) {
+/**
+ * Holds the fake gateway's final answer until the stdio fixture logs
+ * `notifications/cancelled` to `wireLogPath`. `fx ask` sends SIGTERM to its
+ * stdio servers as soon as the final answer lands (`signalServersForExit`),
+ * which can otherwise end an idle fixture before its event loop reads the
+ * cancellation from stdin. A bounded wait lets the test fail with
+ * `cancelled: undefined` if fx never sent the notification.
+ */
+function finalTextAfterCancel(finalText: string, wireLogPath: string) {
+  return async () => {
+    await waitForCondition(() => {
+      try {
+        return readWire(wireLogPath).some((entry) => entry.message.method === "notifications/cancelled");
+      } catch {
+        return false;
+      }
+    }, 5_000);
+    return fakeGatewayFinalText(finalText);
+  };
+}
+
+function startToolGateway(finalText: string, waitCancelWireLogPath?: string) {
   return startFakeGateway([
     fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
     fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
-    fakeGatewayFinalText(finalText),
+    waitCancelWireLogPath ? finalTextAfterCancel(finalText, waitCancelWireLogPath) : fakeGatewayFinalText(finalText),
   ], {
     models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
   });
@@ -391,13 +413,15 @@ function startToolGateway(finalText: string) {
  * One `fx ask` against the legacy fixture in refused_reply mode, with its own root, gateway and
  * clean-up so that several can run at once. The model calls the tool once per entry in `calls`.
  */
-async function askRefused(label: string, calls: RefusedCall[], timeoutMs = 75_000) {
+async function askRefused(label: string, calls: RefusedCall[], timeoutMs = 75_000, waitForCancel = false) {
   const root = createRoot(label, LEGACY_FIXTURE, { mode: "refused_reply", refused: { calls } });
   const ids = calls.map((_, index) => `call_mcp${index === 0 ? "" : index + 1}`);
   const activeGateway = startFakeGateway([
     fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
     ...ids.map((id) => fakeGatewayToolCall(id, "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } })),
-    fakeGatewayFinalText("Refused reply complete."),
+    waitForCancel
+      ? finalTextAfterCancel("Refused reply complete.", root.wireLogPath)
+      : fakeGatewayFinalText("Refused reply complete."),
   ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
   const started = Date.now();
   try {
@@ -406,12 +430,14 @@ async function askRefused(label: string, calls: RefusedCall[], timeoutMs = 75_00
       { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs },
     );
     const body = activeGateway.requests.at(-1)?.body ?? "";
+    const wire = existsSync(root.wireLogPath) ? readWire(root.wireLogPath) : [];
+    await expectFixtureProcessesExited(wire);
     return {
       code: result.code,
       seconds: (Date.now() - started) / 1000,
       requests: activeGateway.requests.length,
       results: activeGateway.requests.length === ids.length + 2 ? ids.map((id) => toolResultText(body, id)) : [],
-      wire: existsSync(root.wireLogPath) ? readWire(root.wireLogPath) : [],
+      wire,
       trace: existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "",
     };
   } finally {
@@ -586,8 +612,15 @@ describe("modern MCP stdio compatibility", () => {
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        expect(pane).toContain("· preparing 1 call");
-        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        const groupRows = pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+        // The pending call is shown on its visible row and is not double-counted
+        // as `· preparing 1 call` in the header (UI-4.1, UI-4.14).
+        expect(groupRows).toEqual([
+          "● Used MCP tools, loaded a tool",
+          "├ Loaded Fixture echo tool",
+          `└ Preparing to use ${TOOL_ROW} · 2 completed`,
+        ]);
+        expect(pane).not.toContain("· preparing ");
         expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
         expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
@@ -2110,8 +2143,11 @@ describe("modern MCP stdio compatibility", () => {
             const color = `\x1b[38;2;${imageId >> 16};${(imageId >> 8) & 0xff};${imageId & 0xff}m`;
             const painted = out.slice(out.indexOf(transmits[0]![0]));
             const rowMarks = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F", "\u0346", "\u034A"];
+            // Each row is exactly thirty cells: no placeholder cell follows its thirtieth, whatever bytes do.
             for (const mark of rowMarks) {
-              expect(painted).toContain(`${color}${`\u{10EEEE}${mark}`.repeat(30)}\x1b[0m`);
+              const row = `\u{10EEEE}${mark}`.repeat(30);
+              expect(painted).toContain(`${color}${row}`);
+              expect(painted).not.toContain(`${row}\u{10EEEE}`);
             }
             expect(painted).not.toContain("\u{10EEEE}\u034B");
             // The terminal's answer never reaches the composer.
@@ -3021,7 +3057,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       mode: "stall_operation",
       operationTimeoutMs: 1_500,
     });
-    const activeGateway = startToolGateway("Operation timeout complete.");
+    const activeGateway = startToolGateway("Operation timeout complete.", root.wireLogPath);
     gateway = activeGateway;
     const result = await runFx(
       ["ask", "--json", "--auto", "--no-save", "Call the stalled MCP fixture."],
@@ -3061,7 +3097,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     ];
     // All of them at once, so the test takes as long as its slowest wait, not their sum.
     const [runs, progress, later] = await Promise.all([
-      Promise.all(variants.map(([, spec], index) => askRefused(`refused-grace-${index}`, [spec]))),
+      Promise.all(variants.map(([, spec], index) => askRefused(`refused-grace-${index}`, [spec], 75_000, true))),
       // The line, then 36 s of work with progress for the call's own token: the grace is cleared.
       askRefused("refused-progress", [{ bad: "garbage", slowMs: 36_000, progressEveryMs: 4_000 }]),
       // The first call ends at once; the second starts after the line and is slow with no
@@ -6427,11 +6463,11 @@ describe("MCP stdio servers", () => {
   const refusedLines = (root: FixtureRoot) =>
     trace(root).split("\n").filter((line) => line.includes("JSON refused")).map((line) => line.slice(line.indexOf("[mcp] ") + "[mcp] ".length));
   const refusedAt = (place: string) => `MCP server JSON refused code=NestingTooDeep limit=128 at=${place}`;
-  const deepGateway = (final: string, withDeepTool: boolean) => startFakeGateway([
+  const deepGateway = (final: string, withDeepTool: boolean, waitCancelWireLogPath?: string) => startFakeGateway([
     fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
     fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
     ...(withDeepTool ? [fakeGatewayToolCall("select_deep", "toolbox", { open: "mcp_fixture_deep" })] : []),
-    fakeGatewayFinalText(final),
+    waitCancelWireLogPath ? finalTextAfterCancel(final, waitCancelWireLogPath) : fakeGatewayFinalText(final),
   ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
   const deepRoot = (label: string, site: string, depth: number, extra: Partial<NonNullable<RootOptions["deep"]>> = {}) =>
     createRoot(label, LEGACY_FIXTURE, { legacyVersion: "2025-11-25", deep: { site, depth, ...extra } });
@@ -6554,7 +6590,7 @@ describe("MCP stdio servers", () => {
     // ends as malformed and is cancelled on the server. The id comes after the result here, so fx has no
     // id to match the line to the call; with the id first the call ends at once (the refused replies above).
     const root = deepRoot("deep-past-engine", "structured", 3000, { idLast: true });
-    gateway = deepGateway("DEEP_PAST_ENGINE_DONE", false);
+    gateway = deepGateway("DEEP_PAST_ENGINE_DONE", false, root.wireLogPath);
     const started = Date.now();
     const result = await runFx(["ask", "--json", "--auto", "--no-save", "Use the stdio MCP echo tool."], {
       cwd: root.workspace,
@@ -7088,7 +7124,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     let lost = "";
     let callsInTurn = -1;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
       async () => {
         // The run call has returned, so no shell call follows the command
         // while its calls run, and the model never interacts.
@@ -7246,7 +7282,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
-        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 0 });
       }
       if (body.includes("BRIDGE_PARENT_TASK")) {
         return fakeGatewayToolCall("create_bridge_child", "subagent", {
@@ -7304,7 +7340,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_CHILD_FIRST_DONE");
       }
       if (body.includes("BRIDGE_CHILD_FIRST_TURN")) {
-        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 0 });
       }
       return fakeGatewayFinalText("unexpected bridge subagent request");
     }, {
@@ -7355,11 +7391,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       }
       if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
       if (body.includes('"toolCallId":"child_run"')) {
-        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        childSessionId = String(parseToolResultJson(toolResultText(body, "child_run")).session_id);
         return fakeGatewayFinalText("BRIDGE_CHILD_DONE");
       }
       if (body.includes("BRIDGE_CHILD_TASK")) {
-        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 0 });
       }
       if (body.includes("BRIDGE_PARENT_TASK")) {
         return fakeGatewayToolCall("create_bridge_child", "subagent", {
@@ -7385,7 +7421,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   }, 90_000);
 
   // What the command printed, from the shell tool's result.
-  const shellOutput = (result: string): string => JSON.parse(result).output_delta;
+  const shellOutput = (result: string): string => parseToolResultJson(result).output_delta;
 
   // A shell loop that follows each page's cursor, as a script paging through
   // a long list would.
@@ -7423,7 +7459,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
       async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+        runResult = parseToolResultJson(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
         secondCode = await waitForFileValue(join(root.workspace, "second.code"), 15_000);
         callsInTurn = toolCalls(root).length;
@@ -7480,7 +7516,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       fakeGatewayToolCall("keep_call", "shell", { action: "run", command: keepCommand, yield_time_ms: 0 }),
       () => fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 30_000 }),
       async (body: string) => {
-        runResult = JSON.parse(toolResultText(body, "run_call"));
+        runResult = parseToolResultJson(toolResultText(body, "run_call"));
         writeFileSync(join(root.workspace, "go"), "");
         lateCode = await waitForFileValue(join(root.workspace, "late.code"), 15_000);
         writeFileSync(join(root.workspace, "done_keep"), "");
@@ -7643,7 +7679,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     let waitedForRoom = false;
     let letGo = false;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
@@ -8001,7 +8037,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         const root = bridgeRoot(`bridge-tty-set-v-${shellPath.split("/").pop()}`);
         for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
         // Ubuntu's global zshrc runs compinit, which on the CI runner asks about its folders in a terminal and
-        // waits, as the "Install zsh" step of ci.yml says.
+        // waits, as the "Install zsh" step of .github/workflows/pr.yml says.
         writeFileSync(join(root.home, ".zshenv"), "skip_global_compinit=1\nset -v\n");
         const [seen] = await runShellCalls(root, [{
           action: "run",
@@ -8062,7 +8098,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = startFakeGateway([
       fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("while true; do sleep 0.2; done") }),
       async (body: string) => {
-        const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
+        const sessionId = parseToolResultJson(toolResultText(body, "run_0")).session_id;
         await review.start;
         terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
@@ -8741,7 +8777,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const again = twice ? `; ${call} > out2.txt 2> err2.txt; echo $? > call2.code` : "";
     const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
-      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
       fakeGatewayFinalText(finalText),
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
@@ -8883,7 +8919,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       // command then writes its exit code.
       const command = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "after code=$?" > after.txt`;
       const activeGateway = startFakeGateway([
-        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
         // The model's next step is still under way when the person presses Esc.
         async () => {
           await waitUntil(() => existsSync(escSentPath), 20_000);
@@ -8935,10 +8971,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       let interactResultText = "";
       let goWritten = false;
       const activeGateway = startFakeGateway([
-        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
         (body: string) => {
           runResultText = toolResultText(body, "run_call");
-          const runResult = JSON.parse(runResultText);
+          const runResult = parseToolResultJson(runResultText);
           void waitForFileText(root.traceLogPath, "a shell call follows command", 30_000).then((follows) => {
             if (!follows) return;
             writeFileSync(join(root.workspace, "go"), "");
@@ -8967,7 +9003,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       await tui.waitForComposer(10_000);
       // The run left the command waiting, and the interact that followed it
       // waited for its end, after its call.
-      expect(JSON.parse(runResultText).session_id).toBeTruthy();
+      expect(parseToolResultJson(runResultText).session_id).toBeTruthy();
       expect(goWritten).toBe(true);
       expect(interactResultText).toContain("call_exit=0");
       expect(interactResultText).not.toContain("invalid_shell_request");
@@ -9155,8 +9191,8 @@ describe("MCP deny rules by permission mode", () => {
     const full = await runPaths({ bin: FX_BIN, mode: "full", rules: {}, down: true, readOnly: true, label: "down-full" });
     ok(auto);
     ok(full);
-    // A server that exits at start is not in the menu: the same words in both modes.
-    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("Nothing named fixture is in the toolbox menu.");
+    // A listed server that exits at start reports its startup failure: the same words in both modes.
+    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("MCP server 'fixture' is unavailable:");
     for (const path of ["search", "open_small", "open_tool"] as const) {
       expect([path, seen(full, path, SMALL_TOOL).text]).toEqual([path, seen(auto, path, SMALL_TOOL).text]);
     }

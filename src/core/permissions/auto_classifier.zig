@@ -428,6 +428,27 @@ pub const PermissionRequestVerdict = union(enum) {
     cancelled,
 };
 
+/// Refreshed credential borrowed from the turn's owner for one replayed review.
+pub const RefreshedCredential = struct {
+    token: []const u8,
+    /// When non-null, replaces `ProviderInput.tenant` for the replayed review.
+    tenant: ?[]const u8 = null,
+};
+
+/// Renews a rejected OAuth/refreshable credential once on the turn thread,
+/// strictly before prompting a person or parent on an unavailable review.
+pub const CredentialRefresher = struct {
+    context: *anyopaque,
+    /// Returns the newly adopted credential when a different token is ready,
+    /// or `null` when renewal is inapplicable, unchanged, cancelled, or fails.
+    renew_fn: *const fn (
+        context: *anyopaque,
+        source: ?types.CredentialSource,
+        account_id: ?[]const u8,
+        rejected_token: []const u8,
+    ) error{OutOfMemory}!?RefreshedCredential,
+};
+
 /// Asks the user's hooks about one permission prompt before a person sees it.
 pub const PermissionRequestHook = struct {
     context: *anyopaque,
@@ -455,6 +476,9 @@ pub const ReviewTurnContext = struct {
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,
+    /// Optional one-shot renewal callback used on a refreshable 401 before
+    /// reporting the review unavailable or prompting a person/parent.
+    credential_refresher: ?CredentialRefresher = null,
     credential: types.CredentialLease = .{ .direct = .{} },
     /// Canonical root-user context for contextual security review. Assistant,
     /// tool, repository, attachment, and permission-feedback text never become
@@ -520,6 +544,8 @@ pub const AttemptLog = struct {
         http_status: u16 = 0,
         /// AI Gateway's reason for a refused send, or empty.
         gateway_reason: review_retry.GatewayReason = .{},
+        /// Mirrors `TransportFailure.authentication_rejected`.
+        authentication_rejected: bool = false,
     };
 
     items: [capacity]Attempt = undefined,
@@ -581,6 +607,7 @@ const SendReport = struct {
             .error_name = if (failure) |value| value.error_name else "",
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
+            .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
         });
         if (!recording) return;
         review_record.append(.{
@@ -699,7 +726,7 @@ const Retries = struct {
     /// Waits until the plan sends its next try, and shows that it waits
     /// with its countdown, then that it sends again. Esc, through
     /// `cancel_flag`, ends the wait and the review
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` EscEnds).
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc).
     fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool)) error{Cancelled}!void {
         self.showPlanned();
         var next_tick_ms = retryNowMs() +| retry_tick_ms;

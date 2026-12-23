@@ -4485,46 +4485,6 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
-test "a GPT-6 compaction while a request goes again without its refused updates names the session's first effort it saves, with no update (D106)" {
-    const alloc = std.testing.allocator;
-    const model = "openai/gpt-6.1-sol";
-    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
-    const completions = [_]FakeCompletion{
-        .{ .status = .bad_request, .err_body = effort_update_refusal },
-        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
-        .{ .content = "Done" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    gateway.allow_compaction_reply_tail = true;
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.available_capability_overrides = &overrides;
-    hooks.capability_overrides = &overrides;
-    // A /compact arrives while the refused request is sent again.
-    hooks.compact_on_retrying = true;
-    var history = turnsAtHigh();
-    var fixture = PromptFixture{};
-    const config = fixture.config();
-    var job = fixture.job();
-    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
-    job.model = @constCast(model);
-    job.history = &history;
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-    try expectBodyContains(&gateway, 0, "\"reasoningEffortUpdate\":\"medium\"");
-    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
-    // The fallback refused updates, so the compaction request sends none,
-    // as the compaction's own resend does (text_completion.zig compactWithProvider).
-    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
-    // The block leads the resend, and the resend itself names the step's own effort with no update.
-    try expectBodyContains(&gateway, 2, "cmp_1");
-    try expectBodyContains(&gateway, 2, "\"reasoning\":\"medium\"");
-    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
-}
-
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-fable-5.2";
@@ -4808,13 +4768,16 @@ test "a GPT-6 turn whose first request compacts decides its effort again against
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-    // fx's summary took both turns and starts a new prefix, so the turn's
-    // own effort is the anchor and it sends no update. Deciding before the
-    // compaction gave the anchor high and an update to medium.
+    // fx's summary took the older turn and starts a new prefix; the recent
+    // turn stays after it, without its reasoning (`compactor.withoutReasoning`).
+    // The anchor starts again from that kept turn, low, whose saved update goes
+    // as it was, so the turn sends an update to medium. Deciding before the
+    // compaction gave the anchor high.
     try expectBodyContains(&gateway, 1, "recent answer");
-    try expectBodyContains(&gateway, 1, "\"reasoning\":\"medium\"");
-    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
-    try expectSavedEffort(&hooks, "medium", null);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"low\"");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"low\"}}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"recent request\"}]}");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"medium\"}}},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"user prompt\"}]}");
+    try expectSavedEffort(&hooks, "medium", "medium");
 }
 
 test "compaction writes the summary with the least reasoning each model accepts" {
@@ -5179,9 +5142,11 @@ test "automatic compaction keeps the newest turns unchanged" {
 }
 
 test "a large fixed part of the request leaves less room for the kept turns" {
-    // The system prompt alone fills most of the room after compaction, so
-    // only the newest turn stays.
-    try std.testing.expectEqual(@as(usize, 2), try compactBehindSystemPrompt(104_000));
+    // The system prompt, about 98,100 tokens, fills most of the room
+    // before compaction is due again (about 115,500), past what the
+    // compacted text's room can give up: the kept turns get about 2,900
+    // tokens, room for the newest turn of about 2,000 but not for two.
+    try std.testing.expectEqual(@as(usize, 2), try compactBehindSystemPrompt(392_000));
 }
 
 test "compaction remeasures its rebuilt continuation after calibrated preflight" {
@@ -5462,6 +5427,107 @@ test "filtered duplicate provider-executed call after recovery does not poison c
     var full_history = [_]HistoryTurn{ prior_history[0], hooks.history_turns.items[0] };
     resumed.restoreRequestTokenCalibration(&full_history, route);
     try std.testing.expectEqual(@as(usize, 120), resumed.request_token_calibration.?.cost.exact_input_tokens);
+}
+
+test "continued reply calibrates and reports context usage from initial_input_tokens while keeping billed usage" {
+    const alloc = std.testing.allocator;
+    const model = "google/gemini-4-neon";
+    const route = "gateway\x00" ++ model;
+    const completions = [_]FakeCompletion{.{
+        .content = "long decode reply",
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 67_110, .cache_read_tokens = 70_000 },
+        .initial_input_tokens = 13_600,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_usages = true;
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqualStrings("long decode reply", hooks.finish_assistant_text.?);
+    // Live calibration uses initial_input_tokens, not the summed multi-hop total.
+    try std.testing.expectEqual(@as(usize, 13_600), agent.request_token_calibration.?.cost.exact_input_tokens);
+    // Context meter receives initial_input_tokens, keeps output_tokens, and clears
+    // summed cache counts so `Usage` preserves its cached-within-input invariant.
+    try std.testing.expectEqual(@as(usize, 1), hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 13_600), hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 67_110), hooks.reported_usages.items[0].output_tokens);
+    try std.testing.expectEqual(@as(?u64, null), hooks.reported_usages.items[0].cache_read_tokens);
+    // Billing paths and saved call record input_tokens keep the summed total and cache counts.
+    try std.testing.expectEqual(@as(?u64, 91_394), agent.turn_usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), hooks.recorded_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 91_394), hooks.recorded_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), hooks.recorded_usages.items[0].cache_read_tokens);
+    const saved_calls = hooks.history_turns.items[0].assistant.execution.model_calls;
+    try std.testing.expectEqual(@as(?u64, 13_600), saved_calls[0].initial_input_tokens);
+    try std.testing.expectEqual(@as(?u64, 91_394), saved_calls[0].input_tokens);
+
+    // Resumed agent recovers calibration from initial_input_tokens.
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(alloc);
+    resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+    try std.testing.expectEqual(@as(usize, 13_600), resumed.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Oversized initial_input_tokens falls back to summed total and is stripped from the saved record.
+    const invalid_completions = [_]FakeCompletion{.{
+        .content = "fallback reply",
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 50, .cache_read_tokens = 70_000 },
+        .initial_input_tokens = 200_000,
+    }};
+    var invalid_gateway = FakeGateway.init(alloc, &invalid_completions);
+    defer invalid_gateway.deinit();
+    var invalid_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer invalid_hooks.deinit();
+    invalid_hooks.record_usages = true;
+    var invalid_agent: runtime_agent.Agent = .{};
+    defer invalid_agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&invalid_agent, &invalid_gateway, &invalid_hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 91_394), invalid_agent.request_token_calibration.?.cost.exact_input_tokens);
+    try std.testing.expectEqual(@as(?u64, 91_394), invalid_hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), invalid_hooks.reported_usages.items[0].cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), invalid_hooks.history_turns.items[0].assistant.execution.model_calls[0].initial_input_tokens);
+
+    // Provider-executed tool steps still skip calibration and context meter even with initial_input_tokens.
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_init_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    const tool_completions = [_]FakeCompletion{
+        .{
+            .tool_calls = &provider_calls,
+            .finish_reason = .tool_calls,
+            .usage = .{ .input_tokens = 91_394, .output_tokens = 50 },
+            .initial_input_tokens = 13_600,
+        },
+        .{
+            .content = "done",
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 500, .output_tokens = 10 },
+        },
+    };
+    var tool_gateway = FakeGateway.init(alloc, &tool_completions);
+    defer tool_gateway.deinit();
+    var tool_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer tool_hooks.deinit();
+    var tool_agent: runtime_agent.Agent = .{};
+    defer tool_agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&tool_agent, &tool_gateway, &tool_hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 1), tool_hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 500), tool_hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(usize, 500), tool_agent.request_token_calibration.?.cost.exact_input_tokens);
 }
 
 test "provider-executed tool steps skip context meter report_usage while keeping billing" {
@@ -6375,6 +6441,78 @@ test "a second screenshot keeps the provider's count and compacts before the req
     try std.testing.expectEqual(true, compacted);
 }
 
+/// One turn of tool steps on a 200,000-token window. The first step's reply
+/// replays 400,000 bytes of reasoning, about 100,000 tokens, and each later
+/// one 100,000 bytes more, so the requests grow to about 125,000, 150,000,
+/// 175,000 and 200,000 tokens. The server counts the first two requests
+/// whole. With `counts_cached`, it counts every later one whole too, at
+/// fx's own estimate; without it, it leaves out the prompt it cached from
+/// the request before, as some OpenAI-compatible servers do, and reports
+/// only the 25,000 new tokens. Returns whether any request carried a
+/// compacted conversation.
+fn growingTurnCompacts(counts_cached: bool) !bool {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    const ids = [_][]const u8{ "grow-step-1", "grow-step-2", "grow-step-3", "grow-step-4", "grow-step-5" };
+    const reasoning_bytes = [_]usize{ 400_000, 100_000, 100_000, 100_000, 100_000 };
+    const whole = [_]u64{ 100, 100_000, 125_000, 150_000, 175_000 };
+    const uncached = [_]u64{ 100, 100_000, 25_000, 25_000, 25_000 };
+    var calls: [ids.len][1]ToolCall = undefined;
+    var states: [ids.len][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [ids.len + 4]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"notes.md\"}")};
+        const reasoning = try alloc.alloc(u8, reasoning_bytes[index]);
+        defer alloc.free(reasoning);
+        @memset(reasoning, 'r');
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ reasoning, id });
+        initialized += 1;
+        const reported = if (counts_cached) whole[index] else uncached[index];
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = reported } };
+    }
+    // The final reply, or a summary and the requests after it.
+    for (completions[ids.len..]) |*completion| completion.* = .{ .content = "summary of the notes" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/uncached-usage";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 200_000 } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once, .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "read one" } },
+        .{ .result = .{ .model_output = "read two" } },
+        .{ .result = .{ .model_output = "read three" } },
+        .{ .result = .{ .model_output = "read four" } },
+        .{ .result = .{ .model_output = "read five" } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+    for (gateway.request_bodies.items) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    }
+    return false;
+}
+
+test "a turn whose provider counts every growing request whole compacts before it outgrows the window" {
+    try std.testing.expect(try growingTurnCompacts(true));
+}
+
+test "a server count that leaves out the cached prompt of a growing request does not stop the turn from compacting" {
+    try std.testing.expect(try growingTurnCompacts(false));
+}
+
 test "cancelled automatic compaction is retried by the next prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6925,15 +7063,15 @@ test "a cancelled compaction keeps the reply text an attempt wrote before it was
     defer alloc.free(result_dir);
     // The resend is refused for its size, and the cancel stops the summary
     // of the compaction after it. Steering joins in the same step, whose
-    // next pass compacts again: the earlier turns, then the turn in
-    // progress, which now holds the cut text and the steering, before it
-    // sends the steered request.
+    // next pass compacts again: fx's summary of the earlier build turn,
+    // with the recent turn and the turn in progress, which now holds the
+    // cut text and the steering, kept after it without their reasoning
+    // (`compactor.withoutReasoning`), before it sends the steered request.
     const completions = [_]FakeCompletion{
         cut_attempt,
         size_refusal,
         .{ .cancel_before_output = true },
         .{ .content = "Turn 1\nIn between: Ran make.\nT1: make ran\n\nFacts:\nF1 (T1): the build ran" },
-        .{ .content = "Turn in progress\nIn between: Wrote part of a reply before its connection dropped." },
         steered_reply,
     };
     for ([_]bool{ false, true }) |steered| {
@@ -6945,7 +7083,7 @@ test "a cancelled compaction keeps the reply text an attempt wrote before it was
 
         try runCutAttemptCancel(result_dir, &hooks, &gateway, &fixture, steered);
 
-        try expectCutAttemptKept(&hooks, &gateway, steered, 3, 4, 6, .compaction);
+        try expectCutAttemptKept(&hooks, &gateway, steered, 3, 4, 5, .compaction);
     }
 }
 
@@ -8272,8 +8410,8 @@ test "retained context automatic compaction archives oversized parallel results 
     const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(result_dir);
     const old_text = "OLDER_HISTORY_SENTINEL " ++ text_utils.repeat("o", 52_000);
-    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 13_000);
-    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 13_000);
+    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 30_000);
+    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 30_000);
     var old_steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast(old_text) }};
     const history = [_]HistoryTurn{.{ .assistant = .{
         .user = .{ .text = @constCast("previous work") },
@@ -8295,7 +8433,13 @@ test "retained context automatic compaction archives oversized parallel results 
     const model = "provider/retained-context";
     const old_tokens = estimateTextTokens(old_text);
     const recent_tokens = estimateTextTokens(result_a) + estimateTextTokens(result_b);
-    const context_window = (old_tokens + recent_tokens / 2) * 5 / 4;
+    // The input room the window leaves, with an eighth more and 100 tokens
+    // for the notes request's own instructions, so one request notes both
+    // turns, and the request with both results is past the compaction point
+    // while the results are past the room the kept turns get; with no output
+    // limit the window keeps an eighth of itself for the reply.
+    const usable = (old_tokens + recent_tokens) * 9 / 8 + 100;
+    const context_window = usable * 8 / 7;
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
     hooks.available_capability_overrides = &capabilities;
     hooks.permission_decisions = &.{ .once, .once };
@@ -8311,10 +8455,10 @@ test "retained context automatic compaction archives oversized parallel results 
     try runFakePrompt(&gateway, &hooks, config, job);
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     const measurement_request = agent_stream_provider.RequestData{ .model = model, .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < context_window * 4 / 5);
+    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < usable * 4 / 5);
     const continued_tokens = (try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[2], measurement_request)).estimated_input_tokens;
     // An oversized newest exchange is compacted too; its results stay saved unchanged.
-    try std.testing.expect(continued_tokens < context_window / 4);
+    try std.testing.expect(continued_tokens < usable / 4);
     try expectBodyContains(&gateway, 1, "OLDER_HISTORY_SENTINEL");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_A");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_B");
@@ -8345,8 +8489,8 @@ test "retained context automatic compaction archives oversized parallel results 
 test "a turn whose step a compaction summarized hands the session its whole turn, however the turn ends (D87)" {
     const alloc = std.testing.allocator;
     const old_text = "OLDER_HISTORY_SENTINEL " ++ text_utils.repeat("o", 52_000);
-    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 13_000);
-    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 13_000);
+    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 30_000);
+    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 30_000);
     const calls = [_]ToolCall{
         toolCall("retained-a", "read_file", "{\"path\":\"a.txt\"}"),
         toolCall("retained-b", "read_file", "{\"path\":\"b.txt\"}"),
@@ -8379,7 +8523,11 @@ test "a turn whose step a compaction summarized hands the session its whole turn
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         const model = "provider/retained-context";
-        const context_window = (estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4;
+        // An eighth more and 100 tokens for the notes request's own
+        // instructions, so one request notes both turns, and the results are
+        // past the room the kept turns get; with no output limit, an eighth
+        // of the window stays for the reply.
+        const context_window = ((estimateTextTokens(old_text) + estimateTextTokens(result_a) + estimateTextTokens(result_b)) * 9 / 8 + 100) * 8 / 7;
         const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
         hooks.available_capability_overrides = &capabilities;
         hooks.permission_decisions = &.{ .once, .once };
@@ -8615,8 +8763,10 @@ test "interruption after automatic compaction retains the recent and new executi
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
     hooks.permission_decisions = &.{ .once, .once };
+    // The first read is larger than the room after compaction, so the
+    // compaction covers it; a newest step that fits would stay.
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = text_utils.repeat("x", 10 * 1024) } },
+        .{ .result = .{ .model_output = text_utils.repeat("x", 32 * 1024) } },
         .{ .result = .{ .model_output = "later result" } },
     };
     var fixture = PromptFixture{};
@@ -8638,7 +8788,7 @@ test "interruption after automatic compaction retains the recent and new executi
     const interrupted = hooks.history_turns.items[1].interrupted;
     try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
     try std.testing.expectEqualStrings("after-checkpoint", interrupted.execution.tool_steps[0].tool_calls[0].id);
-    try std.testing.expectEqualStrings(text_utils.repeat("x", 10 * 1024), hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_results[0].output);
+    try std.testing.expectEqualStrings(text_utils.repeat("x", 32 * 1024), hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_results[0].output);
     try std.testing.expectEqual(@as(usize, 2), interrupted.execution.files.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.successful_effect_count.load(.seq_cst));
     try std.testing.expectEqualStrings("before-checkpoint", hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_calls[0].id);
@@ -8670,8 +8820,10 @@ test "context overflow after automatic compaction retries with new execution" {
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
     hooks.permission_decisions = &.{ .once, .once };
+    // The first read is larger than the room after compaction, so the
+    // compaction covers it; a newest step that fits would stay.
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = text_utils.repeat("x", 10 * 1024) } },
+        .{ .result = .{ .model_output = text_utils.repeat("x", 32 * 1024) } },
         .{ .result = .{ .model_output = "later result" } },
     };
     var fixture = PromptFixture{};
@@ -8697,6 +8849,52 @@ test "context overflow after automatic compaction retries with new execution" {
     try std.testing.expectEqual(@as(usize, 2), hooks.successful_effect_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), hooks.compaction_prefixes.items.len);
     try std.testing.expectEqualStrings("before-checkpoint", hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_calls[0].id);
+}
+
+test "automatic compaction inside a turn keeps the newest step's results the model has not answered" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const calls = [_]ToolCall{toolCall("unanswered-read", "read_file", "{\"path\":\"data.txt\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Answered from the read." },
+    });
+    defer gateway.deinit();
+    const model = "provider/compaction-keeps-newest";
+    // About 15,000 tokens of input room: with no output limit, an eighth of
+    // the window stays for the reply.
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 17_143 } }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.permission_decisions = &.{.once};
+    const read = "UNANSWERED_RESULT " ++ text_utils.repeat("x", 10 * 1024);
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = read } }};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier work") },
+        .assistant = @constCast(text_utils.repeat("o", 40_000)),
+    } }};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The earlier turn is compacted; the read the model has not answered
+    // reaches it word for word, as a tool result, after the summary.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "compacted_conversation");
+    try expectBodyContains(&gateway, 1, read);
+    try expectBodyContains(&gateway, 1, "unanswered-read");
+    try std.testing.expectEqualStrings("Answered from the read.", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.compaction_prefixes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.successful_effect_count.load(.seq_cst));
 }
 
 test "compaction summarizes a truncated result that has no saved copy" {
@@ -9934,6 +10132,78 @@ test "processQueuedPrompt enables Gateway automatic caching across model familie
     }
 }
 
+test "processQueuedPrompt places subagent_context unmarked after BP2" {
+    const alloc = std.testing.allocator;
+    const subagent_ctx = "<subagent_role>\nworker\n</subagent_role>\n\n<subagent_instructions>\nbe brief\n</subagent_instructions>";
+    const cases = [_]struct { model: []const u8, markers: ?[]const u8, single_system: bool }{
+        .{ .model = "anthropic/claude-sonnet-4.6", .markers = "anthropic", .single_system = false },
+        .{ .model = "openai/gpt-5.6-luna", .markers = "openai", .single_system = false },
+        .{ .model = "alibaba/qwen3.8-max", .markers = null, .single_system = true },
+    };
+    for (cases) |case| {
+        const completions = [_]FakeCompletion{.{ .content = "Done" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.static_context_text = "static project context";
+        hooks.runtime_context_text = "runtime context tail";
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.subagent_context = subagent_ctx;
+        var job = fixture.job();
+        job.model = @constCast(case.model);
+        try runFakePrompt(&gateway, &hooks, config, job);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        if (case.single_system) {
+            var system_count: usize = 0;
+            var system_content: []const u8 = "";
+            for (prompt) |entry| {
+                try std.testing.expect(entry.object.get("providerOptions") == null);
+                if (std.mem.eql(u8, entry.object.get("role").?.string, "system")) {
+                    system_count += 1;
+                    system_content = entry.object.get("content").?.string;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), system_count);
+            var cursor: usize = 0;
+            for ([_][]const u8{ "system", "static project context", subagent_ctx, "runtime context tail" }) |needle| {
+                const found = std.mem.findPos(u8, system_content, cursor, needle) orelse return error.TestUnexpectedResult;
+                cursor = found + needle.len;
+            }
+        } else {
+            var marked_indices: std.ArrayList(usize) = .empty;
+            defer marked_indices.deinit(alloc);
+            var subagent_index: ?usize = null;
+            var runtime_index: ?usize = null;
+            for (prompt, 0..) |entry, idx| {
+                if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+                const content = entry.object.get("content").?.string;
+                if (entry.object.get("providerOptions")) |entry_options| {
+                    try std.testing.expect(entry_options.object.get(case.markers.?) != null);
+                    try marked_indices.append(alloc, idx);
+                }
+                if (std.mem.eql(u8, content, subagent_ctx)) {
+                    try std.testing.expect(entry.object.get("providerOptions") == null);
+                    subagent_index = idx;
+                } else if (std.mem.find(u8, content, "runtime context tail") != null) {
+                    runtime_index = idx;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), marked_indices.items.len);
+            try std.testing.expectEqualStrings("system", prompt[marked_indices.items[0]].object.get("content").?.string);
+            try std.testing.expect(std.mem.find(u8, prompt[marked_indices.items[1]].object.get("content").?.string, "static project context") != null);
+            const bp2 = marked_indices.items[1];
+            try std.testing.expectEqual(bp2 + 1, subagent_index.?);
+            try std.testing.expect(subagent_index.? < runtime_index.?);
+        }
+    }
+}
+
 test "processQueuedPrompt places transient overlay before history and current prompt" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "No" }};
@@ -10550,78 +10820,6 @@ test "processQueuedPrompt saves fx's own retry in the write before it goes out, 
     try std.testing.expectEqual(@as(?u32, 2), hooks.model_calls.items[0].next_try);
 }
 
-test "processQueuedPrompt shows a compaction asked for during a retry's wait after the failed call, in the order it saved them" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    // A /compact arrives while fx waits to send the request again.
-    hooks.compact_on_retrying = true;
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var turns: FollowUpCancel = .{};
-    turns.init();
-    var job = fixture.job();
-    job.history = &turns.history;
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
-        .{ .content = "Facts:\nF1 (T1): the build ran" },
-        .{ .content = "Facts:\nF2 (T1): the build ran" },
-        .{ .content = "Answered after the compaction" },
-    });
-    defer gateway.deinit();
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    const live = hooks.model_calls.items;
-    try std.testing.expect(live.len >= 3);
-    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
-    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
-    try std.testing.expectEqual(@as(?u32, 2), live[live.len - 1].recovered_on_try);
-    try expectReplayMatchesLive(&hooks);
-}
-
-test "processQueuedPrompt shows a failed call as an error when Esc ends the compaction before its retry goes out" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    // A /compact arrives while fx waits to send the request again.
-    hooks.compact_on_retrying = true;
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var turns: FollowUpCancel = .{};
-    turns.init();
-    var job = fixture.job();
-    job.history = &turns.history;
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
-        // Esc while the compaction runs, so try 2 never goes out.
-        .{ .cancel_before_output = true },
-    });
-    defer gateway.deinit();
-
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.index);
-    const live = hooks.model_calls.items;
-    try std.testing.expect(live.len >= 2);
-    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
-    try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
-    try expectReplayMatchesLive(&hooks);
-    try expectCallsBeforeTurnEnd(&hooks);
-}
-
 test "processQueuedPrompt shows a failed call before the turn's end when Esc ends the wait for its resend" {
     const alloc = std.testing.allocator;
     var gateway = FakeGateway.init(alloc, &.{
@@ -10711,29 +10909,36 @@ test "processQueuedPrompt shows a failure fx compacts and sends again inside a r
     turns.init();
     var job = fixture.job();
     job.history = &turns.history;
-    // fx retries the 503 as try 2; try 2 is too long, so fx compacts, in
-    // two notes requests, and sends it again inside try 2, which answers.
+    // fx retries the 503 as try 2; try 2 is too long, so fx compacts and
+    // sends it again inside try 2, which answers. The fixture's Claude asks
+    // its provider first for a block over the part an earlier request
+    // carried; the provider answers with no block, so fx writes its own
+    // summary, in two notes requests.
     var gateway = FakeGateway.init(alloc, &.{
         .{ .status = .service_unavailable, .retry_after_seconds = 1 },
         size_refusal,
+        .{ .content = "No block here." },
         .{ .content = "Facts:\nF1 (T1): the build ran" },
         .{ .content = "Facts:\nF2 (T1): the build ran" },
         .{ .content = "Answered after the compaction" },
     });
     defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
     const live = hooks.model_calls.items;
-    try std.testing.expectEqual(@as(usize, 5), live.len);
+    try std.testing.expectEqual(@as(usize, 6), live.len);
     try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
     try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
     try std.testing.expectEqual(@as(?u32, null), live[1].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[2].purpose);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[3].purpose);
-    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[4].outcome);
-    try std.testing.expectEqual(@as(?u32, 2), live[4].recovered_on_try);
-    try std.testing.expectEqual(@as(?u32, null), live[4].resent_as_try);
+    // The provider's block request, then fx's two notes requests.
+    for (live[2..5]) |row| try std.testing.expectEqual(types.ModelCallPurpose.compaction, row.purpose);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[2], "\"compaction\":{") != null);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[5].outcome);
+    try std.testing.expectEqual(@as(?u32, 2), live[5].recovered_on_try);
+    try std.testing.expectEqual(@as(?u32, null), live[5].resent_as_try);
+    try std.testing.expectEqualStrings("Answered after the compaction", hooks.finish_assistant_text.?);
     try expectReplayMatchesLive(&hooks);
 }
 
@@ -21067,4 +21272,87 @@ test "processQueuedPrompt clears sign_in_detail across resend retry so subsequen
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Backend exploded") != null);
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+/// Runs a GPT-6 turn whose second request compacts with the provider: one
+/// large earlier turn, two small ones, and a finished step of the turn in
+/// progress. Request 2 asks for the block; request 3 goes on after it.
+fn compactGpt6InTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, model: []const u8, old_assistant: []u8) !void {
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("older request") }, .assistant = @constCast("older answer"), .execution = .{ .tool_steps = &old_steps } } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("middle request") }, .assistant = @constCast("MIDDLE_FACT") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent request") }, .assistant = @constCast("RECENT_FACT") } },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 8_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    hooks.permission_decisions = &.{.once};
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "STEP_RESULT" } }};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+    try runFakePrompt(gateway, hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    try expectBodyContains(gateway, 2, "\"compactionTrigger\":true");
+}
+
+fn savedCompaction(hooks: *const FakeAgentRuntimeDeps) !types.CompactedSummaryHistoryTurn {
+    for (hooks.history_turns.items) |turn| switch (turn) {
+        .compacted_summary => |summary| return summary,
+        else => {},
+    };
+    return error.TestExpectedCompaction;
+}
+
+test "GPT-6.3 Astra's own block takes everything and no turn stays after it; another GPT-6 model keeps its newest turns" {
+    const alloc = std.testing.allocator;
+    const old_assistant = try alloc.alloc(u8, 60_000);
+    defer alloc.free(old_assistant);
+    @memset(old_assistant, 'a');
+    const step_calls = [_]ToolCall{toolCall("STEP_CALL", "read_file", "{\"path\":\"fixture.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &step_calls, .usage = .{ .input_tokens = 12_000, .output_tokens = 100 } },
+        .{ .finish_reason = .length, .usage = .{ .input_tokens = 22_000, .output_tokens = 1_000 } },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block, .generation_id = "gen_block", .usage = .{ .input_tokens = 12_000, .output_tokens = 400 } },
+        .{ .content = "Done", .usage = .{ .input_tokens = 2_000, .output_tokens = 200 } },
+    };
+
+    // Astra drops the reasoning of what follows its own block, so its block
+    // takes the whole request, the step in progress too, and only the
+    // turn's first message follows it.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try compactGpt6InTurn(&gateway, &hooks, "openai/gpt-6.3-astra", old_assistant);
+        const saved = try savedCompaction(&hooks);
+        try std.testing.expectEqual(@as(usize, 0), saved.kept_turns);
+        try std.testing.expectEqual(@as(usize, 3), saved.removed_turn_count);
+        for ([_][]const u8{ "MIDDLE_FACT", "RECENT_FACT", "STEP_RESULT" }) |text| {
+            try expectBodyContains(&gateway, 2, text);
+            try expectBodyNotContains(&gateway, 3, text);
+        }
+    }
+
+    // Sol keeps that reasoning, so its newest turns and the step stay after
+    // the block, as before.
+    {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try compactGpt6InTurn(&gateway, &hooks, "openai/gpt-6.1-sol", old_assistant);
+        for ([_][]const u8{ "MIDDLE_FACT", "RECENT_FACT", "STEP_RESULT" }) |text| {
+            try expectBodyNotContains(&gateway, 2, text);
+            try expectBodyContains(&gateway, 3, text);
+        }
+        const saved = try savedCompaction(&hooks);
+        try std.testing.expectEqual(@as(usize, 2), saved.kept_turns);
+        try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
+    }
 }
