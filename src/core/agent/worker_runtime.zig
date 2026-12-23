@@ -822,6 +822,9 @@ pub const QuestionPromptSource = enum {
     agent_question,
     route_recovery,
     mcp_elicitation,
+    /// fx asks before a typed `/compact` it runs itself, outside any turn
+    /// (`compaction_note.local_compaction_question`).
+    compaction,
 };
 
 const OwnedQuestionBatch = struct {
@@ -5904,6 +5907,10 @@ pub const WorkerRuntime = struct {
         return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery);
     }
 
+    pub fn requestCompactionAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .compaction);
+    }
+
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
         return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation);
     }
@@ -5986,8 +5993,12 @@ pub const WorkerRuntime = struct {
         self.pending_question_response = new_response;
         if (answers != null) {
             // A route-recovery picker's answer can end the turn; its asker
-            // marks the one that goes on (`markBeganWork`).
-            if (self.pending_question_shared.?.source != .route_recovery) self.began_work = true;
+            // marks the one that goes on (`markBeganWork`). A /compact's
+            // question belongs to no turn.
+            switch (self.pending_question_shared.?.source) {
+                .route_recovery, .compaction => {},
+                .agent_question, .mcp_elicitation => self.began_work = true,
+            }
             if (on_resume) |observer| observer.run(observer.ctx);
         }
         self.worker_cond.broadcast(io_mod.getIo());

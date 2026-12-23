@@ -474,6 +474,8 @@ pub const prepareFileLinks = inline_render.prepareFileLinks;
 pub const MarkdownProcessor = struct {
     file_links: ?*const FileTargets = null,
     line_buf: std.ArrayList(u8) = .empty,
+    /// Incremental O(1)-per-byte lookahead state for `line_buf`.
+    open_line_lookahead: bp.PendingLineLookahead = .empty,
     /// The current line with its control sequences written as visible text.
     safe_line: std.ArrayList(u8) = .empty,
     pending_top_level_line: std.ArrayList(u8) = .empty,
@@ -518,6 +520,7 @@ pub const MarkdownProcessor = struct {
 
     pub fn reset(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.clearAndFree(alloc);
+        self.open_line_lookahead = .empty;
         self.safe_line.clearAndFree(alloc);
         self.pending_top_level_line.clearAndFree(alloc);
         self.pipe_buf.clearAndFree(alloc);
@@ -542,6 +545,7 @@ pub const MarkdownProcessor = struct {
         var copy = MarkdownProcessor{
             .link_ids = link_ids,
             .file_links = self.file_links,
+            .open_line_lookahead = self.open_line_lookahead,
             .in_code_block = self.in_code_block,
             .code_fence = self.code_fence,
             .code_last_line_has_lf = self.code_last_line_has_lf,
@@ -716,6 +720,7 @@ pub const MarkdownProcessor = struct {
             self.code_buf.clearRetainingCapacity();
             self.code_language.clearRetainingCapacity();
             self.line_buf.clearRetainingCapacity();
+            self.open_line_lookahead = .empty;
             self.in_code_block = false;
             self.code_fence = null;
             self.code_last_line_has_lf = false;
@@ -723,6 +728,7 @@ pub const MarkdownProcessor = struct {
         if (self.in_pipe_block) {
             self.pipe_buf.clearRetainingCapacity();
             self.line_buf.clearRetainingCapacity();
+            self.open_line_lookahead = .empty;
             self.in_pipe_block = false;
             self.pipe_last_line_has_lf = false;
         }
@@ -882,8 +888,17 @@ pub const MarkdownProcessor = struct {
                 );
                 try self.handleModelLine(alloc, self.line_buf.items[0..line_end], true, out, completions);
                 self.line_buf.clearRetainingCapacity();
+                self.open_line_lookahead = .empty;
             } else {
                 try self.line_buf.append(alloc, byte);
+                self.open_line_lookahead = self.open_line_lookahead.advance(byte);
+                if (completions.thematic_rule != null and
+                    self.pending_top_level_line.items.len > 0 and
+                    !self.open_line_lookahead.couldWait())
+                {
+                    self.active_definition = false;
+                    try self.flushPendingTopLevelLine(alloc, out);
+                }
             }
         }
     }
@@ -916,6 +931,7 @@ pub const MarkdownProcessor = struct {
         if (self.line_buf.items.len > 0) {
             try self.handleModelLine(alloc, self.line_buf.items, false, out, completions);
             self.line_buf.clearRetainingCapacity();
+            self.open_line_lookahead = .empty;
         }
         try self.flushPendingTopLevelLine(alloc, out);
         if (had_partial_line and out.items.len > len_before and out.items[out.items.len - 1] == '\n') {
@@ -6660,10 +6676,17 @@ test "an open marker-only line never previews as a rule" {
         var tail: std.ArrayList(Event) = .empty;
         defer deinitEvents(alloc, &tail);
         _ = try processor.renderProvisional(alloc, &tail);
+        for (committed.items) |event| {
+            if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
+        }
         for (tail.items) |event| {
             if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
         }
-        const shown = try displayOf(alloc, tail.items);
+        const shown_committed = try displayOf(alloc, committed.items);
+        defer alloc.free(shown_committed);
+        const shown_tail = try displayOf(alloc, tail.items);
+        defer alloc.free(shown_tail);
+        const shown = try std.mem.concat(alloc, u8, &.{ shown_committed, shown_tail });
         defer alloc.free(shown);
         try std.testing.expectEqualStrings("w1\n", shown);
     }
@@ -6709,10 +6732,17 @@ test "an open marker line that gains text previews as text, not as a rule" {
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
     _ = try processor.renderProvisional(alloc, &tail);
+    for (committed.items) |event| {
+        try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
+    }
     for (tail.items) |event| {
         try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
     }
-    const shown = try displayOf(alloc, tail.items);
+    const shown_committed = try displayOf(alloc, committed.items);
+    defer alloc.free(shown_committed);
+    const shown_tail = try displayOf(alloc, tail.items);
+    defer alloc.free(shown_tail);
+    const shown = try std.mem.concat(alloc, u8, &.{ shown_committed, shown_tail });
     defer alloc.free(shown);
     // "****w5" opens emphasis with no partner yet, so it waits.
     try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
@@ -7308,6 +7338,163 @@ test "indented code block heldBlockRaw handles short non-indented partial prose 
             const got_display = try displayOf(alloc, committed.items);
             defer alloc.free(got_display);
             try std.testing.expectEqualStrings(ref_display, got_display);
+        }
+    }
+}
+
+test "tiny terminal scrollback: pending top-level line flushes as soon as open line rules out setext and definition" {
+    const alloc = std.testing.allocator;
+
+    // 1. Completed line followed by an open prose line must flush immediately without waiting for `\n`.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(
+            alloc,
+            &processor,
+            "STREAM-LINE-A first\nSTREAM-LINE-B second\nSTREAM-PARTIAL-MID long open tail",
+            &committed,
+        );
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "STREAM-LINE-A first\n") != null);
+        try std.testing.expect(std.mem.find(u8, joined.items, "STREAM-LINE-B second\n") != null);
+    }
+
+    // 2. A valid setext prefix (`---` or `===`) keeps the pending line held until `\n` turns it into a heading.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Heading Title\n---", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, "\n", &committed);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "Heading Title") != null);
+        try std.testing.expect(std.mem.find(u8, joined.items, "---") == null);
+    }
+
+    // 3. A definition list marker (`: `) keeps pending term held until `\n` renders it as a definition.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Term\n: def", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try commitCollect(alloc, &processor, "\n", &committed);
+        try std.testing.expect(committed.items.len > 0);
+    }
+
+    // 4. A dash followed by non-dash text (`- item`) rules out setext on `'i'` and flushes the pending line immediately.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Para line\n- item", &committed);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        for (committed.items) |ev| switch (ev) {
+            .text => |t| try joined.appendSlice(alloc, t),
+            else => {},
+        };
+        try std.testing.expect(std.mem.find(u8, joined.items, "Para line\n") != null);
+    }
+}
+
+test "tiny terminal scrollback: long whitespace and underline open lines after prose stay O(N)" {
+    const alloc = std.testing.allocator;
+    // Check 4 KiB first so a quadratic regression fails fast, then verify 256 KiB
+    // in both 1-byte and single-chunk delivery.
+    for ([_]usize{ 4 * 1024, 256 * 1024 }) |size| {
+        for ([_]u8{ ' ', '-' }) |fill| {
+            const payload_line = try alloc.alloc(u8, size);
+            defer alloc.free(payload_line);
+            @memset(payload_line, fill);
+
+            // Large chunk.
+            {
+                var processor = MarkdownProcessor{};
+                defer processor.deinit(alloc);
+                var committed: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &committed);
+                try commitCollect(alloc, &processor, "Pending prose\n", &committed);
+                const before = bp.test_lookahead_byte_steps;
+                try commitCollect(alloc, &processor, payload_line, &committed);
+                const steps = bp.test_lookahead_byte_steps - before;
+                try std.testing.expect(steps <= size * 2);
+                try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+                try commitCollect(alloc, &processor, "x", &committed);
+                try std.testing.expect(committed.items.len > 0);
+            }
+
+            // 1-byte chunks (first 4 KiB).
+            if (size == 4 * 1024) {
+                var processor = MarkdownProcessor{};
+                defer processor.deinit(alloc);
+                var committed: std.ArrayList(Event) = .empty;
+                defer deinitEvents(alloc, &committed);
+                try commitCollect(alloc, &processor, "Pending prose\n", &committed);
+                const before = bp.test_lookahead_byte_steps;
+                for (payload_line) |b| {
+                    try commitCollect(alloc, &processor, &.{b}, &committed);
+                }
+                const steps = bp.test_lookahead_byte_steps - before;
+                try std.testing.expect(steps <= size * 2);
+            }
+        }
+    }
+}
+
+test "tiny terminal scrollback: PendingLineLookahead matches full-scan oracle on random prefixes" {
+    const oracle = struct {
+        fn couldWait(prefix: []const u8) bool {
+            if (prefix.len == 0) return true;
+            if (prefix[0] == ':') return true;
+            var level: ?usize = null;
+            for (prefix) |byte| {
+                if (byte == ' ' or byte == '\t' or byte == '\r') continue;
+                const next_level: usize = switch (byte) {
+                    '=' => 1,
+                    '-' => 2,
+                    else => return false,
+                };
+                if (level) |existing| {
+                    if (existing != next_level) return false;
+                } else {
+                    level = next_level;
+                }
+            }
+            return true;
+        }
+    }.couldWait;
+
+    const alphabet = " \t\r=-:a#|`*>\x00\xff";
+    var prng = std.Random.DefaultPrng.init(0x7306_0324_a5b6);
+    const rand = prng.random();
+    var buf: [64]u8 = undefined;
+
+    for (0..1000) |_| {
+        const len = rand.uintLessThan(usize, buf.len + 1);
+        for (0..len) |i| buf[i] = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        var state: bp.PendingLineLookahead = .empty;
+        try std.testing.expectEqual(oracle(&.{}), state.couldWait());
+        for (0..len) |i| {
+            state = state.advance(buf[i]);
+            try std.testing.expectEqual(oracle(buf[0 .. i + 1]), state.couldWait());
         }
     }
 }

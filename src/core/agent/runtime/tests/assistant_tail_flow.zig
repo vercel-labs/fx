@@ -610,18 +610,21 @@ test "text_and_tail delivers committed text and replacement tail atomically and 
     try std.testing.expectEqual(@as(usize, 1), cap.tail_only_calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
 
-    // Second line commits "first line\n" and leaves "second line\nthird" as tail in ONE atomic call.
+    // Second chunk commits "first line\nsecond line\n" (once "third" rules out
+    // setext/definition) and leaves "third" as tail in ONE atomic call.
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "second line\nthird");
     try std.testing.expectEqual(@as(usize, 1), cap.atomic_calls);
     try std.testing.expectEqual(@as(usize, 1), cap.tail_only_calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
-    try std.testing.expectEqualStrings("first line\n", cap.committed.items);
-    try std.testing.expectEqualStrings("second line\nthird", cap.last_tail.items);
+    try std.testing.expectEqualStrings("first line\nsecond line\n", cap.committed.items);
+    try std.testing.expectEqualStrings("third", cap.last_tail.items);
 
-    // Failure in text_and_tail must free update without leaking.
+    // Failure in text_and_tail must trigger rollback, keep committed unchanged, and free update without leaking.
     cap.fail_next = true;
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, " more\nfourth");
+    try std.testing.expect(!cap.fail_next);
     try std.testing.expectEqual(@as(usize, 1), cap.atomic_calls);
+    try std.testing.expectEqualStrings("first line\nsecond line\n", cap.committed.items);
 }
 
 test "unaccepted response-language text is never drawn as a staged tail before rejection or tool start" {

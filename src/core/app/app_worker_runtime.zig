@@ -2308,7 +2308,7 @@ pub fn Runtime(comptime App: type) type {
                                         agent,
                                         agent.worker.activeTurnId(),
                                         switch (question_snapshot.source) {
-                                            .agent_question, .mcp_elicitation => .question,
+                                            .agent_question, .mcp_elicitation, .compaction => .question,
                                             .route_recovery => .route_recovery,
                                         },
                                     );
@@ -5779,6 +5779,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
+        .{ .source = .compaction, .expected = .question },
         .{ .source = .route_recovery, .expected = .route_recovery },
     };
 

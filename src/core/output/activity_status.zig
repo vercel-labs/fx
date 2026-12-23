@@ -61,7 +61,7 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
 /// app and over ACP.
 pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.stopped_by_hook) return "";
-    if (feedback.scheduled) return "Context will be compacted before your next message.";
+    if (feedback.declined) return "Compaction cancelled.";
     if (feedback.publication == .uncertain)
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
     if (feedback.publication == .committed)
@@ -122,6 +122,10 @@ test "a compaction stopped by a PreCompact hook has no label, and a plain no-op 
     // The compactor found no turns to compact (`compactor.compact`), the same
     // as a compaction that chose none.
     try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(compaction_activity.failure(error.NothingToCompact, .summary, false)));
+}
+
+test "a /compact the person answered No to says it was cancelled, with no try-again" {
+    try std.testing.expectEqualStrings("Compaction cancelled.", compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
 }
 
 const ActivityPart = struct {
