@@ -1318,7 +1318,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         arena,
         call.name,
         reason,
-        if (outcome.auto_review_result) |result| result.rationale else null,
+        if (outcome.auto_review_result) |result|
+            result.rationale
+        else if (reason == .review_evidence_incomplete)
+            outcome.review_explanation
+        else
+            null,
         outcome.auto_review_failure,
     ) };
 }

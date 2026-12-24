@@ -11976,7 +11976,12 @@ fn permissionDeniedModelOutput(
             alloc,
             tool_name,
             reason,
-            if (outcome.auto_review_result) |result| result.rationale else null,
+            if (outcome.auto_review_result) |result|
+                result.rationale
+            else if (reason == .review_evidence_incomplete)
+                outcome.review_explanation
+            else
+                null,
             outcome.auto_review_failure,
         ),
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
