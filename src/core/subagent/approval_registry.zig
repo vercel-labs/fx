@@ -486,6 +486,39 @@ pub const Registry = struct {
         return false;
     }
 
+    /// Refuses `child_id`'s single noted worker request `worker_request_id`
+    /// with `feedback` without touching other children or newer requests.
+    /// Returns true when the worker accepted the denial.
+    pub fn refuseChildNoted(self: *Registry, child_id: []const u8, worker_request_id: u64, feedback: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        if (self.closed) {
+            self.mutex.unlock(io_mod.getIo());
+            return false;
+        }
+        var match: ?usize = null;
+        for (self.bindings.items, 0..) |binding, idx| {
+            if (binding.worker_request_id == worker_request_id and std.mem.eql(u8, binding.child_id, child_id) and binding.noted) {
+                match = idx;
+                break;
+            }
+        }
+        const index = match orelse {
+            self.mutex.unlock(io_mod.getIo());
+            return false;
+        };
+        const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
+            self.mutex.unlock(io_mod.getIo());
+            debug_trace.logf("subagent", "approval refusal skipped child={s} err={s}", .{ child_id, @errorName(err) });
+            return false;
+        };
+        var feedback_owned = true;
+        const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+            debug_trace.logf("subagent", "approval refusal failed child={s} err={s}", .{ child_id, @errorName(err) });
+            return false;
+        };
+        return outcome == .accepted;
+    }
+
     /// Whether this root has at least one request waiting and every one of
     /// its requests has had its note posted. False for a request still being
     /// noted, so the fallback never counts one main was not told of.

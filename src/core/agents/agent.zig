@@ -230,6 +230,9 @@ pub const Agent = struct {
     /// One of its turns ended while it wasn't on screen, and it hasn't been
     /// shown since. Main loop only.
     finished_unseen: bool = false,
+    /// How this agent's most recent finished turn ended, or null before any
+    /// turn finishes. Main loop only.
+    last_turn_outcome: ?types.TurnPresentationOutcome = null,
     /// For a subagent, the instance at the top of its tree, whose provider,
     /// approvals, and authority its tree starts from. Set once on the main
     /// loop, under the app's permission authority lock, before the
