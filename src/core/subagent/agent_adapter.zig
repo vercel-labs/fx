@@ -133,6 +133,9 @@ const Context = struct {
     /// This run as the agent its commands' `fx mcp call` acts for, or 0
     /// where no bridge exists (`McpCallRun`).
     mcp_call: McpCallRun = .{},
+    /// Whether this run offers `ask_user_question` (directly or behind
+    /// toolbox) after projection and profile filtering.
+    questions_answerable: bool = false,
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -460,6 +463,11 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
+    context.questions_answerable = childOffersQuestionTool(
+        config.tool_context.tool_registry,
+        child_tool_names,
+        child_behind,
+    );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
     const child_prompt = try childPrompt(
@@ -679,6 +687,23 @@ pub fn childFunctions(
     var kept: std.ArrayList(model_tool_schema.FunctionSchema) = .empty;
     for (functions) |function| if (childSees(registry, shown, function.name)) try kept.append(alloc, function);
     return kept.items;
+}
+
+fn childOffersQuestionTool(
+    registry: tool_dispatch.Registry,
+    advertised: []const []const u8,
+    behind: []const []const u8,
+) bool {
+    if (listsQuestionTool(registry, advertised)) return true;
+    return toolbox.isAdvertised(advertised) and listsQuestionTool(registry, behind);
+}
+
+fn listsQuestionTool(registry: tool_dispatch.Registry, names: []const []const u8) bool {
+    for (names) |name| {
+        const tool = registry.lookup(name) orelse continue;
+        if (tool.executor_kind == .ask_user_question) return true;
+    }
+    return false;
 }
 
 fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.TurnCancel) agent_runtime.AgentRuntimeDeps {
@@ -1034,11 +1059,143 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
+        .questions_answerable = tool_ctx.questions_go_to_parent and context.questions_answerable,
         // The mode the child's tool calls resolve now, as its hooks report
         // it, so a change during the turn reaches the model at its next step.
         .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
         .model = model,
     }, arena, messages);
+}
+
+test "childOffersQuestionTool matches direct, toolbox-behind, toolbox-denied, and excluded availability" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const registry = builtin_tools.registry;
+    const empty_registry: tool_dispatch.Registry = .{};
+
+    // Direct advertisement.
+    try std.testing.expect(childOffersQuestionTool(registry, &.{ "read_file", "ask_user_question" }, &.{}));
+    // Behind toolbox when toolbox is advertised.
+    try std.testing.expect(childOffersQuestionTool(registry, &.{ "read_file", toolbox.tool_name }, &.{"ask_user_question"}));
+    // Behind toolbox when toolbox is denied or omitted.
+    try std.testing.expect(!childOffersQuestionTool(registry, &.{"read_file"}, &.{"ask_user_question"}));
+    // ask_user_question denied or excluded (neither direct nor behind toolbox).
+    try std.testing.expect(!childOffersQuestionTool(registry, &.{ "read_file", toolbox.tool_name }, &.{}));
+    // Unregistered name does not count (checks executor_kind == .ask_user_question).
+    try std.testing.expect(!childOffersQuestionTool(empty_registry, &.{"ask_user_question"}, &.{}));
+
+    // Profile filtering removes ask_user_question before the check.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parent_tools = [_][]const u8{ "read_file", "ask_user_question" };
+    const no_ask_tools = [_][]const u8{ "*", "!ask_user_question" };
+    const no_ask_profile: profiles.Profile = .{ .name = "no-ask", .description = "", .source = .home, .tools = &no_ask_tools };
+    const filtered = try childToolNames(arena, &parent_tools, registry, .{ .profile = .{ .value = &no_ask_profile, .behind = &.{} } });
+    try std.testing.expect(!childOffersQuestionTool(registry, filtered, &.{}));
+    const with_ask_profile: profiles.Profile = .{ .name = "with-ask", .description = "", .source = .home, .tools = &parent_tools };
+    const kept = try childToolNames(arena, &parent_tools, registry, .{ .profile = .{ .value = &with_ask_profile, .behind = &.{} } });
+    try std.testing.expect(childOffersQuestionTool(registry, kept, &.{}));
+}
+
+test "appendRuntimeContext forwards questions_answerable while keeping interactive false" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+        fn appendTransient(input: context_contract.TransientContextInput, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) context_contract.ProviderError!void {
+            const summary = try arena.print("interactive={} answerable={}", .{ input.interactive, input.questions_answerable });
+            try messages.append(arena, .{ .role = .system, .content = summary });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("question-note-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const provider = context_contract.Provider{
+        .id = "test.subagent_question_note",
+        .gather_project_context_fn = context_contract.empty_provider.gather_project_context_fn,
+        .select_applicable_project_context_fn = context_contract.empty_provider.select_applicable_project_context_fn,
+        .append_static_fn = context_contract.empty_provider.append_static_fn,
+        .append_transient_fn = Hooks.appendTransient,
+    };
+    const registry = context_contract.Registry{ .default_provider = provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .auto,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+        },
+        .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
+        .system_prompt = "",
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    var context: Context = .{
+        .config = config,
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 0,
+    };
+    const tool_ctx = context.toolContext();
+    try std.testing.expect(!tool_ctx.interactive);
+    try std.testing.expect(tool_ctx.questions_go_to_parent);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var off: std.ArrayList(types.ChatMessage) = .empty;
+    try appendRuntimeContext(&context, arena, "parent-model", &off);
+    try std.testing.expectEqual(@as(usize, 1), off.items.len);
+    try std.testing.expectEqualStrings("interactive=false answerable=false", off.items[0].content.?);
+
+    context.questions_answerable = true;
+    var on: std.ArrayList(types.ChatMessage) = .empty;
+    try appendRuntimeContext(&context, arena, "parent-model", &on);
+    try std.testing.expectEqual(@as(usize, 1), on.items.len);
+    try std.testing.expectEqualStrings("interactive=false answerable=true", on.items[0].content.?);
 }
 
 fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) !void {
