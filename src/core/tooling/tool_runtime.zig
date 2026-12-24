@@ -7326,6 +7326,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .ephemeral_command_replay = &store,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -7507,6 +7508,7 @@ test "run_command timeout returns model-visible failure" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &capability,
     };
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
