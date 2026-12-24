@@ -31,6 +31,7 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso.pipeline import (
+    OUTLINER_SUFFIX_LOG,
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
     PipelinePaths,
@@ -76,16 +77,29 @@ OPTIMIZE_FLAGS = (
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
-# These passes must run on the unit tests and must not skip the module.
+# These passes must run on every target's unit tests and must not skip the module.
 REQUIRED_PASSES = (
+    "sparse-constants",
+    "overlay-constants",
     "zero-fill-globals",
     "compact-error-names",
     "tail-merge-strings",
     "cold-memops",
     "merge-similar-cold",
     "compress-cold-rodata",
+    "overlay-pointer-constants",
     "cold-frame-pointer",
 )
+
+# Target-specific passes invoked by `rewrite_sparse_constants` for `unit_tests`.
+TARGET_REQUIRED_PASSES: dict[str, tuple[str, ...]] = {
+    linux.ARM64.TARGET: ("cold-arm64-scheduling",),
+}
+
+
+def required_passes(target: str) -> tuple[str, ...]:
+    """Return every IR size pass required to run without skipping on `target`."""
+    return (*REQUIRED_PASSES, *TARGET_REQUIRED_PASSES.get(target, ()))
 
 # This bounds only the run of the prebuilt test binary, which takes about
 # six minutes in CI, so it stays well under CI's limit for compile and run.
@@ -273,6 +287,18 @@ def require_pass_applied(paths: PipelinePaths, name: str) -> dict[str, object]:
     return summary
 
 
+def _read_outliner_suffix_summary(paths: PipelinePaths) -> dict[str, object]:
+    """Read `outliner-suffix.json` written during AArch64 object emission."""
+    log_path = paths.logs / OUTLINER_SUFFIX_LOG
+    try:
+        summary = json.loads(log_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise PgsoError(f"outliner-suffix left no summary in {log_path}: {error}") from error
+    if not isinstance(summary, dict):
+        raise PgsoError(f"outliner-suffix printed a summary that is not a JSON object in {log_path}")
+    return summary
+
+
 def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, object]:
     """Transform `paths.bitcode` and relink it as `paths.candidate_binary`.
 
@@ -301,7 +327,7 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     )
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
-    passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
+    passes = {name: require_pass_applied(paths, name) for name in required_passes(toolchain.target)}
     run_with_zeroext_i16(
         toolchain,
         paths,
@@ -310,9 +336,23 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
             lambda enable: _link_transformed(toolchain, staged, enable_outliner_suffix=enable),
         ),
     )
+    aarch64 = toolchain.target in (linux.ARM64.TARGET, macos.TARGET)
     zeroext = zeroext_i16_evidence(paths)["fx"]
-    if zeroext is not None:
+    if aarch64:
+        if zeroext is None:
+            raise PgsoError("zeroext-i16 left no summary for transformed unit tests")
+        if zeroext.get("fallback") or not zeroext.get("applied"):
+            reason = zeroext.get("fallback_reason") or "unknown reason"
+            raise PgsoError(f"zeroext-i16 fell back on transformed unit tests: {reason}")
         passes["zeroext-i16"] = zeroext
+    elif zeroext is not None:
+        passes["zeroext-i16"] = zeroext
+    if aarch64 and getattr(toolchain, "llvm_mc", None) is not None:
+        suffix = _read_outliner_suffix_summary(paths)
+        if suffix.get("fallback") or not suffix.get("applied"):
+            reason = suffix.get("fallback_reason") or "unknown reason"
+            raise PgsoError(f"outliner-suffix fell back on transformed unit tests: {reason}")
+        passes["outliner-suffix"] = suffix
     return passes
 
 

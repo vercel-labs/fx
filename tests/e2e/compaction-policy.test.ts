@@ -1664,3 +1664,153 @@ test("next estimate grows from a lower same-turn input token count rather than c
     session.cleanup();
   }
 }, 120_000);
+
+type PromptMessage = { role: string; content: unknown };
+
+function stripCompactedBlocks(messages: PromptMessage[]): string {
+  return JSON.stringify(messages).replace(/<compacted_conversation>[\s\S]*?<\/compacted_conversation>/g, "");
+}
+
+async function runMidTurnStepTail(withPriorTurn: boolean) {
+  const root = mkdtempSync(join(tmpdir(), `fx-step-tail-${withPriorTurn ? "t2" : "t1"}-`));
+  const home = join(root, "home");
+  const cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const pad = (n: number) => String(n).padStart(2, "0");
+  // Non-whitespace lines keep token estimation predictable (1 token per 4 bytes
+  // plus the line number prefix added by read_file). With context_window 120k,
+  // max_tokens 8k (usable 112k), auto_compact_percent 80 (compact_at 89.6k),
+  // and ~5k fixed tokens, room is ~17.5k and floor(0.4 * room) is ~7k tokens:
+  // enough for ~6 of the ~1k-token small steps, while 100% of room fits all.
+  const bigCount = 6;
+  const smallCount = 14;
+  const files: string[] = [];
+  for (let n = 1; n <= bigCount; n++) {
+    const name = `big-${pad(n)}.txt`;
+    const body = `BIG_STEP_${pad(n)}:${"b".repeat(227)}\n` + `${"b".repeat(239)}\n`.repeat(199);
+    writeFileSync(join(cwd, name), body, { mode: 0o600 });
+    files.push(name);
+  }
+  for (let n = 1; n <= smallCount; n++) {
+    const name = `small-${pad(n)}.txt`;
+    const body = `TAIL_STEP_${pad(n)}:${"s".repeat(226)}\n` + `${"s".repeat(239)}\n`.repeat(15);
+    writeFileSync(join(cwd, name), body, { mode: 0o600 });
+    files.push(name);
+  }
+  const model = "fixture/compaction-tail";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase: "seed" | "tail" = withPriorTurn ? "seed" : "tail";
+  let nextFile = 0;
+  let summaryCalls = 0;
+  const postCompactionPrompts: PromptMessage[][] = [];
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw) as { tools?: unknown[]; toolChoice?: { type?: string }; prompt?: PromptMessage[] };
+    const userText = lastUserText(request);
+    if (
+      (request.tools?.length === 0 && request.toolChoice?.type === "none") ||
+      userText.includes("Write the compaction notes") ||
+      userText.includes("Your notes")
+    ) {
+      summaryCalls += 1;
+      const headings = turnHeadings(userText);
+      return finalTextWithoutUsage(headings.length > 0 ? turnNotes(headings, "compacted earlier reads.") : "Turn in progress\nIn between: compacted earlier reads.");
+    }
+    if (phase === "seed") return finalTextWithoutUsage("TINY_TURN_ONE_REPLY");
+    const prompt = request.prompt ?? [];
+    if (JSON.stringify(prompt).includes("<compacted_conversation>")) {
+      postCompactionPrompts.push(prompt);
+      return finalTextWithoutUsage("TAIL_DONE");
+    }
+    if (nextFile >= files.length) return finalTextWithoutUsage("NO_COMPACTION");
+    const path = files[nextFile]!;
+    nextFile += 1;
+    return fakeGatewayToolCall(`read_${nextFile}`, "read_file", { path });
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 120_000, max_tokens: 8_000 }] });
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+    FX_HOME: join(home, ".fx"),
+    TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-step-tail",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_MODEL: model,
+    FX_AUTO_COMPACT_PERCENT: "80",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+  };
+  async function ask(args: string[], label: string) {
+    const stdout = join(root, `${label}.stdout`);
+    const stderr = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--json", ...args], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    let code: number;
+    try { code = await child.exited; } finally { clearTimeout(timer); }
+    const errText = readFileSync(stderr, "utf8");
+    expect(code, errText).toBe(0);
+    return JSON.parse(readFileSync(stdout, "utf8").trim().split("\n").at(-1)!) as { session_id: string; output?: string; final_output?: string };
+  }
+  try {
+    let sessionId: string | undefined;
+    if (withPriorTurn) {
+      const seed = await ask(["TINY_TURN_ONE_PROMPT"], "seed");
+      expect(seed.output ?? seed.final_output).toBe("TINY_TURN_ONE_REPLY");
+      expect(summaryCalls).toBe(0);
+      sessionId = seed.session_id;
+      phase = "tail";
+    }
+    const result = await ask(sessionId ? ["--resume", sessionId, "Read the fixture files in order."] : ["Read the fixture files in order."], "tail");
+    expect(result.output ?? result.final_output).toBe("TAIL_DONE");
+    expect(postCompactionPrompts).toHaveLength(1);
+    const checkpoints = endedLogLines(home, result.session_id).filter((line: { kind?: string }) => line.kind === "compacted");
+    expect(checkpoints).toHaveLength(1);
+
+    const prompt = postCompactionPrompts[0]!;
+    const fullText = JSON.stringify(prompt);
+    const outsideText = stripCompactedBlocks(prompt);
+    const toolMessages = prompt.filter((message) => message.role === "tool");
+    const toolText = JSON.stringify(toolMessages);
+    expect(toolText).not.toContain("<compacted_conversation>");
+
+    if (withPriorTurn) {
+      expect(fullText).toContain("TINY_TURN_ONE_PROMPT");
+      expect(outsideText).not.toContain("TINY_TURN_ONE_PROMPT");
+      expect(outsideText).not.toContain("TINY_TURN_ONE_REPLY");
+    }
+
+    const smallReadBeforeCompaction = nextFile - bigCount;
+    expect(smallReadBeforeCompaction).toBeGreaterThanOrEqual(10);
+    expect(smallReadBeforeCompaction).toBeLessThanOrEqual(smallCount);
+
+    const keptBig = Array.from({ length: bigCount }, (_, i) => i + 1).filter((n) => toolText.includes(`BIG_STEP_${pad(n)}:`));
+    expect(keptBig).toEqual([]);
+    expect(outsideText).not.toContain("BIG_STEP_");
+
+    const keptSmall = Array.from({ length: smallCount }, (_, i) => i + 1).filter((n) => toolText.includes(`TAIL_STEP_${pad(n)}:`));
+    const expectedSuffix = Array.from({ length: keptSmall.length }, (_, i) => smallReadBeforeCompaction - keptSmall.length + 1 + i);
+    expect(keptSmall).toEqual(expectedSuffix);
+    for (let n = 1; n <= smallReadBeforeCompaction - keptSmall.length; n++) {
+      expect(outsideText).not.toContain(`TAIL_STEP_${pad(n)}:`);
+    }
+    expect(keptSmall.length, `keptSmall=${JSON.stringify(keptSmall)} of ${smallReadBeforeCompaction}`).toBeGreaterThanOrEqual(4);
+    expect(keptSmall.length, `keptSmall=${JSON.stringify(keptSmall)} of ${smallReadBeforeCompaction}`).toBeLessThanOrEqual(8);
+    expect(keptSmall.length).toBeLessThan(smallReadBeforeCompaction);
+  } finally {
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("mid-turn automatic compaction keeps a bounded suffix of recent tool steps in a lone turn", async () => {
+  await runMidTurnStepTail(false);
+}, 30_000);
+
+test("mid-turn automatic compaction keeps a bounded suffix of recent tool steps when a later turn outgrows the kept budget", async () => {
+  await runMidTurnStepTail(true);
+}, 30_000);

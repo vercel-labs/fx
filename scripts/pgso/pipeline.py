@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -81,7 +81,7 @@ from scripts.zig_imports import display
 # such as a loop that only exits by returning an error. It warns and goes on, so
 # profile use allows exactly this warning; any other stderr still stops the build.
 _RETURN_PATH_WARNING = re.compile(
-    r"warning: \S+: Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+    r"warning: .+?: Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
 )
 # A few such functions cost little; many would mean the profile no longer fits
 # the code, so past this the build stops instead of quietly getting worse.
@@ -128,6 +128,13 @@ GENERATION_FLAGS = (
     "--pgo-temporal-instrumentation",
     "-pgo-kind=pgo-instr-gen-pipeline",
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>",
+)
+
+# Keep up to 1000 temporal profile traces when merging (LLVM's default is 100)
+# so larger training corpora do not discard most startup-order traces.
+TEMPORAL_PROFILE_TRACE_RESERVOIR_SIZE = 1000
+TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG = (
+    f"--temporal-profile-trace-reservoir-size={TEMPORAL_PROFILE_TRACE_RESERVOIR_SIZE}"
 )
 
 # Apply the profile to the whole program before outlining, so the outliner
@@ -210,8 +217,10 @@ IR_OUTLINER_FLAGS = (
 IR_OUTLINER_ROUNDS = 8
 
 # The platform adds the symbols that stay external (`public_api_flags`).
+# `opt` already verifies input and output unless `-disable-verify` is passed,
+# so omit a trailing `verify` pass that would run `VerifierPass` twice.
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -219,9 +228,10 @@ OUTLINE_CLEANUP_FLAGS = (
 BITCODE_MAGICS = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
 
 # Drop the constants that `ir_size.py sparse-constants` left without uses and
-# the ones `ir_size.py overlay-constants` replaced with aliases.
+# the ones `ir_size.py overlay-constants` replaced with aliases. `opt` already
+# verifies input and output unless `-disable-verify` is passed.
 SPARSE_CLEANUP_FLAGS = (
-    "-passes=globaldce,verify",
+    "-passes=globaldce",
 )
 
 BENCHMARK_USE_FLAGS = (
@@ -1255,7 +1265,11 @@ def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
         )
 
 
-def parse_compiler_runtime(output: str) -> pathlib.Path:
+def parse_compiler_runtime(
+    output: str,
+    *,
+    cwd: pathlib.Path | None = None,
+) -> pathlib.Path:
     lines = tuple(line.strip() for line in output.splitlines() if line.strip())
     link_lines = tuple(line for line in lines if line.startswith("zig ld "))
     unknown_lines = tuple(
@@ -1267,17 +1281,42 @@ def parse_compiler_runtime(output: str) -> pathlib.Path:
         raise PgsoError(
             "unexpected compiler runtime probe output; expected one zig ld line"
         )
-    matches = re.findall(
-        r"(?<![^\s\"'])(/[^\s\"']*libcompiler_rt\.a)(?![^\s\"'])",
+    if cwd is None:
+        matches = re.findall(
+            r"(?<![^\s\"'])(/[^\s\"']*libcompiler_rt\.a)(?![^\s\"'])",
+            link_lines[0],
+        )
+        unique = tuple(dict.fromkeys(matches))
+        if len(unique) != 1:
+            raise PgsoError(
+                "compiler runtime probe must contain exactly one absolute "
+                f"libcompiler_rt.a path; found {len(unique)}"
+            )
+        return pathlib.Path(unique[0])
+    # Zig 0.17 prints paths inside ZIG_GLOBAL_CACHE_DIR relative to cwd even
+    # when ZIG_GLOBAL_CACHE_DIR itself is absolute (for example
+    # cache/global/o/.../libcompiler_rt.a when cwd is paths.root).
+    base = resolved(cwd, "compiler runtime probe working directory")
+    raw_matches = re.findall(
+        r"(?<![^\s\"'])((?:[^\s\"']*/)?libcompiler_rt\.a)(?![^\s\"'])",
         link_lines[0],
     )
-    unique = tuple(dict.fromkeys(matches))
-    if len(unique) != 1:
+    found_paths: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    for raw in raw_matches:
+        candidate = pathlib.Path(raw)
+        if not candidate.is_absolute():
+            candidate = resolved(base / candidate, "Zig compiler runtime archive")
+        key = resolved(candidate, "Zig compiler runtime archive")
+        if key not in seen:
+            seen.add(key)
+            found_paths.append(candidate)
+    if len(found_paths) != 1:
         raise PgsoError(
             "compiler runtime probe must contain exactly one absolute "
-            f"libcompiler_rt.a path; found {len(unique)}"
+            f"libcompiler_rt.a path; found {len(found_paths)}"
         )
-    return pathlib.Path(unique[0])
+    return found_paths[0]
 
 
 def validate_archive_unchanged(
@@ -1309,11 +1348,14 @@ def _discover_compiler_runtime(
             str(paths.instrumented / "runtime-probe"),
         ),
         cwd=paths.root,
-        env=os.environ.copy(),
+        env=zig_build_env(paths),
         timeout_s=120,
         log_path=paths.logs / "compiler-runtime-probe.json",
     )
-    archive = parse_compiler_runtime(result.stdout + "\n" + result.stderr)
+    archive = parse_compiler_runtime(
+        result.stdout + "\n" + result.stderr,
+        cwd=paths.root,
+    )
     _require_nonempty_file(archive, "Zig compiler runtime archive")
     return archive
 
@@ -1492,6 +1534,7 @@ def _merge_profiles(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 "-o",
                 str(temporary),
                 *(str(path) for path in inputs),
@@ -1737,7 +1780,7 @@ def exempt_cold_startup_functions(
     exempt = (startup & cold) - benchmark_functions
 
     text_profile = paths.logs / "production.proftext"
-    profdata("merge", "--text", str(paths.merged_profile), "-o", str(text_profile),
+    profdata("merge", "--text", TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, str(paths.merged_profile), "-o", str(text_profile),
              log_name="production-to-text.json")
     filtered, removed = remove_profile_records(read_text(text_profile, "production text profile"), exempt)
     if removed != exempt:
@@ -1783,9 +1826,12 @@ def collect_no_merge_functions(
     *,
     benchmark_profiles: Sequence[pathlib.Path] = (),
     startup_scenarios: Sequence[str] = (),
+    allowed_functions: Collection[str] | None = None,
 ) -> pathlib.Path | None:
     """Write every function executed by a benchmark or startup profile to
-    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched."""
+    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched.
+    When `allowed_functions` is given, drop names absent from it (for example
+    benchmark-only functions not defined in `fx`)."""
     profiles: list[tuple[str, pathlib.Path]] = []
     for index, profile in enumerate(benchmark_profiles):
         _require_nonempty_file(profile, "benchmark training profile")
@@ -1829,6 +1875,12 @@ def collect_no_merge_functions(
         if paths.selector == "fx":
             raise PgsoError("benchmark and startup profiles executed no functions")
         return None
+    if allowed_functions is not None:
+        excluded &= set(allowed_functions)
+        if not excluded:
+            if paths.selector == "fx":
+                raise PgsoError("benchmark and startup profiles executed no allowed functions")
+            return None
     write_text(
         paths.no_merge_functions,
         "".join(f"{name}\n" for name in sorted(excluded)),
@@ -2698,8 +2750,11 @@ def _converge_cold_pre_minsize(
     stage_dir: pathlib.Path,
     ctx: _ColdPreMinsizeContext,
     attempts_counter: list[int],
+    *,
+    check_stderr: Callable[[str], None] | None = None,
 ) -> tuple[pathlib.Path, dict[str, Any], set[str], int]:
     """Iterate profile-use rounds until warnings clear and hot `-O2` sets stabilize."""
+    validate_stderr = check_stderr or check_profile_use_stderr
     candidate_bc = stage_dir / "candidate.bc"
     cold_mark = set(ctx.cold_mark)
     pinned_unmarked: set[str] = set()
@@ -2740,7 +2795,7 @@ def _converge_cold_pre_minsize(
                 emit_progress(f"warning: {message}")
                 raise PgsoError(message)
             require_zero_hash_warnings(stderr)
-            check_profile_use_stderr(stderr)
+            validate_stderr(stderr)
             _require_bitcode_header(candidate_bc)
             cand_info = _inspect_bitcode_functions(
                 toolchain,
@@ -2788,7 +2843,7 @@ def _converge_cold_pre_minsize(
             break
         if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
             require_zero_hash_warnings(probe_stderr)
-            check_profile_use_stderr(probe_stderr)
+            validate_stderr(probe_stderr)
             raise PgsoError(
                 f"cold pre-minsize did not converge within {COLD_PRE_MINSIZE_MAX_ROUNDS} rounds"
             )
@@ -2982,6 +3037,7 @@ def _refine_cold_pre_minsize(
     no_outline_functions: pathlib.Path | None,
     no_merge_functions: pathlib.Path | None,
     baseline_return_path_warnings: set[str] | None = None,
+    check_stderr: Callable[[str], None] | None = None,
 ) -> tuple[str, ...]:
     """Run single-module cold pre-minsize refinement; fall back to base on any guard trip."""
     protected = (
@@ -3025,8 +3081,9 @@ def _refine_cold_pre_minsize(
                 "cold pre-minsize summary",
             )
             return tuple(sorted(ctx.base_hot))
+        converge_kwargs: dict[str, Any] = {} if check_stderr is None else {"check_stderr": check_stderr}
         candidate_bc, cand_info, cold_mark, attempts_used = _converge_cold_pre_minsize(
-            toolchain, paths, stage_dir, ctx, attempts_counter
+            toolchain, paths, stage_dir, ctx, attempts_counter, **converge_kwargs
         )
         return _verify_and_finalize_cold_pre_minsize(
             toolchain, paths, stage_dir, ctx, candidate_bc, cand_info, cold_mark, attempts_used
@@ -3199,6 +3256,7 @@ def apply_profile(
     hot_no_outline: tuple[str, ...] = ()
     if production:
         if enable_cold_pre_minsize:
+            refine_kwargs: dict[str, Any] = {} if stderr_check is None else {"check_stderr": stderr_check}
             hot_no_outline = _refine_cold_pre_minsize(
                 toolchain,
                 paths,
@@ -3211,6 +3269,7 @@ def apply_profile(
                 baseline_return_path_warnings=extract_return_path_warning_functions(
                     profile_use.stderr
                 ),
+                **refine_kwargs,
             )
         else:
             hot_no_outline = _inspect_hot_functions(toolchain, paths)
