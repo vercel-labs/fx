@@ -747,6 +747,40 @@
       "test_file": "tui-native-clear-recovery.test.ts"
     },
     {
+      "name": "verify-network-chaos-sandbox",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-chaos-sandbox.test.ts"
+      ],
+      "test_file": "network-chaos-sandbox.test.ts"
+    },
+    {
+      "name": "verify-network-recovery-rsi",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-recovery-rsi.test.ts"
+      ],
+      "test_file": "network-recovery-rsi.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-network-recovery-rsi",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-network-recovery-rsi.test.ts"
+      ],
+      "test_file": "tui-network-recovery-rsi.test.ts"
+    },
+    {
       "name": "verify-tui-gateway-stream-lifecycle",
       "argv": [
         "bun",
@@ -1304,6 +1338,17 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-tui-cache-warming-stop",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-cache-warming-stop.test.ts"
+      ],
+      "test_file": "tui-cache-warming-stop.test.ts"
     },
     {
       "name": "verify-subagent-failure-diagnostics",

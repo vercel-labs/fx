@@ -4,6 +4,7 @@ const testing_fifo = @import("testing_fifo.zig");
 const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 
@@ -14,9 +15,10 @@ var real_io: ?std.Io = null;
 
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
-// `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
-// returning it, so a second builder would race with the first. The other
-// threads read the finished value after `fallback_phase` turns `ready`.
+// `net_connect.wrap`, `os_errors.wrap`, and `net_steps.wrap` each write one
+// vtable there before returning it, so a second builder would race with the
+// first. The other threads read the finished value after `fallback_phase`
+// turns `ready`.
 var fallback_io: std.Io = undefined;
 
 const FallbackPhase = enum(u8) { empty, building, ready };
@@ -46,10 +48,11 @@ pub fn setIo(zio: std.Io) void {
 
 /// `zio` with fx's process spawn on Darwin and fx's TCP connect, with the
 /// errno kept for `/trace` when a network read, write, receive, send, or DNS
-/// lookup returns `error.Unexpected`, and with each task and group wait
-/// reported to the input loop guard.
+/// lookup returns `error.Unexpected`, with each DNS lookup timed for
+/// `/trace`, and with each task and group wait reported to the input loop
+/// guard.
 fn processIo(zio: std.Io) std.Io {
-    return input_loop_guard.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio))));
+    return input_loop_guard.wrap(net_steps.wrap(os_errors.wrap(net_connect.wrap(process_io_for(builtin.target.os.tag, zio)))));
 }
 
 /// Tests only: `getIo` returns `zio`, as given, until `restoreIoForTest`
@@ -303,6 +306,29 @@ test "process I/O keeps the errno behind a network read that std reports as Unex
     } else {
         try std.testing.expectEqualStrings("NOTSOCK", notes[0].errnoName().?);
     }
+}
+
+test "process I/O times a DNS lookup as a net step and skips an IP address" {
+    if (comptime !net_steps.supported) return error.SkipZigTest;
+    const io = processIo(std.testing.io);
+    net_steps.reset(io);
+    defer net_steps.reset(io);
+
+    var canonical: [std.Io.net.HostName.max_len]u8 = undefined;
+    // localhost resolves from the hosts file, with no network.
+    for ([_][]const u8{ "localhost", "127.0.0.1" }) |text| {
+        var results: [8]std.Io.net.HostName.LookupResult = undefined;
+        var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
+        const name: std.Io.net.HostName = try .init(text);
+        try name.lookup(io, &queue, .{ .port = 443, .canonical_name_buffer = &canonical });
+    }
+
+    var steps: [net_steps.capacity]net_steps.Step = undefined;
+    try std.testing.expectEqual(@as(usize, 1), net_steps.snapshot(io, &steps));
+    try std.testing.expectEqual(net_steps.Kind.lookup, steps[0].kind);
+    try std.testing.expectEqualStrings("localhost", steps[0].target());
+    try std.testing.expectEqual(net_steps.Result.ok, steps[0].result);
+    try std.testing.expect(steps[0].started_at_ms > 0);
 }
 
 test "non-Darwin process I/O keeps the original vtable" {
