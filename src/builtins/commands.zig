@@ -1,11 +1,16 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const experiment_build = @import("../core/config/experiment_build.zig");
 const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const experiments = @import("../core/config/experiments.zig");
 const doctor_areas = @import("../core/cli/doctor_areas.zig");
-const intercom = @import("../core/intercom/intercom.zig");
+
+// Matches `src/core/intercom/sys.zig` (`supported`); kept local because libfx
+// reaches `commands.zig` and may not import `src/core/intercom/`, while
+// intercom stays std-only for standalone lab drivers.
+const intercom_supported = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
 
 const Allocator = std.mem.Allocator;
 
@@ -198,7 +203,7 @@ const session_subcommands_with_child = if (experiment_build.included)
     session_subcommands_base ++ session_subcommands_experimental
 else
     session_subcommands_base;
-const session_subcommands = if (experiment_build.native and intercom.supported)
+const session_subcommands = if (experiment_build.native and intercom_supported)
     session_subcommands_with_child ++ session_subcommands_walkie_talkie
 else
     session_subcommands_with_child;
@@ -957,7 +962,7 @@ const top_level_packed = command_specs.packCatalog(.{
     .config_parse = &config_parse_option_docs,
     .session = &session_option_docs,
     .session_fork = &session_fork_option_docs,
-    .session_send = if (experiment_build.native and intercom.supported) &session_send_option_docs else &.{},
+    .session_send = if (experiment_build.native and intercom_supported) &session_send_option_docs else &.{},
     .acp = &acp_option_docs,
     .pr = &pr_option_docs,
     .replay = &replay_option_docs,
@@ -1011,7 +1016,7 @@ pub fn topLevelRegistry() TopLevelRegistry {
     if (comptime !experiment_build.included) return top_level_registry;
     var registry = top_level_registry;
     if (!experiments.on(.child_cooperation)) registry = registry.withoutChildCooperation();
-    if (comptime experiment_build.native and intercom.supported) {
+    if (comptime experiment_build.native and intercom_supported) {
         if (!experiments.on(.walkie_talkie)) registry = registry.withoutWalkieTalkie();
     }
     return registry;
@@ -1440,7 +1445,7 @@ test "packed command registries match source tables entry by entry" {
     try expectPackedOptionsEqual(&launch_wide_option_docs, launch_wide_options);
     try expectPackedOptionsEqual(&config_parse_option_docs, config_parse_options);
     try expectPackedOptionsEqual(&hook_parse_option_docs, hook_parse_options);
-    if (experiment_build.native and intercom.supported) {
+    if (experiment_build.native and intercom_supported) {
         try expectPackedOptionsEqual(&session_send_option_docs, session_send_options);
     }
     try expectPackedOptionsEqual(&mcp_add_option_docs, mcp_add_options);

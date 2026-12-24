@@ -1637,6 +1637,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 for (owned, messages) |message, *copy| copy.* = .{
                     .text = try arena.dupe(u8, message.text),
                     .author = message.author,
+                    .peer_tainted = message.peer_tainted,
                     .input_id = message.input_id,
                     .peer_mentions = if (comptime @FieldType(worker_runtime.SteeringMessage, "peer_mentions") != void)
                         try agent_mentions.dupeRefs(arena, message.peer_mentions)
