@@ -546,22 +546,26 @@ def _check_measurements_section(items: object, phase: str, expected_names: Seque
         req = item.get("requested_samples")
         if type(req) is not int or req < min_samples:
             errors.append(f"{label}: {phase}.{name}.requested_samples {req!r} < {min_samples}")
+        required_samples = max(min_samples, req) if type(req) is int else min_samples
         if not _is_exact_int(item.get("control_failures"), 0):
             errors.append(f"{label}: {phase}.{name}.control_failures must be 0, got {item.get('control_failures')!r}")
         if not _is_exact_int(item.get("candidate_failures"), 0):
             errors.append(f"{label}: {phase}.{name}.candidate_failures must be 0, got {item.get('candidate_failures')!r}")
+        item_errors = item.get("errors")
+        if not isinstance(item_errors, list) or len(item_errors) != 0:
+            errors.append(f"{label}: {phase}.{name}.errors must be empty list, got {item_errors!r}")
         ctrl_s = item.get("control_samples")
         cand_s = item.get("candidate_samples")
         if (
             not isinstance(ctrl_s, list)
             or not isinstance(cand_s, list)
-            or len(ctrl_s) < min_samples
-            or len(cand_s) < min_samples
+            or len(ctrl_s) < required_samples
+            or len(cand_s) < required_samples
             or not all(_is_finite_number(x) and float(x) > 0 for x in ctrl_s)
             or not all(_is_finite_number(x) and float(x) > 0 for x in cand_s)
         ):
             errors.append(
-                f"{label}: {phase}.{name} samples missing or below minimum {min_samples} "
+                f"{label}: {phase}.{name} samples missing or below required {required_samples} "
                 f"(control={len(ctrl_s) if isinstance(ctrl_s, list) else type(ctrl_s).__name__}, "
                 f"candidate={len(cand_s) if isinstance(cand_s, list) else type(cand_s).__name__})"
             )

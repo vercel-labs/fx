@@ -1291,8 +1291,18 @@ class FastReleaseGuardTests(unittest.TestCase):
         )
         assert_rejected(
             lambda m: m["evidence"]["startup"][0].__setitem__("control_samples", []),
-            "samples missing or below minimum",
+            "samples missing or below required",
             "A9-empty-control-samples",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["startup"][0].__setitem__("requested_samples", qualify.TAIL_SAMPLES + 50),
+            "samples missing or below required",
+            "A9b-fewer-samples-than-requested",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["startup"][0].__setitem__("errors", ["timeout"]),
+            "errors must be empty list",
+            "A9c-nonempty-errors-list",
         )
         # A10: missing comparison or comparison.passed=False
         assert_rejected(
