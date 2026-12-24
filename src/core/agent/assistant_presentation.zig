@@ -1198,7 +1198,7 @@ pub const MarkdownProcessor = struct {
         if (try block_render.writeListLine(alloc, line, line_has_lf, .right_aligned, out, &fs, self.link_ids, self.inlineMode(line_has_lf))) {
             if (bp.parseOrderedList(line)) |item| {
                 try self.open_ordered_items.append(alloc, .{
-                    .content_column = item.indent.len + item.marker.len + 1,
+                    .content_column = block_render.listIndentColumns(item.indent) + item.marker.len + 1,
                     .shift = shift + block_render.orderedMarkerPad(item.marker),
                 });
             }
@@ -1209,10 +1209,13 @@ pub const MarkdownProcessor = struct {
     }
 
     /// Returns how far padded ordered markers move `line`, first closing the
-    /// open items it is not indented into. Blank lines keep items open.
+    /// open items it is not indented into. Blank lines keep items open. The
+    /// indent counts each tab to the next stop of 4 columns, as a list's
+    /// indent draws it, so a tab-nested item stays in its item as its
+    /// space twin does (FXC-4308).
     fn orderedItemShift(self: *MarkdownProcessor, line: []const u8) usize {
         if (tu.isBlankMarkdownLine(line)) return 0;
-        const indent = line.len - tu.leftTrim(line).len;
+        const indent = block_render.listIndentColumns(line[0 .. line.len - tu.leftTrim(line).len]);
         while (self.open_ordered_items.last()) |item| {
             if (indent >= item.content_column) return item.shift;
             _ = self.open_ordered_items.pop();
@@ -3780,10 +3783,13 @@ test "tab indented fence inside a list item closes on a tab indented fence" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "1. item\n\t```\n\tcode\n\t```\n\tprose after\n", &out);
+    // The tab indents the prose to column 4, past the item's text at column
+    // 3, so the prose stays in the item and takes its shift, as its space
+    // twin `   prose after` does (FXC-4308).
     try std.testing.expectEqualStrings(
         "  \x1b[2m1.\x1b[22m item\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22mcode\n" ++
-            "\tprose after\n",
+            "  \tprose after\n",
         out.items,
     );
 }
@@ -3842,6 +3848,64 @@ test "blockquote renders headings and list items inside the quote" {
             "\x1b[2m\xe2\x94\x82 \x1b[22m" ++ shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m done\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22mplain\n",
         out.items,
+    );
+}
+
+// From #6019's deep review (FXC-4308): a list item's indent kept its tabs,
+// whose width hangs on the column the terminal draws them at, so the reply
+// wrap did not read the marker after them, and the item's rows went on at the
+// quote's rail or the row's start.
+test "a list item's indent draws each tab as spaces to the next stop of 4 columns" {
+    const alloc = std.testing.allocator;
+    const Case = struct { markdown: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .markdown = "> \t- one\n", .want = "\x1b[2m\xe2\x94\x82 \x1b[22m    \x1b[2m\xe2\x80\xa2 \x1b[22mone\n" },
+        .{ .markdown = "\t- two\n", .want = "    \x1b[2m\xe2\x80\xa2 \x1b[22mtwo\n" },
+        .{ .markdown = " \t- three\n", .want = "    \x1b[2m\xe2\x80\xa2 \x1b[22mthree\n" },
+        .{ .markdown = "  \t \t- four\n", .want = "        \x1b[2m\xe2\x80\xa2 \x1b[22mfour\n" },
+        .{ .markdown = "> \t\t1. five\n", .want = "\x1b[2m\xe2\x94\x82 \x1b[22m        \x1b[2m1.\x1b[22m five\n" },
+        .{ .markdown = "\t- [ ] six\n", .want = "    \x1b[2m\xe2\x98\x90 \x1b[22msix\n" },
+    }) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.markdown)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, case.markdown, &out);
+        try std.testing.expectEqualStrings(case.want, out.items);
+    }
+}
+
+// From #6320's gate (FXC-4308): the open ordered items read a line's indent
+// in bytes, so `\t- child` under `1. parent` was 1 column deep, closed the
+// item, and drew its bullet 2 columns left of its space twin's, and a later
+// line under the parent lost the item's shift too.
+test "a tab-nested line under an ordered item stays in it as its space twin does" {
+    const alloc = std.testing.allocator;
+    const Twins = struct { tabs: []const u8, spaces: []const u8 };
+    const twins = [_]Twins{
+        .{ .tabs = "1. parent alpha\n\t- child\n\n   later paragraph\n", .spaces = "1. parent alpha\n    - child\n\n   later paragraph\n" },
+        // The sibling is 5 columns deep, short of the nested item's text at 7.
+        .{ .tabs = "1. parent\n\t1. nested\n\t   - grandchild\n\t - sibling\n   later\n", .spaces = "1. parent\n    1. nested\n       - grandchild\n     - sibling\n   later\n" },
+        .{ .tabs = "\t1. indented parent\n\t\t- child\n", .spaces = "    1. indented parent\n        - child\n" },
+    };
+    var outs: [twins.len][2]std.ArrayList(u8) = @splat(.{ .empty, .empty });
+    defer for (&outs) |*pair| for (pair) |*out| out.deinit(alloc);
+    for (twins, &outs) |pair, *rendered| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(pair.tabs)});
+        for ([_][]const u8{ pair.tabs, pair.spaces }, rendered) |markdown, *out| {
+            var processor = MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            try processor.push(alloc, markdown, out);
+        }
+        try std.testing.expectEqualStrings(rendered[1].items, rendered[0].items);
+    }
+    try std.testing.expectEqualStrings(
+        "  \x1b[2m1.\x1b[22m parent alpha\n" ++
+            "      \x1b[2m\xe2\x80\xa2 \x1b[22mchild\n" ++
+            "\n" ++
+            "     later paragraph\n",
+        outs[0][0].items,
     );
 }
 

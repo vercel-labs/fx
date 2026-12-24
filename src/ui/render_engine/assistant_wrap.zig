@@ -3368,6 +3368,49 @@ test "wrapAssistantText keeps a list item's marker in a quote on its first row a
     }
 }
 
+// From #6019's deep review (FXC-4308): MarkdownProcessor wrote a list item's
+// indent tabs as they were, and the wrap reads a list marker after spaces
+// only, so `> \t- …` went on at the rail, the bullet could take a row alone,
+// and a mark after the item's own tab drew on the tab's blanks.
+test "a tab-indented list item's rows go on under its text, in a quote or not" {
+    const alloc = std.testing.allocator;
+    const presentation = @import("../../core/agent/assistant_presentation.zig");
+    const Case = struct { tabbed: []const u8, spaced: []const u8 };
+    var rendered: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&rendered) |*text| text.deinit(alloc);
+    for ([_]Case{
+        .{ .tabbed = "> \t- alpha beta gamma delta\n", .spaced = ">     - alpha beta gamma delta\n" },
+        .{ .tabbed = "> \t- \t\u{301}abc def ghi\n", .spaced = ">     - \t\u{301}abc def ghi\n" },
+        .{ .tabbed = "\t- alpha beta gamma delta\n", .spaced = "    - alpha beta gamma delta\n" },
+        .{ .tabbed = "- one\n\t- nested alpha beta gamma\n", .spaced = "- one\n    - nested alpha beta gamma\n" },
+        .{ .tabbed = "> \t1. alpha beta gamma delta\n", .spaced = ">     1. alpha beta gamma delta\n" },
+    }) |case| {
+        for ([_][]const u8{ case.tabbed, case.spaced }, &rendered) |markdown, *text| {
+            var processor = presentation.MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            text.clearRetainingCapacity();
+            try processor.push(alloc, markdown, text);
+            text.items.len = std.mem.trimEnd(u8, text.items, "\n").len;
+        }
+        for ([_]u16{ 14, 20 }) |cols| for ([_]bool{ false, true }) |transcript| {
+            errdefer std.debug.print("{f} at {d} columns, transcript {}\n", .{ std.zig.fmtString(case.tabbed), cols, transcript });
+            var wrapped: [2][]u8 = undefined;
+            for (&rendered, &wrapped) |text, *rows| rows.* = if (transcript)
+                try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null)
+            else
+                try wrapAssistantText(alloc, text.items, cols);
+            defer for (wrapped) |rows| alloc.free(rows);
+            // The tabs take the columns of the spaces that Markdown counts
+            // for them, so the item wraps as with those spaces.
+            try std.testing.expectEqualStrings(wrapped[1], wrapped[0]);
+            try expectNoMarkOnRowBlanks(wrapped[0], cols);
+        };
+    }
+    const quoted = try wrapTranscriptAssistantTextInterruptible(alloc, "\x1b[2m\xe2\x94\x82 \x1b[22m    \x1b[2m\xe2\x80\xa2 \x1b[22malpha beta gamma delta", 20, null);
+    defer alloc.free(quoted);
+    try std.testing.expectEqualStrings("  \x1b[2m\xe2\x94\x82 \x1b[22m    \x1b[2m\xe2\x80\xa2 \x1b[22malpha beta\n  \x1b[2m\xe2\x94\x82 \x1b[22m      gamma\n  \x1b[2m\xe2\x94\x82 \x1b[22m      delta", quoted);
+}
+
 test "wrapAssistantText preserves bold SGR across wrap boundary" {
     const alloc = std.testing.allocator;
     const input = "\x1b[1mabcdef\x1b[22m";
@@ -4484,6 +4527,14 @@ const rendered_line_markers = [_][]const u8{
     "\x1b[2m  \x1b[22m",
     "\x1b[2m\xe2\x80\xa2\x1b[0m\x1b[2m \x1b[0m\x1b[2m\x1b[22m",
     "  ",
+    // A quoted list item, an ordered task, a quoted list item that a tick
+    // ended in after its bullet, whose restore is each SGR of the line, and
+    // a quoted item that a tab indents, as MarkdownProcessor writes it
+    // (FXC-4308).
+    "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m\xe2\x80\xa2 \x1b[22m",
+    "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22m",
+    "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m\xe2\x80\xa2\x1b[0m\x1b[2m\x1b[22m\x1b[2m \x1b[22m",
+    "\x1b[2m\xe2\x94\x82 \x1b[22m    \x1b[2m\xe2\x80\xa2 \x1b[22m",
 };
 
 // The runs here start at each column near
@@ -5603,6 +5654,13 @@ const prose_wrap_pieces = [_]struct { bytes: []const u8, kind: ProseWrapPieceKin
     .{ .bytes = "\n\x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m", .kind = .line_break },
     .{ .bytes = "\n\x1b[2m[1] \x1b[22m", .kind = .line_break },
     .{ .bytes = "\n  ", .kind = .line_break },
+    // The quote and list markers together, an ordered task, and a quoted
+    // list item that a tick ended in after its bullet, whose restore is
+    // each SGR of the line (FXC-4308).
+    .{ .bytes = "\n\x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2022} \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m\u{2502} \x1b[22m    \x1b[2m\u{2022} \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m12.\x1b[22m \x1b[2m\u{2610} \x1b[22m", .kind = .line_break },
+    .{ .bytes = "\n\x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2022}\x1b[0m\x1b[2m\x1b[22m\x1b[2m \x1b[22m", .kind = .line_break },
 };
 
 /// The marks in `prose_wrap_pieces`, which the text without marks leaves out.
