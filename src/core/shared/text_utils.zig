@@ -6248,7 +6248,7 @@ test "maskSecrets masks a whole key of every shape that more token bytes follow"
     const arena = arena_state.allocator();
     const keys = [_][]const u8{
         "vck_" ++ repeat("Fk0", 18) ++ "ab",
-        "vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG",
+        "vca_" ++ repeat("Fk0_Fk1-", 7),
         "AIzaSyD-fake0fake1fake2fake3fake4fake56",
         "ya29.a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
         "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
@@ -6288,7 +6288,7 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
         // A Vercel token is its start and 56 letters and digits; some
         // scanners also let its body hold `_` and `-`.
         .{ .input = "key vck_" ++ repeat("Ab3", 18) ++ "Xy ok", .masked = "key [redacted] ok" },
-        .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
+        .{ .input = "key vca_" ++ repeat("Fk0_Fk1-", 7) ++ " ok", .masked = "key [redacted] ok" },
         // A Google API key is `AIza` and 35 bytes.
         .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
         // A shorter run with a capital or a digit is part of a key, as a

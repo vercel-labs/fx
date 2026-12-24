@@ -4642,6 +4642,86 @@ test "consecutive cut replies keep configured, auto, and fitted effort without l
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
+test "output_limit_cut trace records effective next effort across fitted, unread, and anchored turns" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const low_high = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const Case = struct {
+        model: []const u8,
+        listed: []const types.ReasoningEffort,
+        anchor: ?types.ReasoningEffort,
+        asked: types.ReasoningEffort,
+        wire_reasoning: ?[]const u8,
+        wire_update: ?[]const u8,
+        trace_effort: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .model = "model-a", .listed = &low_high, .anchor = null, .asked = effort("max"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = null, .trace_effort = "effort=high" },
+        .{ .model = "model-a", .listed = &.{}, .anchor = null, .asked = effort("high"), .wire_reasoning = null, .wire_update = null, .trace_effort = "effort=auto" },
+        .{ .model = "model-a", .listed = &low_high, .anchor = null, .asked = effort("high"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = null, .trace_effort = "effort=high" },
+        .{ .model = "openai/gpt-6.1-sol", .listed = &gpt6_efforts, .anchor = effort("high"), .asked = .auto, .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = "\"reasoningEffortUpdate\":\"medium\"", .trace_effort = "effort=medium" },
+        .{ .model = "openai/gpt-6.1-sol", .listed = &gpt6_efforts, .anchor = effort("high"), .asked = effort("medium"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = "\"reasoningEffortUpdate\":\"medium\"", .trace_effort = "effort=medium" },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-effort.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = case.model,
+            .capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(case.listed) },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .length },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var history = [_]HistoryTurn{turnThatAsked(case.anchor orelse .auto)};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(case.model);
+        job.agent_settings.effort = case.asked;
+        if (case.anchor != null) job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        if (case.wire_reasoning) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "\"reasoning\":");
+        }
+        if (case.wire_update) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+        }
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        var cuts: usize = 0;
+        var lines = std.mem.splitScalar(u8, trace, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "event=output_limit_cut") != null) {
+                cuts += 1;
+                try std.testing.expect(std.mem.find(u8, line, case.trace_effort) != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), cuts);
+    }
+}
+
 const switch_claude = "anthropic/claude-fable-5.2";
 const switch_other_gpt6 = "openai/gpt-6-sol";
 const switch_overrides = [_]ModelCapabilityOverride{
@@ -20544,6 +20624,102 @@ test "processQueuedPrompt raises an unset limit once after a cut reply and keeps
         try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     }
+}
+
+test "processQueuedPrompt omits unset retry maxOutputTokens when observed output exceeds fallback" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        catalog_listed: bool,
+        window: u32,
+        limit: ?u32,
+        observed: u64,
+        retry_json: ?[]const u8,
+        trace_raised: []const u8,
+        raised_metric: ?u32,
+        notice: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 1_000, .retry_json = "\"maxOutputTokens\":32000", .trace_raised = "raised_to=32000", .raised_metric = 32_000, .notice = "The next requests allow 32000 output tokens." },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 32_000, .retry_json = "\"maxOutputTokens\":32000", .trace_raised = "raised_to=32000", .raised_metric = 32_000, .notice = "The next requests allow 32000 output tokens." },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 32_001, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 1_000_000, .limit = null, .observed = 90_000, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = @as(u64, std.math.maxInt(u32)) + 1, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 256_000, .limit = 16_000, .observed = 1_000, .retry_json = "\"maxOutputTokens\":16000", .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 256_000, .limit = 16_000, .observed = 50_000, .retry_json = "\"maxOutputTokens\":16000", .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+    };
+    for (cases) |case| {
+        diagnostics.resetForTest();
+        defer diagnostics.resetForTest();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-floor.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = "provider/model",
+            .capabilities = .{ .catalog_listed = case.catalog_listed, .context_window = case.window, .max_output_tokens = case.limit },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .content = "partial", .finish_reason = .length, .usage = .{ .output_tokens = case.observed } },
+            .{ .content = " done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("provider/model");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        if (case.retry_json) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "\"maxOutputTokens\"");
+        }
+        var stops: [1]diagnostics.OutputLimitStop = undefined;
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotOutputLimitStops(&stops));
+        try std.testing.expectEqual(case.raised_metric, stops[0].raisedTo());
+        if (case.notice) |expected| {
+            try expectShownText(&hooks, expected);
+        } else {
+            for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, "The next requests allow") == null);
+        }
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, case.trace_raised) != null);
+    }
+
+    // A shorter second cut after an over-fallback cut keeps the limit unset instead of lowering it.
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/model",
+        .capabilities = .{ .context_window = 256_000, .max_output_tokens = null },
+    }};
+    const completions = [_]FakeCompletion{
+        .{ .content = "part1 ", .finish_reason = .length, .usage = .{ .output_tokens = 90_000 } },
+        .{ .content = "part2 ", .finish_reason = .length, .usage = .{ .output_tokens = 1_000 } },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("provider/model");
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    for (0..3) |index| try expectBodyNotContains(&gateway, index, "\"maxOutputTokens\"");
 }
 
 test "processQueuedPrompt joins an answer cut at its output limit with the reply that finishes it" {
