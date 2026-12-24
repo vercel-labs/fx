@@ -2887,7 +2887,7 @@ fn commitMutationStateWithReconciliationSource(
     if (comptime hasNotebookField(Runtime, "derived")) {
         self.notebook.derived.takeNotes(&shadow.notebook.derived);
         if (!preserves_entry_prefix) {
-            derived.noteAt(&self.notebook, if (prefix_divergence == 0 or next_entries.len == 0) 0 else derived.turnStart(next_entries, @min(prefix_divergence - 1, next_entries.len - 1)));
+            derived.noteAt(&self.notebook, derived.turnStart(next_entries, prefix_divergence -| 1));
         }
     }
     std.mem.swap(@TypeOf(self.notebook.entries), &self.notebook.entries, &shadow.notebook.entries);
