@@ -139,6 +139,7 @@ test {
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
+    _ = @import("core/tooling/tool_result_limits.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/glob_pattern.zig");
