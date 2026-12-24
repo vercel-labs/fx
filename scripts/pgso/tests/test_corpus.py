@@ -1461,10 +1461,123 @@ class PgsoCorpusTests(unittest.TestCase):
             run_corpus(corpus, binary, profile_dir, output / "merged.profdata", toolchain=object(), command_runner=command_runner, profile_merger=profile_merger)
         self.assertEqual("training corpus profile merge failed: llvm-profdata merge failed", str(raised.exception))
         self.assertEqual(["the staged merge /tmp/x could not be removed"], raised.exception.__notes__)
-        self.assertEqual(
-            "profile merge failed: llvm-profdata merge failed\nthe staged merge /tmp/x could not be removed",
-            raised.exception.result.results[-1].error,
+        # Passed scenario results stay passed instead of misattributing the corpus merge error.
+        self.assertEqual(1, len(raised.exception.result.results))
+        self.assertEqual("passed", raised.exception.result.results[0].status)
+        self.assertEqual(1, raised.exception.result.results[0].raw_profiles)
+        self.assertIsNone(raised.exception.result.results[0].error)
+        self.assertEqual(0, raised.exception.result.merged_raw_profiles)
+
+    def test_run_corpus_empty_scenarios_does_not_crash_on_merge(self) -> None:
+        corpus = self.make_corpus()
+        output = self.root / "empty-output"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "empty-fx"
+        binary.write_bytes(b"instrumented")
+        merges: list[object] = []
+
+        def profile_merger(*args):
+            merges.append(args)
+            return 0
+
+        result = run_corpus(
+            corpus,
+            binary,
+            profile_dir,
+            output / "merged.profdata",
+            toolchain=object(),
+            profile_merger=profile_merger,
         )
+        self.assertEqual((), result.results)
+        self.assertEqual(0, result.merged_raw_profiles)
+        self.assertEqual([], merges)
+
+    def test_run_corpus_rejects_bool_and_non_int_workers(self) -> None:
+        corpus = self.make_corpus(self.make_scenario("first"))
+        output = self.root / "bad-workers-output"
+        binary = self.root / "bad-workers-fx"
+        binary.write_bytes(b"instrumented")
+        for bad in (True, False, "4", 1.5, 0, -2):
+            with self.subTest(workers=bad), self.assertRaisesRegex(
+                PgsoError, "training corpus workers must be at least 1"
+            ):
+                run_corpus(
+                    corpus,
+                    binary,
+                    output / "profiles" / "raw",
+                    output / "merged.profdata",
+                    toolchain=object(),
+                    workers=bad,  # type: ignore[arg-type]
+                )
+
+    def test_parallel_failure_preserves_completed_sibling_results(self) -> None:
+        import threading
+
+        corpus = self.make_corpus(self.make_scenario("fast"), self.make_scenario("broken"))
+        output = self.root / "parallel-partial"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "parallel-partial-fx"
+        binary.write_bytes(b"instrumented")
+        fast_done = threading.Event()
+
+        def command_runner(argv, **kwargs):
+            env = kwargs["env"]
+            if "broken" in env["LLVM_PROFILE_FILE"]:
+                fast_done.wait(timeout=5)
+                raise PgsoError("broken scenario boom")
+            raw = pathlib.Path(env["LLVM_PROFILE_FILE"].replace("%m", "m").replace("%p", "1").replace("%c", ""))
+            raw.write_bytes(b"profile")
+            fast_done.set()
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.25)
+
+        with self.assertRaises(CorpusRunError) as raised:
+            run_corpus(
+                corpus,
+                binary,
+                profile_dir,
+                output / "merged.profdata",
+                toolchain=object(),
+                command_runner=command_runner,
+                workers=2,
+            )
+        by_name = {item.name: item for item in raised.exception.result.results}
+        self.assertIn("fast", by_name)
+        self.assertEqual("passed", by_name["fast"].status)
+        self.assertEqual(1, by_name["fast"].raw_profiles)
+        self.assertIn("broken", by_name)
+        self.assertEqual("failed", by_name["broken"].status)
+
+    def test_sequential_multi_run_failure_records_elapsed_seconds(self) -> None:
+        import dataclasses
+
+        scenario = dataclasses.replace(self.make_scenario("multi"), profile_runs=2)
+        corpus = self.make_corpus(scenario)
+        output = self.root / "seq-elapsed"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "seq-elapsed-fx"
+        binary.write_bytes(b"instrumented")
+        calls = 0
+
+        def command_runner(argv, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.42)
+            raise PgsoError("second run failed")
+
+        with self.assertRaises(CorpusRunError) as raised:
+            run_corpus(
+                corpus,
+                binary,
+                profile_dir,
+                output / "merged.profdata",
+                toolchain=object(),
+                command_runner=command_runner,
+                workers=1,
+            )
+        self.assertEqual(1, len(raised.exception.result.results))
+        self.assertEqual("failed", raised.exception.result.results[0].status)
+        self.assertAlmostEqual(0.42, raised.exception.result.results[0].elapsed_seconds)
 
     def test_a_failed_restore_keeps_its_notes_on_the_first_error(self) -> None:
         # A failed restore is noted with its notes, not by its message only.

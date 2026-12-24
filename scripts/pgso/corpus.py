@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1103,6 +1104,7 @@ def _run_one_scenario(
     command_runner: Callable[..., CommandResult],
     repeat_profile_runs: bool = False,
     retry_failed_tmux: bool = True,
+    elapsed_out: list[float] | None = None,
 ) -> ScenarioResult:
     command_result: CommandResult | None = None
     elapsed_seconds = 0.0
@@ -1164,6 +1166,8 @@ def _run_one_scenario(
                     _note_first_attempt(retry_error, error)
                     raise
         elapsed_seconds += command_result.elapsed_seconds
+        if elapsed_out is not None:
+            elapsed_out[0] = elapsed_seconds
     assert command_result is not None
     raw_profile_count = finish(scenario, command_result, state)
     return ScenarioResult(
@@ -1194,9 +1198,13 @@ def _run_scenarios(
     merged_raw_profiles = 0
     with _installed_training_binary(corpus, binary) as canonical:
         if workers > 1 and len(scenarios) > 1:
+            completed_lock = threading.Lock()
+            completed_by_name: dict[str, ScenarioResult] = {}
+
             def run_parallel_scenario(scenario: Scenario) -> ScenarioResult:
+                elapsed_box = [0.0]
                 try:
-                    return _run_one_scenario(
+                    scenario_result = _run_one_scenario(
                         corpus,
                         scenario,
                         canonical,
@@ -1208,12 +1216,13 @@ def _run_scenarios(
                         command_runner=command_runner,
                         repeat_profile_runs=repeat_profile_runs,
                         retry_failed_tmux=retry_failed_tmux,
+                        elapsed_out=elapsed_box,
                     )
                 except Exception as error:
                     failed = ScenarioResult(
                         name=scenario.name,
                         status="failed",
-                        elapsed_seconds=0.0,
+                        elapsed_seconds=elapsed_box[0],
                         raw_profiles=0,
                         error=error_with_notes(error),
                     )
@@ -1222,20 +1231,41 @@ def _run_scenarios(
                         _result((failed,), 0),
                     )
                     raise copy_notes(error, corpus_error) from error
+                with completed_lock:
+                    completed_by_name[scenario.name] = scenario_result
+                return scenario_result
 
-            parallel_results = run_build_steps(
-                tuple(
-                    (lambda scenario=scenario: run_parallel_scenario(scenario))
-                    for scenario in scenarios
-                ),
-                workers=min(workers, len(scenarios)),
-            )
+            try:
+                parallel_results = run_build_steps(
+                    tuple(
+                        (lambda scenario=scenario: run_parallel_scenario(scenario))
+                        for scenario in scenarios
+                    ),
+                    workers=min(workers, len(scenarios)),
+                )
+            except CorpusRunError as corpus_error:
+                failed_result = corpus_error.result.results[-1]
+                passed_siblings = [
+                    completed_by_name[item.name]
+                    for item in scenarios
+                    if item.name in completed_by_name and item.name != failed_result.name
+                ]
+                partial_results = [*passed_siblings, failed_result]
+                enriched = CorpusRunError(
+                    str(corpus_error),
+                    _result(
+                        partial_results,
+                        sum(item.raw_profiles for item in passed_siblings),
+                    ),
+                )
+                raise copy_notes(corpus_error, enriched) from corpus_error.__cause__
             return _result(
                 parallel_results,
                 sum(item.raw_profiles for item in parallel_results),
             )
 
         for scenario in scenarios:
+            elapsed_box = [0.0]
             try:
                 scenario_result = _run_one_scenario(
                     corpus,
@@ -1249,13 +1279,14 @@ def _run_scenarios(
                     command_runner=command_runner,
                     repeat_profile_runs=repeat_profile_runs,
                     retry_failed_tmux=retry_failed_tmux,
+                    elapsed_out=elapsed_box,
                 )
             except Exception as error:
                 results.append(
                     ScenarioResult(
                         name=scenario.name,
                         status="failed",
-                        elapsed_seconds=0.0,
+                        elapsed_seconds=elapsed_box[0],
                         raw_profiles=0,
                         error=error_with_notes(error),
                     )
@@ -1296,7 +1327,7 @@ def run_corpus(
     Each of `startup_scenarios` also keeps its own merged profile in
     `startup_profile_dir`, which the startup exemption reads.
     """
-    if workers < 1:
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise PgsoError("training corpus workers must be at least 1")
     missing = set(startup_scenarios) - {scenario.name for scenario in corpus.scenarios}
     if missing:
@@ -1349,6 +1380,9 @@ def run_corpus(
         workers=workers,
     )
 
+    if not corpus.scenarios:
+        return _result((), 0)
+
     ordered_profiles: list[pathlib.Path] = []
     for scenario in corpus.scenarios:
         generated = generated_by_scenario[scenario.name]
@@ -1371,18 +1405,9 @@ def run_corpus(
         )
     except Exception as error:
         merge_error = copy_notes(error, PgsoError(f"profile merge failed: {error}"))
-        failed_results = [
-            *scenario_run.results[:-1],
-            dataclasses.replace(
-                scenario_run.results[-1],
-                status="failed",
-                raw_profiles=0,
-                error=error_with_notes(merge_error),
-            ),
-        ]
         corpus_error = CorpusRunError(
             f"training corpus {merge_error}",
-            _result(failed_results, 0),
+            _result(scenario_run.results, 0),
         )
         raise copy_notes(merge_error, corpus_error) from error
 
