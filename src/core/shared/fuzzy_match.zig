@@ -334,17 +334,23 @@ const CharSet = struct {
     bits: u64 = 0,
 
     const all: CharSet = .{ .bits = std.math.maxInt(u64) };
+    const non_ascii_bit: u64 = @as(u64, 1) << 36;
+
+    fn bitFor(byte: u8) u64 {
+        if (byte >= 0x80) return non_ascii_bit;
+        return @as(u64, 1) << @intCast(ascii_bit_positions[byte]);
+    }
 
     fn of(text: []const u8) CharSet {
         var bits: u64 = 0;
-        for (text) |byte| bits |= byte_bits[byte];
+        for (text) |byte| bits |= bitFor(byte);
         return .{ .bits = bits };
     }
 
     fn ofWordChars(word: []const u8) CharSet {
         var bits: u64 = 0;
         for (word) |byte| {
-            if (byte >= 0x80 or std.ascii.isAlphanumeric(byte)) bits |= byte_bits[byte];
+            if (byte >= 0x80 or std.ascii.isAlphanumeric(byte)) bits |= bitFor(byte);
         }
         return .{ .bits = bits };
     }
@@ -353,19 +359,17 @@ const CharSet = struct {
         return needed.bits & ~set.bits == 0;
     }
 
-    const byte_bits: [256]u64 = table: {
-        var table: [256]u64 = undefined;
-        for (&table, 0..) |*bit, index| {
+    const ascii_bit_positions: [128]u8 = table: {
+        var table: [128]u8 = undefined;
+        for (&table, 0..) |*pos, index| {
             const byte: u8 = @intCast(index);
-            const position: u6 = if (byte >= 0x80)
-                36
-            else if (std.ascii.isAlphabetic(byte))
+            const position: u6 = if (std.ascii.isAlphabetic(byte))
                 @intCast(std.ascii.toLower(byte) - 'a')
             else if (std.ascii.isDigit(byte))
                 @intCast(26 + byte - '0')
             else
                 @intCast(37 + byte % 27);
-            bit.* = @as(u64, 1) << position;
+            pos.* = position;
         }
         break :table table;
     };
@@ -1015,5 +1019,24 @@ test "Ranking scanTop and collectRange match at in one pass per scan" {
         for (out[0..got], 0..) |pos, offset| {
             try std.testing.expectEqual(ranking.at(start + offset), pos);
         }
+    }
+}
+
+test "CharSet bit positions match the full byte mask for every byte" {
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(@TypeOf(CharSet.ascii_bit_positions)));
+    for (0..256) |index| {
+        const byte: u8 = @intCast(index);
+        const expected_pos: u6 = if (byte >= 0x80)
+            36
+        else if (std.ascii.isAlphabetic(byte))
+            @intCast(std.ascii.toLower(byte) - 'a')
+        else if (std.ascii.isDigit(byte))
+            @intCast(26 + byte - '0')
+        else
+            @intCast(37 + byte % 27);
+        const expected: u64 = @as(u64, 1) << expected_pos;
+        try std.testing.expectEqual(expected, CharSet.of(&.{byte}).bits);
+        const expected_word: u64 = if (byte >= 0x80 or std.ascii.isAlphanumeric(byte)) expected else 0;
+        try std.testing.expectEqual(expected_word, CharSet.ofWordChars(&.{byte}).bits);
     }
 }

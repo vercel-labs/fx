@@ -368,49 +368,57 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
     switch (v) {
         .list => try fmt_rt.print(w, "usage: {s} list{s}\n", .{ p, json }),
         .show => try fmt_rt.print(w, "usage: {s} show NAME{s}\n", .{ p, json }),
-        .add => try fmt_rt.print(w,
-            \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
-            \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
-            \\       {s} add [--global | --project] [--no-login] slack
-            \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
-            \\  --project   write ./.mcp.json
-            \\  --no-login  don't sign in to an HTTP server that needs a login
-            \\
-        , .{ p, p, p }),
+        .add => try writeAddUsage(w, p),
         .remove => try fmt_rt.print(w, "usage: {s} remove [--global | --project] NAME\n", .{p}),
         .login => try fmt_rt.print(w, "usage: {s} login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n", .{p}),
         .logout => try fmt_rt.print(w, "usage: {s} logout NAME\n", .{p}),
         .approve => try fmt_rt.print(w, "usage: {s} approve NAME | --all\n", .{p}),
         .reject => try fmt_rt.print(w, "usage: {s} reject NAME\n", .{p}),
-        .call => try fmt_rt.print(w,
-            \\usage: {s} call TOOL [JSON | -]
-            \\       {s} call list SERVER
-            \\       {s} call search QUERY...
-            \\       {s} call help TOOL
-            \\  Runs the MCP tool TOOL, such as mcp_linear_list_issues, with the JSON
-            \\  object of arguments, or with the object on stdin for -. Prints just
-            \\  the tool's data, so a command can save it to a file or filter it.
-            \\  The data comes whole, up to 16 MiB; past that none of it comes.
-            \\  When stdout is not a terminal, one line on stderr gives the data's
-            \\  size and shape, with the values of short fields that repeat.
-            \\  list prints every tool of SERVER and search the tools that best
-            \\  match QUERY, one per line: the name, a tab, and the description.
-            \\  help prints the arguments TOOL takes and what it does.
-            \\  Works only in a command that fx's shell tool runs, until that command
-            \\  ends, also after its shell call returns. Asks permission as a
-            \\  direct call of TOOL would at that moment; in an editor that asks
-            \\  only during a prompt, a call that needs an answer waits up to 2
-            \\  minutes for the next one. list, search, and help need no permission
-            \\  and show only the tools that agent may use.
-            \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a command fx's shell tool runs, after that command or its
-            \\  agent ends, after 2 minutes with no prompt to ask in, or against
-            \\  another fx version, 4 when too many calls are running, 5 when
-            \\  permission is not granted, 6 when the tool returns an error, and 7
-            \\  when the tool ran and returned more than 16 MiB.
-            \\
-        , .{ p, p, p, p }),
+        .call => try writeCallUsage(w, p),
     }
+}
+
+noinline fn writeAddUsage(w: *Writer, p: []const u8) Writer.Error!void {
+    try fmt_rt.print(w,
+        \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
+        \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
+        \\       {s} add [--global | --project] [--no-login] slack
+        \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
+        \\  --project   write ./.mcp.json
+        \\  --no-login  don't sign in to an HTTP server that needs a login
+        \\
+    , .{ p, p, p });
+}
+
+noinline fn writeCallUsage(w: *Writer, p: []const u8) Writer.Error!void {
+    try fmt_rt.print(w,
+        \\usage: {s} call TOOL [JSON | -]
+        \\       {s} call list SERVER
+        \\       {s} call search QUERY...
+        \\       {s} call help TOOL
+        \\  Runs the MCP tool TOOL, such as mcp_linear_list_issues, with the JSON
+        \\  object of arguments, or with the object on stdin for -. Prints just
+        \\  the tool's data, so a command can save it to a file or filter it.
+        \\  The data comes whole, up to 16 MiB; past that none of it comes.
+        \\  When stdout is not a terminal, one line on stderr gives the data's
+        \\  size and shape, with the values of short fields that repeat.
+        \\  list prints every tool of SERVER and search the tools that best
+        \\  match QUERY, one per line: the name, a tab, and the description.
+        \\  help prints the arguments TOOL takes and what it does.
+        \\  Works only in a command that fx's shell tool runs, until that command
+        \\  ends, also after its shell call returns. Asks permission as a
+        \\  direct call of TOOL would at that moment; in an editor that asks
+        \\  only during a prompt, a call that needs an answer waits up to 2
+        \\  minutes for the next one. list, search, and help need no permission
+        \\  and show only the tools that agent may use.
+        \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
+        \\  3 outside a command fx's shell tool runs, after that command or its
+        \\  agent ends, after 2 minutes with no prompt to ask in, or against
+        \\  another fx version, 4 when too many calls are running, 5 when
+        \\  permission is not granted, 6 when the tool returns an error, and 7
+        \\  when the tool ran and returned more than 16 MiB.
+        \\
+    , .{ p, p, p, p });
 }
 
 /// What the verbs need from the surface that runs them.

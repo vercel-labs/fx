@@ -299,7 +299,7 @@ pub const AgentsMenu = struct {
         self.names.deinit(alloc);
         self.activities.deinit(alloc);
         self.clearSelectedMonitor(alloc);
-        self.replaceMonitorRows(alloc, &.{});
+        if (comptime monitor.supported) self.replaceMonitorRows(alloc, &.{});
         self.monitor_summaries.deinit(alloc);
         self.clearMonitorDetailReturn(alloc);
         if (self.draft) |*draft| draft.deinit(alloc);
@@ -321,6 +321,7 @@ pub const AgentsMenu = struct {
     }
 
     pub fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
+        if (comptime !monitor.supported) return;
         for (self.monitor_rows) |row| row.deinit(alloc);
         if (self.monitor_rows.len > 0) alloc.free(self.monitor_rows);
         self.monitor_rows = next;
@@ -2446,6 +2447,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
+            if (comptime !monitor.supported) return;
             for (rows) |row| row.deinit(alloc);
             if (rows.len > 0) alloc.free(rows);
         }

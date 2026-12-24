@@ -2234,7 +2234,7 @@ pub fn Runtime(comptime App: type) type {
             const child_prompt = try subagent_agent_adapter.childPrompt(
                 prompt_arena.allocator(),
                 subagent_agent_adapter.childProfile(resolver, child_id),
-                app.promptPolicy(root).system_prompt,
+                app.promptPolicy(root).systemPrompt(),
                 try childRole(app, prompt_arena.allocator(), child_id, resolver, turn),
                 overlay,
             );
@@ -2419,9 +2419,9 @@ pub fn Runtime(comptime App: type) type {
             const parent_run = parentRunOf(child_run, job);
             return .{
                 .system_prompt = if (child_run) |run|
-                    if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
+                    if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.systemPrompt()
                 else
-                    prompt_policy.system_prompt,
+                    prompt_policy.systemPrompt(),
                 .subagent_context = if (child_run) |run| run.subagent_context else "",
                 .model_prompt_overlay = prompt_policy.modelPromptOverlay(job.model),
                 .skill_catalog = catalog,
