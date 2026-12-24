@@ -3685,6 +3685,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'cdn-backfill'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    environment: release
     permissions:
       contents: read
     env:
@@ -3697,12 +3698,18 @@ jobs:
         id: versions
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.version }}
         run: |
-          if [ "${{ inputs.version }}" = "all" ]; then
+          set -euo pipefail
+          if [ "$REQUESTED" = "all" ]; then
             VERSIONS=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | sort -V)
           else
-            gh release view "${{ inputs.version }}" --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' >/dev/null
-            VERSIONS="${{ inputs.version }}"
+            if ! [[ "$REQUESTED" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::version must be \"all\" or a release tag such as v0.3.0"
+              exit 1
+            fi
+            gh release view "$REQUESTED" --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' >/dev/null
+            VERSIONS="$REQUESTED"
           fi
           echo "Versions to backfill:"
           echo "$VERSIONS"
@@ -3716,10 +3723,11 @@ jobs:
         env:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          VERSIONS: ${{ steps.versions.outputs.list }}
         run: |
           set -euo pipefail
 
-          DRY_RUN="${{ inputs.dry-run }}"
           UPLOADED=0
           SKIPPED=0
           FAILED=0
@@ -3795,7 +3803,7 @@ jobs:
 
             rm -rf "$WORK_DIR"
             trap - EXIT
-          done 3<<< "${{ steps.versions.outputs.list }}"
+          done 3<<< "$VERSIONS"
 
           echo ""
           echo "--- Summary ---"
@@ -3811,8 +3819,8 @@ jobs:
         if: inputs.update-latest && inputs.version != 'all' && !inputs.dry-run
         env:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
           echo -n "$VERSION" > "$RUNNER_TEMP/latest.txt"
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/${CDN_BASE}/latest.txt" \
