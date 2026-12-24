@@ -84,6 +84,7 @@ REQUIRED_PASSES = (
     "cold-memops",
     "merge-similar-cold",
     "compress-cold-rodata",
+    "sret-error-tag",
 )
 
 # This bounds only the run of the prebuilt test binary, which takes about
