@@ -552,16 +552,16 @@ pub const StreamedFieldCursor = struct {
 /// read while the JSON still streams in and may stop anywhere. Null until
 /// that value is a complete string, and for one with an escape in it, which
 /// a row would show wrongly. The result is a slice of `json`.
-fn streamedStringField(json: []const u8, key: []const u8, min_depth: usize, max_depth: usize) ?[]const u8 {
+fn streamedStringField(json: []const u8, key: []const u8, min_depth: u4, max_depth: u4) ?[]const u8 {
     return streamedStringFieldIn(json, null, key, min_depth, max_depth);
 }
 
 /// `streamedStringField`, with `key` only counted inside the object that is
 /// the value of the top-level key `parent` when one is given, so a depth of
 /// 2 is that object's own keys.
-fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8, min_depth: usize, max_depth: usize) ?[]const u8 {
+fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8, min_depth: u4, max_depth: u4) ?[]const u8 {
     var cursor: StreamedFieldCursor = .{};
-    const found = cursor.advance(json, parent, &.{key}, @intCast(min_depth), @intCast(max_depth), false) orelse return null;
+    const found = cursor.advance(json, parent, &.{key}, min_depth, max_depth, false) orelse return null;
     return found.value;
 }
 
@@ -4236,4 +4236,104 @@ test "streaming tool target cursor: deterministic O(N) scaling across 32-byte de
         try std.testing.expect(cursor.test_bytes_scanned <= path_close);
         try std.testing.expectEqual(scanned_at_match, cursor.test_bytes_scanned);
     }
+}
+
+const streamed_field_cursor_buffer_bytes = 2048;
+
+fn expectCursorMatchEq(prefix: []const u8, want: ?StreamedFieldCursor.Match, got: ?StreamedFieldCursor.Match) !void {
+    if (want) |lhs| {
+        const rhs = got orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(lhs.key_index, rhs.key_index);
+        try std.testing.expectEqualStrings(lhs.value, rhs.value);
+        try expectSafeStreamedValue(prefix, rhs.value);
+    } else {
+        try std.testing.expect(got == null);
+    }
+}
+
+fn checkCursorChunkedVsWhole(
+    alloc: Allocator,
+    data: []const u8,
+    tape: *StreamedTape,
+    parent: ?[]const u8,
+    keys: []const []const u8,
+    min_depth: u4,
+    max_depth: u4,
+    track_root_close: bool,
+) !void {
+    var inc: StreamedFieldCursor = .{};
+    var pos: usize = 0;
+    while (pos <= data.len) {
+        const copy = try alloc.dupe(u8, data[0..pos]);
+        defer alloc.free(copy);
+        const got = inc.advance(copy, parent, keys, min_depth, max_depth, track_root_close);
+        var whole: StreamedFieldCursor = .{};
+        const want = whole.advance(copy, parent, keys, min_depth, max_depth, track_root_close);
+        try expectCursorMatchEq(copy, want, got);
+        try std.testing.expectEqual(whole.rootClosed(), inc.rootClosed());
+        try std.testing.expectEqual(pos, inc.offset);
+        try std.testing.expect(inc.test_bytes_scanned <= pos);
+        if (pos == data.len) break;
+        const step = if (tape.pick(3) == 0) 1 else 1 + tape.pick(32);
+        pos = @min(data.len, pos + step);
+    }
+    if (data.len >= 2) {
+        const shorter = tape.pick(data.len);
+        const copy = try alloc.dupe(u8, data[0..shorter]);
+        defer alloc.free(copy);
+        const got = inc.advance(copy, parent, keys, min_depth, max_depth, track_root_close);
+        var whole: StreamedFieldCursor = .{};
+        const want = whole.advance(copy, parent, keys, min_depth, max_depth, track_root_close);
+        try expectCursorMatchEq(copy, want, got);
+        try std.testing.expectEqual(whole.rootClosed(), inc.rootClosed());
+        try std.testing.expectEqual(shorter, inc.offset);
+    }
+}
+
+fn fuzzStreamedFieldCursor(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [streamed_field_cursor_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    var tape: StreamedTape = .{ .bytes = raw };
+
+    var structured: std.ArrayList(u8) = .empty;
+    defer structured.deinit(alloc);
+    try writeStreamedArguments(alloc, &structured, &tape);
+
+    const path_keys = [_][]const u8{"path"};
+    const agent_keys = [_][]const u8{"agent"};
+    const empty_keys = [_][]const u8{};
+    const Config = struct {
+        parent: ?[]const u8,
+        keys: []const []const u8,
+        min_depth: u4,
+        max_depth: u4,
+        track_root_close: bool,
+    };
+    const configs = [_]Config{
+        .{ .parent = null, .keys = &path_keys, .min_depth = 1, .max_depth = 1, .track_root_close = false },
+        .{ .parent = null, .keys = &agent_keys, .min_depth = 1, .max_depth = 2, .track_root_close = false },
+        .{ .parent = null, .keys = &toolbox_streamed_keys, .min_depth = 1, .max_depth = 1, .track_root_close = true },
+        .{ .parent = "arguments", .keys = &path_keys, .min_depth = 2, .max_depth = 2, .track_root_close = true },
+        .{ .parent = null, .keys = &empty_keys, .min_depth = 1, .max_depth = 1, .track_root_close = true },
+    };
+    for ([_][]const u8{ structured.items, raw }) |data| {
+        for (configs) |cfg| {
+            try checkCursorChunkedVsWhole(alloc, data, &tape, cfg.parent, cfg.keys, cfg.min_depth, cfg.max_depth, cfg.track_root_close);
+        }
+    }
+}
+
+test "StreamedFieldCursor matches whole-buffer scans across arbitrary fuzzed chunk splits" {
+    try std.testing.fuzz({}, fuzzStreamedFieldCursor, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"note\":\"a\\\"path\\\":\\\"no\\\"\",\"path\":\"ok.zig\"}",
+            "{\"open\":\"doc\",\"arguments\":{\"path\":\"in.zig\"},\"run\":\"edit_file\"}",
+        }) ++ @import("fuzz_corpus").streamed_field_cursor.*),
+    });
+}
+
+test "every saved input of the streamed_field_cursor fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").streamed_field_cursor, streamed_field_cursor_buffer_bytes);
 }

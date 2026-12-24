@@ -21604,4 +21604,207 @@ describe("streaming tool target scanning", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 40_000);
+
+  test("seeded randomized streamed tool calls execute exact targets across random chunk splits", async () => {
+    let state = 0x5eed7433 >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const randInt = (min: number, max: number): number => min + (nextU32() % (max - min + 1));
+    const randText = (len: number): string => {
+      const chunks = [
+        "alpha",
+        "café",
+        "αβγ",
+        "日本語",
+        "\"path\":\"decoy.txt\"",
+        "{nested}",
+        "[0,1]",
+        "line1\\nline2",
+        "tab\there",
+        "slash\\end",
+        "quote\"mid",
+      ];
+      let out = "";
+      while (out.length < len) {
+        out += chunks[nextU32() % chunks.length]!;
+        if (nextU32() % 2 === 0) out += `_${(nextU32() & 0xffff).toString(16)}`;
+      }
+      return out.slice(0, len);
+    };
+    const serializeWithOrder = (entries: Array<[string, unknown]>, pathPos: "first" | "middle" | "last"): string => {
+      const pathEntry = entries.find(([k]) => k === "path")!;
+      const rest = entries.filter(([k]) => k !== "path");
+      let ordered: Array<[string, unknown]>;
+      if (pathPos === "first") {
+        ordered = [pathEntry, ...rest];
+      } else if (pathPos === "last") {
+        ordered = [...rest, pathEntry];
+      } else {
+        const mid = Math.ceil(rest.length / 2);
+        ordered = [...rest.slice(0, mid), pathEntry, ...rest.slice(mid)];
+      }
+      return `{${ordered.map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`).join(",")}}`;
+    };
+    const splitRandom = (raw: string, oneByte: boolean): string[] => {
+      if (oneByte) return Array.from(raw);
+      const deltas: string[] = [];
+      let offset = 0;
+      while (offset < raw.length) {
+        const size = randInt(1, 64);
+        deltas.push(raw.slice(offset, offset + size));
+        offset += size;
+      }
+      return deltas;
+    };
+
+    const root = createFixtureRoot("stream-fuzz");
+    const tracePath = join(root.root, "trace.log");
+    const decoyPath = join(root.workspace, "decoy.txt");
+    const DECOY_BODY = "DECOY_MUST_NOT_BE_READ_OR_EDITED\n";
+    writeFileSync(decoyPath, DECOY_BODY);
+
+    type PlannedCall = {
+      id: string;
+      toolName: "edit_file" | "write_file" | "read_file";
+      target: string;
+      rawArgs: string;
+      input: Record<string, unknown>;
+      oneByte: boolean;
+      expectedDisk?: string;
+      expectedReadToken?: string;
+    };
+
+    const positions: Array<"first" | "middle" | "last"> = ["first", "middle", "last"];
+    const tools: Array<"edit_file" | "write_file" | "read_file"> = ["edit_file", "write_file", "read_file"];
+    const planned: PlannedCall[] = [];
+    const COUNT = 15;
+    for (let i = 0; i < COUNT; i += 1) {
+      const toolName = tools[i % tools.length]!;
+      const pathPos = positions[Math.floor(i / tools.length) % positions.length]!;
+      const oneByte = i < 3;
+      const target = `case_${i}_${toolName === "edit_file" ? "e" : toolName === "write_file" ? "w" : "r"}.txt`;
+      const absTarget = join(root.workspace, target);
+      const id = `sf_${i}`;
+      if (toolName === "edit_file") {
+        const before = `BEFORE_${i}_${randText(oneByte ? 20 : randInt(32, 180))}\n`;
+        const after = `AFTER_${i}_${randText(oneByte ? 20 : randInt(40, 260))}\n`;
+        writeFileSync(absTarget, before);
+        const input = { path: target, old_string: before, new_string: after };
+        planned.push({
+          id,
+          toolName,
+          target,
+          rawArgs: serializeWithOrder([["path", target], ["old_string", before], ["new_string", after]], pathPos),
+          input,
+          oneByte,
+          expectedDisk: after,
+        });
+      } else if (toolName === "write_file") {
+        const content = `WRITE_${i}_${randText(oneByte ? 24 : randInt(48, 320))}\n`;
+        const input = { path: target, content };
+        planned.push({
+          id,
+          toolName,
+          target,
+          rawArgs: serializeWithOrder([["path", target], ["content", content]], pathPos),
+          input,
+          oneByte,
+          expectedDisk: content,
+        });
+      } else {
+        const token = `READ_TOKEN_${i}_${(nextU32() >>> 0).toString(16)}`;
+        const body = `line1\n${token}_${randText(24)}\nline3\n`;
+        writeFileSync(absTarget, body);
+        const input = { path: target, start_line: 1, line_count: 3 };
+        planned.push({
+          id,
+          toolName,
+          target,
+          rawArgs: serializeWithOrder([["path", target], ["start_line", 1], ["line_count", 3]], pathPos),
+          input,
+          oneByte,
+          expectedReadToken: token,
+        });
+      }
+    }
+
+    const receivedBodies: string[] = [];
+    let step = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      receivedBodies.push(body);
+      if (step >= planned.length) return fakeGatewayFinalText("STREAM_FUZZ_DONE");
+      const call = planned[step++]!;
+      const deltas = splitRandom(call.rawArgs, call.oneByte);
+      return fakeGatewaySse([
+        { type: "tool-input-start", id: call.id, toolName: call.toolName },
+        ...deltas.map((delta) => ({ type: "tool-input-delta", id: call.id, delta })),
+        { type: "tool-input-end", id: call.id },
+        { type: "tool-call", toolCallId: call.id, toolName: call.toolName, input: call.input },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+
+    try {
+      const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run the streamed file calls."], {
+        cwd: root.workspace,
+        env: {
+          ...fixtureEnv(root, gateway, tracePath),
+          FX_HOME: join(root.home, ".fx"),
+          FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+        },
+        timeoutMs: 25_000,
+      });
+      expect(result.timedOut).toBe(false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(planned.length + 1);
+      expect(readFileSync(decoyPath, "utf8")).toBe(DECOY_BODY);
+      expect(result.stderr).not.toContain("decoy.txt");
+
+      const json = parseAskJson(result.stdout);
+      expect(json.final_output).toBe("STREAM_FUZZ_DONE");
+      expect(withoutCallDetails(json.tool_calls)).toEqual(
+        planned.map((call) => ({ name: call.toolName, status: "success" })),
+      );
+
+      const finalPrompt = JSON.parse(receivedBodies[receivedBodies.length - 1]!).prompt as Array<{
+        role?: string;
+        content?: unknown;
+      }>;
+      const toolResults = new Map<string, string>();
+      for (const message of finalPrompt ?? []) {
+        if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+        for (const part of message.content as Array<{ toolCallId?: string; output?: unknown }>) {
+          if (typeof part.toolCallId === "string") {
+            toolResults.set(part.toolCallId, JSON.stringify(part.output ?? ""));
+          }
+        }
+      }
+
+      for (const call of planned) {
+        if (call.expectedDisk !== undefined) {
+          expect(readFileSync(join(root.workspace, call.target), "utf8"), call.id).toBe(call.expectedDisk);
+        }
+        if (call.expectedReadToken !== undefined) {
+          const out = toolResults.get(call.id) ?? "";
+          expect(out, call.id).toContain(call.expectedReadToken);
+          expect(out, call.id).not.toContain(DECOY_BODY.trim());
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

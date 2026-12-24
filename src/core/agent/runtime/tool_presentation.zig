@@ -562,15 +562,6 @@ pub const ProvisionalToolStatuses = struct {
         return argumentsObjectComplete(alloc, arguments);
     }
 
-    /// Whether a toolbox call's arguments so far say what it does: a run or
-    /// an open whose whole value streamed in, or the whole call, which a
-    /// search waits for.
-    fn toolboxArgumentsNameAction(alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
-        var cursor: tooling_presentation.StreamedFieldCursor = .{};
-        if (cursor.advance(arguments, null, &tooling_presentation.toolbox_streamed_keys, 1, 1, true) != null) return true;
-        return cursor.rootClosed() and try argumentsObjectComplete(alloc, arguments);
-    }
-
     /// True once `arguments` parses as a complete JSON object, checked only
     /// when the trimmed bytes start with `{` and end with `}`.
     fn argumentsObjectComplete(alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
@@ -3329,10 +3320,12 @@ test "a toolbox call's arguments that cannot be whole yet are not parsed on each
     var refusing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const alloc = refusing.allocator();
     for ([_][]const u8{ "{\"search\":\"rev", "{\"search\":\"review\"", "{\"server\":\"fixture\",\"search\":\"echo\"  " }) |partial| {
-        try std.testing.expect(!try ProvisionalToolStatuses.toolboxArgumentsNameAction(alloc, partial));
+        var status: ProvisionalToolStatuses.TrackedStatus = .{ .id = &.{}, .tool_name = &.{}, .label_value = null };
+        try std.testing.expect(!try ProvisionalToolStatuses.observeToolboxArguments(&status, .{ .tools = &.{} }, alloc, partial));
     }
     // The whole call still names its action.
-    try std.testing.expect(try ProvisionalToolStatuses.toolboxArgumentsNameAction(std.testing.allocator, "{\"search\":\"review\"}"));
+    var complete: ProvisionalToolStatuses.TrackedStatus = .{ .id = &.{}, .tool_name = &.{}, .label_value = null };
+    try std.testing.expect(try ProvisionalToolStatuses.observeToolboxArguments(&complete, .{ .tools = &.{} }, std.testing.allocator, "{\"search\":\"review\"}"));
 }
 
 test "provisional toolbox labels read as preparing a tool call and refine to what the call opens, runs, or searches" {
