@@ -87,6 +87,10 @@ pub const Config = struct {
     /// When the parent's credential in `tool_context` is due for a refresh;
     /// null when never. Only `route_credential` reads it.
     credential_refresh_after_ms: ?i64 = null,
+    /// Per-request retry budget in milliseconds from a request's first failure.
+    /// `fx ask` passes its own budget; ACP and libfx pass null to retry
+    /// transient failures without a time cap.
+    recovery_retry_budget_ms: ?u64,
 };
 
 pub const RouteCredentialError = auth_runtime.CredentialPreparationError || error{ProviderCredentialUnavailable};
@@ -133,6 +137,9 @@ const Context = struct {
     /// This run as the agent its commands' `fx mcp call` acts for, or 0
     /// where no bridge exists (`McpCallRun`).
     mcp_call: McpCallRun = .{},
+    /// Whether this run offers `ask_user_question` (directly or behind
+    /// toolbox) after projection and profile filtering.
+    questions_answerable: bool = false,
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -460,6 +467,11 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
+    context.questions_answerable = childOffersQuestionTool(
+        config.tool_context.tool_registry,
+        child_tool_names,
+        child_behind,
+    );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
     const child_prompt = try childPrompt(
@@ -530,6 +542,7 @@ pub fn run(
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
             .cancel_flag = cancel,
+            .recovery_retry_budget_ms = config.recovery_retry_budget_ms,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
@@ -681,6 +694,23 @@ pub fn childFunctions(
     return kept.items;
 }
 
+fn childOffersQuestionTool(
+    registry: tool_dispatch.Registry,
+    advertised: []const []const u8,
+    behind: []const []const u8,
+) bool {
+    if (listsQuestionTool(registry, advertised)) return true;
+    return toolbox.isAdvertised(advertised) and listsQuestionTool(registry, behind);
+}
+
+fn listsQuestionTool(registry: tool_dispatch.Registry, names: []const []const u8) bool {
+    for (names) |name| {
+        const tool = registry.lookup(name) orelse continue;
+        if (tool.executor_kind == .ask_user_question) return true;
+    }
+    return false;
+}
+
 fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.TurnCancel) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
@@ -736,6 +766,7 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .sync_session_log = if (context.turn.child != null) syncSessionLog else null,
         .turn_cancel = turn_cancel,
     };
 }
@@ -863,6 +894,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
+            .recovery_retry_budget_ms = null,
         },
         .turn = &turn,
         .admission = admission,
@@ -911,6 +943,24 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(lookups, fixture.lookups);
     try std.testing.expectEqual(@as(usize, 1), fixture.resolutions);
     try std.testing.expectEqual(@as(usize, 0), fixture.fetches);
+    // CLI/ACP subagents wire `sync_session_log` to `child.syncWritten()` (D126);
+    // hosted subagents with no child session leave it null.
+    const sync_fn = deps.sync_session_log orelse return error.TestUnexpectedResult;
+    try child.beginTurn();
+    try child.recordUsage(.{ .usage = .{ .input_tokens = 9 } });
+    const io = io_mod.getIo();
+    child.handle.inner.sync_mutex.lockUncancelable(io);
+    const before_sync = child.handle.inner.synced_seq;
+    child.handle.inner.sync_mutex.unlock(io);
+    try std.testing.expect(before_sync < child.last_seq);
+    try sync_fn(deps.ctx);
+    child.handle.inner.sync_mutex.lockUncancelable(io);
+    const after_sync = child.handle.inner.synced_seq;
+    child.handle.inner.sync_mutex.unlock(io);
+    try std.testing.expect(after_sync >= child.last_seq);
+    turn.child = null;
+    defer turn.child = child;
+    try std.testing.expect(runtimeDeps(&context, null).sync_session_log == null);
 }
 
 fn takeChildSteeringBoundary(
@@ -1034,11 +1084,144 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
+        .questions_answerable = tool_ctx.questions_go_to_parent and context.questions_answerable,
         // The mode the child's tool calls resolve now, as its hooks report
         // it, so a change during the turn reaches the model at its next step.
         .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
         .model = model,
     }, arena, messages);
+}
+
+test "childOffersQuestionTool matches direct, toolbox-behind, toolbox-denied, and excluded availability" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const registry = builtin_tools.registry;
+    const empty_registry: tool_dispatch.Registry = .{};
+
+    // Direct advertisement.
+    try std.testing.expect(childOffersQuestionTool(registry, &.{ "read_file", "ask_user_question" }, &.{}));
+    // Behind toolbox when toolbox is advertised.
+    try std.testing.expect(childOffersQuestionTool(registry, &.{ "read_file", toolbox.tool_name }, &.{"ask_user_question"}));
+    // Behind toolbox when toolbox is denied or omitted.
+    try std.testing.expect(!childOffersQuestionTool(registry, &.{"read_file"}, &.{"ask_user_question"}));
+    // ask_user_question denied or excluded (neither direct nor behind toolbox).
+    try std.testing.expect(!childOffersQuestionTool(registry, &.{ "read_file", toolbox.tool_name }, &.{}));
+    // Unregistered name does not count (checks executor_kind == .ask_user_question).
+    try std.testing.expect(!childOffersQuestionTool(empty_registry, &.{"ask_user_question"}, &.{}));
+
+    // Profile filtering removes ask_user_question before the check.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parent_tools = [_][]const u8{ "read_file", "ask_user_question" };
+    const no_ask_tools = [_][]const u8{ "*", "!ask_user_question" };
+    const no_ask_profile: profiles.Profile = .{ .name = "no-ask", .description = "", .source = .home, .tools = &no_ask_tools };
+    const filtered = try childToolNames(arena, &parent_tools, registry, .{ .profile = .{ .value = &no_ask_profile, .behind = &.{} } });
+    try std.testing.expect(!childOffersQuestionTool(registry, filtered, &.{}));
+    const with_ask_profile: profiles.Profile = .{ .name = "with-ask", .description = "", .source = .home, .tools = &parent_tools };
+    const kept = try childToolNames(arena, &parent_tools, registry, .{ .profile = .{ .value = &with_ask_profile, .behind = &.{} } });
+    try std.testing.expect(childOffersQuestionTool(registry, kept, &.{}));
+}
+
+test "appendRuntimeContext forwards questions_answerable while keeping interactive false" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+        fn appendTransient(input: context_contract.TransientContextInput, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) context_contract.ProviderError!void {
+            const summary = try arena.print("interactive={} answerable={}", .{ input.interactive, input.questions_answerable });
+            try messages.append(arena, .{ .role = .system, .content = summary });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("question-note-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const provider = context_contract.Provider{
+        .id = "test.subagent_question_note",
+        .gather_project_context_fn = context_contract.empty_provider.gather_project_context_fn,
+        .select_applicable_project_context_fn = context_contract.empty_provider.select_applicable_project_context_fn,
+        .append_static_fn = context_contract.empty_provider.append_static_fn,
+        .append_transient_fn = Hooks.appendTransient,
+    };
+    const registry = context_contract.Registry{ .default_provider = provider };
+    const config = Config{
+        .host = host,
+        .recovery_retry_budget_ms = null,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .auto,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+        },
+        .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
+        .system_prompt = "",
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    var context: Context = .{
+        .config = config,
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 0,
+    };
+    const tool_ctx = context.toolContext();
+    try std.testing.expect(!tool_ctx.interactive);
+    try std.testing.expect(tool_ctx.questions_go_to_parent);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var off: std.ArrayList(types.ChatMessage) = .empty;
+    try appendRuntimeContext(&context, arena, "parent-model", &off);
+    try std.testing.expectEqual(@as(usize, 1), off.items.len);
+    try std.testing.expectEqualStrings("interactive=false answerable=false", off.items[0].content.?);
+
+    context.questions_answerable = true;
+    var on: std.ArrayList(types.ChatMessage) = .empty;
+    try appendRuntimeContext(&context, arena, "parent-model", &on);
+    try std.testing.expectEqual(@as(usize, 1), on.items.len);
+    try std.testing.expectEqualStrings("interactive=false answerable=true", on.items[0].content.?);
 }
 
 fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) !void {
@@ -1354,6 +1537,11 @@ fn recordUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
     try child.recordUsage(reply);
+}
+
+fn syncSessionLog(raw: *anyopaque) anyerror!void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    try context.turn.child.?.syncWritten();
 }
 
 /// Saves a recovery status in the child's own log, as the root saves its
@@ -1704,6 +1892,7 @@ test "a yielded command that prints after its subagent's run returns never reach
         .advertised_tool_names = &.{"shell"},
         .context_registry = registry,
         .context_enabled = false,
+        .recovery_retry_budget_ms = null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("yield-message"),
@@ -1820,6 +2009,7 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
         .advertised_tool_names = &.{"shell"},
         .context_registry = registry,
         .context_enabled = false,
+        .recovery_retry_budget_ms = null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("cancel-message"),
@@ -1918,6 +2108,7 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
         .advertised_tool_names = &.{"shell"},
         .context_registry = registry,
         .context_enabled = false,
+        .recovery_retry_budget_ms = null,
     };
     var context: Context = .{
         .config = config,
@@ -2263,6 +2454,7 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .context_enabled = false,
         .route_credential = case.rule orelse if (case.host_rule) host_rule.rule() else null,
         .credential_refresh_after_ms = case.credential_refresh_after_ms,
+        .recovery_retry_budget_ms = null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("routed-message"),
@@ -2528,6 +2720,7 @@ test "noteCallActivity records live call start time on the awake clock" {
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
+            .recovery_retry_budget_ms = null,
         },
         .turn = &turn,
         .admission = admission,
@@ -2624,6 +2817,7 @@ const CancelMarkTest = struct {
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
+            .recovery_retry_budget_ms = null,
         };
     }
 
@@ -2804,4 +2998,86 @@ test "plain subagent run releases cancel marker watch when beginTurn fails" {
     session_adapter.stopCancelMarker();
     try std.testing.expect(!cancel_marker.runningForTest());
     try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
+}
+
+test "recovery_retry_budget_ms is required on both Configs and exhausted stays off agent_adapter" {
+    inline for (.{ Config, agent_runtime.Config }) |T| {
+        const info = @typeInfo(T).@"struct";
+        comptime var found = false;
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+            if (comptime std.mem.eql(u8, name, "recovery_retry_budget_ms")) {
+                found = true;
+                try std.testing.expect(Field == ?u64);
+                try std.testing.expect(attrs.default_value_ptr == null);
+            }
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(!@hasField(Config, "recovery_retry_budget_exhausted"));
+}
+
+test "agent_adapter forwards recovery_retry_budget_ms on transient 503 and dropped streams" {
+    const Mode = enum { http_503, dropped, retry_then_ok };
+    const Stub = struct {
+        mode: Mode,
+        calls: usize = 0,
+        fn stream(raw: ?*anyopaque, _: Allocator, request: CancelMarkTest.agent_stream.ModelRequest) anyerror!CancelMarkTest.agent_stream.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (!request.delivery.beginDelivery()) return error.Cancelled;
+            self.calls += 1;
+            return switch (self.mode) {
+                .http_503 => .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } },
+                .dropped => {
+                    request.attempt_evidence.network_failure = .{ .cause = .transport_interrupted, .delivery = .possibly_sent };
+                    return error.ReadFailed;
+                },
+                .retry_then_ok => if (self.calls == 1)
+                    .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } }
+                else
+                    .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } },
+            };
+        }
+    };
+    const cases = [_]struct { mode: Mode, budget_ms: ?u64, fail: bool, calls: usize }{
+        .{ .mode = .http_503, .budget_ms = 100, .fail = true, .calls = 1 },
+        .{ .mode = .dropped, .budget_ms = 100, .fail = true, .calls = 1 },
+        .{ .mode = .retry_then_ok, .budget_ms = null, .fail = false, .calls = 2 },
+        .{ .mode = .retry_then_ok, .budget_ms = 300_000, .fail = false, .calls = 2 },
+    };
+    const alloc = std.testing.allocator;
+    for (cases) |case| {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+        defer host.deinit();
+        const child = try CancelMarkTest.session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "budget-child", parent.home, parent.seed(""));
+        defer child.close();
+        var turn = try execution.TurnContext.init(alloc, child, 0);
+        defer turn.deinit();
+        turn.active_work_id = "budget-work";
+        var admission = try domain.captureAdmission(alloc, .{
+            .parent_id = parent.parent.id(),
+            .source_id = parent.parent.id(),
+            .model = "parent-model",
+            .effort = .auto,
+            .permission_mode = .yolo,
+            .provider = .gateway,
+        });
+        defer admission.deinit(alloc);
+        var cancel = std.atomic.Value(bool).init(false);
+        var parent_cancel = std.atomic.Value(bool).init(false);
+        var stub: Stub = .{ .mode = case.mode };
+        var cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = &stub, .stream_fn = Stub.stream });
+        cfg.recovery_retry_budget_ms = case.budget_ms;
+        const result = run(cfg, &turn, CancelMarkTest.message(), admission, &cancel);
+        if (case.fail) {
+            try std.testing.expectError(error.ProviderFailed, result);
+            try std.testing.expect(turn.failure_diagnostic != null);
+        } else {
+            try std.testing.expectEqual(execution.RunOutcome.completed, try result);
+        }
+        try std.testing.expectEqual(case.calls, stub.calls);
+    }
 }

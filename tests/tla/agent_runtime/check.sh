@@ -83,8 +83,9 @@
 #   no-reset      the cut count survives a step that was not cut  EveryCutGetsNote
 #   run-cut       a call the cut left unfinished runs           CutCallNeverRuns
 #   ignore-limit  a note sent with no step left                 StepsBounded
-#   no-raise      the turn keeps the limit that ran out         RaisedAfterCut
-#   drop-parts    the answer keeps only the reply that ended it AnswerHasEveryPart
+#   no-raise              the turn keeps the limit that ran out         RaisedAfterCut
+#   lower-below-observed  the turn caps below a first cut's output      NeverLowerBelowObserved
+#   drop-parts            the answer keeps only the reply that ended it AnswerHasEveryPart
 #
 # OutputLimitTrace.tla checks turns of the built fx binary against that
 # model; tests/tla/drivers/agent_runtime/output_limit.ts runs it.
@@ -132,6 +133,7 @@ OutputLimit output-limit-mutation-no-reset EveryCutGetsNote
 OutputLimit output-limit-mutation-run-cut CutCallNeverRuns
 OutputLimit output-limit-mutation-ignore-limit StepsBounded
 OutputLimit output-limit-mutation-no-raise RaisedAfterCut
+OutputLimit output-limit-mutation-lower-below-observed NeverLowerBelowObserved
 OutputLimit output-limit-mutation-drop-parts AnswerHasEveryPart
 ImitatedTurn imitated-turn -
 ImitatedTurn imitated-turn-today ImitatedCallNeverRuns
@@ -150,5 +152,15 @@ ResponseLanguage response-language-mutation-english-reply-ignored EnglishReplyKe
 ResponseLanguage response-language-mutation-abstain-all EnglishGuardKept
 ResponseLanguage response-language-mutation-retry-twice OneCorrection
 ResponseLanguage response-language-mutation-tools-reject CallsKept
+RepetitionBreaker repetition-breaker -
+RepetitionBreaker repetition-breaker-today NoUnboundedRepetition
+RepetitionBreaker repetition-breaker-mutation-stops-on-cap NeverStopsOnRepetitionOrSize
+RepetitionBreaker repetition-breaker-mutation-stops-too-large NeverStopsOnRepetitionOrSize
+RepetitionBreaker repetition-breaker-mutation-hot-retry WaitsBeforeRetry
+RepetitionBreaker repetition-breaker-mutation-stuck-relaxed RelaxedOnlyAfterTwoSame
+RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool ToolsOffWhileReconciling
+RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoRetryAfterToolViolation
+RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
+RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
 
 VERDICTS

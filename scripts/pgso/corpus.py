@@ -359,9 +359,9 @@ def _parse_scenario(
         if not found:
             raise PgsoError(f"test file does not exist: {test_file}")
     if workload_file is not None:
-        if phase != "training":
+        if phase not in ("training", "verification"):
             raise PgsoError(
-                f"workload scenario {name} is only supported in training scenarios"
+                f"workload scenario {name} is only supported in training and verification scenarios"
             )
         if (
             not isinstance(workload_file, str)
@@ -395,14 +395,16 @@ def _parse_scenario(
             raise PgsoError(f"workload file does not exist: {workload_file}")
 
     direct_profile_runs_ok = (
-        argv[0] == "{binary}"
+        phase == "training"
+        and argv[0] == "{binary}"
         and test_file is None
         and workload_file is None
         and not requires_tmux
         and not allow_keychain
     )
     workload_profile_runs_ok = (
-        workload_file is not None
+        phase == "training"
+        and workload_file is not None
         and not allow_keychain
     )
     if profile_runs != 1 and not (direct_profile_runs_ok or workload_profile_runs_ok):
@@ -496,7 +498,7 @@ def load_corpus(
     if not isinstance(raw_pr_ci_only, list):
         raise PgsoError("pr_ci_only_scenarios must be a list")
     pr_ci_only_scenarios = tuple(
-        _parse_scenario(raw, defaults=defaults, repo_root=root, phase="verification")
+        _parse_scenario(raw, defaults=defaults, repo_root=root, phase="pr_ci_only")
         for raw in raw_pr_ci_only
     )
     all_scenarios = (*scenarios, *verification_scenarios, *pr_ci_only_scenarios)
@@ -513,7 +515,7 @@ def load_corpus(
         raise PgsoError("duplicate corpus test file")
     workload_files = [
         scenario.workload_file
-        for scenario in scenarios
+        for scenario in (*scenarios, *verification_scenarios)
         if scenario.workload_file is not None
     ]
     if len(set(workload_files)) != len(workload_files):
