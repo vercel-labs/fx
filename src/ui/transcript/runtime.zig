@@ -7346,7 +7346,14 @@ pub const TranscriptRuntime = struct {
     /// screen proof's expected rows both read it, so the proof compares the
     /// shadow with what the frame writes (`frame_surface.presentedStyle`).
     frame_presentation: render_engine.frame_builder.FramePresentation = .styled,
-    layout: Layout = undefined,
+    /// Every host sets the layout from the terminal before its first frame
+    /// (`app_lifecycle.bootstrapInteractiveApp`, `ask_presentation`), and each
+    /// resize replaces it. Until then it has no rows, which means no screen is
+    /// known yet: code that fits work to the screen, such as the pacer's
+    /// `backlogOverflowsScreen`, sets no limit. An `undefined` default gave a
+    /// runtime that never set one, such as a test App, whatever bytes it was
+    /// built over (`main.zig` "a test App that sets no layout has no screen").
+    layout: Layout = std.mem.zeroes(Layout),
     cursor_row: u16 = 1,
     cursor_col: u16 = 1,
     /// Top terminal row owned by fx. Rows above this contain pre-fx scrollback
