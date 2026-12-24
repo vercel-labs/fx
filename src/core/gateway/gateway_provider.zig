@@ -511,20 +511,26 @@ pub const CapabilityResolver = struct {
             self.requested_access == null or !std.meta.eql(self.requested_access.?, requested);
     }
 
+    pub const CatalogHold = enum { any, live };
+
     /// Whether the catalog loaded, or its load failed, for `provider` and
     /// `access`, so a request for them has its answer without a first load.
-    pub fn holdsCatalogFor(self: *const CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
+    /// `.any` includes an unverified saved disk copy; `.live` requires a live
+    /// load attempt.
+    pub fn holdsCatalogFor(
+        self: *const CapabilityResolver,
+        provider: model_catalog.Provider,
+        access: credentials.CatalogAccess,
+        kind: CatalogHold,
+    ) bool {
         const mutex = @constCast(&self.adoption_mutex);
         mutex.lockUncancelable(io_mod.getIo());
         defer mutex.unlock(io_mod.getIo());
-        return self.state != .idle and !self.accessChangedLocked(provider, .init(access));
-    }
-
-    fn holdsLiveCatalogFor(self: *const CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
-        const mutex = @constCast(&self.adoption_mutex);
-        mutex.lockUncancelable(io_mod.getIo());
-        defer mutex.unlock(io_mod.getIo());
-        return self.state != .idle and !self.accessChangedLocked(provider, .init(access)) and self.live_attempted;
+        const base = self.state != .idle and !self.accessChangedLocked(provider, .init(access));
+        return switch (kind) {
+            .any => base,
+            .live => base and self.live_attempted,
+        };
     }
 
     /// Whether `refreshWithin` for `provider` and `access` loads the catalog
@@ -597,7 +603,7 @@ pub const CapabilityResolver = struct {
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
         // A load for other access, such as one before sign-in that failed for
         // want of a credential, is not the answer for this access.
-        if (!self.holdsLiveCatalogFor(provider, input.access)) try self.loadWithin(alloc, provider, input, wait_ms, .first_load);
+        if (!self.holdsCatalogFor(provider, input.access, .live)) try self.loadWithin(alloc, provider, input, wait_ms, .first_load);
         return self.resolve(alloc, provider, input, model, fallback);
     }
 
@@ -818,7 +824,7 @@ pub const CapabilityResolver = struct {
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         const load = self.pending_load orelse started: {
             const needed = switch (trigger) {
-                .first_load => !self.holdsLiveCatalogFor(provider, input.access),
+                .first_load => !self.holdsCatalogFor(provider, input.access, .live),
                 .refresh => self.loadDue(provider, .init(input.access), model_catalog.clockMs()),
             };
             if (!needed) return;
@@ -962,7 +968,7 @@ pub const CapabilityResolver = struct {
         model: []const u8,
         fallback: model_capabilities.Capabilities,
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        if (!self.holdsLiveCatalogFor(provider, input.access)) {
+        if (!self.holdsCatalogFor(provider, input.access, .live)) {
             try self.refreshIfDue(alloc, provider, input);
         }
 
@@ -2118,7 +2124,7 @@ test "an early catalog load for other access is left by the next early load, whi
     gated.released.store(true, .seq_cst);
     try resolver.refreshWithin(alloc, gated.provider(), host_managed, 60_000);
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
-    try std.testing.expect(resolver.holdsCatalogFor(gated.provider(), .host_managed));
+    try std.testing.expect(resolver.holdsCatalogFor(gated.provider(), .host_managed, .any));
 }
 
 test "a provider that does not report its connection starts no early catalog load" {
@@ -2817,7 +2823,8 @@ test "CapabilityResolver.adoptSavedCatalog keeps catalogEntries live-only and le
     try std.testing.expect(!token_pass_team.catalogAnswers());
     try std.testing.expect(token_pass_team.snapshot().models.contains("provider/saved"));
     try std.testing.expect(resolver.loadDueLocked(provider, requested, 0));
-    try std.testing.expect(!resolver.holdsLiveCatalogFor(provider, access));
+    try std.testing.expect(resolver.holdsCatalogFor(provider, access, .any));
+    try std.testing.expect(!resolver.holdsCatalogFor(provider, access, .live));
 
     const caps = resolver.available("provider/saved", .{});
     try std.testing.expect(caps.catalog_listed);
@@ -2899,8 +2906,8 @@ test "CapabilityResolver tracks live_attempted at clockMs 0 and clears last_fail
     try std.testing.expect(resolver.available("provider/saved", .{}).catalog_listed);
     try std.testing.expect(!resolver.loadDueLocked(provider, requested, 0));
     try std.testing.expect(resolver.loadDueLocked(provider, requested, 60_000));
-    try std.testing.expect(resolver.holdsLiveCatalogFor(provider, access));
-    try std.testing.expect(!resolver.holdsLiveCatalogFor(provider, .host_managed));
+    try std.testing.expect(resolver.holdsCatalogFor(provider, access, .live));
+    try std.testing.expect(!resolver.holdsCatalogFor(provider, .host_managed, .live));
 
     // A failure after access changed drops the disk_copy; adoptOwnedCatalog clears last_failure.
     try resolver.adopt(alloc, provider, .init(.host_managed), 0, .{ .failed = .{
@@ -3025,4 +3032,364 @@ test "CapabilityResolver.discardWithin dupes copy_home so abandoned loads outliv
     try std.testing.expect(resolver.copy_generation == null);
     try std.testing.expect(load.cancel_requested.load(.seq_cst));
     try std.testing.expectEqualStrings("/tmp/fx-b2-ephemeral-home", load.copy_home.?);
+}
+
+test "CapabilityResolver.adoptSavedCatalog handles seeded fuzz inputs, timestamps, and scope isolation" {
+    if (comptime !disk_copies_supported or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const Scoped = struct {
+        fn gatewayScope(s_alloc: Allocator, endpoint: []const u8, acc: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+            return switch (acc) {
+                .host_managed => null,
+                .public_only => try s_alloc.print("gw:{s}:pub", .{endpoint}),
+                .authenticated => |auth| try s_alloc.print("gw:{s}:{s}", .{ endpoint, auth.team_context orelse "none" }),
+            };
+        }
+
+        fn otherScope(s_alloc: Allocator, endpoint: []const u8, _: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+            return try s_alloc.print("other:{s}", .{endpoint});
+        }
+
+        fn writeRaw(dir: std.Io.Dir, zio: std.Io, sub_path: []const u8, bytes: []const u8) !void {
+            var file = try dir.createFile(zio, sub_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer file.close(zio);
+            try file.writeStreamingAll(zio, bytes);
+        }
+
+        fn expectAdopted(resolver: *const CapabilityResolver, prov: model_catalog.Provider, acc: credentials.CatalogAccess) !void {
+            try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+            try std.testing.expectEqual(CatalogSource.disk_copy, resolver.catalog_source);
+            try std.testing.expect(!resolver.live_attempted);
+            try std.testing.expect(!resolver.answered());
+            try std.testing.expect(resolver.catalogEntries() == null);
+            try std.testing.expectEqual(@as(u64, 0), resolver.latest_generation);
+            try std.testing.expect(resolver.holdsCatalogFor(prov, acc, .any));
+            try std.testing.expect(!resolver.holdsCatalogFor(prov, acc, .live));
+        }
+
+        fn expectIdle(resolver: *const CapabilityResolver) !void {
+            try std.testing.expectEqual(CapabilityResolverState.idle, resolver.state);
+            try std.testing.expectEqual(CatalogSource.none, resolver.catalog_source);
+            try std.testing.expect(!resolver.live_attempted);
+            try std.testing.expect(!resolver.answered());
+            try std.testing.expect(resolver.catalogEntries() == null);
+            try std.testing.expectEqual(@as(u64, 0), resolver.latest_generation);
+        }
+
+        const Outcome = enum { reject, accept, either };
+
+        fn checkAdopt(
+            a: Allocator,
+            h: []const u8,
+            prov: model_catalog.Provider,
+            endpoint: []const u8,
+            acc: credentials.CatalogAccess,
+            want: Outcome,
+        ) !void {
+            var resolver: CapabilityResolver = .{};
+            defer resolver.deinit(a);
+            const ok = resolver.adoptSavedCatalog(a, h, prov, endpoint, acc);
+            switch (want) {
+                .reject => try std.testing.expect(!ok),
+                .accept => try std.testing.expect(ok),
+                .either => {},
+            }
+            if (ok) try expectAdopted(&resolver, prov, acc) else try expectIdle(&resolver);
+        }
+
+        fn mutate(rng: std.Random, seed: []const u8, out: []u8) []const u8 {
+            const seed_len = @min(seed.len, out.len);
+            switch (rng.uintLessThan(u8, 5)) {
+                0 => {
+                    const len = rng.uintAtMost(usize, out.len);
+                    rng.bytes(out[0..len]);
+                    return out[0..len];
+                },
+                1 => {
+                    const cut = if (seed_len == 0) 0 else rng.uintLessThan(usize, seed_len);
+                    @memcpy(out[0..cut], seed[0..cut]);
+                    return out[0..cut];
+                },
+                2 => {
+                    @memcpy(out[0..seed_len], seed[0..seed_len]);
+                    const flips = 1 + rng.uintLessThan(usize, 8);
+                    for (0..flips) |_| {
+                        if (seed_len == 0) break;
+                        const pos = rng.uintLessThan(usize, seed_len);
+                        out[pos] ^= @as(u8, 1) << rng.int(u3);
+                    }
+                    return out[0..seed_len];
+                },
+                3 => {
+                    @memcpy(out[0..seed_len], seed[0..seed_len]);
+                    const edits = 1 + rng.uintLessThan(usize, 8);
+                    for (0..edits) |_| {
+                        if (seed_len == 0) break;
+                        out[rng.uintLessThan(usize, seed_len)] = rng.int(u8);
+                    }
+                    return out[0..seed_len];
+                },
+                else => {
+                    @memcpy(out[0..seed_len], seed[0..seed_len]);
+                    if (rng.boolean() and seed_len > 1) {
+                        const start = rng.uintLessThan(usize, seed_len);
+                        const drop = 1 + rng.uintLessThan(usize, seed_len - start);
+                        @memmove(out[start .. seed_len - drop], out[start + drop .. seed_len]);
+                        return out[0 .. seed_len - drop];
+                    }
+                    const extra = 1 + rng.uintLessThan(usize, @min(@as(usize, 32), out.len - seed_len + 1));
+                    const actual_extra = @min(extra, out.len - seed_len);
+                    rng.bytes(out[seed_len .. seed_len + actual_extra]);
+                    return out[0 .. seed_len + actual_extra];
+                },
+            }
+        }
+    };
+
+    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team-a");
+    const requested = model_catalog.AccessMetadata.init(access);
+    const scope = (try Scoped.gatewayScope(alloc, "/v1/models", access)).?;
+    defer alloc.free(scope);
+    const name = model_catalog_cache.fileName(scope, requested);
+    const rel = try alloc.print(".fx/model-catalog/{s}", .{&name});
+    defer alloc.free(rel);
+
+    var fake: FakeCatalog = .{ .outcome = .ready };
+    var provider = fake.provider();
+    provider.copy_scope_fn = Scoped.gatewayScope;
+
+    const valid_seed =
+        "{\"version\":1,\"models\":[" ++
+        "{\"id\":\"provider/alpha\",\"model_type\":\"language\",\"has_reasoning\":true," ++
+        "\"reasoning_efforts\":[\"low\",\"high\"],\"context_window\":128000,\"token_pass\":true}," ++
+        "{\"id\":\"provider/beta\",\"model_type\":\"language\",\"has_vision\":true,\"max_tokens\":8192}" ++
+        "]}";
+
+    // Create the private directory layout and seed file once, then overwrite directly to avoid per-iteration fsyncs.
+    try model_catalog_cache.writeBytes(alloc, home, &name, valid_seed);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .accept);
+
+    // Wrong endpoint, wrong provider scope, and wrong access must not adopt this copy.
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/other", access, .reject);
+    var other_provider = fake.provider();
+    other_provider.provider_id = .codex;
+    other_provider.copy_scope_fn = Scoped.otherScope;
+    try Scoped.checkAdopt(alloc, home, other_provider, "/v1/models", access, .reject);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", .{ .public_only = .no_credential }, .reject);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", .host_managed, .reject);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team-b"), .reject);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", credentials.catalogAccessForCredential(.fx_login, "test-token", "team-a"), .reject);
+
+    // Every strict prefix truncation (including empty) is refused.
+    for (0..valid_seed.len) |cut| {
+        try Scoped.writeRaw(tmp.dir, io, rel, valid_seed[0..cut]);
+        try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .reject);
+    }
+
+    // Broken JSON, wrong version/schema, invalid UTF-8, unsafe control text, and duplicate object keys.
+    const invalid_cases = [_][]const u8{
+        "{}",
+        "[]",
+        "null",
+        "{\"version\":0,\"models\":[]}",
+        "{\"version\":2,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\"}]}",
+        "{\"version\":\"bad\",\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\"}]}",
+        "{\"version\":true,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\"}]}",
+        "{\"version\":1.5,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\"}]}",
+        "{\"version\":1,\"models\":[]}",
+        "{\"version\":1,\"models\":{}}",
+        "{\"version\":1,\"models\":[{\"id\":\"\",\"model_type\":\"language\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a/b\",\"model_type\":\"\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\",\"extra\":1}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\",\"id\":\"c/d\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":[97],\"model_type\":\"language\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a\\u001b[2J\",\"model_type\":\"language\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\",\"reasoning_efforts\":[\"x y\"]}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a/b\",\"model_type\":\"language\"}]}trailing",
+        "{\"version\":1,\"models\":[{\"id\":\"\xff\xfe\",\"model_type\":\"language\"}]}",
+        "\x80\xbf\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80",
+    };
+    for (invalid_cases) |raw| {
+        try Scoped.writeRaw(tmp.dir, io, rel, raw);
+        try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .reject);
+    }
+
+    // Oversized file past max_file_bytes is refused without reading it into memory.
+    {
+        try Scoped.writeRaw(tmp.dir, io, rel, valid_seed);
+        var file = try tmp.dir.openFile(io, rel, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setLength(io, model_catalog_cache.max_file_bytes + 1);
+    }
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .reject);
+
+    // Duplicate model IDs keep disk-copy invariants and resolve to the first entry without leaking.
+    const dup_seed =
+        "{\"version\":1,\"models\":[" ++
+        "{\"id\":\"provider/dup\",\"model_type\":\"language\",\"context_window\":1000}," ++
+        "{\"id\":\"provider/dup\",\"model_type\":\"language\",\"context_window\":2000}" ++
+        "]}";
+    try Scoped.writeRaw(tmp.dir, io, rel, dup_seed);
+    {
+        var dup_resolver: CapabilityResolver = .{};
+        defer dup_resolver.deinit(alloc);
+        try std.testing.expect(dup_resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+        try Scoped.expectAdopted(&dup_resolver, provider, access);
+        try std.testing.expectEqual(@as(?u32, 1000), dup_resolver.available("provider/dup", .{}).context_window);
+    }
+
+    // Deterministic fixed-seed mutations: in-memory decode sweep and end-to-end adoptSavedCatalog sweep.
+    var prng = std.Random.DefaultPrng.init(0x7346_c0de_2026);
+    const rng = prng.random();
+    var scratch: [512]u8 = undefined;
+    for (0..512) |_| {
+        const sample = Scoped.mutate(rng, valid_seed, &scratch);
+        if (model_catalog_cache.decode(alloc, sample)) |decoded| {
+            var owned = decoded;
+            model_catalog.freeModelCatalog(alloc, &owned);
+        } else |err| switch (err) {
+            error.InvalidCopy => {},
+            error.OutOfMemory => return err,
+        }
+    }
+    for (0..128) |_| {
+        const sample = Scoped.mutate(rng, valid_seed, &scratch);
+        try Scoped.writeRaw(tmp.dir, io, rel, sample);
+        try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .either);
+    }
+
+    // Timestamp checks before and after the 24 h TTL boundary, plus zero, negative, and far-future mtimes.
+    try Scoped.writeRaw(tmp.dir, io, rel, valid_seed);
+    const now_ns = std.Io.Clock.real.now(io).nanoseconds;
+    const ttl_ns: i96 = @as(i96, model_catalog_cache.default_ttl_ms) * std.time.ns_per_ms;
+    const fresh_times = [_]i96{
+        now_ns - ttl_ns + @as(i96, 60_000) * std.time.ns_per_ms,
+        now_ns,
+        now_ns + @as(i96, 10_000) * std.time.ns_per_ms,
+    };
+    for (fresh_times) |ts| {
+        try tmp.dir.setTimestamps(io, rel, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = ts } } });
+        try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .accept);
+    }
+    const stale_times = [_]i96{
+        now_ns - ttl_ns - @as(i96, 1_000) * std.time.ns_per_ms,
+        now_ns - ttl_ns * 7,
+        0,
+        now_ns + @as(i96, 120_000) * std.time.ns_per_ms,
+    };
+    for (stale_times) |ts| {
+        try tmp.dir.setTimestamps(io, rel, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = ts } } });
+        try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .reject);
+    }
+    const clamped_stale_times = [_]i96{
+        now_ns + @as(i96, 365 * 50) * 86_400 * std.time.ns_per_s,
+        -@as(i96, std.time.ns_per_s),
+        -@as(i96, 86_400) * std.time.ns_per_s,
+        -@as(i96, 365 * 10) * 86_400 * std.time.ns_per_s,
+    };
+    for (clamped_stale_times) |ts| {
+        if (tmp.dir.setTimestamps(io, rel, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = ts } } })) |_| {
+            try Scoped.checkAdopt(alloc, home, provider, "/v1/models", access, .reject);
+        } else |_| {}
+    }
+}
+
+test "CapabilityResolver.loadWithin and startLoad still fetch live over a saved disk copy" {
+    if (comptime !disk_copies_supported or builtin.single_threaded or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team-a");
+    const requested = model_catalog.AccessMetadata.init(access);
+    const name = model_catalog_cache.fileName("test-scope", requested);
+    var saved = try testCatalogOf(alloc, &.{"provider/saved"});
+    defer model_catalog.freeModelCatalog(alloc, &saved);
+    try model_catalog_cache.write(alloc, home, &name, saved.items);
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models", .access = access };
+
+    // loadWithin(.first_load) must still fetch live over a disk_copy, then skip once live is adopted.
+    {
+        var gated: GatedCatalog = .{ .connects = true, .released = .init(true) };
+        var provider = gated.provider();
+        provider.copy_scope_fn = testCopyScope;
+        provider.refresh_interval_ms = 60_000;
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+
+        try std.testing.expect(resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+        try std.testing.expect(resolver.holdsCatalogFor(provider, access, .any));
+        try std.testing.expect(!resolver.holdsCatalogFor(provider, access, .live));
+        try std.testing.expect(!resolver.live_attempted);
+
+        try resolver.loadWithin(alloc, provider, input, 5_000, .first_load);
+        try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+        try std.testing.expect(resolver.live_attempted);
+        try std.testing.expectEqual(CatalogSource.live, resolver.catalog_source);
+        try std.testing.expect(resolver.answered());
+        try std.testing.expect(resolver.holdsCatalogFor(provider, access, .live));
+
+        try resolver.loadWithin(alloc, provider, input, 5_000, .first_load);
+        try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+    }
+
+    // startLoad must kick off a background live load over a disk_copy, and skip after live adoption.
+    {
+        var gated: GatedCatalog = .{ .connects = true, .released = .init(false) };
+        var provider = gated.provider();
+        provider.copy_scope_fn = testCopyScope;
+        provider.refresh_interval_ms = 60_000;
+        var resolver: CapabilityResolver = .{};
+        defer {
+            gated.released.store(true, .seq_cst);
+            resolver.deinit(alloc);
+        }
+
+        try std.testing.expect(resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+        resolver.startLoad(alloc, provider, input);
+        try std.testing.expect(resolver.loadRunning());
+        gated.released.store(true, .seq_cst);
+        try resolver.loadWithin(alloc, provider, input, 5_000, .first_load);
+        try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+        try std.testing.expect(resolver.live_attempted);
+        try std.testing.expect(resolver.answered());
+
+        resolver.startLoad(alloc, provider, input);
+        try std.testing.expect(!resolver.loadRunning());
+        try std.testing.expect(!resolver.loadEnded());
+        try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+    }
+
+    // Once a live attempt fails and retains disk_copy, loadWithin(.first_load) skips another fetch.
+    {
+        var gated: GatedCatalog = .{ .connects = true, .released = .init(true) };
+        var provider = gated.provider();
+        provider.copy_scope_fn = testCopyScope;
+        provider.refresh_interval_ms = 60_000;
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+
+        try std.testing.expect(resolver.adoptSavedCatalog(alloc, home, provider, "/v1/models", access));
+        try resolver.adopt(alloc, provider, requested, model_catalog.clockMs(), .{ .failed = .{
+            .access = requested,
+            .anonymous_fallback_used = false,
+            .failure = .{ .category = .transport },
+        } });
+        try std.testing.expect(resolver.holdsCatalogFor(provider, access, .any));
+        try std.testing.expect(resolver.holdsCatalogFor(provider, access, .live));
+        try resolver.loadWithin(alloc, provider, input, 5_000, .first_load);
+        try std.testing.expectEqual(@as(usize, 0), gated.calls.load(.seq_cst));
+    }
 }

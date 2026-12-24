@@ -120,5 +120,6 @@
   { "file": "tui-intercom.test.ts", "weight": 30 },
   { "file": "imitated-turn.test.ts", "weight": 5 },
   { "file": "imitated-turn-providers.test.ts", "weight": 2 },
-  { "file": "tui-imitated-turn.test.ts", "weight": 14 }
+  { "file": "tui-imitated-turn.test.ts", "weight": 14 },
+  { "file": "model-catalog-cache.test.ts", "weight": 25 }
 ]
