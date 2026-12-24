@@ -34,6 +34,7 @@ test {
     _ = @import("core/auth/login_flow.zig");
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
+    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");

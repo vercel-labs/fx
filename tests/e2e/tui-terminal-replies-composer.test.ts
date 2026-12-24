@@ -548,6 +548,74 @@ for (const gapMs of [40, 60, 100]) {
 }
 
 test(
+  "bare Esc followed more than six seconds later by the rest of a split paste marker pastes without submitting",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(6_200);
+    write("[200~line1\rline2\x1b[201~");
+    await waitFor(
+      () => trace().includes("paste end owner=composer") || (gateway?.requestCount() ?? 0) > 0,
+      "the paste to end or a prompt to submit",
+    );
+    expect(gateway!.requestCount()).toBe(0);
+    await waitFor(() => visibleText(ptyOutput).includes("line1"), "the pasted text");
+    expect(trace()).toContain("paste end owner=composer bytes=11");
+    const drawn = visibleText(ptyOutput);
+    expect(drawn).toContain("line1");
+    expect(drawn).not.toContain("[200~");
+  },
+  TIMEOUT,
+);
+
+test(
+  "bare Esc then [ shows the bracket and the next key at once without a lost key",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(300);
+    write("[");
+    await Bun.sleep(50);
+    const sentAt = Date.now();
+    write("xq9");
+    await waitFor(() => visibleText(ptyOutput).includes("[xq9"), "the typed [xq9");
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+  },
+  TIMEOUT,
+);
+
+test(
+  "after bare Esc outlives six seconds, typing [ and the next key keeps both",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(6_200);
+    write("[");
+    await Bun.sleep(50);
+    const sentAt = Date.now();
+    write("xq9");
+    await waitFor(() => visibleText(ptyOutput).includes("[xq9"), "the typed [xq9");
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+  },
+  TIMEOUT,
+);
+
+test(
+  "split bare ESC [ reaches the paste decoder before the rest of the start marker",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b[");
+    await Bun.sleep(60);
+    write("200~pasted split\x1b[201~");
+    await waitFor(() => trace().includes("paste end owner=composer"), "the paste to end");
+    await waitFor(() => visibleText(ptyOutput).includes("pasted split"), "the pasted text");
+    expect(gateway!.requestCount()).toBe(0);
+    expect(trace()).toContain("paste end owner=composer bytes=12");
+  },
+  TIMEOUT,
+);
+
+test(
   "split DA1 reply after 40ms is consumed instead of leaking into the composer",
   async () => {
     await startFx(40, ["ok"]);

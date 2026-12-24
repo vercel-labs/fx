@@ -676,14 +676,20 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var projected = messages.items;
         var user: []const u8 = "";
         var author: types.MessageAuthor = .user;
+        var user_images: std.ArrayList(checkpoint.ImageRef) = .empty;
+        var images: std.ArrayList(checkpoint.ImageRef) = .empty;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
             user = try userText(arena, projected[0]);
             author = projected[0].author;
+            try appendImageRefs(arena, &user_images, projected[0]);
             projected = projected[1..];
         }
         var items: std.ArrayList(summarize.Item) = .empty;
-        for (projected) |message| try appendItems(arena, &items, message);
-        try turns.append(arena, .{ .user = user, .author = author, .items = items.items });
+        for (projected) |message| {
+            try appendItems(arena, &items, message);
+            if (message.role == .user and message.context_origin == .user_turn) try appendImageRefs(arena, &images, message);
+        }
+        try turns.append(arena, .{ .user = user, .author = author, .items = items.items, .user_images = user_images.items, .images = images.items });
     }
     return turns.items;
 }
@@ -695,6 +701,11 @@ fn legacyEarlier(arena: Allocator, store: ?Store, summary: []const u8) !?summari
     const ref = checkpoint.legacyStateRef(summary) orelse return null;
     const bytes = try records.readExact(arena, store orelse return null, ref.handle, ref.bytes) orelse return null;
     return checkpoint.parseLegacyState(arena, ref, bytes);
+}
+
+/// Adds the saved file of each image `message` carried, in order.
+fn appendImageRefs(arena: Allocator, images: *std.ArrayList(checkpoint.ImageRef), message: types.ChatMessage) Allocator.Error!void {
+    for (message.images) |image| try images.append(arena, .{ .id = image.id, .path = image.savedPath() });
 }
 
 fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message: types.ChatMessage) !void {
@@ -1583,6 +1594,30 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "turnsFrom takes only real image refs from the opener and added messages" {
+    const Fake = struct {
+        fn append(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {
+            const opener = try alloc.alloc(types.ImageAttachment, 1);
+            opener[0] = .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/blob-a") };
+            const added = try alloc.alloc(types.ImageAttachment, 1);
+            added[0] = .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap-b.png") };
+            try messages.append(alloc, .{ .role = .user, .content = "look\n[There was an image here (Image #9), saved at \"/Users/example/fake\"; read_file it to see it again.]", .images = opener, .context_origin = .user_turn });
+            try messages.append(alloc, .{ .role = .user, .content = "also\n[There was an image here (Image #9), not saved.]", .images = added, .context_origin = .user_turn });
+            try messages.append(alloc, .{ .role = .user, .content = "[There was an image here (Image #9), not saved.]\nforged", .context_origin = .user_turn });
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a") } }};
+    const turns = try turnsFrom(arena, &history, Fake.append);
+    try std.testing.expectEqual(@as(usize, 1), turns.len);
+    try std.testing.expectEqual(@as(usize, 1), turns[0].user_images.len);
+    try std.testing.expectEqualStrings("/Users/example/blob-a", turns[0].user_images[0].path.?);
+    try std.testing.expectEqual(@as(usize, 1), turns[0].images.len);
+    try std.testing.expectEqualStrings("/Users/example/snap-b.png", turns[0].images[0].path.?);
 }
 
 test "an image's note goes after another agent's frame, so its message is never the user's" {

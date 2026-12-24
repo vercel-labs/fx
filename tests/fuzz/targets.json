@@ -273,6 +273,7 @@
     {"name": "jwt_claims_parse", "module": "fx", "test": "jwt_claims_parse: JWT claims parser decodes or refuses fuzzed tokens cleanly", "iterations": 200000},
     {"name": "oauth_discovery_and_opener_url", "module": "fx", "test": "oauth_discovery_and_opener_url: OAuth endpoint and opener URL checks stay safe on fuzzed URLs", "iterations": 200000},
     {"name": "redaction_unicode_escapes", "module": "fx", "test": "redaction_unicode_escapes: ASCII unicode escape decoding stays bounded on fuzzed bytes", "iterations": 200000},
-    {"name": "credential_authority_v2", "module": "fx", "test": "credential_authority_v2: v2 authority derivation and hex round-trip hold on fuzzed inputs", "iterations": 200000}
+    {"name": "credential_authority_v2", "module": "fx", "test": "credential_authority_v2: v2 authority derivation and hex round-trip hold on fuzzed inputs", "iterations": 200000},
+    {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000}
   ]
 }
