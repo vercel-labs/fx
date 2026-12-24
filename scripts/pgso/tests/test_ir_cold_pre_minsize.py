@@ -4683,6 +4683,158 @@ elif cmd == "inspect":
         )
         pipe.check_profile_use_stderr(stderr)
 
+    def test_find_deinlined_hot_callees_detects_new_minsize_edge_from_protected_caller(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        # In base `-O2`, `hot_sessions` inlined `listActionableCatalog` and already called
+        # `already_cold_error` out-of-line. Cold pre-minsize forced `listActionableCatalog`
+        # out-of-line as `minsize` while keeping `unrelated_cold` only under cold callers.
+        cand_info = {
+            "minsize": ["listActionableCatalog", "already_cold_error", "unrelated_cold"],
+            "callees": {
+                "hot_sessions": ["listActionableCatalog", "already_cold_error"],
+                "cold_caller": ["unrelated_cold"],
+            },
+        }
+        base_callees = {
+            "hot_sessions": ["already_cold_error"],
+            "cold_caller": ["unrelated_cold"],
+        }
+        cold_mark = {"listActionableCatalog", "already_cold_error", "unrelated_cold"}
+        protected_callers = {"hot_sessions"}
+
+        self.assertEqual(
+            mod.find_deinlined_hot_callees(cand_info, base_callees, cold_mark, protected_callers),
+            ["listActionableCatalog"],
+        )
+
+    def test_deinlined_hot_callee_unmarked_and_cold_rodata_exclude_protected(self) -> None:
+        state_file = self.root / "mark-state-deinline.json"
+        keep_fixture_fns = [
+            "ui.transcript.full_transcript_worker.f",
+            "ui.full_transcript_screen.f",
+            "core.session.command_replay_store.f",
+            "ui.render_engine.assistant_wrap.f",
+            "core.shared.text_utils.IncrementalTerminalSafeEncoder.f",
+            "core.tooling.command_output_content.CanonicalOutput.f",
+        ]
+        tc = self._make_toolchain(
+            opt_body="""import pathlib, sys
+if "-o" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+            profdata_body="""import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+""",
+            ir_cold_body=f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+keep_fns = {keep_fixture_fns!r}
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [l.strip() for l in fn_file.read_text().splitlines() if l.strip()]
+    state_path.write_text(json.dumps({{"marked": marked}}))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    if "cold-pre-minsize" in bc and pathlib.Path(bc).name.startswith("candidate"):
+        marked = set(json.loads(state_path.read_text())["marked"])
+        if "listActionableCatalog" in marked:
+            # Cold pre-minsize stopped inlining `listActionableCatalog` into `ff_excluded_caller`.
+            payload = {{
+                "hot": ["hot_a"],
+                "optsize": ["start_a"],
+                "minsize": ["listActionableCatalog", "cold_other"],
+                "cold": ["listActionableCatalog", "cold_other"],
+                "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "listActionableCatalog", "cold_other"] + keep_fns,
+                "callees": {{
+                    "hot_a": [],
+                    "start_a": [],
+                    "ff_excluded_caller": ["listActionableCatalog"],
+                    "listActionableCatalog": [],
+                    "cold_other": [],
+                }},
+                "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "listActionableCatalog": 200, "cold_other": 200}},
+            }}
+        else:
+            payload = {{
+                "hot": ["hot_a"],
+                "optsize": ["start_a"],
+                "minsize": ["cold_other"],
+                "cold": ["cold_other"],
+                "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "cold_other"] + keep_fns,
+                "callees": {{"hot_a": [], "start_a": [], "ff_excluded_caller": [], "cold_other": []}},
+                "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "cold_other": 200}},
+            }}
+    elif "cold-pre-minsize" in bc and "after-prep" in bc:
+        payload = {{
+            "hot": [],
+            "optsize": [],
+            "minsize": [],
+            "cold": [],
+            "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "listActionableCatalog", "cold_other"] + keep_fns,
+            "callees": {{
+                "hot_a": [],
+                "start_a": [],
+                "ff_excluded_caller": ["listActionableCatalog"],
+                "listActionableCatalog": [],
+                "cold_other": ["listActionableCatalog"],
+            }},
+            "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "listActionableCatalog": 200, "cold_other": 200}},
+        }}
+    else:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": ["start_a"],
+            "minsize": ["cold_other"],
+            "cold": ["cold_other"],
+            "all_defined": ["hot_a", "start_a", "ff_excluded_caller", "cold_other"] + keep_fns,
+            "callees": {{"hot_a": [], "start_a": [], "ff_excluded_caller": [], "cold_other": []}},
+            "insns": {{"hot_a": 50, "start_a": 50, "ff_excluded_caller": 120, "cold_other": 200}},
+        }}
+    out = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
+    out.write_text(json.dumps(payload))
+    print(json.dumps({{"hot": len(payload["hot"])}}))
+""",
+        )
+        self.paths.profile_use_base_bitcode.write_bytes(b"BC\xc0\xdebase")
+        seed = self.paths.bitcode
+        seed.parent.mkdir(parents=True, exist_ok=True)
+        seed.write_bytes(b"BC\xc0\xdeseed")
+        prof = self.paths.merged_profile
+        prof.parent.mkdir(parents=True, exist_ok=True)
+        prof.write_bytes(b"prof")
+        cold_exclude = self.root / "cold-rodata-exclude.txt"
+        cold_exclude.write_text("ff_excluded_caller\n")
+
+        hot = pipeline._refine_cold_pre_minsize(
+            tc,
+            self.paths,
+            seed_input=seed,
+            profile=prof,
+            opt_size_functions=None,
+            no_outline_functions=None,
+            no_merge_functions=None,
+            cold_rodata_exclude_functions=cold_exclude,
+        )
+        self.assertEqual(("hot_a",), hot)
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertTrue(summary["applied"])
+        self.assertFalse(summary["fallback"])
+        self.assertEqual(2, summary["attempts"])
+        self.assertEqual(["cold_other"], json.loads(state_file.read_text())["marked"])
+
 
 if __name__ == "__main__":
     unittest.main()

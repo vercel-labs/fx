@@ -25,6 +25,7 @@ from scripts.pgso.ir_cold_pre_minsize import (
     expand_hash_warning_cone,
     extract_hash_mismatch_functions,
     extract_return_path_warning_functions,
+    find_deinlined_hot_callees,
     initial_cold_mark,
     invert_call_graph,
     profile_hot_function_names,
@@ -191,7 +192,7 @@ COLD_PRE_MINSIZE_WARNING_PROBE_FLAGS = (
     "-disable-output",
 )
 
-COLD_PRE_MINSIZE_MAX_ROUNDS = 12
+COLD_PRE_MINSIZE_MAX_ROUNDS = 14
 
 # Each outliner input first goes through `ir_size.py expand-constant-exprs`,
 # `ir_size.py swap-compares`, and `ir_size.py widen-constants`, and each
@@ -2422,6 +2423,7 @@ class _ColdPreMinsizeContext:
     protected: set[str]
     k_roots: set[str]
     cold_mark: set[str]
+    base_callees: dict[str, set[str]]
     baseline_symbols: tuple[tuple[str, str], ...]
     after_prep: pathlib.Path
     prep_callees: dict[str, list[str]]
@@ -2534,6 +2536,7 @@ def _prepare_cold_pre_minsize_context(
         protected=protected,
         k_roots=k_roots,
         cold_mark=cold_mark,
+        base_callees={k: set(v) for k, v in base_info["callees"].items()},
         baseline_symbols=baseline_symbols,
         after_prep=after_prep,
         prep_callees=prep_info["callees"],
@@ -2760,6 +2763,23 @@ def _converge_cold_pre_minsize(
                         )
                     cand_info = None
                     continue
+            deinlined = find_deinlined_hot_callees(
+                cand_info,
+                ctx.base_callees,
+                cold_mark,
+                ctx.base_hot | ctx.protected,
+            )
+            if deinlined and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
+                deinlined_set = set(deinlined)
+                pinned_unmarked |= deinlined_set
+                hot_cone_pinned |= deinlined_set
+                for target in deinlined:
+                    cone = expand_hash_warning_cone(target, ctx.prep_callees, ctx.prep_insns, hops=1)
+                    force_cold_warned -= cone
+                    cold_mark -= cone
+                    hot_cone_pinned |= cone
+                cand_info = None
+                continue
             break
         if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
             require_zero_hash_warnings(probe_stderr)
@@ -2839,11 +2859,23 @@ def _verify_and_finalize_cold_pre_minsize(
             f"extra={sorted(cand_opt - ctx.base_opt)[:10]}"
         )
 
+    deinlined = find_deinlined_hot_callees(
+        cand_info,
+        ctx.base_callees,
+        cold_mark,
+        ctx.base_hot | ctx.protected,
+    )
+    if deinlined:
+        raise PgsoError(
+            f"cold pre-minsize stopped inlining of {len(deinlined)} hot/excluded callee(s): "
+            + ", ".join(deinlined[:10])
+        )
+
     expected_hot = (ctx.base_hot - allowed_missing) | allowed_extra
     extra_hot = sorted(raw_extra - allowed_extra)
     if extra_hot:
         callers_of = invert_call_graph(cand_info["callees"])
-        hot_or_startup = ctx.base_hot | ctx.base_opt
+        hot_or_startup = ctx.base_hot | ctx.base_opt | ctx.protected
         hot_called_extra = [
             fn
             for fn in extra_hot
@@ -2956,6 +2988,7 @@ def _refine_cold_pre_minsize(
     opt_size_functions: pathlib.Path | None,
     no_outline_functions: pathlib.Path | None,
     no_merge_functions: pathlib.Path | None,
+    cold_rodata_exclude_functions: pathlib.Path | None = None,
     baseline_return_path_warnings: set[str] | None = None,
 ) -> tuple[str, ...]:
     """Run single-module cold pre-minsize refinement; fall back to base on any guard trip."""
@@ -2963,6 +2996,7 @@ def _refine_cold_pre_minsize(
         _read_optional_function_names(opt_size_functions, "opt-size function list")
         | _read_optional_function_names(no_outline_functions, "no-outline function list")
         | _read_optional_function_names(no_merge_functions, "no-merge function list")
+        | _read_optional_function_names(cold_rodata_exclude_functions, "cold-rodata exclude list")
     )
     stage_dir = paths.candidate / f"{paths.binary_name}.cold-pre-minsize"
     shutil.rmtree(stage_dir, ignore_errors=True)
@@ -3183,6 +3217,7 @@ def apply_profile(
                 opt_size_functions=opt_size_functions if listed.strip() else None,
                 no_outline_functions=no_outline_functions,
                 no_merge_functions=no_merge_functions,
+                cold_rodata_exclude_functions=cold_rodata_exclude_functions,
                 baseline_return_path_warnings=extract_return_path_warning_functions(
                     profile_use.stderr
                 ),

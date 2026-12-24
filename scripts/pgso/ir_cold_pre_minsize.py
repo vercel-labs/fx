@@ -502,6 +502,29 @@ def classify_unprofiled_bench_inlined(
     return allowed_missing, allowed_extra
 
 
+def find_deinlined_hot_callees(
+    cand_info: Mapping[str, Any],
+    base_callees: Mapping[str, Iterable[str]],
+    cold_mark: set[str],
+    protected_callers: set[str],
+) -> list[str]:
+    """Return `cold_mark` functions forced out-of-line as `minsize` from a
+    protected/hot/startup/excluded caller that did not call them out-of-line
+    in the base `-O2` build (base inlined them into that caller)."""
+    cand_min = set(cand_info["minsize"]) & cold_mark
+    if not cand_min:
+        return []
+    deinlined: set[str] = set()
+    for caller, callees in cand_info["callees"].items():
+        if caller not in protected_callers:
+            continue
+        base_set = base_callees.get(caller, ())
+        for callee in callees:
+            if callee in cand_min and callee not in base_set:
+                deinlined.add(callee)
+    return sorted(deinlined)
+
+
 def select_hot_diff_unmark_targets(
     missing_hot: Iterable[str],
     extra_hot: Iterable[str],
