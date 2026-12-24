@@ -681,3 +681,45 @@ test "a model catalog copy decodes or is refused on fuzzed bytes, and what decod
 test "every saved input of the model_catalog_copy fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").model_catalog_copy, fuzz_buffer_bytes);
 }
+
+test "isFresh enforces exact 24 h TTL, future skew, zero, negative, and extreme timestamps" {
+    const max_age_ns: i96 = @as(i96, default_ttl_ms) * std.time.ns_per_ms;
+    const max_skew_ns: i96 = @as(i96, max_future_skew_ms) * std.time.ns_per_ms;
+    const now_ns: i96 = 1_798_000_000 * std.time.ns_per_s;
+
+    try testing.expect(isFresh(now_ns, now_ns));
+    try testing.expect(isFresh(now_ns - max_age_ns, now_ns));
+    try testing.expect(!isFresh(now_ns - max_age_ns - 1, now_ns));
+    try testing.expect(isFresh(now_ns + max_skew_ns, now_ns));
+    try testing.expect(!isFresh(now_ns + max_skew_ns + 1, now_ns));
+    try testing.expect(!isFresh(0, now_ns));
+    try testing.expect(!isFresh(-1, now_ns));
+    try testing.expect(!isFresh(std.math.minInt(i64), now_ns));
+    try testing.expect(!isFresh(std.math.maxInt(i64), now_ns));
+    try testing.expect(!isFresh(std.math.minInt(i96), now_ns));
+    try testing.expect(!isFresh(std.math.maxInt(i96), now_ns));
+    try testing.expect(!isFresh(std.math.minInt(i96), std.math.maxInt(i96)));
+    try testing.expect(!isFresh(std.math.maxInt(i96), std.math.minInt(i96)));
+    try testing.expect(isFresh(std.math.minInt(i96), std.math.minInt(i96)));
+    try testing.expect(isFresh(std.math.maxInt(i96), std.math.maxInt(i96)));
+
+    var prng = std.Random.DefaultPrng.init(0x7346_c0de_2026);
+    const rng = prng.random();
+    const min_delta: i64 = @intCast(-max_age_ns * 2);
+    const max_delta: i64 = @intCast(max_skew_ns * 2);
+    for (0..512) |_| {
+        const mtime = now_ns + rng.intRangeAtMost(i64, min_delta, max_delta);
+        const diff: i128 = @as(i128, mtime) - @as(i128, now_ns);
+        try testing.expectEqual(diff >= -@as(i128, max_age_ns) and diff <= @as(i128, max_skew_ns), isFresh(mtime, now_ns));
+    }
+    for (0..512) |_| {
+        const hi_m: u96 = rng.int(u32);
+        const lo_m: u96 = rng.int(u64);
+        const hi_n: u96 = rng.int(u32);
+        const lo_n: u96 = rng.int(u64);
+        const mtime: i96 = @bitCast((hi_m << 64) | lo_m);
+        const base: i96 = @bitCast((hi_n << 64) | lo_n);
+        const diff: i128 = @as(i128, mtime) - @as(i128, base);
+        try testing.expectEqual(diff >= -@as(i128, max_age_ns) and diff <= @as(i128, max_skew_ns), isFresh(mtime, base));
+    }
+}
