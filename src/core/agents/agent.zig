@@ -124,7 +124,7 @@ pub const TraceRestored = struct {
     saved_at_ms: i64,
 };
 
-pub const PromptTurnNote = struct {
+const PromptTurnNote = struct {
     context: *anyopaque,
     note_fn: *const fn (*anyopaque, u64) void,
 };
@@ -149,6 +149,12 @@ pub const Agent = struct {
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
+    /// True while draining committed assistant events released from the
+    /// response-language hold at user cancel (`assistant_presentation.Event.cancelled_held_begin`).
+    releasing_cancelled_held_assistant: bool = false,
+    /// Entry id of the active cancel notice line ("Cancelling…" or "Cancelled")
+    /// so held prose released at cancel inserts ahead of it even after settle.
+    cancel_line_entry_id: u32 = 0,
     /// Earlier turns' cancels that still say "Cancelling…" once a later
     /// turn began: a later turn's first write closes such a turn's log turn,
     /// and then it says "Cancelled" (`turn_marks.closed_by_another_turn_is_final`).
@@ -195,7 +201,7 @@ pub const Agent = struct {
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
     /// Commands this agent started as monitors; they run in `managed_executions`.
-    monitors: monitor.Registry = .{},
+    monitors: if (monitor.supported) monitor.Registry else void = if (monitor.supported) .{} else {},
     /// What its commands' `fx mcp call` asks of this agent, which the app builds
     /// on its own thread. Ended before `managed_executions` stops.
     mcp_call: mcp_call_agent.McpCallAgent = .{},

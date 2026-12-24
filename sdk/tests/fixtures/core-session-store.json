@@ -661,23 +661,7 @@
       "op": "commit",
       "expected": "r23",
       "refused": false,
-      "sha256": "62cddc35a700c479c5c60f5c539c793acc811d860c005135255a454ae7e02442",
-      "preferences": {
-        "model": "sdk/compact-model",
-        "effort": "auto",
-        "fast_mode": false,
-        "provider": "gateway"
-      },
-      "history": [
-        "compacted_summary",
-        "assistant"
-      ]
-    },
-    {
-      "op": "commit",
-      "expected": "r24",
-      "refused": false,
-      "sha256": "931b829fba5cdda326cffecf551a3fa9e92a9870e363872868a67470bc556dbc",
+      "sha256": "53f8b7464fa2f325cc325ede52f839f8caed52b144393efb029221418bbae9b6",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -687,14 +671,15 @@
       "history": [
         "compacted_summary",
         "assistant",
+        "assistant",
         "assistant"
       ]
     },
     {
       "op": "commit",
-      "expected": "r25",
+      "expected": "r24",
       "refused": false,
-      "sha256": "0b28e940ebecb32d57efa9bfa5cc56dd6007caf7ac95a15f7839477e81078aec",
+      "sha256": "267d5c643d69ad57bb872e0dfc38882f18393e717a248f8b6fcf1db232446258",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -703,6 +688,27 @@
       },
       "history": [
         "compacted_summary",
+        "assistant",
+        "assistant",
+        "assistant",
+        "assistant"
+      ]
+    },
+    {
+      "op": "commit",
+      "expected": "r25",
+      "refused": false,
+      "sha256": "7021c1e80e4da33ee26320633447b666d4edb350a23a493d715020e6e97280d2",
+      "preferences": {
+        "model": "sdk/compact-model",
+        "effort": "auto",
+        "fast_mode": false,
+        "provider": "gateway"
+      },
+      "history": [
+        "compacted_summary",
+        "assistant",
+        "assistant",
         "assistant",
         "assistant",
         "assistant"

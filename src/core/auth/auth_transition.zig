@@ -13,7 +13,7 @@ pub const ProviderSwitchIntent = enum {
     post_oauth,
 };
 
-pub const ProviderSwitchFacts = struct {
+const ProviderSwitchFacts = struct {
     current: model_provider.ProviderId,
     target: model_provider.ProviderId,
     target_credential_ready: bool,
@@ -34,7 +34,7 @@ pub fn decideProviderSwitch(facts: ProviderSwitchFacts) ProviderSwitchDecision {
     return .prepare;
 }
 
-pub const LogoutFacts = struct {
+const LogoutFacts = struct {
     requested: ?model_provider.ProviderId,
     selected: model_provider.ProviderId,
     active_source: ?credentials.Source,
@@ -167,7 +167,7 @@ test "logout fallback excludes inactive removal and disconnected providers" {
     try std.testing.expectEqual([2]?model_provider.ProviderId{ null, null }, logoutFallbackProviders(facts));
 }
 
-pub const SignInCompletionAction = union(enum) {
+const SignInCompletionAction = union(enum) {
     vercel,
     switch_provider: model_provider.ProviderId,
     activate_source: credentials.Source,
@@ -223,14 +223,14 @@ pub fn decideCredentialChange(
     return if (secret_changed) .secret_only else .none;
 }
 
-pub const AuthReplayFacts = struct {
+const AuthReplayFacts = struct {
     authentication_rejected: bool,
     refreshable: bool,
     delivery_safe: bool,
     already_replayed: bool,
 };
 
-pub const AuthReplayDecision = enum {
+const AuthReplayDecision = enum {
     fail,
     refresh_and_replay,
 };
@@ -354,10 +354,9 @@ test "a worker takes a refresh of its own sign-in, and the app's selection only 
 }
 
 test "a worker refuses a refresh that nothing ties to its request: an fx login with no team, or a request with no account" {
-    // The deep review of #6142: another Vercel account's fx login, or one
-    // saved before its team is chosen, names no team and no account. Taken
-    // with no selection or past another provider's, it went out with the
-    // request's old team.
+    // Another Vercel account's fx login, or one saved before its team is
+    // chosen, names no team and no account. Taken with no selection or past
+    // another provider's, it would go out with the request's old team.
     const teamless_fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = null };
     const fx_job: WorkerSignIn = .{ .source = .fx_login, .account_id = null };
     const gateway_key: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .ai_gateway_api_key, .account_id = null, .team = null };

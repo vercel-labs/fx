@@ -1,7 +1,7 @@
 """A path that a PGSO command is given and cannot read is a PgsoError that
 names it, not a traceback. Before Python 3.14, `Path.is_file()` itself
 raises PermissionError for a file in a folder without search permission,
-and the PGSO workflows run the runner's python3 (the #4791 gate). The tests
+and the PGSO workflows run the runner's python3. The tests
 make the check fail the way that Python does, for the one path, because the
 sandbox user can read every file."""
 
@@ -255,8 +255,8 @@ class UnreadablePathTests(unittest.TestCase):
                 pgso_main.ensure_fresh_output(output)
             self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
             self.assert_named_error(caught.exception, output)
-        # The deep review of #4879: on Python 3.14 exists() is False for a new
-        # output path in a folder without search permission, so it passed.
+        # On Python 3.14 exists() is False for a new output path in a folder
+        # without search permission, so a bare exists() check would pass it.
         fresh = self.root / "locked" / "out"
         with unsearchable_on_3_14(fresh), self.assertRaises(PgsoError) as caught:
             pgso_main.ensure_fresh_output(fresh)
@@ -295,9 +295,8 @@ class UnreadablePathTests(unittest.TestCase):
             self.assert_named_error(caught.exception, source)
 
 
-    # The review of #4801: the helpers beside the ones above made the same
-    # checks with no handler of their own, so only the command's net caught
-    # the error, and it could not say which file or folder failed.
+    # The helpers beside the ones above make the same checks, each with a
+    # handler of its own, so the error says which file or folder failed.
 
     def test_a_distributed_output_directory_that_cannot_be_listed_or_made(self) -> None:
         listed = self.root / "out"
@@ -360,10 +359,10 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
 
     def test_a_shard_folder_that_cannot_be_listed_is_not_dropped(self) -> None:
-        # The gate of #4820: Path.glob skips a folder it cannot list, so a
-        # shard folder at mode 000 was dropped and the run failed later as a
-        # missing scenario. The walk lists each folder with os.scandir, as
-        # os.walk does, and a locked one is now an error that names the root.
+        # Path.glob skips a folder it cannot list, so a shard folder at mode 000
+        # would be dropped and the run would fail later as a missing scenario.
+        # The walk lists each folder with os.scandir, as os.walk does, and a
+        # locked one is an error that names the root.
         import os
 
         locked = self.root / "shard-2" / "nested"
@@ -398,9 +397,8 @@ class UnreadablePathTests(unittest.TestCase):
             sorted(distributed._artifact_document_paths(self.root)),
         )
 
-    # The gates of #4820 and #4825: the checks before them still said a path
-    # was missing when it was there but could not be read, named the wrong
-    # reason, or skipped a folder without a word.
+    # A path that is there but cannot be read is not called missing, the
+    # error names the right reason, and no folder is skipped without a word.
 
     def assert_could_not_read(self, raised: BaseException, prefix: str, path: pathlib.Path) -> None:
         self.assertTrue(str(raised).startswith(prefix), str(raised))
@@ -459,7 +457,7 @@ class UnreadablePathTests(unittest.TestCase):
             (write("control"), "could not read the file to place at zig-out/bin/fx: ", lambda path: repository_copy.repository_copy(self.root, "test", {"zig-out/bin/fx": path}).__enter__()),
             (write("opt-size.txt"), "could not read opt-size function list: ", lambda path: pipeline.apply_profile(None, pipeline_paths, model.sha256_file(pipeline_paths.bitcode), opt_size_functions=path)),
             (write("no-merge.txt"), "could not read no-merge function list: ", lambda path: pipeline.rewrite_sparse_constants(toolchain, pipeline_paths, no_merge_functions=path)),
-            (libc, "could not read control link input: ", lambda path: linux._control_link(pipeline_paths)),
+            (libc, "could not read control link input: ", lambda path: linux.read_control_link(pipeline_paths.logs)),
         )
         for path, prefix, check in cases:
             with self.subTest(prefix=prefix):
@@ -540,8 +538,8 @@ class UnreadablePathTests(unittest.TestCase):
                 toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
             self.assertEqual("missing executable: llc", str(raised.exception))
 
-    # The gate of #4879: two checks of the same kind still called a path they
-    # could not read missing on Python 3.14.
+    # Two more checks of the same kind: on Python 3.14 a bare check calls a
+    # path it cannot read missing.
 
     def test_an_llvm_profile_runtime_that_cannot_be_read(self) -> None:
         from scripts.pgso import toolchain
@@ -592,8 +590,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual("missing executable: ld.lld", str(raised.exception))
 
     def test_a_control_link_input_that_cannot_be_hashed_when_recorded(self) -> None:
-        # The deep review of #4825: record_control_build hashed each input
-        # outside any OSError handler, so only the command's net caught it.
+        # record_control_build hashes each input inside its own OSError
+        # handler, not only the command's net.
         import shlex
 
         from scripts.pgso import linux
@@ -615,8 +613,7 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual({str(crt1), str(libc)}, set(recorded["inputs"]))
 
     def test_an_addon_llvm_tool_must_be_a_file(self) -> None:
-        # The deep review of #4879: the tool check took any path that was
-        # there, so a folder named `llc` passed as the tool.
+        # A folder named `llc` does not pass as the tool.
         import shutil
 
         from scripts.pgso import addon
@@ -694,9 +691,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual("{}", (logs / "control-link.json").read_text(encoding="utf-8"))
 
     def test_a_seed_control_link_record_that_cannot_be_copied(self) -> None:
-        # The deep review of #4879: the copy ran outside the handler, so a
-        # record that can be checked but not read (mode 000) raised a raw
-        # PermissionError from shutil.copy2.
+        # The copy runs inside the handler, so a record that can be checked but
+        # not read (mode 000) gives a named error, not a raw PermissionError.
         seed_logs = self.root / "seed-logs"
         logs = self.root / "logs"
         seed_logs.mkdir()
@@ -708,12 +704,12 @@ class UnreadablePathTests(unittest.TestCase):
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
         self.assertFalse(copy.exists())
-        # The #4919 gate: a copy that logs/ refuses is a write, not a read.
+        # A copy that logs/ refuses is a write, not a read.
         with refused_open(copy), self.assertRaises(PgsoError) as raised:
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
-        # The deep review of #4919: a full disk during the copy was called a
-        # read of the record, since shutil's fast copy names both files.
+        # A full disk during the copy is a write, not a read of the record;
+        # shutil's fast copy would name both files.
         with full_disk(copy), self.assertRaises(PgsoError) as raised:
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assertEqual(f"could not write seed control link copy: {copy}: No space left on device", str(raised.exception))
@@ -722,8 +718,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual("{}", copy.read_text(encoding="utf-8"))
 
     def test_a_file_to_place_that_cannot_be_read_or_written(self) -> None:
-        # The deep review of #4919: the file to place passed its stat check,
-        # and then shutil.copyfile raised a raw PermissionError (mode 000).
+        # A file to place at mode 000 passes its stat check; its copy then
+        # gives a named error, not a raw PermissionError.
         source = self.root / "addon\x1b[2J.node"
         source.write_bytes(b"addon")
         snapshot = self.root / "snapshot"
@@ -774,9 +770,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), destination.read_bytes())
 
     def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
-        # The deep review of #4879: the root walk checked an entry's target
-        # before it skipped links, so a stray symlink loop in the shard root
-        # stopped the walk with an error; main skipped it.
+        # The root walk skips links before it checks an entry's target, so a
+        # stray symlink loop in the shard root does not stop it.
         import os
 
         shard = self.root / "shard-1"
@@ -786,8 +781,8 @@ class UnreadablePathTests(unittest.TestCase):
         os.symlink(self.root / "loop-a", self.root / "loop-b")
         os.symlink(self.root / "gone", self.root / "dangling")
         self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
-        # The #4919 gate: a root manifest.json that is a loop was the same
-        # kind of stray link, but its check raised before any skip.
+        # A root manifest.json that is a loop is the same kind of stray link,
+        # and its check does not raise before the skip.
         os.symlink(self.root / "manifest.json", self.root / "manifest.json")
         self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
         # A root manifest.json that links to a file still counts, as it did.
@@ -871,10 +866,10 @@ class UnreadablePathTests(unittest.TestCase):
         repository_copy._link_outputs(repo, snapshot, "missing", set())
         self.assertFalse((snapshot / "missing").exists())
 
-    # The deep review of #4820: corpus.load_corpus listed tests/e2e with
-    # Path.glob, which gives no files for a folder it cannot list, and the
-    # scenario and training binary checks called a path they could not read
-    # missing on Python 3.14.
+    # corpus.load_corpus does not list tests/e2e with Path.glob, which gives
+    # no files for a folder it cannot list, and the scenario and training
+    # binary checks do not call a path they cannot read missing on Python
+    # 3.14.
 
     def corpus_repo(self, *e2e_files: str) -> pathlib.Path:
         """A repository with tests/e2e and a corpus manifest of the required
@@ -980,6 +975,30 @@ class UnreadablePathTests(unittest.TestCase):
             corpus.load_corpus(manifest, repo_root=self.root)
         self.assertEqual("scenario cwd does not exist: tests/e2e", str(raised.exception))
 
+    def test_a_workload_file_that_cannot_be_checked(self) -> None:
+        manifest = self.corpus_repo()
+        workloads_dir = self.root / "scripts" / "pgso" / "workloads"
+        workloads_dir.mkdir(parents=True)
+        workload_file = workloads_dir / "demo.ts"
+        workload_file.write_text("console.log('ok');\n", encoding="utf-8")
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        document["scenarios"].append(
+            {
+                "name": "workload-demo",
+                "argv": ["bun", "run", "./demo.ts", "{binary}"],
+                "cwd": "scripts/pgso/workloads",
+                "timeout_seconds": 30,
+                "requires_tmux": False,
+                "workload_file": "demo.ts",
+            }
+        )
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        for name, patch in (("is_file", denied("is_file", workload_file)), ("3.14", unsearchable_on_3_14(workload_file))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    corpus.load_corpus(manifest, repo_root=self.root)
+                self.assert_could_not_read(raised.exception, "could not read workload file: ", workload_file)
+
     def test_a_training_binary_that_cannot_be_checked(self) -> None:
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
         binary = self.root / "fx"
@@ -1004,8 +1023,8 @@ class UnreadablePathTests(unittest.TestCase):
         return path.parent.name == "bin" and path.name.startswith(".fx.") and path.suffix == ".tmp"
 
     def test_a_training_binary_that_cannot_be_copied_or_hashed(self) -> None:
-        # The deep review of #4898: the binary passed its stat check, then the
-        # copy or the hash raised a raw PermissionError (a mode-000 binary).
+        # A mode-000 binary passes its stat check; the copy and the hash then
+        # give a named error, not a raw PermissionError.
         import re
 
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
@@ -1016,8 +1035,8 @@ class UnreadablePathTests(unittest.TestCase):
             with corpus._installed_training_binary(loaded, binary):
                 self.fail("the binary must not be installed")
         self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
-        # The deep review of #4931: shutil's fast copy named both files for a
-        # full disk; copy_file names the side that failed, the copy.
+        # shutil's fast copy names both files for a full disk; copy_file names
+        # the side that failed, the copy.
         with full_disk(self.temporary_training_copy), self.assertRaises(PgsoError) as raised:
             with corpus._installed_training_binary(loaded, binary):
                 self.fail("the binary must not be installed")
@@ -1052,8 +1071,8 @@ class UnreadablePathTests(unittest.TestCase):
             binary.chmod(0o600)
 
     def test_an_installed_training_binary_that_cannot_be_checked(self) -> None:
-        # The deep review of #4898: `canonical.exists()` raised on 3.12 and
-        # said False on 3.14, so the copy went on over a file it could not see.
+        # `canonical.exists()` raises on 3.12 and says False on 3.14, so the
+        # copy must not go on over a file it cannot see.
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
         binary = self.root / "fx"
         binary.write_bytes(b"new")
@@ -1067,8 +1086,8 @@ class UnreadablePathTests(unittest.TestCase):
                         self.fail("the binary must not be installed")
                 self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
                 self.assertEqual(b"old", canonical.read_bytes())
-        # The #4926 gate: a zig-out/bin/fx that is there but cannot be read
-        # (mode 000) raised raw from its hash, before the old one was kept.
+        # A zig-out/bin/fx that is there but cannot be read (mode 000) gives a
+        # named error from its hash, and the old one is kept.
         real_hash = corpus.sha256_file
 
         def hash_refused(path):
@@ -1093,8 +1112,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual(b"old", canonical.read_bytes())
 
     def test_a_canonical_binary_folder_that_cannot_be_made(self) -> None:
-        # The #4926 gate: the mkdir of zig-out/bin raised raw for a zig-out
-        # without write or search permission.
+        # The mkdir of zig-out/bin gives a named error for a zig-out without
+        # write or search permission.
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
         binary = self.root / "fx"
         binary.write_bytes(b"new")
@@ -1116,8 +1135,8 @@ class UnreadablePathTests(unittest.TestCase):
             (self.root / "zig-out").chmod(0o755)
 
     def test_a_host_keychains_folder_that_cannot_be_checked(self) -> None:
-        # The deep review of #4898: a bare is_dir() raised on 3.12 and said
-        # the folder does not exist on 3.14.
+        # A bare is_dir() raises on 3.12 and says the folder does not exist on
+        # 3.14.
         keychains = self.root / "home" / "Library" / "Keychains"
         keychains.mkdir(parents=True)
         with mock.patch.object(corpus.sys, "platform", "darwin"), mock.patch.object(pathlib.Path, "home", return_value=self.root / "home"):
@@ -1132,8 +1151,8 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual(f"host Keychains directory does not exist: {keychains}", str(raised.exception))
 
     def test_a_runtime_executable_that_cannot_be_checked(self) -> None:
-        # The deep review of #4898: `--bun` / `--hyperfine` used a bare
-        # is_file(), and a path that which() could not check was "missing".
+        # `--bun` / `--hyperfine` paths that which() cannot check are not called
+        # "missing".
         import os
         import shutil
 
@@ -1165,9 +1184,9 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual("missing runtime executable: Bun", str(raised.exception))
         self.assertEqual(tool.resolve(), pgso_main._resolve_runtime_executable(str(tool), "Bun"))
 
-    # The deep review of #4926: `--bun`, `--hyperfine` and `--zig` paths in
-    # a folder without search permission were "missing" in distributed and
-    # toolchain, since which() gives None for a path it cannot check.
+    # `--bun`, `--hyperfine` and `--zig` paths in a folder without search
+    # permission are not "missing" in distributed and toolchain, although
+    # which() gives None for a path it cannot check.
 
     def executable_resolvers(self) -> tuple:
         """Each resolver of an executable that a caller names, with its own
@@ -1232,8 +1251,7 @@ class UnreadablePathTests(unittest.TestCase):
                         resolve(command)
                     self.assertEqual(missing, str(raised.exception))
 
-    # The deep review of #4926: the Zig libSystem stub and the macOS SDK
-    # checks used a bare is_file() and is_dir().
+    # The Zig libSystem stub and the macOS SDK checks.
 
     def zig_darwin_sdk(self) -> pathlib.Path:
         """A Zig lib folder with a Darwin SDK stub; returns the stub."""
@@ -1297,8 +1315,8 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertEqual(f"macOS SDK does not exist: {sdk}", str(raised.exception))
 
     def test_a_startup_profile_that_cannot_be_checked_is_not_new(self) -> None:
-        # The deep review of #4926: exists() is False on Python 3.14 for a
-        # profile in a folder without search permission, or a link to one.
+        # exists() is False on Python 3.14 for a profile in a folder without
+        # search permission, or a link to one.
         import os
 
         raw = self.root / "raw.profraw"
@@ -1335,9 +1353,9 @@ class UnreadablePathTests(unittest.TestCase):
             keep()
             merge.assert_called_once()
 
-    # The deep review of #4926: in a zig-out/bin without write permission
-    # (mode 555), the install and the restore of the training binary raised
-    # raw errors, and an error in the restore hid the first error.
+    # In a zig-out/bin without write permission (mode 555), the install and
+    # the restore of the training binary give named errors, and an error in
+    # the restore does not hide the first error.
 
     @contextlib.contextmanager
     def refused_replace(self, refused) -> Iterator[None]:
@@ -1518,8 +1536,7 @@ class UnreadablePathTests(unittest.TestCase):
             with self.subTest(case=name, check="folder unchanged"):
                 self.assertEqual([old] if old else [], [path.read_bytes() for path in folder.iterdir()])
 
-    # The deep review of #4926: the runtime home's folder and tmux config
-    # raised raw errors.
+    # The runtime home's folder and tmux config.
 
     def test_a_runtime_home_that_cannot_be_prepared(self) -> None:
         home = self.root / "runtime"
@@ -1553,8 +1570,8 @@ class UnreadablePathTests(unittest.TestCase):
         corpus._prepare_runtime_home(home, allow_keychain=False)
         self.assertEqual("set-option -g history-limit 100000\n", config.read_text(encoding="utf-8"))
 
-    # The #4931 gate: copy_file(p, p) opened p for writing and emptied it, and
-    # a partial copy that could not be removed was left without a word.
+    # copy_file(p, p) does not open p for writing and empty it, and a partial
+    # copy that cannot be removed is not left without a word.
 
     def test_copy_file_refuses_to_copy_a_file_onto_itself(self) -> None:
         import os
@@ -1595,8 +1612,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual(28, raised.exception.__cause__.errno)
         self.assertTrue(destination.exists())
 
-    # The #4931 gate: the startup copy used shutil, which raised a raw
-    # PermissionError for a binary that cannot be read.
+    # The startup copy of a binary that cannot be read gives a named error,
+    # not shutil's raw PermissionError.
 
     def test_a_startup_binary_that_cannot_be_copied(self) -> None:
         from scripts.pgso import qualify
@@ -1652,9 +1669,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertGreater(stale.stat().st_mtime, before)
         self.assertEqual(0o755, stale.stat().st_mode & 0o777)
 
-    # The #4938 gate: the run failed, then zig-out/bin was 0555 at the
-    # restore. main() printed only the run's error, the new binary stayed as
-    # fx, and nothing said that the old one was in the backup.
+    # The run fails, then zig-out/bin is 0555 at the restore; main() also
+    # says that the old binary is in the backup.
 
     def mode_555_holds(self) -> bool:
         """Whether a folder at mode 555 refuses a new file for this user."""
@@ -1716,8 +1732,8 @@ class UnreadablePathTests(unittest.TestCase):
             yield
 
     def test_a_temporary_copy_that_cannot_be_removed(self) -> None:
-        # The #4938 gate: the unlink of the temporary copy in a `finally`
-        # replaced the named copy error with a raw PermissionError.
+        # The unlink of the temporary copy in a `finally` does not replace the
+        # named copy error with a raw PermissionError.
         import re
 
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
@@ -1781,7 +1797,6 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual(b"old", backup.read_bytes())
 
     def test_a_startup_copy_folder_that_cannot_be_made(self) -> None:
-        # The #4938 gate: the mkdir in _fresh_copy raised raw.
         from scripts.pgso import qualify
 
         binary = self.root / "control" / "fx"
@@ -1805,10 +1820,9 @@ class UnreadablePathTests(unittest.TestCase):
             directory.parent.chmod(0o755)
 
     def test_a_keychain_link_that_cannot_be_made(self) -> None:
-        # The #4938 gate: the Keychain Library mkdir and link raised raw, for
-        # example on a second prepare of the same home. A run prepares each
-        # scenario's home once (a retry removes it first), so that is an
-        # error, now a named one.
+        # The Keychain Library mkdir and link fail, for example, on a second
+        # prepare of the same home. A run prepares each scenario's home once (a
+        # retry removes it first), so that is a named error.
         keychains = self.root / "host" / "Library" / "Keychains"
         keychains.mkdir(parents=True)
         home = self.root / "runtime"
@@ -1826,9 +1840,9 @@ class UnreadablePathTests(unittest.TestCase):
                     corpus._prepare_runtime_home(other, allow_keychain=True)
                 self.assertEqual(f"could not prepare runtime home: {other}: {link}: Permission denied", str(raised.exception))
 
-    # The #4938 gate (item B): an install whose context was closed without an
-    # exit, by close() or by garbage collection, noted a failed restore on the
-    # GeneratorExit, and close() dropped both without a word.
+    # An install whose context is closed without an exit, by close() or by
+    # garbage collection, notes a failed restore on the GeneratorExit, and
+    # close() does not drop it without a word.
 
     def test_a_failed_restore_when_the_install_is_closed_without_an_exit(self) -> None:
         import gc
@@ -1889,8 +1903,6 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual([canonical], list(folder.iterdir()))
             self.assertEqual(b"old", canonical.read_bytes())
 
-    # The deep review of #4931, FOLLOW-UP 1 and 3.
-
     def test_copy_file_names_a_source_that_cannot_be_closed(self) -> None:
         # The source's close was outside any handler, so its OSError
         # escaped raw.
@@ -1946,8 +1958,8 @@ class UnreadablePathTests(unittest.TestCase):
             model.copy_file(source, destination, "the source", "the copy")
         self.assertFalse(destination.exists())
 
-    # The deep review of #4931, FOLLOW-UP 2: the other copies in scripts/pgso
-    # used shutil, which raised raw, or named both files for one failure.
+    # The other copies in scripts/pgso do not use shutil, which raises raw or
+    # names both files for one failure.
 
     def test_every_pgso_copy_names_the_side_that_failed(self) -> None:
         found = []
@@ -1956,8 +1968,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual([], found, "copy through model.copy_file or model.copy_executable")
 
     def test_the_copy_scan_finds_every_way_to_name_a_shutil_copy(self) -> None:
-        # FXC-3516: the scan saw only `shutil.copy*` written out, so an import
-        # of the function or of the module under another name passed it.
+        # The scan also finds an import of the function or of the module under
+        # another name, not only `shutil.copy*` written out.
         cases = {
             "import shutil\nshutil.copy2(a, b)\n": ["m.py:2: shutil.copy2"],
             "import shutil\nshutil.copytree(a, b)\n": ["m.py:2: shutil.copytree"],
@@ -1970,12 +1982,12 @@ class UnreadablePathTests(unittest.TestCase):
             "from shutil import copytree\n": ["m.py:1: from shutil import copytree"],
             "from shutil import *\n": ["m.py:1: from shutil import *"],
             "def f():\n    import shutil as s\n    s.copy2(a, b)\n": ["m.py:3: s.copy2"],
-            # The deep review of #4948, FOLLOW-UP 2: copyfileobj in each form.
+            # copyfileobj in each form.
             "import shutil\nshutil.copyfileobj(a, b)\n": ["m.py:2: shutil.copyfileobj"],
             "import shutil as sh\nsh.copyfileobj(a, b)\n": ["m.py:2: sh.copyfileobj"],
             "from shutil import copyfileobj\n": ["m.py:1: from shutil import copyfileobj"],
             "from shutil import copyfileobj as stream_copy\n": ["m.py:1: from shutil import copyfileobj"],
-            # The #4954 gate: getattr with the copy's name written out.
+            # getattr with the copy's name written out.
             "import shutil\ncopy = getattr(shutil, 'copy2')\n": ["m.py:2: getattr(shutil, 'copy2')"],
             "import shutil as sh\ngetattr(sh, 'copyfileobj', None)(a, b)\n": ["m.py:2: getattr(sh, 'copyfileobj', None)"],
         }
@@ -2070,8 +2082,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertEqual({"direct-help": document["startup_profiles"]["direct-help"]}, collect())
         self.assertEqual(b"profile", copy.read_bytes())
 
-    # The deep review of #4938, FOLLOW-UP 1: the failure records kept only
-    # str(error), so a note on it, such as where the old binary is, was lost.
+    # The failure records keep the notes on an error, such as where the old
+    # binary is, not only str(error).
 
     NOTED = "the old binary is at /b/.fx.pgso-backup-1"
 
@@ -2153,8 +2165,8 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertRegex(lines[0], r"^\[pgso\] stage failed in \d+\.\d{3}s: candidate-corpus: first error from the run$")
         self.assertEqual([f"     | {self.NOTED}", "     | forged", "     | ::error::x ##\\x5badd-mask]y"], lines[1:])
 
-    # The deep review of #4938, FOLLOW-UP 2: bare checks that Python 3.14
-    # answers with False for a path in a folder without search permission.
+    # Bare checks that Python 3.14 answers with False for a path in a folder
+    # without search permission.
 
     def test_a_merged_profile_accumulator_that_cannot_be_checked(self) -> None:
         # exists() said False, so the merge went on without the profiles
@@ -2287,9 +2299,8 @@ class UnreadablePathTests(unittest.TestCase):
             measure()
         self.assertEqual(f"prebuilt benchmark candidate is missing: {candidate}", str(raised.exception))
 
-    # The deep review of #4938, FOLLOW-UP 3: the removal checked a link's
-    # target before it checked for the link, so a link to a target in a
-    # locked folder failed and stayed.
+    # The removal checks for a link before it checks the link's target, so a
+    # link to a target in a locked folder is removed.
 
     def test_a_training_binary_link_is_removed_without_reading_its_target(self) -> None:
         import os
@@ -2327,8 +2338,7 @@ class UnreadablePathTests(unittest.TestCase):
         corpus._restore_canonical_binary(canonical, None, None)
         self.assertFalse(canonical.exists())
 
-    # The deep review of #4938, FOLLOW-UP 4: the hashes of the startup copy
-    # had no handler.
+    # The hashes of the startup copy.
 
     def test_a_startup_copy_that_cannot_be_hashed(self) -> None:
         from scripts.pgso import qualify
@@ -2371,10 +2381,9 @@ class UnreadablePathTests(unittest.TestCase):
                 copy.chmod(0o755)
         self.assertEqual(copy, qualify._fresh_copy(binary, directory))
 
-    # The deep review of #4948, FOLLOW-UP 1: copy_executable set the mode
-    # with shutil.copymode from the source's path after the copy. A source
-    # gone by then was "could not write", and a refused mode left a copy that
-    # could not run.
+    # copy_executable does not set the mode with shutil.copymode from the
+    # source's path after the copy: a source gone by then would be "could not
+    # write", and a refused mode would leave a copy that cannot run.
 
     @staticmethod
     def mode_of(path: pathlib.Path) -> int:
@@ -2409,11 +2418,10 @@ class UnreadablePathTests(unittest.TestCase):
                 model.copy_executable(source, destination, "the tool", "the copy")
             self.assertFalse(source.exists())
             self.assertEqual((0o750, b"#!/bin/sh\n"), (self.mode_of(destination), destination.read_bytes()))
-        # The deep review of #4956: with the destination already there, as
-        # corpus's NamedTemporaryFile and qualify._fresh_copy over an older
-        # copy leave it, the sameness check stated the source by its path,
-        # and the copy failed with "could not write the copy: <source>: No
-        # such file or directory".
+        # The destination can already be there, as corpus's NamedTemporaryFile
+        # and qualify._fresh_copy over an older copy leave it. The sameness check
+        # does not stat the source by its path, or the copy would fail with
+        # "could not write the copy: <source>: No such file or directory".
         for name, copy in (
             ("copy_executable", lambda: model.copy_executable(source, destination, "the tool", "the copy")),
             ("copy_file", lambda: model.copy_file(source, destination, "the tool", "the copy")),
@@ -2445,8 +2453,7 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertFalse(model._is_file_of(os.stat(source), path, lambda error: self.fail(f"not a write error: {error}")))
 
     def test_a_partial_copy_that_cannot_be_removed_keeps_the_copy_errors_notes(self) -> None:
-        # FXC-3525: the error that names the partial copy was made from
-        # str(error), so the copy error's notes were dropped.
+        # The error that names the partial copy keeps the copy error's notes.
         from scripts.pgso import model
 
         source = self.root / "tool"
@@ -2455,7 +2462,7 @@ class UnreadablePathTests(unittest.TestCase):
         failed = PgsoError(f"could not write the copy: {destination}: No space left on device")
         failed.add_note("the disk had 0 bytes free")
         # The removal is refused, not mocked out, so the real cleanup still
-        # closes the writer (the deep review of #5012: a ResourceWarning).
+        # closes the writer, with no ResourceWarning.
         opened = []
 
         def recorded_open(*args, **kwargs):
@@ -2516,7 +2523,7 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual(0o750, self.mode_of(canonical))
         self.assertEqual(0o750, self.mode_of(qualify._fresh_copy(binary, self.root / "binaries")))
 
-    # The #4954 gate: _fresh_directory still used a bare exists(), which is
+    # _fresh_directory uses no bare exists(), which is
     # False on Python 3.14 for a path in a folder without search permission.
 
     def test_a_distributed_output_directory_in_a_locked_folder(self) -> None:
@@ -2549,8 +2556,8 @@ class UnreadablePathTests(unittest.TestCase):
                 distributed._fresh_directory(path)
             self.assertEqual(expected, str(raised.exception))
 
-    # The deep review of #4954: the hash of the aggregated candidate, right
-    # after copy_executable gave it the source's mode, had no handler.
+    # The hash of the aggregated candidate, right after copy_executable gives
+    # it the source's mode.
 
     def aggregate(self, source: pathlib.Path, output: pathlib.Path) -> pathlib.Path:
         """distributed.run_aggregate up to the copy of `source`, with every
@@ -2632,9 +2639,9 @@ class UnreadablePathTests(unittest.TestCase):
                 self.aggregate(source, next(outputs))
             self.assertEqual("aggregated candidate hash changed during copy", str(raised.exception))
 
-    # The deep review of #4956, FOLLOW-UP 2: addon.fresh_output and
-    # PipelinePaths.create still used a bare exists(), which is False on
-    # Python 3.14 for a path in a folder without search permission.
+    # addon.fresh_output and PipelinePaths.create use no bare exists(), which
+    # is False on Python 3.14 for a path in a folder without search
+    # permission.
 
     def test_addon_and_pipeline_output_directories_in_a_locked_folder(self) -> None:
         import os
@@ -2672,8 +2679,7 @@ class UnreadablePathTests(unittest.TestCase):
                     fresh(plain)
                 self.assertEqual(f"{not_empty}{plain}", str(raised.exception))
 
-    # The #4958 gate: run_candidate's sizes were a bare stat() right after
-    # the named hash.
+    # run_candidate's sizes, right after the named hash.
 
     def test_a_candidate_artifact_whose_size_cannot_be_read(self) -> None:
         import hashlib
@@ -2693,18 +2699,17 @@ class UnreadablePathTests(unittest.TestCase):
         source = inspect.getsource(distributed.run_candidate)
         self.assertNotIn(".stat().st_size", source)
         self.assertEqual(2, source.count("hash_and_size("))
-        # The deep review of #4965 and FXC-3521: run_candidate's read of the
-        # profile-use IR and its folder for the control binary were bare too.
+        # run_candidate's read of the profile-use IR and its folder for the
+        # control binary are named too.
         self.assertNotIn(".read_text(", source)
         self.assertNotIn(".mkdir(", source)
         self.assertIn('read_text(paths.profile_use_ir, "production profile-use IR"', source)
         self.assertIn('make_folder(paths.control_binary.parent, "candidate control binary folder")', source)
 
     def test_a_symlink_loop_is_a_named_error(self) -> None:
-        # FXC-3521 and FXC-3508: Path.resolve() raises RuntimeError for a
-        # symlink loop on Python 3.12, and it reached the caller as a
-        # traceback. 3.13 and later return the path, and the next check
-        # names the loop.
+        # Path.resolve() raises RuntimeError for a symlink loop on Python 3.12,
+        # which is a named error here, not a traceback. 3.13 and later return
+        # the path, and the next check names the loop.
         from scripts.pgso import addon
 
         loop = self.root / "loop"
@@ -2730,7 +2735,7 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertTrue(str(raised.exception).startswith(f"{prefix}{loop}: "), str(raised.exception))
                 self.assertNotIn("\n", str(raised.exception))
 
-    # FXC-3521: the folders, writes and moves that were a raw OSError.
+    # Folders, writes and moves.
 
     def test_a_folder_or_text_that_cannot_be_made_or_written_is_named(self) -> None:
         from scripts.pgso import model
@@ -2754,13 +2759,12 @@ class UnreadablePathTests(unittest.TestCase):
             model.read_text(blocker, "candidate layout")
         self.assertEqual(f"could not read candidate layout: {blocker}: Permission denied", str(raised.exception))
 
-    # The deep review of #4971, FOLLOW-UP 1: the bare Path.resolve() calls
-    # left, each a RuntimeError traceback on Python 3.12 for a symlink loop.
+    # A bare Path.resolve() is a RuntimeError traceback on Python 3.12 for a
+    # symlink loop, so it stays only where listed here.
 
     KEPT_RESOLVES = {
-        # model.resolved itself. The deep review of #5043, FOLLOW-UP 3:
-        # repository_copy's root and the linker map's objects now go through
-        # it too.
+        # model.resolved itself. repository_copy's root and the linker map's
+        # objects go through it too.
         ("model.py", "resolved", "path.resolve()"),
     }
 
@@ -2891,8 +2895,7 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertTrue(str(raised.exception).startswith("could not read "), str(raised.exception))
         shutil.rmtree(self.root / "zig-out", ignore_errors=True)
 
-    # The deep review of #4971, FOLLOW-UP 2: the adjacent folders, removals,
-    # hashes, sizes and writes that were a raw OSError.
+    # The adjacent folders, removals, hashes, sizes and writes.
 
     ITEM_5_FUNCTIONS = {
         "corpus.py": ("run_behavior_corpus", "_reset_failed_tmux_e2e_attempt"),
@@ -2944,8 +2947,7 @@ class UnreadablePathTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertEqual([], self.bare_file_calls((folder / module).read_text(encoding="utf-8"), names))
 
-    # The deep review of #5012, FOLLOW-UP 3: the remaining bare file calls in
-    # these modules were a raw OSError, now each names its file.
+    # The other file calls in these modules each name their file.
 
     @classmethod
     def bare_file_calls_in(cls, source: str) -> list[str]:
@@ -3091,9 +3093,9 @@ class UnreadablePathTests(unittest.TestCase):
         )
 
     def test_the_scan_reads_with_items_in_order_and_path_checks_everywhere(self) -> None:
-        # The deep review of #5081, FOLLOW-UP 3: a file call in a `with` item
-        # before contextlib.suppress(OSError) was skipped. FOLLOW-UP 2: a bare
-        # is_file() inside an OSError handler still said "missing" on 3.14.
+        # The scan does not skip a file call in a `with` item before
+        # contextlib.suppress(OSError), and it flags a bare is_file() inside an
+        # OSError handler, which still says "missing" on 3.14.
         for body, wanted in (
             ("with open(path), contextlib.suppress(OSError):\n        pass", ["f: open(path)"]),
             ("with path.open('rb') as stream, contextlib.suppress(OSError):\n        path.unlink()", ["f: path.open('rb')"]),
@@ -3111,9 +3113,9 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path):\n    {body}\n"))
 
     def test_the_scan_finds_each_glob_also_inside_a_handler(self) -> None:
-        # The deep review of #5154, FOLLOW-UP 1: the stale-profile cleanup's
-        # probe_dir.glob(...) gave no names for a folder it could not list,
-        # so the old profiles stayed and the probe ran before the error.
+        # The stale-profile cleanup's probe_dir.glob(...) gives no names for a
+        # folder it cannot list, so the old profiles would stay and the probe
+        # would run before the error.
         for body, wanted in (
             ("for stale in path.glob('a-*.profraw'):\n        pass", ["f: path.glob('a-*.profraw')"]),
             ("found = sorted(path.rglob('*.profraw'))", ["f: path.rglob('*.profraw')"]),
@@ -3128,9 +3130,8 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path, name, pattern):\n    {body}\n"))
 
     def test_the_scan_knows_the_modules_own_file_by_its_meaning(self) -> None:
-        # The #5081 gate: only the text `pathlib.Path(__file__)` was taken
-        # as the module's own file, so `from pathlib import Path` and
-        # `Path(__file__).resolve()` was flagged.
+        # Not only the text `pathlib.Path(__file__)` is the module's own file:
+        # `from pathlib import Path` and `Path(__file__).resolve()` is too.
         import ast
 
         for imports, call, own in (
@@ -3204,8 +3205,7 @@ class UnreadablePathTests(unittest.TestCase):
             path.chmod(0o644)
 
     def test_the_stream_helpers_name_each_failure(self) -> None:
-        # The deep review of #5022, FOLLOW-UP 2: header reads, line reads and
-        # moves of the sibling modules were a raw OSError.
+        # Header reads, line reads and moves of the sibling modules.
         from scripts.pgso import model
 
         file = self.root / "file.bc"
@@ -3253,8 +3253,8 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual([], getattr(error, "__notes__", []))
 
     def test_a_made_temporary_is_noted_in_a_folder_that_cannot_be_searched(self) -> None:
-        # PR #5039's gate case c6: lexists cannot see a file in a folder that
-        # lost its search permission, so a file the step made got no note.
+        # lexists cannot see a file in a folder that lost its search permission,
+        # but a file the step made still gets a note.
         import os
 
         from scripts.pgso import model
@@ -3298,7 +3298,7 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertNotIn("\n", error.__notes__[0])
 
     def test_a_merged_profile_made_before_its_folder_lost_search_is_noted(self) -> None:
-        # The c6 case in _merge_profiles: llvm-profdata made the profile, and
+        # The same case in _merge_profiles: llvm-profdata made the profile, and
         # then its folder went to 000, so the removal fails and lexists says
         # nothing is there.
         import os
@@ -3308,7 +3308,8 @@ class UnreadablePathTests(unittest.TestCase):
         made: list[pathlib.Path] = []
 
         def merge_then_lock(argv, **_kwargs):
-            temporary = pathlib.Path(argv[3])
+            temporary = pathlib.Path(argv[argv.index("-o") + 1])
+            self.assertEqual(output.parent, temporary.parent)
             temporary.write_bytes(b"profile")
             made.append(temporary)
             if lock:
@@ -3348,8 +3349,7 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertTrue(made[-1].exists())
 
     def test_the_named_function_bitcode_is_removed_after_an_error_or_an_interrupt(self) -> None:
-        # The deep review of #5035: the bare named.replace() was a raw
-        # OSError, and the .named file stayed.
+        # named.replace() gives a named error, and the .named file does not stay.
         from scripts.pgso import linux
 
         paths = mock.Mock(selector="fx", root=self.root, logs=self.root / "logs", profile_use_bitcode=self.root / "profile-use.bc")
@@ -3407,7 +3407,7 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertFalse(unoptimized.exists())
 
     def test_a_command_log_that_cannot_be_written_is_named(self) -> None:
-        # The deep review of #5035: runner._write_log was a raw OSError.
+        # runner._write_log.
         from scripts.pgso import runner
 
         def write(path: pathlib.Path) -> None:
@@ -3422,9 +3422,10 @@ class UnreadablePathTests(unittest.TestCase):
         log = self.root / "logs" / "tool.json"
         log.parent.mkdir()
         with self.subTest(case="a refused write"):
-            with denied("write_text", log), self.assertRaises(PgsoError) as raised:
+            with denied("open", log), self.assertRaises(PgsoError) as raised:
                 write(log)
             self.assertEqual(f"could not write command log: {log}: Permission denied", str(raised.exception))
+            self.assertFalse(log.exists())
         log.parent.chmod(0o555)
         try:
             if mode_holds(lambda: (log.parent / "probe").write_text("x")):
@@ -3436,7 +3437,7 @@ class UnreadablePathTests(unittest.TestCase):
             log.parent.chmod(0o755)
 
     def test_a_snapshot_file_that_cannot_be_replaced_is_named(self) -> None:
-        # The deep review of #5035: repository_copy._place's unlink was raw.
+        # repository_copy._place's unlink.
         snapshot = self.root / "snapshot"
         snapshot.mkdir()
         placed = snapshot / "a.txt"
@@ -3462,9 +3463,9 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertEqual("old", placed.read_text(encoding="utf-8"))
 
     def test_an_output_folder_that_cannot_be_checked_for_a_link_is_named(self) -> None:
-        # The #5081 gate: (source / entry).is_symlink() in _link_outputs was a
-        # raw PermissionError on 3.12 and 3.13 in an output folder that can be
-        # listed but not searched; on 3.14 it said False.
+        # (source / entry).is_symlink() in _link_outputs raises PermissionError
+        # on 3.12 and 3.13 in an output folder that can be listed but not
+        # searched; on 3.14 it says False.
         repo = self.root / "repo"
         outputs = repo / "zig-out"
         lib = outputs / "lib"
@@ -3540,9 +3541,6 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertIn(display(text), message)
 
     def test_repository_copy_messages_escape_outside_names(self) -> None:
-        # The deep review of #5081, FOLLOW-UP 1: a zig-out name reached the
-        # link error raw, and so did the names in the other messages of
-        # repository_copy.py.
         import os
 
         name = self.HOSTILE
@@ -3610,8 +3608,7 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertNotIn("\n::error::", str(raised.exception))
 
     def test_a_snapshot_link_that_cannot_be_made_is_named(self) -> None:
-        # The deep review of #5043, FOLLOW-UP 3: os.symlink in _link_outputs
-        # was a raw OSError.
+        # os.symlink in _link_outputs.
         import os
 
         repo = self.root / "repo"
@@ -3639,10 +3636,9 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertFalse(os.path.lexists(target))
 
     def test_a_file_to_place_in_a_snapshot_folder_that_cannot_be_searched_is_named(self) -> None:
-        # The deep review of #5043, FOLLOW-UP 3: is_symlink() and is_file()
-        # raised a raw PermissionError on Python 3.12 and 3.13 in a folder
-        # without search permission, and on 3.14 said False, so the copy
-        # failed later under another name.
+        # is_symlink() and is_file() raise PermissionError on Python 3.12 and
+        # 3.13 in a folder without search permission, and on 3.14 say False, so
+        # the copy would fail later under another name.
         snapshot = self.root / "snapshot"
         snapshot.mkdir()
         destination = snapshot / "a.txt"
@@ -3681,7 +3677,6 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual("a.txt is a folder in the snapshot", str(raised.exception))
 
     def test_the_ir_size_writes_name_their_files(self) -> None:
-        # The deep review of #5035, FOLLOW-UP 4.
         from scripts.pgso import ir_size
 
         source = self.root / "in.bc"
@@ -3702,14 +3697,16 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertTrue(str(raised.exception).startswith(message), str(raised.exception))
 
     def test_a_merged_profile_temporary_is_removed_after_an_error_or_an_interrupt(self) -> None:
-        # The deep review of #5022: _merge_profiles left the temporary
-        # profile that llvm-profdata wrote when a later step failed.
+        # _merge_profiles removes the temporary profile that llvm-profdata wrote
+        # when a later step fails.
         output = self.root / "profiles" / "merged.profdata"
         toolchain = mock.Mock(llvm_profdata="llvm-profdata")
 
         def merge_then(failure):
             def run_checked(argv, **_kwargs):
-                pathlib.Path(argv[3]).write_bytes(b"profile")
+                temporary = pathlib.Path(argv[argv.index("-o") + 1])
+                self.assertEqual(output.parent, temporary.parent)
+                temporary.write_bytes(b"profile")
                 if failure is not None:
                     raise failure
             return run_checked
@@ -3830,8 +3827,8 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual([f"the temporary the record {temporary} could not be removed"], raised.exception.__notes__)
         for interrupt in (KeyboardInterrupt, SystemExit):
             with self.subTest(case=f"write_text_replacing stopped by {interrupt.__name__}"):
-                # The ship gate of #5022: an interrupt during the move left
-                # the temporary file behind. The record keeps its old text.
+                # An interrupt during the move leaves no temporary file
+                # behind. The record keeps its old text.
                 record = folder / "stopped.json"
                 record.write_text("old\n", encoding="utf-8")
                 with mock.patch("os.replace", side_effect=interrupt()), self.assertRaises(interrupt):
@@ -3839,9 +3836,8 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assertEqual("old\n", record.read_text(encoding="utf-8"))
                 self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".stopped.json.")])
         with self.subTest(case="write_text_replacing whose temporary cannot be made"):
-            # The deep review of #5022: in a folder that cannot be searched the
-            # temporary is never made, so its removal fails too, and a note
-            # said that a temporary file was left. None is.
+            # In a folder that cannot be searched the temporary is never made, so
+            # its removal fails too, but no note says that a temporary file was left.
             record = folder / "blocked.json"
             real_open, real_unlink = pathlib.Path.open, pathlib.Path.unlink
 
@@ -3858,9 +3854,8 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertRegex(str(raised.exception), rf"^could not write the record: {folder}/\.blocked\.json\.[0-9a-f]+\.tmp: Permission denied$")
             self.assertIsNone(getattr(raised.exception, "__notes__", None))
         with self.subTest(case="write_text_replacing stopped right after its open made the file"):
-            # The ship gate of #5027: a Ctrl+C after io.open made the file,
-            # while it set up the text wrapper, came before `made` was set,
-            # and the temporary was left.
+            # A Ctrl+C after io.open makes the file, while it sets up the text
+            # wrapper, comes before `made` is set; the temporary is still removed.
             record = folder / "opened.json"
             real_open = pathlib.Path.open
 
@@ -3874,10 +3869,9 @@ class UnreadablePathTests(unittest.TestCase):
                 model.write_text_replacing(record, "new\n", "the record")
             self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".opened.json.")])
         with self.subTest(case="write_text_replacing stopped right after its open, with a refused removal"):
-            # The deep review of #5043, FOLLOW-UP 2: the hand-made cleanup
-            # noted only a file it knew was made, so this one, made before
-            # `made` was set, stayed with no word. remove_left_file notes a
-            # file that is still to be seen.
+            # This file is made before `made` is set, so a cleanup that notes only a
+            # file it knows was made would leave it with no word. remove_left_file
+            # notes a file that is still to be seen.
             record = folder / "opened-kept.json"
             real_open, real_unlink = pathlib.Path.open, pathlib.Path.unlink
 
@@ -4024,7 +4018,7 @@ class UnreadablePathTests(unittest.TestCase):
         with self.assertRaises(PgsoError) as raised:
             addon.write_manifest(paths, {"command": "build"})
         self.assertTrue(str(raised.exception).startswith(f"could not write addon manifest: {paths.manifest}: "), str(raised.exception))
-        # The deep review of #5022: the manifest goes through
+        # The manifest goes through
         # write_text_replacing, so no staged copy is left after an error.
         self.assertEqual(["manifest.json"], sorted(path.name for path in paths.root.iterdir()))
         paths.home.write_text("a file in the way", encoding="utf-8")
@@ -4035,9 +4029,9 @@ class UnreadablePathTests(unittest.TestCase):
 
 class CommandSafetyNetTests(unittest.TestCase):
     """An OSError that no step turned into a PgsoError ends each PGSO command
-    with one escaped error line, not a traceback (the #4801 gate: a seed
-    folder that cannot be searched failed in PipelinePaths.open, before any
-    step's own handler)."""
+    with one escaped error line, not a traceback, such as for a seed folder
+    that cannot be searched in PipelinePaths.open, before any step's own
+    handler."""
 
     def run_command(self, label: str, patch: contextlib.AbstractContextManager, run) -> str:
         stderr, stdout = self.run_streams(patch, run)
@@ -4086,8 +4080,8 @@ class CommandSafetyNetTests(unittest.TestCase):
         return error
 
     def test_every_command_shows_the_notes_on_its_error(self) -> None:
-        # The #4938 gate: each command printed only str(error), so a note,
-        # such as where the old binary was left, never reached the person.
+        # Each command prints the notes on its error too, such as where the old
+        # binary was left, not only str(error).
         from scripts.pgso import addon
 
         notes = [
@@ -4129,7 +4123,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         self.assertNotIn("Traceback", shown)
 
     def test_a_named_failure_record_error_still_prints_the_error(self) -> None:
-        # The deep review of #5012: _write_json now names its own errors, so
+        # _write_json names its own errors, so
         # the handler that writes failure.json must catch a PgsoError too.
         import os
 

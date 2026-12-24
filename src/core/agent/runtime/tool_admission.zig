@@ -47,7 +47,8 @@ const CachedReviewHold = struct {
             risk: permission_auto_classifier.Risk,
             rationale: []u8,
         },
-        evidence_incomplete,
+        /// Owned copy of `PermissionOutcome.review_explanation`, when present.
+        evidence_incomplete: ?[]u8,
     },
 };
 
@@ -63,7 +64,7 @@ pub const TurnReviewCache = struct {
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
         for (self.holds.items) |entry| switch (entry.detail) {
             .caution => |caution| alloc.free(caution.rationale),
-            .evidence_incomplete => {},
+            .evidence_incomplete => |explanation| if (explanation) |text| alloc.free(text),
         };
         self.holds.deinit(alloc);
         self.* = .{};
@@ -83,7 +84,7 @@ pub const TurnReviewCache = struct {
                 if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
-            .user_denied, .auto_denied, .policy_denied, .permission_required => return,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => return,
         }
         const exact_id = permissionActionId(call);
         for (self.holds.items) |entry| {
@@ -105,11 +106,15 @@ pub const TurnReviewCache = struct {
                     } },
                 });
             },
-            .review_evidence_incomplete => try self.holds.append(alloc, .{
-                .exact_id = exact_id,
-                .detail = .evidence_incomplete,
-            }),
-            .user_denied, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
+            .review_evidence_incomplete => {
+                const explanation = if (outcome.review_explanation) |text| try alloc.dupe(u8, text) else null;
+                errdefer if (explanation) |text| alloc.free(text);
+                try self.holds.append(alloc, .{
+                    .exact_id = exact_id,
+                    .detail = .{ .evidence_incomplete = explanation },
+                });
+            },
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
         }
     }
 
@@ -135,9 +140,10 @@ pub const TurnReviewCache = struct {
                         .rationale = caution.rationale,
                     },
                 },
-                .evidence_incomplete => .{
+                .evidence_incomplete => |explanation| .{
                     .decision = .deny,
                     .denial_reason = .review_evidence_incomplete,
+                    .review_explanation = explanation,
                 },
             };
         }
@@ -653,7 +659,7 @@ test "shell request corrections stop after the complete repeated batch" {
     }
 }
 
-test "FXC-4824: a shell validation streak that steering goes on past ends with the step that broke it" {
+test "a shell validation streak that steering goes on past ends with the step that broke it" {
     const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "invalid", .name = "shell", .arguments_json = "{}" };
     const e1 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E1\"]}}";
@@ -797,7 +803,7 @@ test "identical failure escalation counts exact repeats within one turn" {
     try std.testing.expectEqual(@as(u32, 1), try next_turn.observe(alloc, edit_call, true));
 }
 
-test "FXC-4149: a shell call with its fields in another order keeps the same failure streak" {
+test "a shell call with its fields in another order keeps the same failure streak" {
     const alloc = std.testing.allocator;
     const spellings = [_][]const u8{
         "{\"action\":\"run\",\"command\":\"exit 7\"}",
@@ -814,7 +820,7 @@ test "FXC-4149: a shell call with its fields in another order keeps the same fai
     }
 }
 
-test "FXC-4149: the identical failure count reads arguments as parsed JSON" {
+test "the identical failure count reads arguments as parsed JSON" {
     const alloc = std.testing.allocator;
     var state: IdenticalFailureEscalationState = .{};
     defer state.deinit(alloc);
@@ -840,7 +846,7 @@ test "FXC-4149: the identical failure count reads arguments as parsed JSON" {
     try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", deep), true));
 }
 
-test "FXC-4149: the retry identity frees what it parsed when an allocation fails" {
+test "the retry identity frees what it parsed when an allocation fails" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             _ = try retryIdentity(alloc, "test\x00", .{ .id = "c", .name = "shell", .arguments_json = "{\"command\":\"ls\",\"env\":{\"B\":\"2\",\"A\":\"1\"},\"action\":\"run\"}" });
@@ -983,6 +989,49 @@ test "turn review cache reuses only exact deterministic holds" {
     }) == null);
 }
 
+test "TurnReviewCache preserves and frees review_explanation on evidence_incomplete" {
+    const alloc = std.testing.allocator;
+    var cache: TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+
+    const call = ToolCall{
+        .id = "wf_1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"/tmp/big.txt\",\"content\":\"x\"}",
+    };
+    const explanation = try alloc.dupe(u8, "Serialized diff is 70000 bytes, exceeding the 64 KiB (65536-byte) automatic-review cap.");
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_evidence_incomplete,
+        .review_explanation = explanation,
+    });
+    // Cache must own its own copy independently of the caller's slice.
+    alloc.free(explanation);
+
+    const hit = cache.cached(.{
+        .id = "wf_2",
+        .name = call.name,
+        .arguments_json = call.arguments_json,
+    }) orelse return error.TestExpectedPermissionDenial;
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, hit.denial_reason.?);
+    try std.testing.expectEqualStrings(
+        "Serialized diff is 70000 bytes, exceeding the 64 KiB (65536-byte) automatic-review cap.",
+        hit.review_explanation orelse return error.TestExpectedEqual,
+    );
+
+    const bare_call = ToolCall{
+        .id = "sh_1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo x\"}",
+    };
+    try cache.remember(alloc, bare_call, .{
+        .decision = .deny,
+        .denial_reason = .review_evidence_incomplete,
+    });
+    const bare_hit = cache.cached(bare_call) orelse return error.TestExpectedPermissionDenial;
+    try std.testing.expect(bare_hit.review_explanation == null);
+}
+
 test "the same action is reviewed again after an unavailable review until the turn's budget ends" {
     const alloc = std.testing.allocator;
     var cache: TurnReviewCache = .{};
@@ -1013,15 +1062,18 @@ test "the same action is reviewed again after an unavailable review until the tu
     try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
-/// Human denials retained only for the current agent turn. Entries use the
-/// canonical external file action rather than the provider's tool-call ID.
+/// Explicit user and parent denials retained only for the current agent turn.
+/// Entries use the canonical external file action rather than the provider's
+/// tool-call ID. Unanswered requests (`.parent_unanswered`) are not retained.
 pub const TurnFileMutationDenials = struct {
-    identities: std.ArrayList(
-        tooling_tool_admission.FileMutationActionIdentity,
-    ) = .empty,
+    const Entry = struct {
+        identity: tooling_tool_admission.FileMutationActionIdentity,
+        reason: types.ToolPermissionDenialReason,
+    };
+    entries: std.ArrayList(Entry) = .empty,
 
     pub noinline fn deinit(self: *TurnFileMutationDenials, alloc: Allocator) void {
-        self.identities.deinit(alloc);
+        self.entries.deinit(alloc);
         self.* = .{};
     }
 
@@ -1033,20 +1085,20 @@ pub const TurnFileMutationDenials = struct {
     ) Allocator.Error!void {
         const reason = outcome.denial_reason orelse
             outcome.decision.denialReason() orelse return;
-        if (outcome.decision != .deny or reason != .user_denied) return;
+        if (outcome.decision != .deny or (reason != .user_denied and reason != .parent_denied)) return;
         if (self.preservedOutcome(identity) != null) return;
-        try self.identities.append(alloc, identity);
+        try self.entries.append(alloc, .{ .identity = identity, .reason = reason });
     }
 
     pub fn preservedOutcome(
         self: TurnFileMutationDenials,
         identity: tooling_tool_admission.FileMutationActionIdentity,
     ) ?command_admission.PermissionOutcome {
-        for (self.identities.items) |denied| {
-            if (denied.eql(identity)) {
+        for (self.entries.items) |denied| {
+            if (denied.identity.eql(identity)) {
                 return .{
                     .decision = .deny,
-                    .denial_reason = .user_denied,
+                    .denial_reason = denied.reason,
                 };
             }
         }
@@ -1152,6 +1204,15 @@ pub fn requestToolPermissionTraced(
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
+    if (revalidation == null) if (outcome.warning) |warning| {
+        hooks.pushWarningNotice(warning) catch |err| debug_trace.eventf(
+            "permission",
+            "warning_notice_failed",
+            ctx,
+            "call_id={s} name={s} err={s}",
+            .{ call.id, call.name, @errorName(err) },
+        );
+    };
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
     return outcome;
 }
@@ -1243,7 +1304,10 @@ fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, ca
     const target = hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names) catch |err| {
         return if (err == error.PathOutsideWorkspace) "true" else "unknown";
     };
-    const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
+    const path_part = if (permissions.commandTargetParts(target)) |parts|
+        permissions.commandTargetCwd(arena, parts.written_cwd) catch return "unknown"
+    else
+        target;
     if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
     return if (pathing.pathInside(workspace_root, path_part)) "false" else "true";
 }
@@ -1277,6 +1341,8 @@ fn permissionOutcomeSource(
 pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialReason) []const u8 {
     return switch (reason) {
         .user_denied => "Denied",
+        .parent_denied => "Denied by parent",
+        .parent_unanswered => "Parent did not answer",
         .auto_denied => "Denied by auto agent",
         .review_caution => "Safety caution",
         .review_evidence_incomplete => "Review evidence incomplete",
@@ -1300,7 +1366,7 @@ fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), g
     else
         permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path);
     if (covered) return;
-    try grants.append(arena, grant);
+    try types.appendPermissionGrantCopy(arena, grants, grant);
 }
 
 test "an MCP grant is kept beside another whose identity would match it as a pattern" {
@@ -1318,6 +1384,52 @@ test "an MCP grant is kept beside another whose identity would match it as a pat
     try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
     try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
     try std.testing.expectEqual(@as(usize, 4), grants.items.len);
+}
+
+test "appendLocalGrant copies grant strings into arena and skips duplicates" {
+    const scratch = std.testing.allocator;
+    var turn_arena = std.heap.ArenaAllocator.init(scratch);
+    defer turn_arena.deinit();
+    const arena = turn_arena.allocator();
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+
+    {
+        const tool_buf = try scratch.dupe(u8, "write_file");
+        defer scratch.free(tool_buf);
+        const path_buf = try scratch.dupe(u8, "/tmp/a.txt");
+        defer scratch.free(path_buf);
+        try appendLocalGrant(arena, &grants, .{ .tool_name = tool_buf, .target_path = path_buf, .shell_epoch = 2 });
+        try appendLocalGrant(arena, &grants, .{ .tool_name = tool_buf, .target_path = path_buf, .shell_epoch = 2 });
+        @memset(tool_buf, 'X');
+        @memset(path_buf, 'X');
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("write_file", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings("/tmp/a.txt", grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 2), grants.items[0].shell_epoch);
+    try std.testing.expect(permissions.sessionGrantAllowed(grants.items, "write_file", "/tmp/a.txt"));
+
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/a.txt"), .shell_epoch = 2 });
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+
+    {
+        const mcp_tool_buf = try scratch.dupe(u8, "mcp_s__tool");
+        defer scratch.free(mcp_tool_buf);
+        const mcp_path_buf = try scratch.dupe(u8, "1:s4:tool");
+        defer scratch.free(mcp_path_buf);
+        try appendLocalGrant(arena, &grants, .{ .tool_name = mcp_tool_buf, .target_path = mcp_path_buf, .shell_epoch = 3 });
+        try appendLocalGrant(arena, &grants, .{ .tool_name = mcp_tool_buf, .target_path = mcp_path_buf, .shell_epoch = 3 });
+        @memset(mcp_tool_buf, 'X');
+        @memset(mcp_path_buf, 'X');
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+    const matched = permissions.mcpGrantMatch(grants.items, "mcp_s__tool", "1:s4:tool") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 3), matched.shell_epoch);
+
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__tool"), .target_path = @constCast("1:s4:tool"), .shell_epoch = 3 });
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
 }
 
 /// The grants keep `shell_epoch`, the epoch the answer was given in, not the
@@ -1427,9 +1539,8 @@ fn pushGrantEvent(hooks: *const AgentRuntimeDeps, alloc: Allocator, grant: Permi
 }
 
 test "a grant event frees what it copied when an allocation fails" {
-    // From #5517's and #5767's deep reviews: when the target path's copy
-    // failed, the tool name's copy was never freed, and no test drove the
-    // push itself.
+    // When the target path's copy fails, the tool name's copy is freed too,
+    // and the test drives the push itself.
     const support = @import("tests/support.zig");
     const worker_runtime = @import("../worker_runtime.zig");
     const Sweep = struct {
@@ -1684,6 +1795,11 @@ test "turn file mutation denial state is local and does not retain approvals" {
         action_a,
         .{ .decision = .policy_denied, .denial_reason = .policy_denied },
     );
+    try root_denials.rememberHumanDenial(
+        std.testing.allocator,
+        action_a,
+        .{ .decision = .deny, .denial_reason = .parent_unanswered },
+    );
     try std.testing.expect(root_denials.preservedOutcome(action_a) == null);
 
     try root_denials.rememberHumanDenial(
@@ -1694,15 +1810,15 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try child_denials.rememberHumanDenial(
         std.testing.allocator,
         action_b,
-        .{ .decision = .deny, .denial_reason = .user_denied },
+        .{ .decision = .deny, .denial_reason = .parent_denied },
     );
-    try std.testing.expect(root_denials.preservedOutcome(action_a) != null);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .user_denied), root_denials.preservedOutcome(action_a).?.denial_reason);
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
-    try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .parent_denied), child_denials.preservedOutcome(action_b).?.denial_reason);
 }
 
-test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+test "an equality-disclosure once with no recorded grants falls back to exact read grants" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const target_path = "/workspace/secret.txt";
@@ -1751,7 +1867,7 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
     try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
 }
 
-test "FXC-2592: a grant offer fallback traces write_file without the target path" {
+test "a grant offer fallback traces write_file without the target path" {
     try expectGrantOfferFallbackTrace(
         .{ .write = .{
             .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
@@ -1762,7 +1878,7 @@ test "FXC-2592: a grant offer fallback traces write_file without the target path
     );
 }
 
-test "FXC-2592: a grant offer fallback traces edit_file without the target path" {
+test "a grant offer fallback traces edit_file without the target path" {
     try expectGrantOfferFallbackTrace(
         .{ .edit = .{
             .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
@@ -1846,7 +1962,7 @@ fn expectGrantOfferFallbackTrace(
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, target_path));
 }
 
-test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
+test "dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
     const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
     const tools = [_]DynamicFunctionTool{.{
         .name = "mcp_tool",

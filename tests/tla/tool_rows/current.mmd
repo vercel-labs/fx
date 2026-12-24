@@ -1,0 +1,37 @@
+flowchart TB
+  %% Before: how a streaming call got its row on origin/main.
+
+  subgraph Core["core: ProvisionalToolStatuses.publishWithOrder"]
+    C1["stream start: tool name"]
+    C2["provisional: tool, kind, whole arguments"]
+    C3["progress: label words<br/>Preparing a tool call, Reading skill alpha"]
+  end
+
+  subgraph Store["transcript: TranscriptRuntime"]
+    S1["ToolDetailRecord<br/>tool name, arguments, toolbox_entry from the run"]
+    S2["status entry text"]
+  end
+
+  subgraph Projection["projection: collectStoryRows"]
+    P1["liveIdentity re-reads the label words<br/>skillReadName, statusFileIdentity,<br/>streamingToolboxIdentity, streamingSubagentIdentity"]
+    P2{"a per-tool rule keeps it on a row?<br/>preparingRow, pendingCallRow, waitsForTarget"}
+    P3["join a row of its key"]
+    P4["own row at the end"]
+    P5["joinRepeatedRows folds rows<br/>with the same text, painted or not"]
+  end
+
+  C1 --> S2
+  C2 --> S1
+  C3 --> S2
+  S1 --> P1
+  S2 --> P1
+  P1 --> P2
+  P2 -->|yes| P3
+  P2 -->|"no, or the label lags the arguments"| P4
+  P3 --> P5
+  P4 --> P5
+  P4 -.->|"label or arguments later name another row"| Gone["row folds away:<br/>blank line above the activity line"]
+  P5 -.->|"a painted row repeats an earlier one"| Gone
+
+  classDef bad fill:#3b1f1f,stroke:#d15b5b,color:#ffffff
+  class P1,P2,P4,Gone bad

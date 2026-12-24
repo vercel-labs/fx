@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const diagnostics = @import("../workspace/diagnostics.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -80,25 +81,27 @@ pub fn InterruptRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Cancels a `/compact` that waits for the next message, as the note
-        /// before it says Esc does. The worker sets that request only while
-        /// it works, and only this thread gives it work, so once it is idle
-        /// the request is this thread's to clear.
-        pub fn cancelScheduledCompaction(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "session")) return false;
-            if (comptime !@hasField(@TypeOf(agent.session), "agent")) return false;
-            if (agent.stream.active or agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
-            if (!agent.session.agent.cancelRequestedCompaction()) return false;
-            const id = agent.worker.beginCompactionActivity(.manual, null);
-            agent.worker.settleCompactionActivity(id, .{ .outcome = .cancelled });
-            app.shell.render_requests.request(.footer);
-            return true;
+        /// Stops the active work that `press` reached, and keeps the key and
+        /// what it stopped for `/trace` (`diagnostics.recordKeyStop`), also
+        /// when the screen update after the stop fails.
+        pub fn cancelActiveOperation(app: *App, agent: *AppAgent, press: diagnostics.StopKeyPress) !void {
+            var stop: diagnostics.KeyStop = .{
+                .key = press.key,
+                .esc_gap_ms = press.esc_gap_ms,
+                .subagent_id = traceSubagentId(agent),
+                .chat = traceChat(app, agent),
+            };
+            defer diagnostics.recordKeyStop(stop);
+            try stopActiveOperation(app, agent, &stop);
         }
 
-        pub fn cancelActiveOperation(app: *App, agent: *AppAgent) !void {
+        /// Sets `stop.stopped`, and `stop.turn_id` for a turn, once the work
+        /// is stopped.
+        fn stopActiveOperation(app: *App, agent: *AppAgent, stop: *diagnostics.KeyStop) !void {
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "cancelProviderPreparation")) {
                     if (app.auth.cancelProviderPreparation()) {
+                        stop.stopped = .provider_preparation;
                         if (comptime @hasDecl(App, "cancelPendingSubmission")) _ = App.cancelPendingSubmission(app, agent);
                         app.shell.render_requests.request(.footer);
                         return;
@@ -107,18 +110,21 @@ pub fn InterruptRuntime(comptime App: type) type {
             }
             if (comptime @hasField(App, "hook_gate")) {
                 if (app.hook_gate.cancel()) {
+                    stop.stopped = .hook;
                     app.shell.render_requests.request(.footer);
                     return;
                 }
             }
             if (comptime @hasField(App, "hook_job")) {
                 if (app.hook_job.cancel()) {
+                    stop.stopped = .hook;
                     app.shell.render_requests.request(.footer);
                     return;
                 }
             }
             if (comptime @hasField(App, "skills_install_job")) {
                 if (app.skills_install_job.cancel()) {
+                    stop.stopped = .skills_install;
                     app.shell.render_requests.request(.footer);
                     return;
                 }
@@ -132,6 +138,7 @@ pub fn InterruptRuntime(comptime App: type) type {
                     std.heap.c_allocator,
                 );
                 if (!cancelled) return;
+                stop.stopped = .compaction;
                 app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_compaction");
                 if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
                 app.shell.render_requests.request(.footer);
@@ -155,6 +162,10 @@ pub fn InterruptRuntime(comptime App: type) type {
             // transcript. The turn's saved end keeps what this line asks, so
             // a resume shows the same line.
             const cancelled_turn = cancelShownTurn(agent, .kept_in_log, question);
+            if (cancelled_turn) |turn| {
+                stop.stopped = .turn;
+                stop.turn_id = turn.id();
+            }
             try app.shell.freezeAssistantTail(app.alloc, "cancel");
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel");
             if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
@@ -190,7 +201,10 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (mark_due)
                         line_entry = try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
                     else
-                        try shell_runtime.writeTurnCancellation(app.alloc, &app.shell, &app.metrics, true, question);
+                        line_entry = try shell_runtime.writeTurnCancellationReturningEntryId(app.alloc, &app.shell, &app.metrics, true, question);
+                    if (comptime @hasField(AppAgent, "cancel_line_entry_id")) {
+                        agent.cancel_line_entry_id = line_entry;
+                    }
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
@@ -201,6 +215,9 @@ pub fn InterruptRuntime(comptime App: type) type {
                     .line = line_entry,
                 });
             }
+            if (cancelled_turn != null) if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state")) {
+                _ = app.shell.worker_status_state().clear_route_recovery();
+            };
             if (tool_active) {
                 app.shell.render_requests.request(.footer);
                 return;
@@ -283,6 +300,21 @@ pub fn InterruptRuntime(comptime App: type) type {
             );
         }
 
+        /// The subagent number the trace gives `agent`'s work, or 0 for an
+        /// instance's own.
+        fn traceSubagentId(agent: *AppAgent) u64 {
+            if (comptime !@hasField(AppAgent, "child_run")) return 0;
+            const run = agent.child_run orelse return 0;
+            return run.subagent_id;
+        }
+
+        /// The chat `/trace` puts `agent`'s work in, or 0 for an app whose
+        /// agents keep no chat.
+        fn traceChat(app: *App, agent: *AppAgent) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            return agents.traceChatOf(agent, &app.main_agent);
+        }
+
         fn activeToolStatusCount(app: *App) usize {
             if (comptime !@hasDecl(@TypeOf(app.shell), "activeToolActivityCount")) {
                 return 0;
@@ -309,44 +341,6 @@ pub fn InterruptRuntime(comptime App: type) type {
             return cancellationTarget(agent.stream.active, status);
         }
     };
-}
-
-const ScheduledCompactionApp = struct {
-    main_agent: struct {
-        worker: worker_runtime.WorkerRuntime = .{},
-        session: struct { agent: @import("../agent/runtime/agent.zig").Agent = .{} } = .{},
-        stream: struct { active: bool = false } = .{},
-    } = .{},
-    shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
-
-    fn agent(self: anytype) @TypeOf(&self.main_agent) {
-        return &self.main_agent;
-    }
-};
-
-test "Esc cancels a /compact that waits for the next message, and the row says it was cancelled" {
-    var app: ScheduledCompactionApp = .{};
-    defer app.agent().worker.deinit(std.testing.allocator);
-    defer app.agent().session.agent.deinit(std.testing.allocator);
-    try std.testing.expect(!InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expectEqual(@as(?@import("../output/compaction_activity.zig").Operation, null), app.agent().worker.compactionActivitySnapshot().operation);
-
-    app.agent().session.agent.requestCompaction("fixture/model");
-    try std.testing.expect(InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
-    const shown = app.agent().worker.compactionActivitySnapshot().operation.?;
-    try std.testing.expectEqual(@import("../output/compaction_activity.zig").Outcome.cancelled, shown.phase.terminal.outcome);
-    try std.testing.expect(shown.visible(@import("../shared/io.zig").milliTimestamp()));
-}
-
-test "Esc leaves a waiting /compact alone while a turn streams, since that turn may be compacting" {
-    var app: ScheduledCompactionApp = .{};
-    defer app.agent().worker.deinit(std.testing.allocator);
-    defer app.agent().session.agent.deinit(std.testing.allocator);
-    app.agent().session.agent.requestCompaction("fixture/model");
-    app.agent().stream.active = true;
-    try std.testing.expect(!InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
 }
 
 test "idle compaction feedback dismissal is scoped and never cancels active work" {
@@ -477,7 +471,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
 
     // The user cancels. Only the pacer's deferred presentation is dropped; the
     // commit gate stays clear.
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expect(app.pacer.deferred_presentation == null);
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
 
@@ -554,7 +548,7 @@ test "a cancel's notice names the turn it cancelled even when the worker ends th
     try std.testing.expect(agent.worker.beginDirectProcessing(41));
     agent.stream.active = true;
 
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expectEqual(@as(u64, 0), agent.worker.activeTurnId());
     try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn.id());
 }
@@ -612,12 +606,105 @@ test "a cancel pressed after the worker ended its turn on its own keeps no notic
     agent.worker.finishProcessing();
     agent.stream.active = true;
 
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelling);
     // The press cancelled no turn, so it keeps no notice: none could name
     // the turn, and a notice of no turn would never settle
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(agent.cancel_notice == null);
+}
+
+/// A screen whose stream shows a turn, for the stop key tests. With
+/// `freeze_fails`, the screen update after the stop fails.
+fn StopKeyApp(comptime freeze_fails: bool) type {
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    return struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {
+                if (freeze_fails) return error.OutOfMemory;
+            }
+        } = .{},
+    };
+}
+
+test "each stop key keeps its key and what it stopped: the turn, then nothing once the turn is cancelled or over" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const App = StopKeyApp(false);
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.stream.active = true;
+
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc, .esc_gap_ms = 240 });
+    // The screen still shows the turn, which is already cancelled.
+    agent.stream.active = true;
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .ctrl_c });
+    // The worker ended the turn; the screen has not drained it yet.
+    agent.worker.finishProcessing();
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc });
+
+    var stops: [diagnostics.key_stop_capacity]diagnostics.KeyStop = undefined;
+    try std.testing.expectEqual(@as(usize, 3), diagnostics.snapshotKeyStops(&stops));
+    try std.testing.expectEqual(diagnostics.KeyStop{
+        .sequence = 1,
+        .timestamp_ms = stops[0].timestamp_ms,
+        .key = .esc_esc,
+        .esc_gap_ms = 240,
+        .stopped = .turn,
+        .turn_id = 41,
+    }, stops[0]);
+    try std.testing.expectEqual(diagnostics.KeyStop{
+        .sequence = 2,
+        .timestamp_ms = stops[1].timestamp_ms,
+        .key = .ctrl_c,
+        .stopped = .nothing,
+    }, stops[1]);
+    try std.testing.expectEqual(diagnostics.KeyStop{
+        .sequence = 3,
+        .timestamp_ms = stops[2].timestamp_ms,
+        .key = .esc,
+        .stopped = .nothing,
+    }, stops[2]);
+}
+
+test "a stop key that stopped the turn is kept even when the screen update after it fails" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const App = StopKeyApp(true);
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    try std.testing.expect(agent.worker.beginDirectProcessing(7));
+    defer agent.worker.finishProcessing();
+    agent.stream.active = true;
+
+    try std.testing.expectError(error.OutOfMemory, InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .ctrl_c }));
+    try std.testing.expect(agent.worker.isTurnCancelRequested());
+    var stops: [1]diagnostics.KeyStop = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotKeyStops(&stops));
+    try std.testing.expectEqual(diagnostics.KeyStopped.turn, stops[0].stopped);
+    try std.testing.expectEqual(@as(u64, 7), stops[0].turn_id);
 }
 
 test "a cancel of a later turn parks the notice of an earlier turn that did not settle (D108)" {
@@ -671,18 +758,17 @@ test "a cancel of a later turn parks the notice of an earlier turn that did not 
     try std.testing.expect(agent.worker.beginDirectProcessing(41));
     agent.stream.active = true;
 
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn.id());
     try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
     try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notices.slice()[0].turn.id());
 }
 
 test "a cancel pressed after a turn ended on its own leaves room for every later turn's notice below the next turns (D108)" {
-    // #5962's deep review: Esc right after turn 41 ended on its own made a
-    // notice of no turn, which waited below the next turn for ever and took
-    // the one place, so turn 42's notice was dropped once turn 43 began and
-    // never said "Cancelled" (`tests/tla/turn_cancel/TurnCancel.tla`
-    // HeldNoticesSettle, NoticeKept).
+    // Esc right after turn 41 ends on its own makes no notice of no turn, so
+    // nothing holds the one place below the next turn for ever, and turn 42's
+    // notice still says "Cancelled" once turn 43 begins
+    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle, NoticeKept).
     const alloc = std.testing.allocator;
     const Prompt = struct {
         fn isActive(_: *const @This()) bool {
@@ -730,14 +816,14 @@ test "a cancel pressed after a turn ended on its own leaves room for every later
     try std.testing.expect(agent.worker.beginDirectProcessing(41));
     agent.worker.finishProcessing();
     agent.stream.active = true;
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expect(agent.cancel_notice == null);
 
     // Turns 42 and 43 are each cancelled while they run.
     for ([_]u64{ 42, 43 }) |turn| {
         try std.testing.expect(agent.worker.beginDirectProcessing(turn));
         agent.stream.active = true;
-        try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+        try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
         try std.testing.expectEqual(turn, agent.cancel_notice.?.turn.id());
         agent.worker.finishProcessing();
     }
@@ -821,14 +907,14 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
     try std.testing.expect(agent.worker.beginDirectProcessing(41));
     agent.worker.finishProcessing();
     agent.stream.active = true;
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelling_lines);
     try std.testing.expect(agent.cancel_notice == null);
 
     // A press that cancels a running turn still says "Cancelling…".
     try std.testing.expect(agent.worker.beginDirectProcessing(42));
     agent.stream.active = true;
-    try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelling_lines);
     try std.testing.expectEqual(@as(u64, 42), agent.cancel_notice.?.turn.id());
     agent.worker.finishProcessing();
@@ -837,8 +923,7 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
 test "with no saved session, a press that cancelled no turn writes no Cancelled line and no tool-row Cancelled" {
     // No mark is due, so a press that cancelled a turn says "Cancelled" at
     // once; this press cancelled none, so it says nothing
-    // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel, #6032's
-    // deep review).
+    // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel).
     const types = @import("../shared/types.zig");
     const alloc = std.testing.allocator;
     const Prompt = struct {
@@ -898,7 +983,7 @@ test "with no saved session, a press that cancelled no turn writes no Cancelled 
         try std.testing.expect(agent.worker.beginDirectProcessing(41));
         agent.worker.finishProcessing();
         agent.stream.active = true;
-        try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+        try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     }
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_tool_rows);
@@ -910,9 +995,112 @@ test "with no saved session, a press that cancelled no turn writes no Cancelled 
         app.shell.tools_running = tools;
         try std.testing.expect(agent.worker.beginDirectProcessing(42 + tools));
         agent.stream.active = true;
-        try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+        try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
         agent.worker.finishProcessing();
     }
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_tool_rows);
+}
+
+test "cancel clears route recovery immediately after reading cancelQuestion without wiping api status" {
+    const types = @import("../shared/types.zig");
+    const worker_status = @import("../output/worker_status.zig");
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const App = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+            session_persistence: struct { v2: ?*const u8 = null } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            tools_running: usize = 0,
+            cancelled_lines: usize = 0,
+            last_question: ?shell_runtime.CancelQuestion = null,
+            status: worker_status.State = .none,
+            render_requests: struct {
+                footer: usize = 0,
+                fn request(self: *@This(), reason: anytype) void {
+                    if (reason == .footer) self.footer += 1;
+                }
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+
+            pub fn worker_status_state(self: *@This()) *worker_status.State {
+                return &self.status;
+            }
+
+            pub fn activeToolActivityCount(self: *const @This()) usize {
+                return self.tools_running;
+            }
+
+            pub fn writeTurnCancellation(self: *@This(), _: std.mem.Allocator, _: anytype, _: bool, question: shell_runtime.CancelQuestion) !void {
+                self.cancelled_lines += 1;
+                self.last_question = question;
+            }
+
+            pub fn presentActiveToolCancellation(_: *@This(), _: std.mem.Allocator) !bool {
+                return true;
+            }
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+
+    // Cancelling a running turn waiting on route recovery with no active tool
+    // reads `.none` from cancelQuestion first, then clears the route recovery
+    // banner immediately.
+    try std.testing.expect(agent.worker.beginDirectProcessing(50));
+    agent.stream.active = true;
+    app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expectEqual(@as(?shell_runtime.CancelQuestion, .none), app.shell.last_question);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
+    try std.testing.expect(!agent.stream.active);
+    try std.testing.expect(app.shell.status == .none);
+    try std.testing.expect(app.shell.render_requests.footer > 0);
+    agent.worker.finishProcessing();
+
+    // API status stays intact across cancel.
+    try std.testing.expect(agent.worker.beginDirectProcessing(51));
+    agent.stream.active = true;
+    app.shell.status.set_api("API error", .danger);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expect(app.shell.status == .api);
+    agent.worker.finishProcessing();
+
+    // Active tool cancellation also clears a lingering route recovery banner (such as a review retry).
+    try std.testing.expect(agent.worker.beginDirectProcessing(52));
+    agent.stream.active = true;
+    app.shell.tools_running = 1;
+    app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expect(app.shell.status == .none);
+    app.shell.tools_running = 0;
+    agent.worker.finishProcessing();
+
+    // A cancel after the turn already finished leaves route recovery untouched.
+    try std.testing.expect(agent.worker.beginDirectProcessing(53));
+    agent.worker.finishProcessing();
+    agent.stream.active = true;
+    app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expect(app.shell.status == .route_recovery);
 }

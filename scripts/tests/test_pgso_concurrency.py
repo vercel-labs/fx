@@ -143,17 +143,16 @@ class PgsoConcurrencyTests(unittest.TestCase):
         self.assertEqual({"schedule": '    - cron: "1 2 * * *"\n'}, top_level_triggers(last))
 
     def test_trigger_reader_reads_only_whole_header_lines(self) -> None:
-        # The deep review of #6247: `^on:\n` missed an on: with a comment
-        # after it, and a `#` glued to a trigger read as that trigger, which
-        # YAML does not.
+        # An on: with a comment after it still opens the triggers, and a `#`
+        # glued to a trigger is no trigger, as YAML reads it.
         commented = "on: # rare\n  schedule: # nightly\n    - cron: '1 2 * * *'\n\n  workflow_call:\njobs:\n"
         self.assertEqual({"schedule": "    - cron: '1 2 * * *'\n", "workflow_call": ""}, top_level_triggers(commented))
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
             top_level_triggers("on:\n  workflow_call:#note\n  workflow_dispatch:\njobs:\n")
 
     def test_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
-        # The deep review of #6384: `^concurrency:\n` missed a header with a
-        # comment after it, so a workflow GitHub reads well failed.
+        # A header with a comment after it is still the concurrency header,
+        # so a workflow GitHub reads well passes.
         commented = "on:\n  workflow_call:\nconcurrency: # one\n  group: g\n\n  cancel-in-progress: true\njobs:\n"
         self.assertEqual(("g", "true"), concurrency(commented))
         for bad in ("concurrency:#one\n  group: g\n  cancel-in-progress: true\n", "jobs:\n  concurrency:\n    group: g\n"):
@@ -161,8 +160,8 @@ class PgsoConcurrencyTests(unittest.TestCase):
                 concurrency(bad)
 
     def test_concurrency_reader_reads_no_comment_as_a_key_or_a_value(self) -> None:
-        # The deep review of #6524: a `# group:` comment read as the group,
-        # and a comment after a value read as part of it.
+        # A `# group:` comment is not the group, and a comment after a value
+        # is no part of it.
         decoys = "# group: decoy\n  # cancel-in-progress: false\n"
         workflow = f"concurrency: # one\n{decoys}  group: real # why\n  cancel-in-progress: true\t# why\njobs:\n"
         self.assertEqual(("real", "true"), concurrency(workflow))
@@ -171,14 +170,13 @@ class PgsoConcurrencyTests(unittest.TestCase):
                 concurrency(f"concurrency:\n{decoys}{missing}jobs:\n")
 
     def test_concurrency_reader_stops_at_a_key_with_a_comment_after_a_tab(self) -> None:
-        # The deep review of #6760: the block ran on past `env:\t# e`, so
-        # env's own `group:` read as a second group.
+        # The block stops at `env:\t# e`, so env's own `group:` is no second
+        # group.
         workflow = "concurrency:\n  group: g\n  cancel-in-progress: true\nenv:\t# e\n  group: decoy\njobs:\n"
         self.assertEqual(("g", "true"), concurrency(workflow))
 
     def test_name_reader_reads_the_top_level_name_without_its_comment(self) -> None:
-        # The deep review of #6760: `^name: (.+)$` read a comment as part of
-        # the name, which github.workflow does not have.
+        # A comment is no part of the name, as github.workflow has none.
         self.assertEqual("PGSO", workflow_name("name: PGSO # macOS\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n"))
         self.assertEqual("PGSO", workflow_name("on:\n  workflow_call:\nname:\tPGSO\t# tab\njobs:\n"))
         with self.assertRaisesRegex(AssertionError, "has no name"):
@@ -197,7 +195,7 @@ class PgsoConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(groups), len(PGSO_WORKFLOWS))
 
     def test_ci_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_pgso_concurrency"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_pgso_concurrency"), "pr.yml must run this test")
 
 
 if __name__ == "__main__":

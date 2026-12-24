@@ -45,14 +45,14 @@ const root_user: u32 = 0;
 /// Whether fx, running as `user`, uses a file that `owner` owns: its own,
 /// root's, and, when it runs as root, any. Null where the platform does not
 /// say.
-pub fn ownerTrusted(owner: ?u32, user: ?u32) bool {
+fn ownerTrusted(owner: ?u32, user: ?u32) bool {
     const file_owner = owner orelse return true;
     const me = user orelse return true;
     return file_owner == me or file_owner == root_user or me == root_user;
 }
 
 /// What `refusal` decides on, from the file's stat.
-pub const FileFacts = struct {
+const FileFacts = struct {
     kind: std.Io.File.Kind,
     links: u64,
     permission_bits: u32,
@@ -79,7 +79,7 @@ pub fn refusal(facts: FileFacts, rule: Rule, user: ?u32) ?Refusal {
 
 /// Why fx could not open a file that `refusal` accepts: it belongs to
 /// another user, such as root, or its mode closes it to its owner.
-pub fn notOpened(facts: FileFacts, user: ?u32) Refusal {
+fn notOpened(facts: FileFacts, user: ?u32) Refusal {
     if (facts.owner) |owner| if (user) |me| if (owner != me) return .other_owner;
     return .closed_to_owner;
 }
@@ -105,7 +105,7 @@ pub fn mayChange(in_place: Found) bool {
 }
 
 /// `path` as fx names it: with `~` for `home` when the path is under it.
-pub fn shortPlace(buffer: []u8, home: ?[]const u8, path: []const u8) []const u8 {
+fn shortPlace(buffer: []u8, home: ?[]const u8, path: []const u8) []const u8 {
     const prefix = home orelse return path;
     const trimmed = std.mem.trimEnd(u8, prefix, "/");
     if (trimmed.len == 0 or !std.mem.startsWith(u8, path, trimmed)) return path;
@@ -334,6 +334,26 @@ pub fn lock(dir: *io_mod.VerifiedDir, name: []const u8, place: []const u8, rule:
         .place = place,
         .rule = rule,
         .lock = try io_mod.acquireTimedAdvisoryLock(dir, lock_name, wait_ms),
+    };
+}
+
+/// Like `lock`, but stops waiting early with `error.Cancelled` once
+/// `cancel_flag` is set (such as at a process-exit handover deadline).
+pub fn lockCancellable(
+    dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    place: []const u8,
+    rule: Rule,
+    lock_name: []const u8,
+    wait_ms: u64,
+    cancel_flag: *const std.atomic.Value(bool),
+) !Locked {
+    return .{
+        .dir = dir,
+        .name = name,
+        .place = place,
+        .rule = rule,
+        .lock = try io_mod.acquireTimedAdvisoryLockCancellable(dir, lock_name, wait_ms, cancel_flag),
     };
 }
 

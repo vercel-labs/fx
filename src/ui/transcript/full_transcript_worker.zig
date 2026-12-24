@@ -14,8 +14,8 @@ const source_preparation = @import("source_preparation.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 
 const Allocator = std.mem.Allocator;
-pub const prepared_cache_overscan_max_rows: u16 = 192;
-pub const prepared_cache_max_bytes: usize = 2 * 1024 * 1024;
+const prepared_cache_overscan_max_rows: u16 = 192;
+const prepared_cache_max_bytes: usize = 2 * 1024 * 1024;
 
 pub fn preparedWindowRequest(
     page_request: full_transcript_page.Request,
@@ -56,12 +56,14 @@ test "prepared window always covers one complete visible viewport" {
     );
 }
 
-pub const FullDiffSnapshot = struct {
+const FullDiffSnapshot = struct {
     marker_id: u32,
-    content: []u8,
+    content: ?[]u8,
+    lifecycle_id: ?types.ToolLifecycleId = null,
 
     fn deinit(self: FullDiffSnapshot, alloc: Allocator) void {
-        alloc.free(self.content);
+        if (self.content) |content| alloc.free(content);
+        if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
     }
 };
 
@@ -69,6 +71,8 @@ pub const Source = struct {
     request: full_transcript_page.Request,
     range: full_transcript_page.SourceRange,
     entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail_last_line: transcript_blocks.LastLine = .live,
     details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     command_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
     full_diffs: std.ArrayList(FullDiffSnapshot) = .empty,
@@ -81,6 +85,8 @@ pub const Source = struct {
     pub fn deinit(self: *Source, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
         self.entries.deinit(alloc);
+        for (self.tail.items) |*entry| entry.deinit(alloc);
+        self.tail.deinit(alloc);
         for (self.details.items) |*detail| detail.deinit(alloc);
         self.details.deinit(alloc);
         for (self.command_blocks.items) |*block| block.deinit(alloc);
@@ -102,6 +108,7 @@ pub const Source = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = lifecycleForMarker,
         };
     }
 
@@ -109,13 +116,21 @@ pub const Source = struct {
         self: *Source,
         alloc: Allocator,
         marker_id: u32,
-        content: []const u8,
+        content: ?[]const u8,
+        lifecycle_id: ?types.ToolLifecycleId,
     ) !void {
-        const owned_content = try alloc.dupe(u8, content);
-        errdefer alloc.free(owned_content);
+        const owned_content: ?[]u8 = if (content) |bytes| try alloc.dupe(u8, bytes) else null;
+        errdefer if (owned_content) |bytes| alloc.free(bytes);
+        const owned_lifecycle: ?types.ToolLifecycleId = if (lifecycle_id) |id| .{
+            .turn_id = id.turn_id,
+            .step_id = id.step_id,
+            .call_id = try alloc.dupe(u8, id.call_id),
+        } else null;
+        errdefer if (owned_lifecycle) |id| alloc.free(@constCast(id.call_id));
         try self.full_diffs.append(alloc, .{
             .marker_id = marker_id,
             .content = owned_content,
+            .lifecycle_id = owned_lifecycle,
         });
     }
 
@@ -128,6 +143,7 @@ pub const Source = struct {
         errdefer alloc.free(call_id);
         try self.full_diff_lifecycles.append(alloc, .{
             .turn_id = lifecycle_id.turn_id,
+            .step_id = lifecycle_id.step_id,
             .call_id = call_id,
         });
     }
@@ -140,18 +156,45 @@ pub const Source = struct {
         return null;
     }
 
+    fn lifecycleForMarker(raw: *anyopaque, marker_id: u32) ?types.ToolLifecycleId {
+        const self: *Source = @ptrCast(@alignCast(raw));
+        for (self.full_diffs.items) |diff| {
+            if (diff.marker_id == marker_id) return diff.lifecycle_id;
+        }
+        return null;
+    }
+
     fn hasFullDiffForLifecycle(
         raw: *anyopaque,
         lifecycle_id: types.ToolLifecycleId,
     ) bool {
         const self: *Source = @ptrCast(@alignCast(raw));
         for (self.full_diff_lifecycles.items) |candidate| {
-            if (candidate.turn_id == lifecycle_id.turn_id and
-                std.mem.eql(u8, candidate.call_id, lifecycle_id.call_id)) return true;
+            if (candidate.eql(lifecycle_id)) return true;
         }
         return false;
     }
 };
+
+test "worker source full diff resolver preserves marker lifecycles" {
+    const alloc = std.testing.allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 0 },
+        .styles = .{},
+    };
+    defer source.deinit(alloc);
+    const lifecycle: types.ToolLifecycleId = .{ .turn_id = 5, .step_id = 2, .call_id = "edit-1" };
+    try source.appendFullDiff(alloc, 42, "  │ 1 + hi\n", lifecycle);
+    try source.appendFullDiffLifecycle(alloc, lifecycle);
+
+    const resolver = source.fullDiffResolver() orelse return error.TestExpectedResolver;
+    try std.testing.expectEqualStrings("  │ 1 + hi\n", resolver.full_for_marker(resolver.context, 42).?);
+    try std.testing.expect(resolver.has_full_for_lifecycle(resolver.context, lifecycle));
+    const resolved_lifecycle = resolver.lifecycleForMarker(42) orelse return error.TestExpectedLifecycle;
+    try std.testing.expect(resolved_lifecycle.eql(lifecycle));
+    try std.testing.expect(resolver.lifecycleForMarker(99) == null);
+}
 
 pub const InstalledSource = struct {
     request: full_transcript_page.Request,
@@ -247,7 +290,7 @@ pub const Task = struct {
             self,
             Task.cancelled,
         );
-        var projection = full_transcript_screen.buildProjectionWithDiffResolverInterruptible(
+        var projection = full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(
             alloc,
             self.source.entries.items,
             self.source.details.items,
@@ -256,6 +299,10 @@ pub const Task = struct {
             self.source.request.cols,
             null,
             self.source.fullDiffResolver(),
+            .{
+                .entries = self.source.tail.items,
+                .last_line = self.source.tail_last_line,
+            },
             &checkpoint,
         ) catch |err| {
             self.failure = err;
@@ -328,6 +375,7 @@ pub fn cloneCommandBlockForPageSnapshot(
     const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id|
         .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         }
     else
@@ -340,6 +388,8 @@ pub fn cloneCommandBlockForPageSnapshot(
         .retention_overflow = source.retention_overflow,
         .tail_trimmed = source.tail_trimmed,
         .overflow_line_index = source.overflow_line_index,
+        .override_relevance = source.override_relevance,
+        .entry_id_order = source.entry_id_order,
     };
     errdefer clone.deinit(alloc);
     try clone.lines.ensureTotalCapacity(alloc, source.lines.items.len);
@@ -526,7 +576,7 @@ pub const Load = struct {
     }
 };
 
-pub const WindowRequest = struct {
+const WindowRequest = struct {
     page_request: full_transcript_page.Request,
     target_offset: u32,
     start_row: u32,
@@ -759,9 +809,6 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     try std.testing.expect(task.takePreparedWindow() == null);
 }
 
-// FXC-4303: the page build made its checkpoint only after the projection
-// build, so a close, a resize, or a newer page waited for the whole
-// projection, such as the wrap of a retained command block of up to 1 MiB.
 test "a page build asked to stop ends inside its projection build" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // More units than the checkpoint's work between two polls, and the rest

@@ -20,7 +20,7 @@ pub const WaitRequest = struct {
     questions: []const types.QuestionBatchEntry = &.{},
     server_name: ?[]const u8 = null,
 };
-pub const McpIdentity = struct { call_id: ?[]const u8, server: []const u8, tool: []const u8, transport: ?[]const u8 };
+const McpIdentity = struct { call_id: ?[]const u8, server: []const u8, tool: []const u8, transport: ?[]const u8 };
 
 pub const Event = union(enum) {
     turn_start: struct { input: []const u8, resumed: bool },

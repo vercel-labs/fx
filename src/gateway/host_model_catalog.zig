@@ -79,7 +79,7 @@ test "a catalog fetch through the host gives back wiped every block that held it
     try scan.expectWiped();
 }
 
-test "FXC-4107: a host catalog body that quotes a secret goes back wiped, also each block it outgrew" {
+test "a host catalog body that quotes a secret goes back wiped, also each block it outgrew" {
     const credentials = @import("../core/auth/credentials.zig");
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const FakeTransport = @import("host_transport_testing.zig").FakeTransport;
@@ -201,7 +201,7 @@ test "catalog GET fails cleanly on a status outside the HTTP range" {
 }
 
 test "a catalog GET cancelled before it opens never reaches the host" {
-    // No caller has a pulse to give this door (FXC-3625): each fetch runs
+    // No caller has a pulse to give this door: each fetch runs
     // outside a turn, so the flag it checks here is the whole check.
     const FakeTransport = struct {
         opens: usize = 0,

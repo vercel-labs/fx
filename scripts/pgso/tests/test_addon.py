@@ -11,8 +11,11 @@ import stat
 import struct
 import subprocess
 import sys
+import contextlib
+import io
 import tempfile
 import textwrap
+import types
 import time
 import unittest
 import warnings
@@ -29,8 +32,7 @@ from scripts.tests.process_state import running
 
 # RepositoryCopyTests and the commit helpers run git in repositories of their
 # own; a GIT_DIR, GIT_INDEX_FILE or other repository variable from the
-# developer's shell or a git hook would point git elsewhere (the deep review
-# of #4576).
+# developer's shell or a git hook would point git elsewhere.
 _PLAIN_GIT = PlainGitModule()
 
 
@@ -216,13 +218,20 @@ class AddonInspectionTests(unittest.TestCase):
 
     def test_a_candidate_like_the_control_has_no_problems(self) -> None:
         self.assertEqual([], addon.candidate_problems(described(), described(frame_records=3800)))
+        # ICF, merging, and outlining can legitimately lower the count below the
+        # control while staying at or above the package-size floor.
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=2500)))
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=addon.MIN_FRAME_RECORDS)))
 
     def test_each_difference_the_host_can_see_is_a_problem(self) -> None:
         for change in (
             {"exports": ["napi_register_module_v1", "__llvm_profile_runtime"]},
             {"profile_sections": ["__llvm_prf_cnts"]},
             {"unwind_sections": [".eh_frame"]},
-            {"frame_records": 3599},
+            {"frame_records": addon.MIN_FRAME_RECORDS - 1},
+            {"frame_records": 0},
+            {"frame_records": -1},
+            {"frame_records": True},
         ):
             with self.subTest(change=change):
                 self.assertEqual(1, len(addon.candidate_problems(described(), described(**change))))
@@ -281,9 +290,8 @@ class TrainingTests(unittest.TestCase):
         return merges
 
     def test_a_training_profile_folder_that_cannot_be_listed_is_named(self) -> None:
-        # The deep review of #4965: Path.glob said a scenario wrote no
-        # profile when its folder could not be listed, and rglob left out
-        # each folder under the raw profiles that it could not list.
+        # A folder that cannot be listed is named, not skipped: Path.glob would
+        # say the scenario wrote no profile, and rglob would leave it out.
         from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
 
         with tempfile.TemporaryDirectory(prefix="fx-pgso-addon-train-") as temporary:
@@ -521,8 +529,8 @@ class RepositoryCopyTests(unittest.TestCase):
     repository's own installed addon is never touched (scripts/pgso/README.md)."""
 
     def test_a_changed_tracked_name_is_shown_escaped(self) -> None:
-        # The deep review of #4620: a tracked file name is outside text, and
-        # it reached the error raw, a control sequence or a line break too.
+        # A tracked file name is outside text, so the error escapes it, a
+        # control sequence or a line break too.
         status = b" M evil\x1b[2J.txt\0R  new\xff.txt\0old\nname.txt\0"
         done = subprocess.CompletedProcess(["git"], 0, status, b"")
         with mock.patch.object(repository_copy_module.child_process, "run", return_value=done):
@@ -535,8 +543,8 @@ class RepositoryCopyTests(unittest.TestCase):
         )
 
     def test_the_snapshot_folder_and_a_removal_error_are_shown_escaped(self) -> None:
-        # The deep review of #4639: the folder comes from TMPDIR and the error
-        # from the system, and both reached the progress line raw.
+        # The folder comes from TMPDIR and the error from the system, so the
+        # progress line escapes both.
         folder = self.root / "fx-pgso-x\x1b[2J\u202e"
         folder.mkdir()
         shown: list[str] = []
@@ -560,7 +568,6 @@ class RepositoryCopyTests(unittest.TestCase):
         )
 
     def test_a_git_archive_failure_shows_git_s_message_escaped(self) -> None:
-        # The gate of #4618: the message went to the terminal raw.
         folder = self.root / "snapshot"
         folder.mkdir()
         tools = self.root / "tools"
@@ -575,8 +582,6 @@ class RepositoryCopyTests(unittest.TestCase):
         message.encode("utf-8")
 
     def test_a_git_failure_gives_its_reason_escaped_and_no_colon_without_one(self) -> None:
-        # The deep review of #4596: an empty stderr left ": " at the end, as
-        # the other scripts did before #4596.
         root = pathlib.Path("/repo")
         for name, call, what in (
             ("rev-parse", repository_copy_module._head, "git rev-parse HEAD failed in /repo"),
@@ -585,10 +590,10 @@ class RepositoryCopyTests(unittest.TestCase):
             for stderr, message in (
                 (b"", what),
                 (b"fatal: x\n", what + ": fatal: x"),
-                # The gate of #4618: git's message is outside text, such as a
+                # Git's message is outside text, such as a
                 # path from its config, so it is escaped before it is shown.
                 (b"fatal: \x1b]52;c;aGk=\x07 \xff\n", what + ": fatal: \\x1b]52;c;aGk=\\x07 \\xff"),
-                # The gate of #4620: line breaks and tabs stay, so git's
+                # Line breaks and tabs stay, so git's
                 # advice of several lines can still be read and copied; a
                 # carriage return is escaped.
                 (
@@ -654,14 +659,12 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual([], list(self.temp.iterdir()))
 
     def test_a_staged_rename_is_refused_by_both_names(self) -> None:
-        # The test-review of #4267: the old name lost its first three letters.
         subprocess.run(("git", "-C", str(self.repo), "mv", "sdk/tests/a.mjs", "sdk/tests/renamed.mjs"), check=True)
         with self.assertRaisesRegex(PgsoError, r"not committed: sdk/tests/renamed\.mjs, sdk/tests/a\.mjs; commit"):
             with self.snapshot():
                 self.fail("the block ran")
 
     def test_a_placed_file_at_a_linked_folder_s_own_path_takes_its_place(self) -> None:
-        # The test-review of #4267: this raised IndexError.
         with self.snapshot({"zig-out": self.candidate}) as copy:
             self.assertEqual(b"CANDIDATE", (copy / "zig-out").read_bytes())
 
@@ -678,7 +681,6 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual(b"CORE", core.read_bytes())
 
     def test_a_relative_repository_root_gives_links_that_lead_to_the_files(self) -> None:
-        # The deep review of #4255: links made from a relative root led nowhere.
         core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
         core.parent.mkdir(parents=True)
         core.write_bytes(b"CORE")
@@ -689,8 +691,6 @@ class RepositoryCopyTests(unittest.TestCase):
             self.assertEqual(b"CORE", (copy / "zig-out/bin/fx-core.wasm").read_bytes())
 
     def test_a_linked_folder_and_a_tracked_file_under_the_outputs_are_kept(self) -> None:
-        # The deep review of #4255: a linked folder under zig-out was left out,
-        # and a tracked file there raised FileExistsError.
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         (elsewhere / "x.js").write_bytes(b"X")
@@ -701,6 +701,40 @@ class RepositoryCopyTests(unittest.TestCase):
         with self.snapshot() as copy:
             self.assertEqual(b"X", (copy / "zig-out/linkdir/x.js").read_bytes())
             self.assertEqual(b"TRACKED", (copy / "zig-out/tracked.txt").read_bytes())
+
+    def test_the_snapshot_is_removed_when_it_contains_read_only_directories(self) -> None:
+        outside_ro = self.root / "outside-ro"
+        outside_ro.mkdir()
+        (outside_ro / "keep.txt").write_bytes(b"KEEP")
+        outside_ro.chmod(0o500)
+        self.addCleanup(lambda: outside_ro.chmod(0o700) if outside_ro.exists() else None)
+        os.symlink(outside_ro, self.repo / "zig-out" / "ro-link")
+        with self.snapshot() as copy:
+            locked = copy / "locked"
+            nested = locked / "nested"
+            nested.mkdir(parents=True)
+            (nested / "secret.txt").write_bytes(b"data")
+            (nested / "secret.txt").chmod(0o400)
+            nested.chmod(0o000)
+            locked.chmod(0o500)
+        self.assertEqual([], list(self.temp.iterdir()))
+        # Symlink target outside the snapshot must never be chmodded or deleted.
+        self.assertEqual(0o500, stat.S_IMODE(outside_ro.stat().st_mode))
+        outside_ro.chmod(0o700)
+        self.assertEqual(b"KEEP", (outside_ro / "keep.txt").read_bytes())
+
+    def test_the_snapshot_removal_handler_chmods_and_retries_on_permission_error(self) -> None:
+        # Exercise the rmtree error callback directly even when the upfront walk is bypassed.
+        folder = self.temp / "direct-retry"
+        locked = folder / "locked"
+        locked.mkdir(parents=True)
+        victim = locked / "file"
+        victim.write_bytes(b"x")
+        locked.chmod(0o500)
+        self.addCleanup(lambda: (locked.exists() and locked.chmod(0o700), folder.exists() and shutil.rmtree(folder)))
+        with mock.patch.object(repository_copy_module, "_restore_owner_access"):
+            repository_copy_module._remove_snapshot(folder)
+        self.assertFalse(folder.exists())
 
     def test_the_snapshot_is_removed_when_its_run_fails(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -727,7 +761,7 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual(before, self.installed_state())
 
     def test_a_placed_path_that_is_not_plain_and_inside_the_snapshot_is_refused(self) -> None:
-        # The deep review of #4255: "" and "." crashed with IsADirectoryError.
+        # "" and "." are refused too, with no IsADirectoryError.
         for relative in ("", ".", "/etc/libfx.node", "../libfx.node", "zig-out/../../libfx.node", "zig-out//lib/libfx.node", "./libfx.node"):
             with self.subTest(relative=relative):
                 with self.assertRaisesRegex(PgsoError, "plain relative path"):
@@ -735,8 +769,6 @@ class RepositoryCopyTests(unittest.TestCase):
                         self.fail("the block ran")
 
     def test_a_placed_path_through_a_tracked_link_is_refused_and_writes_nothing_outside(self) -> None:
-        # The deep review of #4255: a placed file under a tracked link to a
-        # folder outside was written outside the copy.
         outside = self.root / "outside"
         outside.mkdir()
         os.symlink(outside, self.repo / "escape")
@@ -749,7 +781,6 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual([], list(self.temp.iterdir()))
 
     def test_the_archive_s_pipes_are_closed_after_each_snapshot(self) -> None:
-        # The deep review of #4267: both pipes of git archive stayed open.
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             with self.snapshot():
@@ -758,9 +789,7 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual([], [str(warning.message) for warning in caught if issubclass(warning.category, ResourceWarning)])
 
     def test_a_linked_folder_that_is_a_tracked_link_out_of_the_snapshot_is_refused_and_writes_nothing_outside(self) -> None:
-        # The deep review of #4267: the outputs were linked through a tracked
-        # `out -> ../outside`, into a folder beside the snapshot, and left
-        # there; with no such folder, mkdir raised FileExistsError.
+        # A tracked `out -> ../outside` leads to a folder beside the snapshot.
         outputs = self.root / "outside"
         outputs.mkdir()
         (outputs / "a.wasm").write_bytes(b"A")
@@ -782,9 +811,9 @@ class RepositoryCopyTests(unittest.TestCase):
                 self.assertEqual([], list(self.temp.iterdir()))
 
     def test_a_linked_folder_that_is_a_tracked_link_back_inside_the_snapshot_is_refused(self) -> None:
-        # The deep review of #4336: `out -> .` led inside the snapshot, so the
-        # walk went through it and linked .git and the untracked files of the
-        # repository's root into the snapshot's root.
+        # `out -> .` leads inside the snapshot; a walk through it would link
+        # .git and the untracked files of the repository's root into the
+        # snapshot's root.
         os.symlink(".", self.repo / "out")
         subprocess.run(("git", "-C", str(self.repo), "add", "out"), check=True)
         commit(self.repo)
@@ -795,8 +824,7 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual([], list(self.temp.iterdir()))
 
     def test_each_output_is_linked_once_when_linked_folders_repeat_or_nest(self) -> None:
-        # The deep review of #4336: the second walk went into the link the
-        # first one made, and failed.
+        # A second walk does not go into the link the first one made.
         core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
         core.parent.mkdir(parents=True)
         core.write_bytes(b"CORE")
@@ -809,8 +837,8 @@ class RepositoryCopyTests(unittest.TestCase):
                 self.assertEqual([], list(self.temp.iterdir()))
 
     def test_git_s_own_error_is_shown_when_it_writes_no_tree(self) -> None:
-        # The deep review of #4336: the empty stream failed the read first, so
-        # the error said `empty file` and git's own error was lost.
+        # The empty stream does not fail the read first, so the error is git's
+        # own, not `empty file`.
         missing = "0" * 40
         with mock.patch("scripts.pgso.repository_copy._head", return_value=missing):
             with self.assertRaises(PgsoError) as raised:
@@ -821,8 +849,8 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual([], list(self.temp.iterdir()))
 
     def test_an_untracked_output_beside_a_tracked_file_is_linked(self) -> None:
-        # The deep review of #4267: a tracked zig-out/bin/.gitkeep made the
-        # snapshot hold zig-out/bin, so the untracked files there were left out.
+        # A tracked zig-out/bin/.gitkeep makes the snapshot hold zig-out/bin;
+        # the untracked files there are still linked.
         outputs = self.repo / "zig-out" / "bin"
         (outputs / "sub").mkdir(parents=True)
         (outputs / ".gitkeep").write_bytes(b"")
@@ -863,7 +891,7 @@ else:
 
 
 class AddonRunTests(unittest.TestCase):
-    """The #4229 deep review's cases, each a run of `python3 -m
+    """Each case is a run of `python3 -m
     scripts.pgso.addon measure` in a repository of its own, so the test never
     touches this checkout's addon."""
 
@@ -943,8 +971,8 @@ class AddonRunTests(unittest.TestCase):
         self.assert_left_alone(b"INSTALLED")
 
     def test_an_output_folder_under_zig_out_is_measured_and_names_each_snapshot(self) -> None:
-        # The deep review of #4255: the copies sat in the output folder, so one
-        # under zig-out made the links reach into themselves without end.
+        # The copies do not sit in the output folder, so one under zig-out does
+        # not make the links reach into themselves without end.
         core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
         core.parent.mkdir(parents=True)
         core.write_bytes(b"CORE")
@@ -1000,8 +1028,8 @@ class AddonRunTests(unittest.TestCase):
                 os.kill(benchmark, signal.SIGKILL)
         # The benchmark the run started is gone with it.
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
-        # A benchmark that ignored SIGTERM ran on until the SIGKILL after the
-        # grace, and the run still ended as cancelled (FXC-4334).
+        # The stop does not wait for the SIGKILL after the grace to end a
+        # benchmark that ignores SIGTERM, and the run still ends as cancelled.
         self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
@@ -1009,8 +1037,6 @@ class AddonRunTests(unittest.TestCase):
         self.assert_left_alone(b"INSTALLED")
 
     def test_sigterm_while_the_snapshot_is_written_stops_git_archive_too(self) -> None:
-        # The deep review of #4267: the cancel ended the run, and the git
-        # archive that wrote the snapshot ran on.
         archive_pid = self.root / "archive.pid"
         os.mkfifo(self.started)
         # A git that, asked for an archive, notes its pid, says so, and writes
@@ -1083,6 +1109,54 @@ class AddonInputTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(PgsoError, "requires LLVM 22.1.8"):
                             require_llvm_version(tool, "opt")
+
+    def test_apply_profile_uses_large_cap_and_fails_closed_on_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            paths = addon.AddonPaths(root)
+            paths.logs.mkdir(parents=True)
+            paths.bitcode.write_bytes(b"BC\xc0\xde")
+            profile = root / "merged.profdata"
+            profile.write_bytes(b"prof")
+            warnings_file = root / "addon-warnings.txt"
+            warnings_file.write_text(
+                "warning: /tmp/addon.bc: function control flow change detected (hash mismatch) func_one\n"
+                "warning: /tmp/addon.bc: function control flow change detected (hash mismatch) func_two\n",
+                encoding="utf-8",
+            )
+            fake_opt = root / "opt"
+            fake_opt.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                f"sys.stderr.write(pathlib.Path({str(warnings_file)!r}).read_text(encoding='utf-8'))\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "out.write_bytes(b'BC\\xc0\\xde')\n",
+                encoding="utf-8",
+            )
+            fake_opt.chmod(0o755)
+            tools = types.SimpleNamespace(llvm=lambda name: fake_opt)
+            with (
+                mock.patch.object(addon, "LARGE_OUTPUT_CHARS", 128),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(
+                    PgsoError, "addon profile use stderr exceeded the 128 character capture limit"
+                ),
+            ):
+                addon.apply_profile(tools, paths, profile)
+
+            # Verify >1 MiB hash-mismatch stderr is captured in full when under LARGE_OUTPUT_CHARS.
+            line = "warning: /tmp/addon.bc: function control flow change detected (hash mismatch) core.addon.func_{:05d}\n"
+            warnings_file.write_text("".join(line.format(i) for i in range(12_000)), encoding="utf-8")
+            with (
+                mock.patch.object(addon, "SIZE_PASSES", ()),
+                mock.patch.object(addon, "_run", side_effect=lambda _t, argv, _p, _l: pathlib.Path(argv[-1]).write_bytes(b"BC\xc0\xde")),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                _final, mismatched = addon.apply_profile(tools, paths, profile)
+            self.assertEqual(12_000, len(mismatched))
 
 
 if __name__ == "__main__":

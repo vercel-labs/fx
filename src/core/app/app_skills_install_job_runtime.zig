@@ -14,7 +14,7 @@ const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 
 /// How long a job's clone may run before it is stopped.
-pub const clone_budget_ms: i64 = 120_000;
+const clone_budget_ms: i64 = 120_000;
 
 /// How a job ended: the install's result, or the error that stopped it before it had one.
 pub const Outcome = union(enum) {

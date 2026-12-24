@@ -7,20 +7,22 @@
 //! report can say which subagent did what. Every agent's worker thread
 //! records here, so one mutex guards the ring.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
-pub const ring_capacity: usize = 128;
-pub const max_session_id_len: usize = 64;
+pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 128;
+const max_session_id_len: usize = 64;
+const max_name_len: usize = 64;
 pub const max_model_len: usize = 96;
-pub const max_label_len: usize = 16;
+const max_label_len: usize = 16;
 /// Bytes kept of a turn's prompt: enough to say what the subagent was asked.
-pub const max_prompt_len: usize = 240;
+const max_prompt_len: usize = 240;
 
 /// The outcome label of a turn that has not ended.
-pub const running_label = "running";
+const running_label = "running";
 
 pub const Turn = struct {
     subagent_id: u64 = 0,
@@ -31,6 +33,8 @@ pub const Turn = struct {
     ended_at_ms: i64 = 0,
     session_id_buf: [max_session_id_len]u8 = @splat(0),
     session_id_len: u8 = 0,
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     effort_buf: [max_label_len]u8 = @splat(0),
@@ -44,6 +48,11 @@ pub const Turn = struct {
     /// The subagent's session ID: the name of its folder in the session store.
     pub fn sessionId(self: *const Turn) []const u8 {
         return self.session_id_buf[0..self.session_id_len];
+    }
+
+    /// The subagent's name, or empty for a one-off or unnamed subagent.
+    pub fn name(self: *const Turn) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 
     pub fn model(self: *const Turn) []const u8 {
@@ -71,6 +80,7 @@ pub const Start = struct {
     subagent_id: u64,
     chat: u64 = 0,
     session_id: []const u8,
+    name: []const u8 = "",
     model: []const u8,
     effort: []const u8,
     prompt: []const u8,
@@ -125,6 +135,7 @@ pub fn recordStart(start: Start) void {
     slot.ended_at_ms = 0;
     slot.outcome_len = 0;
     copyInto(&slot.session_id_buf, &slot.session_id_len, start.session_id);
+    copyInto(&slot.name_buf, &slot.name_len, start.name);
     copyInto(&slot.model_buf, &slot.model_len, start.model);
     copyInto(&slot.effort_buf, &slot.effort_len, start.effort);
     copyInto(&slot.prompt_buf, &slot.prompt_len, keptPrompt(start.prompt));
@@ -233,9 +244,12 @@ test "a subagent turn keeps its session, model, prompt, and outcome" {
     reset();
     defer reset();
 
-    recordStart(startForTest(4, "child-cards"));
+    var start = startForTest(4, "child-cards");
+    start.name = "cards";
+    recordStart(start);
     var turns = try snapshotForTest();
     try testing.expectEqual(@as(usize, 1), turns.len);
+    try testing.expectEqualStrings("cards", turns[0].name());
     try testing.expectEqualStrings("running", turns[0].outcome());
     freeForTest(turns);
 

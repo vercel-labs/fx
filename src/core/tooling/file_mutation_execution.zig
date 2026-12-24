@@ -26,6 +26,10 @@ const FileMutationApplyError = @typeInfo(
 pub const Input = struct {
     call_allocator: Allocator,
     result_allocator: Allocator,
+    /// Optional owner for `CommittedFileHandoff` (preview, tracker preimage,
+    /// and post-commit full view). Defaults to `result_allocator` when null so
+    /// direct callers keep the result-scoped contract.
+    handoff_allocator: ?Allocator = null,
     call: ToolCall,
     authorization: ?file_mutation_contract.FileExecutionAuthorization,
     maybe_cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -115,10 +119,11 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
         input.result_allocator.free(prepared_result.model_output);
     };
 
+    const handoff_allocator = input.handoff_allocator orelse input.result_allocator;
     var fallback_cancel_flag = std.atomic.Value(bool).init(false);
     const applied = file_mutation.apply(
         input.call_allocator,
-        input.result_allocator,
+        handoff_allocator,
         input.call,
         authorization,
         input.maybe_cancel_flag orelse &fallback_cancel_flag,
@@ -132,7 +137,7 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
             if (input.lifecycle_id) |lifecycle_id| {
                 captureFullViewAfterCommit(
                     &handoff,
-                    input.result_allocator,
+                    handoff_allocator,
                     prepared.after_content,
                     lifecycle_id,
                 );
@@ -1117,5 +1122,141 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
         });
         try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
         try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
+    }
+}
+
+test "handoff_allocator keeps committed file snapshots off result_allocator while preserving default ownership" {
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const payload_size: usize = 8 * 1024;
+    const before_content = try alloc.alloc(u8, payload_size);
+    defer alloc.free(before_content);
+    @memset(before_content, 'a');
+    before_content[payload_size - 1] = '\n';
+    const after_content = try alloc.alloc(u8, payload_size);
+    defer alloc.free(after_content);
+    @memset(after_content, 'b');
+    after_content[payload_size - 1] = '\n';
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/note.txt",
+        .data = before_content,
+    });
+
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+
+    // 1. Explicit handoff_allocator routes preimage and full_view off result_allocator.
+    {
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        var call_arena_live = true;
+        defer if (call_arena_live) call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        var counted_result: testing_allocator.LiveBytes = .{ .child = result_arena_state.allocator() };
+
+        const call_alloc = call_arena_state.allocator();
+        const call: ToolCall = .{
+            .id = "handoff-call-scoped",
+            .name = "write_file",
+            .arguments_json = "{}",
+        };
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+            .path = try call_alloc.dupe(u8, "note.txt"),
+            .content = try call_alloc.dupe(u8, after_content),
+        } };
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = counted_result.allocator(),
+            .handoff_allocator = call_alloc,
+            .call = call,
+            .authorization = .{
+                .input = mutation_input,
+                .policy_targets = policy_targets,
+            },
+            .lifecycle_id = .{ .turn_id = 41, .call_id = "handoff-call-scoped" },
+        });
+        const handoff = result.committed_file_handoff orelse return error.TestExpectedCommit;
+        try std.testing.expectEqualStrings(before_content, handoff.tracker.previous_content.?);
+        try std.testing.expectEqualStrings(after_content, handoff.full_view.?.after_content);
+        try std.testing.expect(counted_result.peak < payload_size);
+
+        call_arena_state.deinit();
+        call_arena_live = false;
+        try std.testing.expectEqualStrings("wrote note.txt (8192 bytes)", result.model_output);
+    }
+
+    // 2. Omitting handoff_allocator keeps handoff valid on result_allocator after call_allocator ends.
+    {
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        var call_arena_live = true;
+        defer if (call_arena_live) call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+        const call: ToolCall = .{
+            .id = "handoff-default-result",
+            .name = "write_file",
+            .arguments_json = "{}",
+        };
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+            .path = try call_alloc.dupe(u8, "note.txt"),
+            .content = try call_alloc.dupe(u8, before_content),
+        } };
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = result_alloc,
+            .call = call,
+            .authorization = .{
+                .input = mutation_input,
+                .policy_targets = policy_targets,
+            },
+            .lifecycle_id = .{ .turn_id = 42, .call_id = "handoff-default-result" },
+        });
+        call_arena_state.deinit();
+        call_arena_live = false;
+
+        const handoff = result.committed_file_handoff orelse return error.TestExpectedCommit;
+        try std.testing.expectEqualStrings(after_content, handoff.tracker.previous_content.?);
+        try std.testing.expectEqualStrings(before_content, handoff.full_view.?.after_content);
+        try std.testing.expectEqualStrings("wrote note.txt (8192 bytes)", result.model_output);
     }
 }

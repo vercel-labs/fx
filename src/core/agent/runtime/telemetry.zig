@@ -42,7 +42,7 @@ const ActiveTokenRequest = struct {
     }
 };
 
-pub const GatewayFailureDiagnostics = struct {
+const GatewayFailureDiagnostics = struct {
     schema: []const u8 = "",
     request_shape: []const u8 = "",
     /// The provider's own reason behind `terminal_stop_reason`.
@@ -64,6 +64,15 @@ pub const GatewayCallFacts = struct {
     /// How the reply classifies (`types.classifyProviderCompletion`), or null
     /// for a call that returned no reply.
     disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error (`NetworkCall.failure_cause`).
+    failure_cause: ?types.ProviderFailureCause = null,
+    host: []const u8 = "",
+    dns_error: []const u8 = "",
+    so_error: []const u8 = "",
+    x_vercel_id: []const u8 = "",
+    request_bytes: u32 = 0,
+    awake_ms: ?u32 = null,
+    delivery: ?diagnostics.NetworkCallDelivery = null,
 };
 
 pub fn recordGatewayCallMetricWithDiagnostics(
@@ -85,7 +94,9 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     var call: diagnostics.NetworkCall = .{
         .started_at_ms = started_at_ms,
         .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
+        .awake_ms = facts.awake_ms,
         .status = status,
+        .request_bytes = facts.request_bytes,
         .response_bytes = response_bytes,
         .input_tokens = input_tokens,
         .output_tokens = output_tokens,
@@ -95,6 +106,10 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .chat = ctx.chat,
         .try_number = ctx.try_number,
         .disposition = facts.disposition,
+        .failure_cause = facts.failure_cause,
+        .delivery = facts.delivery,
+        .backoff_step = ctx.backoff_step,
+        .offline_step = ctx.offline_step,
     };
     call.setModel(model);
     if (provider.len > 0) call.setProvider(provider);
@@ -107,6 +122,10 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     if (facts.generation_id.len > 0) call.setGenerationId(facts.generation_id);
     if (facts.served_by.len > 0) call.setServedBy(facts.served_by);
     if (facts.effort.len > 0) call.setEffort(facts.effort);
+    if (facts.host.len > 0) call.setHost(facts.host);
+    if (facts.dns_error.len > 0) call.setDnsError(facts.dns_error);
+    if (facts.so_error.len > 0) call.setSoError(facts.so_error);
+    if (facts.x_vercel_id.len > 0) call.setXVercelId(facts.x_vercel_id);
     call.cache_read_tokens = facts.cache_read_tokens;
     call.cache_write_tokens = facts.cache_write_tokens;
     call.first_output_ms = facts.first_output_ms;
@@ -226,7 +245,7 @@ pub const TurnSummaryAccumulator = struct {
     }
 };
 
-pub const StepLimitTrace = struct {
+const StepLimitTrace = struct {
     ctx: TraceContext,
     step_index: usize,
     step_limit: usize,
@@ -405,6 +424,46 @@ test "gateway call metrics retain provider terminal stop reason" {
     try std.testing.expectEqualStrings("missing_provider_finish", calls[2].terminalStopReason());
 }
 
+test "gateway call metrics retain attempt evidence and recovery steps" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    recordGatewayCallMetricWithDiagnostics(
+        "test/model",
+        "gateway",
+        0,
+        503,
+        0,
+        null,
+        null,
+        .{ .turn_id = 1, .step_id = 2, .try_number = 3, .backoff_step = 2, .offline_step = 1 },
+        "ConnectionRefused",
+        "",
+        .{},
+        .{
+            .host = "ai-gateway.vercel.sh",
+            .dns_error = "EAI_AGAIN",
+            .so_error = "ECONNREFUSED",
+            .x_vercel_id = "sfo1::abc-123",
+            .request_bytes = 512,
+            .awake_ms = 0,
+            .delivery = .definitely_unsent,
+        },
+    );
+
+    var calls: [1]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", calls[0].host());
+    try std.testing.expectEqualStrings("EAI_AGAIN", calls[0].dnsError());
+    try std.testing.expectEqualStrings("ECONNREFUSED", calls[0].soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", calls[0].xVercelId());
+    try std.testing.expectEqual(@as(u32, 512), calls[0].request_bytes);
+    try std.testing.expectEqual(@as(?u32, 0), calls[0].awake_ms);
+    try std.testing.expectEqual(@as(?diagnostics.NetworkCallDelivery, .definitely_unsent), calls[0].delivery);
+    try std.testing.expectEqual(@as(?u8, 2), calls[0].backoff_step);
+    try std.testing.expectEqual(@as(?u8, 1), calls[0].offline_step);
+}
+
 test "turn duration leaves out compaction and keeps the wall-clock start and end" {
     var accumulator = TurnSummaryAccumulator.init(1_000, "");
     accumulator.addCompaction(4_000, 10_000);
@@ -550,7 +609,7 @@ test "turn token progress discards a definitely unsent request" {
     }, accumulator.tokenProgress());
 }
 
-test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
+test "formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
     const names = [_][]u8{ @constCast("read_file"), @constCast("shell") };
     const Sweep = struct {
         fn run(alloc: Allocator, items: []const []u8) !void {
@@ -565,7 +624,7 @@ test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocatio
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{names[0..]});
 }
 
-test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
+test "formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
     const turns = [_]HistoryTurn{
         .{ .compacted_summary = .{ .summary = @constCast("earlier work"), .removed_turn_count = 1, .compaction_count = 1 } },
         .{ .compacted_summary = .{ .summary = @constCast("later work"), .removed_turn_count = 2, .compaction_count = 2 } },
@@ -583,7 +642,7 @@ test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{turns[0..]});
 }
 
-test "FXC-2434: formatMessageRoles returns OutOfMemory on allocation failure" {
+test "formatMessageRoles returns OutOfMemory on allocation failure" {
     const messages = [_]ChatMessage{ .{ .role = .user }, .{ .role = .assistant } };
     const Sweep = struct {
         fn run(alloc: Allocator, items: []const ChatMessage) !void {

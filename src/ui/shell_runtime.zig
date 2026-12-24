@@ -149,8 +149,13 @@ pub const TerminalState = struct {
     original_termios: std.posix.termios = undefined,
     raw_enabled: bool = false,
     alternate_screen_owner: AlternateScreenOwner = .none,
+    /// Monotonic count of transitions into a non-`.none` alternate screen
+    /// (`app_lifecycle.setAlternateScreenOwner`), so a screen that opens and
+    /// closes between two snapshots is still detected.
+    alternate_screens_opened: u32 = 0,
     alternate_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
     alternate_mouse_tracking_active: bool = false,
+    alternate_kitty_keyboard_active: bool = false,
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
@@ -176,7 +181,7 @@ pub const TerminalState = struct {
     joins_typeahead_tail: bool = false,
     /// fx ask's paste tracker, which must see every byte fx ask reads from
     /// its terminal, the probe's included: a paste's end marker that a probe
-    /// read unseen would leave the paste open (vercel-labs/fx/188).
+    /// read unseen would leave the paste open.
     paste_seen: ?*paste_marks.Tracker = null,
 
     const TtyWriter = struct {
@@ -283,6 +288,8 @@ pub const TerminalState = struct {
     pub fn disableRawMode(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
+            // Best-effort restore on teardown; a tty that has hung up or been
+            // revoked leaves nothing to restore.
             io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
         }
         self.raw_enabled = false;
@@ -291,7 +298,7 @@ pub const TerminalState = struct {
     /// `disableRawMode` without dropping unread input: fx ask's probe keeps
     /// what waits for its paste tracker and its prompts, since a paste's
     /// start marker that a drop deleted unseen would leave the paste's rest
-    /// unmarked (vercel-labs/fx#6281 review B2).
+    /// unmarked.
     pub fn disableRawModeKeepingInput(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
@@ -386,7 +393,7 @@ pub const TerminalState = struct {
     /// end the wait. When no byte waits, the bytes read so far end a
     /// delivery (`LaunchCursor.endDelivery`), as in the input loop. The
     /// answer ends the wait but no delivery, since a paste can hold bytes
-    /// that look like it (vercel-labs/fx/28): fx holds the bytes still ready
+    /// that look like it: fx holds the bytes still ready
     /// after it, and the delivery ends where none are
     /// (`readLaunchBytesWhileReady`).
     pub fn awaitLaunchCursorAnswer(self: *TerminalState, launch: *launch_cursor.LaunchCursor) void {
@@ -428,7 +435,7 @@ pub const TerminalState = struct {
     /// the terminal has ready, so the held delivery ends where the terminal
     /// had none (`LaunchCursor.endDelivery`). Bytes in the same write as a
     /// paste's end then stay that paste's suffix, also after bytes shaped
-    /// like a reply (vercel-labs/fx/28), and a key typed later is a delivery
+    /// like a reply, and a key typed later is a delivery
     /// of its own. It never waits. A hold that fills leaves the rest of the
     /// delivery in the terminal (`LaunchCursor.continuesInTerminal`).
     pub fn readLaunchBytesWhileReady(self: *TerminalState, launch: *launch_cursor.LaunchCursor) void {
@@ -449,7 +456,7 @@ pub const TerminalState = struct {
         // The answer starts at an escape, so only the bytes from the last
         // escape on can be part of it. Keys typed before the answer and
         // replies that came late ahead of it, however many, never cut it
-        // (vercel-labs/fx#5870 review F2). The probe reads one byte at a
+        // The probe reads one byte at a
         // time, so the bytes after the answer stay for their reader.
         var window: [cursor_probe_window_bytes]u8 = undefined;
         var len: usize = 0;
@@ -868,6 +875,23 @@ pub fn writeTurnCancellation(
     try shell.writeTurnCancellation(alloc, metrics, record, question);
 }
 
+pub fn writeTurnCancellationReturningEntryId(
+    alloc: Allocator,
+    shell: anytype,
+    metrics: *Metrics,
+    record: bool,
+    question: CancelQuestion,
+) !u32 {
+    const Shell = @TypeOf(shell.*);
+    if (comptime @hasDecl(Shell, "writeTurnCancellationReturningEntryId")) {
+        return shell.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+    if (comptime @hasDecl(Shell, "writeTurnCancellation")) {
+        try shell.writeTurnCancellation(alloc, metrics, record, question);
+    }
+    return 0;
+}
+
 pub fn requestRedraw(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1147,7 +1171,7 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     try std.testing.expect(terminal.original_termios.iflag.ICRNL);
 
     // Typed or pasted while fx starts: the cooked lines wait as
-    // "hello\n/new\n", where no line feed may become an Enter (vercel-labs/fx/153).
+    // "hello\n/new\n", where no line feed may become an Enter.
     try writeTestBytes(pty.master, "hello\r/new\r");
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
@@ -1234,7 +1258,7 @@ test "replies queued while fx was stopped hand on nothing when it resumes, so no
     // Job control stops fx: its terminal goes back to the cooked mode found.
     terminal.disableRawMode();
 
-    // vercel-labs/fx/168: a private CSI past the key decoder's 32-byte
+    // A private CSI past the key decoder's 32-byte
     // discard bound that ends in digits, an OSC 11 with no color, and the
     // Enter that a person typed.
     try writeTestBytes(pty.master, "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07\r");
@@ -1382,9 +1406,9 @@ test "the startup cursor query ends at its deadline when nothing waits" {
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 fn testBytesLeft(fd: std.posix.fd_t) usize {
@@ -1415,7 +1439,7 @@ test "the startup cursor query finds its answer behind a late background reply a
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     // 25 bytes and 39 bytes: together they filled the probe's old 64-byte
-    // buffer, so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    // buffer, so the answer behind them was cut.
     const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
     const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
     comptime std.debug.assert(background.len + attributes.len == 64);
@@ -1493,7 +1517,7 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
 
 test "a launch cursor wait that ends at the answer holds the bytes ready after it, and ends the delivery where the terminal has none" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    // vercel-labs/fx/28: "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
+    // "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
     for ([_][]const u8{ "", "EVIL\r" }) |after| {
         const stdin_pipe = try testNonblockingPipe();
         defer closeTestPipe(stdin_pipe);
@@ -1679,9 +1703,9 @@ test "the launch cursor wait ends at its deadline when no answer waits, and hold
 
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp() - 10 * launch_cursor.cursor_reply_deadline_ms);
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     terminal.awaitLaunchCursorAnswer(&launch);
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
     try std.testing.expect(launch.position == null);
     try std.testing.expectEqual(launch_cursor.Miss.no_answer, launch.miss.?);
     try std.testing.expectEqualStrings(bytes, launch.heldBytes());
@@ -1802,9 +1826,9 @@ pub const test_winch = if (builtin.is_test) struct {
 
     /// Yields until the handler has run more than `seen` times. False at the deadline.
     pub fn awaitHandled(seen: u32, timeout_ms: i64) bool {
-        const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + timeout_ms;
         while (count() <= seen) {
-            if (io_mod.milliTimestamp() >= deadline_ms) return false;
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
@@ -1814,12 +1838,12 @@ pub const test_winch = if (builtin.is_test) struct {
     /// Yields until the wake pipe is empty, which means `pollInput` took the
     /// wake. False at the deadline.
     pub fn awaitWakeDrained(wake_fd: std.posix.fd_t, timeout_ms: i64) bool {
-        const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + timeout_ms;
         while (true) {
             var fds = [_]std.posix.pollfd{.{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const ready = std.posix.poll(&fds, 0) catch return false;
             if (ready == 0) return true;
-            if (io_mod.milliTimestamp() >= deadline_ms) return false;
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
@@ -1835,7 +1859,10 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
 
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     terminal.installResizeSignal(test_winch.handler);
-    defer terminal.uninstallResizeSignal();
+    defer {
+        terminal.uninstallResizeSignal();
+        closeWakePipe(&terminal.resize_wake_pipe);
+    }
 
     const Sender = struct {
         fn run(pid: std.c.pid_t, polling: *std.Io.Event) void {
@@ -1849,10 +1876,10 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     var thread = try std.Thread.spawn(.{}, Sender.run, .{ std.c.getpid(), &polling });
     defer thread.join();
 
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     polling.set(io_mod.getIo());
     const poll_result = try terminal.pollInput(test_winch.poll_timeout_ms);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(test_winch.awaitHandled(seen, test_winch.peer_wait_ms));
     try std.testing.expect(!poll_result.readable);
@@ -1875,9 +1902,9 @@ test "pollInputOrWritable wakes when the terminal has room again" {
     defer closeTestPipe(output_pipe);
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.readable);
     try std.testing.expect(!poll_result.closed());
@@ -1894,9 +1921,9 @@ test "a hang-up or error on the output leaves the input open" {
     try std.testing.expectEqual(@as(c_int, 0), std.c.close(output_pipe[0]));
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.hung_up);
     try std.testing.expect(!poll_result.has_error);

@@ -215,8 +215,16 @@ _LABEL_LINE_RE = re.compile(r'^("[^"]+"|[A-Za-z0-9_$.-]+):(?:\s*;.*)?$')
 _LHS_DEF_RE = re.compile(r'^(%("[^"]+"|[A-Za-z0-9_$.-]+))\s*=\s*(.*)$')
 _TRAILING_MD_RE = re.compile(r",\s*!([A-Za-z0-9_.]+)\s+![0-9]+\s*$")
 _TRAILING_ATTR_GROUP_RE = re.compile(r"\s+#[0-9]+\s*$")
-_SSA_TOKEN_RE = re.compile(r'%("[^"]+"|[A-Za-z0-9_$.-]+)')
-_GLOBAL_OR_INT_TOKEN_RE = re.compile(r'(@(?:"[^"]+"|[A-Za-z0-9_$.-]+)|-?\d+|true|false|null|undef|poison)\s*$')
+_SSA_TOKEN_RE = re.compile(r'%("(?:\\.|[^"\\])+"|[A-Za-z0-9_$.-]+)')
+_GLOBAL_OR_INT_TOKEN_RE = re.compile(
+    r'(?<![A-Za-z0-9_$.%])(@(?:"(?:\\.|[^"\\])+"|[A-Za-z0-9_$.-]+)|-?\d+|true|false|null|undef|poison)\s*$'
+)
+_CONST_EXPR_HEAD_RE = re.compile(
+    r"(?:^|\s)((?:getelementptr|bitcast|inttoptr|ptrtoint|addrspacecast|"
+    r"trunc|zext|sext|add|sub|mul|shl|lshr|ashr|xor|or|and|"
+    r"select|extractelement|insertelement|shufflevector)"
+    r"(?:\s+(?:inbounds|nuw|nsw|nusw|exact|disjoint|nneg|inrange\(-?\d+,\s*-?\d+\)))*)\s*$"
+)
 
 
 class _LlvmApi:
@@ -481,7 +489,8 @@ def _parse_switch_case_constants(switch_text: str) -> list[str] | None:
 def _normalize_fn_header(header_line: str) -> tuple[str, list[str]] | None:
     """Normalize a printed `define ... {` line for deny-by-default header comparison.
 
-    Preserves linkage, calling convention, ABI return/param attrs, return/param types,
+    Normalizes local `internal`/`private` linkage (preserving non-local linkage),
+    and preserves calling convention, ABI return/param attrs, return/param types,
     section, comdat, align, gc, prefix, prologue, personality, and addrspace.
     Strips only function name, param value names, unnamed_addr, `#attr_group`,
     trailing `!dbg`/`!prof`, and non-ABI param/ret assumption attrs.
@@ -496,12 +505,21 @@ def _normalize_fn_header(header_line: str) -> tuple[str, list[str]] | None:
     # Locate `@fn_name(` outside quotes.
     at_pos = -1
     in_q = False
-    for idx, ch in enumerate(line):
-        if ch == '"':
-            in_q = not in_q
-        elif ch == "@" and not in_q:
+    idx = 0
+    while idx < len(line):
+        ch = line[idx]
+        if in_q:
+            if ch == "\\" and idx + 1 < len(line):
+                idx += 2
+                continue
+            if ch == '"':
+                in_q = False
+        elif ch == '"':
+            in_q = True
+        elif ch == "@":
             at_pos = idx
             break
+        idx += 1
     if at_pos < 0:
         return None
 
@@ -527,10 +545,12 @@ def _normalize_fn_header(header_line: str) -> tuple[str, list[str]] | None:
     depth = 0
     in_q = False
     p_close = -1
-    for idx in range(p_open, len(line)):
+    idx = p_open
+    while idx < len(line):
         ch = line[idx]
         if in_q:
             if ch == "\\" and idx + 1 < len(line):
+                idx += 2
                 continue
             if ch == '"':
                 in_q = False
@@ -544,10 +564,12 @@ def _normalize_fn_header(header_line: str) -> tuple[str, list[str]] | None:
                 if depth == 0:
                     p_close = idx
                     break
+        idx += 1
     if p_close < 0:
         return None
 
     prefix = _strip_non_abi_param_attrs(line[:at_pos].strip(), keep_align_for_sret_byval=False)
+    prefix = re.sub(r"^define\s+(?:internal|private)\b", "define $LOCAL", prefix)
     params_raw = line[p_open + 1 : p_close].strip()
     suffix = line[p_close + 1 :].strip()
     suffix = re.sub(r"\b(?:local_unnamed_addr|unnamed_addr)\b", "", suffix)
@@ -663,17 +685,49 @@ def _extract_logical_body(raw_fn: str) -> tuple[str, list[tuple[str | None, list
     return header, blocks
 
 
+def _find_trailing_const_expr_start(text: str) -> int:
+    """Return start index of a trailing LLVM constant expression `op (...)`, or -1."""
+    if not text.endswith(")"):
+        return -1
+    n = len(text)
+    stack: list[int] = []
+    in_q = False
+    open_idx = -1
+    idx = 0
+    while idx < n:
+        ch = text[idx]
+        if in_q:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_q = False
+        elif ch == '"':
+            in_q = True
+        elif ch == "(":
+            stack.append(idx)
+        elif ch == ")":
+            if not stack:
+                return -1
+            popped = stack.pop()
+            if idx == n - 1:
+                open_idx = popped
+        idx += 1
+    if in_q or open_idx < 0:
+        return -1
+    m_ce = _CONST_EXPR_HEAD_RE.search(text[:open_idx])
+    return m_ce.start(1) if m_ce else -1
+
+
 def _mask_operand_value(op_text: str, mask_tag: str) -> str | None:
     """Replace the trailing value (constant/global/expr) of an operand segment with `mask_tag`."""
     s = op_text.strip()
-    # Constant expression value (e.g. `ptr getelementptr (...)`, `ptr inttoptr (...)`, `ptr bitcast (...)`).
-    ce = re.search(
-        r"\b(?:getelementptr|bitcast|inttoptr|ptrtoint|addrspacecast|trunc|zext|sext|add|sub|mul|xor|or|and)\b.*$",
-        s,
-    )
-    if ce:
-        prefix = s[: ce.start()].rstrip()
-        return f"{prefix} {mask_tag}" if prefix else mask_tag
+    if s.endswith(")"):
+        ce_start = _find_trailing_const_expr_start(s)
+        if ce_start >= 0:
+            prefix = s[:ce_start].rstrip()
+            return f"{prefix} {mask_tag}" if prefix else mask_tag
+        return None
     m = _GLOBAL_OR_INT_TOKEN_RE.search(s)
     if not m:
         return None
@@ -721,9 +775,12 @@ def _normalize_inst_text(
         in_q = False
         parens: list[tuple[int, int]] = []
         stack: list[int] = []
-        for idx, ch in enumerate(rhs):
+        idx = 0
+        while idx < len(rhs):
+            ch = rhs[idx]
             if in_q:
                 if ch == "\\" and idx + 1 < len(rhs):
+                    idx += 2
                     continue
                 if ch == '"':
                     in_q = False
@@ -741,6 +798,7 @@ def _normalize_inst_text(
                 elif ch == "[" and depth == 0 and parens:
                     bundle_idx = idx
                     break
+            idx += 1
         if not parens:
             return None
         arg_open, arg_close = parens[-1]
@@ -749,7 +807,10 @@ def _normalize_inst_text(
         after_args = rhs[arg_close + 1 :].strip() if bundle_idx < 0 else rhs[bundle_idx:].strip()
 
         # Extract callee token at end of `before_args`.
-        m_cal = re.search(r'(?:^|\s)(@(?:"[^"]+"|[A-Za-z0-9_$.-]+)|%(?:"[^"]+"|[A-Za-z0-9_$.-]+))\s*$', before_args)
+        m_cal = re.search(
+            r'(?:^|\s)(@(?:"(?:\\.|[^"\\])+"|[A-Za-z0-9_$.-]+)|%(?:"(?:\\.|[^"\\])+"|[A-Za-z0-9_$.-]+))\s*$',
+            before_args,
+        )
         if not m_cal:
             return None
         cal_tok = m_cal.group(1)
@@ -1502,7 +1563,7 @@ def merge_similar_cold(
                                     pks.append(f"{ib_id}:$I({type_str(vty)})")
                                 elif vk in (VK_GLOBAL_VAR, VK_GLOBAL_ALIAS, VK_CONST_EXPR, VK_FUNCTION):
                                     slots.append(("global", vty, iv, inst, k))
-                                    pks.append(f"{ib_id}:$G")
+                                    pks.append(f"{ib_id}:$G({type_str(vty)})")
                                 else:
                                     pks.append(f"{ib_id}:K({vk},{int(iv)})")
                         toks.append("phi(" + ",".join(pks) + ")")
@@ -1552,7 +1613,7 @@ def merge_similar_cold(
                                 oks.append(f"$I({type_str(vty)})")
                             elif not imm_locked and vk in (VK_GLOBAL_VAR, VK_GLOBAL_ALIAS, VK_CONST_EXPR, VK_FUNCTION):
                                 slots.append(("global", vty, ov, inst, oi))
-                                oks.append("$G")
+                                oks.append(f"$G({type_str(vty)})")
                             else:
                                 oks.append(f"K({vk},{int(ov)})")
                         toks.append("o(" + ",".join(oks) + ")")
@@ -1710,7 +1771,7 @@ def merge_similar_cold(
                         api.AddCallSiteAttribute(call_inst, idx, api.CreateTypeAttribute(ctx, item[1], item[2]))
 
         def sanitize_spliced_call(call_inst: Any, keep_tail: bool) -> None:
-            """Strip all non-ABI assumption attributes and unsafe tail markers from a spliced call."""
+            """Strip non-ABI return/param attrs, ignorable callsite fn attrs, and unsafe tail markers."""
             if not keep_tail:
                 api.SetTailCall(call_inst, TCK_NONE)
             n_cargs = int(api.GetNumOperands(call_inst)) - 1
@@ -1720,6 +1781,17 @@ def merge_similar_cold(
                     continue
                 arr = (C.c_void_p * cnt)()
                 api.GetCallSiteAttributes(call_inst, idx, arr)
+                if idx == ATTR_FN_INDEX:
+                    # `callsite_fn_attrs_sig` already requires every non-ignorable
+                    # function-level callsite attribute (e.g. `nobuiltin`, `noreturn`,
+                    # `convergent`, `strictfp`, and string/type attrs) to match across
+                    # all merged members; only strip ignorable hints/assumptions.
+                    for attr in arr:
+                        if not api.IsStringAttribute(attr) and not api.IsTypeAttribute(attr):
+                            k = int(api.GetEnumAttributeKind(attr))
+                            if k in ignorable_cs_fn_enum_kinds:
+                                api.RemoveCallSiteEnumAttribute(call_inst, idx, k)
+                    continue
                 has_sret_byval = False
                 if idx >= 1:
                     for attr in arr:
@@ -1738,11 +1810,7 @@ def merge_similar_cold(
                             api.RemoveCallSiteEnumAttribute(call_inst, idx, k)
                     else:
                         k = int(api.GetEnumAttributeKind(attr))
-                        keep = (
-                            (idx == ATTR_FN_INDEX and k == noreturn_kind)
-                            or (idx != ATTR_FN_INDEX and k in abi_enum_kinds)
-                            or (idx >= 1 and has_sret_byval and k == align_kind)
-                        )
+                        keep = k in abi_enum_kinds or (idx >= 1 and has_sret_byval and k == align_kind)
                         if not keep:
                             api.RemoveCallSiteEnumAttribute(call_inst, idx, k)
 
@@ -2033,6 +2101,15 @@ def _display_rule() -> Callable[[str], str]:
     return display_line
 
 
+def _pipeline_cancelled() -> type[BaseException]:
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso.runner import PipelineCancelled
+
+    return PipelineCancelled
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Merge structurally identical cold functions in LLVM bitcode.")
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -2051,7 +2128,7 @@ def main(argv: list[str] | None = None) -> int:
             min_insts=args.min_insts,
             exclude_functions=_read_exclude_functions(args.exclude_functions),
         )
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, _pipeline_cancelled()) as error:
         display = _display_rule()
         sys.stderr.write(f"ir_merge_similar: {display(str(error))}\n")
         return 1

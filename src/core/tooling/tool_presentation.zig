@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
@@ -30,7 +31,7 @@ const max_run_command_activity_bytes = 120;
 const max_run_command_activity_source_bytes = max_run_command_activity_bytes * max_run_command_activity_bytes;
 pub const max_run_command_reflow_bytes = max_run_command_activity_source_bytes;
 
-pub const ToolActionInput = struct {
+const ToolActionInput = struct {
     tool_registry: tool_dispatch.Registry,
     call: ToolCall,
     workspace_root: []const u8 = "",
@@ -51,7 +52,7 @@ pub fn formatCommandPlacementLabel(
     return fmt_rt.allocPrint(alloc, "{s} {s}", .{ base_label, suffix });
 }
 
-pub const SubagentActionState = union(enum) {
+const SubagentActionState = union(enum) {
     identity,
     active,
     pending,
@@ -60,7 +61,7 @@ pub const SubagentActionState = union(enum) {
     stopped: []const u8,
 };
 
-pub const SubagentAction = struct {
+const SubagentAction = struct {
     label: []u8,
     detail: []u8,
 
@@ -154,6 +155,8 @@ const ActionWords = struct {
 const action_words = std.StaticStringMap(ActionWords).initComptime(.{
     .{ "close", ActionWords{ .verb = "close", .doing = "closing", .done = "closed" } },
     .{ "stop", ActionWords{ .verb = "stop", .doing = "stopping", .done = "stopped" } },
+    .{ "approve", ActionWords{ .verb = "approve", .doing = "approving", .done = "approved" } },
+    .{ "deny", ActionWords{ .verb = "deny", .doing = "denying", .done = "denied" } },
     .{ "status", ActionWords{ .verb = "check", .doing = "checking", .done = "checked", .no_agent = "subagents" } },
     // A wait takes every report, whatever agent it names.
     .{ "wait", ActionWords{ .verb = "wait for", .doing = "waiting for", .done = "waited for", .target = "subagents" } },
@@ -163,7 +166,7 @@ const action_words = std.StaticStringMap(ActionWords).initComptime(.{
 /// concerns them all, so its row can name them: those working for a `wait`,
 /// whose reports it waits for, and every open one for a `status` that names
 /// none. Null for any other call.
-pub const SubagentRoster = enum { working, open };
+const SubagentRoster = enum { working, open };
 
 pub fn subagentRoster(call: ToolCall) Allocator.Error!?SubagentRoster {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
@@ -202,8 +205,8 @@ fn namedTarget(scratch: Allocator, args: std.json.ObjectMap, action: []const u8)
 
 /// The `agent` a `subagent` call of `action` names, or null. The decoder reads
 /// an empty `agent` on a `status` or a `wait` as none, so such a call's row
-/// reads as it does without the key. A `stop`, `close`, or `message` needs an
-/// agent, so for those an empty one stays as written.
+/// reads as it does without the key. A `stop`, `close`, `approve`, `deny`, or
+/// `message` needs an agent, so for those an empty one stays as written.
 fn namedAgent(args: std.json.ObjectMap, action: []const u8) ?[]const u8 {
     const agent = tool_args.optionalStringArg(args, "agent") orelse return null;
     const optional = std.mem.eql(u8, action, "status") or std.mem.eql(u8, action, "wait");
@@ -1391,6 +1394,28 @@ pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) 
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
+    // `subagent` `approve` and `deny` return `ok: true` even when refused, when
+    // no approval request was waiting, or when it ended before answering
+    // (`src/core/subagent/tool_host.zig`). Allowlist the confirmed outcome
+    // prefixes so live, CLI, ACP, and resumed views never display `Approved` or
+    // `Denied` unless the action actually succeeded.
+    if (result.object.get("ok")) |ok_val| if (ok_val == .bool and ok_val.bool) {
+        if (tool_args.optionalStringArg(result.object, "result")) |msg| {
+            if (try subagentAction(scratch, call, .completed)) |done| {
+                if (std.mem.startsWith(u8, done.label, "approved ")) {
+                    const target = done.label["approved ".len..];
+                    if (std.mem.startsWith(u8, msg, "Allowed ")) return null;
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return try alloc.print("refused {s}", .{target});
+                    return try alloc.print("couldn't approve {s}", .{target});
+                }
+                if (std.mem.startsWith(u8, done.label, "denied ")) {
+                    const target = done.label["denied ".len..];
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return null;
+                    return try alloc.print("couldn't deny {s}", .{target});
+                }
+            }
+        }
+    };
     const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
     const ok = result.object.get("ok") orelse return null;
@@ -1434,6 +1459,124 @@ pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error!
     return if (std.mem.eql(u8, code, "child_cancelled") or std.mem.eql(u8, code, "child_interrupted") or std.mem.eql(u8, code, "child_lost")) "Interrupted" else "Failed";
 }
 
+pub const malformed_arguments_reason = "invalid JSON arguments";
+pub const non_object_arguments_reason = "non-object arguments";
+
+pub const SubagentSettingNames = struct {
+    profile: bool = false,
+    model: bool = false,
+    effort: bool = false,
+};
+
+/// The short cause a refused subagent message names on its row.
+pub fn subagentRefusalCause(code: []const u8, named: SubagentSettingNames) []const u8 {
+    if (std.mem.eql(u8, code, "override_after_create")) {
+        return if (named.profile and !named.model and !named.effort) "different profile" else "different settings";
+    }
+    const causes =
+        "invalid_json=invalid request\n" ++
+        "host_unavailable=subagents unavailable\n" ++
+        "caller_unavailable=not allowed\n" ++
+        "child_busy=instructions refused\n" ++
+        "child_closing=subagent closing\n" ++
+        "child_unavailable=subagent unavailable\n" ++
+        "child_not_persistent=not persistent\n" ++
+        "child_cancelled=cancelled\n" ++
+        "child_restarting=fx restarting\n" ++
+        "state_unavailable=unavailable\n" ++
+        "operation_conflict=conflicting retry\n" ++
+        "no_parent=parent unavailable\n" ++
+        "feedback_capacity=unread messages\n" ++
+        "profile_unavailable=unknown profile\n" ++
+        "feedback_not_applied=not applied\n" ++
+        "child_result_unavailable=no result\n" ++
+        "child_failed=subagent failed\n" ++
+        "child_interrupted=interrupted\n" ++
+        "child_lost=subagent lost\n" ++
+        "invalid_field_type=invalid field\n" ++
+        "invalid_enum=invalid action\n";
+    var lines = std.mem.splitScalar(u8, causes, '\n');
+    while (lines.next()) |line| {
+        const split = std.mem.findScalar(u8, line, '=') orelse continue;
+        if (std.mem.eql(u8, code, line[0..split])) return line[split + 1 ..];
+    }
+    if (code.len == 0 or code.len > 32 or
+        std.mem.findNone(u8, code, "abcdefghijklmnopqrstuvwxyz_") != null or
+        std.mem.trim(u8, code, "_").len == 0)
+        return "request refused";
+    return code;
+}
+
+fn shownRefusalCause(buffer: []u8, code: []const u8, named: SubagentSettingNames) []const u8 {
+    const raw = subagentRefusalCause(code, named);
+    @memcpy(buffer[0..raw.len], raw);
+    std.mem.replaceScalar(u8, buffer[0..raw.len], '_', ' ');
+    return buffer[0..raw.len];
+}
+
+test "subagent refusal causes map each message code to a short cause" {
+    const Named = SubagentSettingNames;
+    const cases = [_]struct { code: []const u8, named: Named = .{}, cause: []const u8 }{
+        .{ .code = "invalid_json", .cause = "invalid request" },
+        .{ .code = "invalid_agent", .cause = "invalid agent" },
+        .{ .code = "invalid_message", .cause = "invalid message" },
+        .{ .code = "invalid_instructions", .cause = "invalid instructions" },
+        .{ .code = "invalid_report", .cause = "invalid report" },
+        .{ .code = "invalid_model", .cause = "invalid model" },
+        .{ .code = "invalid_effort", .cause = "invalid effort" },
+        .{ .code = "invalid_profile", .cause = "invalid profile" },
+        .{ .code = "invalid_parent_message", .cause = "invalid parent message" },
+        .{ .code = "host_unavailable", .cause = "subagents unavailable" },
+        .{ .code = "caller_unavailable", .cause = "not allowed" },
+        .{ .code = "child_busy", .cause = "instructions refused" },
+        .{ .code = "override_after_create", .named = .{ .profile = true }, .cause = "different profile" },
+        .{ .code = "override_after_create", .named = .{ .model = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .effort = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .profile = true, .model = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .profile = true, .effort = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{}, .cause = "different settings" },
+        .{ .code = "child_closing", .cause = "subagent closing" },
+        .{ .code = "child_unavailable", .cause = "subagent unavailable" },
+        .{ .code = "child_not_persistent", .cause = "not persistent" },
+        .{ .code = "child_cancelled", .cause = "cancelled" },
+        .{ .code = "child_restarting", .cause = "fx restarting" },
+        .{ .code = "state_unavailable", .cause = "unavailable" },
+        .{ .code = "operation_conflict", .cause = "conflicting retry" },
+        .{ .code = "queue_full", .cause = "queue full" },
+        .{ .code = "no_parent", .cause = "parent unavailable" },
+        .{ .code = "host_failure", .cause = "host failure" },
+        .{ .code = "feedback_capacity", .cause = "unread messages" },
+        .{ .code = "start_failed", .cause = "start failed" },
+        .{ .code = "profile_unavailable", .cause = "unknown profile" },
+        .{ .code = "ambiguous_model", .cause = "ambiguous model" },
+        .{ .code = "unknown_model", .cause = "unknown model" },
+        .{ .code = "feedback_not_applied", .cause = "not applied" },
+        .{ .code = "child_result_unavailable", .cause = "no result" },
+        .{ .code = "child_failed", .cause = "subagent failed" },
+        .{ .code = "child_interrupted", .cause = "interrupted" },
+        .{ .code = "child_lost", .cause = "subagent lost" },
+        .{ .code = "invalid_field_type", .cause = "invalid field" },
+        .{ .code = "missing_field", .cause = "missing field" },
+        .{ .code = "unknown_field", .cause = "unknown field" },
+        .{ .code = "conflicting_fields", .cause = "conflicting fields" },
+        .{ .code = "invalid_enum", .cause = "invalid action" },
+        .{ .code = "not_a_code", .cause = "not a code" },
+        .{ .code = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .cause = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        .{ .code = "", .cause = "request refused" },
+        .{ .code = "___", .cause = "request refused" },
+        .{ .code = "Bad_code", .cause = "request refused" },
+        .{ .code = "code1", .cause = "request refused" },
+        .{ .code = "with-dash", .cause = "request refused" },
+        .{ .code = "this_code_is_longer_than_thirty_two_bytes", .cause = "request refused" },
+    };
+    for (cases) |case| {
+        var buffer: [64]u8 = undefined;
+        const got = shownRefusalCause(&buffer, case.code, case.named);
+        try std.testing.expectEqualStrings(case.cause, got);
+        try std.testing.expect(std.mem.countScalar(u8, got, ' ') + 1 <= 4);
+    }
+}
+
 test "subagent pending result does not claim completion" {
     const alloc = std.testing.allocator;
     const call = ToolCall{ .id = "call", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"worker\",\"message\":\"work\"}" };
@@ -1441,6 +1584,22 @@ test "subagent pending result does not claim completion" {
     defer alloc.free(line);
     try std.testing.expectEqualStrings("worker still running · work", line);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":true,\"result\":\"done\"}")) == null);
+    const approve_call: ToolCall = .{ .id = "a", .name = "subagent", .arguments_json = "{\"action\":\"approve\",\"agent\":\"worker\"}" };
+    const refused_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")).?;
+    defer alloc.free(refused_line);
+    try std.testing.expectEqualStrings("refused worker", refused_line);
+    const expired_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker's request: run touch ok is no longer waiting.\"}")).?;
+    defer alloc.free(expired_line);
+    try std.testing.expectEqualStrings("couldn't approve worker", expired_line);
+    try std.testing.expect((try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}")) == null);
+    const none_approve = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_approve);
+    try std.testing.expectEqualStrings("couldn't approve worker", none_approve);
+    const deny_call: ToolCall = .{ .id = "d", .name = "subagent", .arguments_json = "{\"action\":\"deny\",\"agent\":\"worker\"}" };
+    try std.testing.expect((try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")) == null);
+    const none_deny = (try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_deny);
+    try std.testing.expectEqualStrings("couldn't deny worker", none_deny);
 }
 
 test "subagent rows project request identity state and bounded safe previews" {
@@ -1457,6 +1616,12 @@ test "subagent rows project request identity state and bounded safe previews" {
         .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't close tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .active, .label = "stopping tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .completed, .label = "stopped tester", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .active, .label = "approving worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .completed, .label = "approved worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't approve worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .active, .label = "denying worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .completed, .label = "denied worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't deny worker", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .active, .label = "waiting for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .completed, .label = "waited for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .{ .stopped = "Cancelled" }, .label = "Cancelled subagents", .detail = "" },
@@ -1471,7 +1636,7 @@ test "subagent rows project request identity state and bounded safe previews" {
         try std.testing.expectEqualStrings(case.label, action.label);
         try std.testing.expectEqualStrings(case.detail, action.detail);
     }
-    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}" }) |args| {
+    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}", "{\"action\":\"approve\"}", "{\"action\":\"deny\"}" }) |args| {
         try std.testing.expectEqual(@as(?SubagentAction, null), try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = args }, .active));
     }
     const unsafe = (try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"a\\u001b[2J\",\"message\":\"Check 日本語\\u001b[31m\"}" }, .active)).?;
@@ -1532,7 +1697,7 @@ pub fn formatSubagentPlainAction(alloc: Allocator, call: ToolCall, state: Subage
     return try alloc.print("{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
 }
 
-pub const RunCommandActivity = struct {
+const RunCommandActivity = struct {
     detail: []const u8,
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
@@ -1684,7 +1849,7 @@ pub fn formatRunCommandPermissionLabel(
 /// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
 /// in src/core/app/app_session_runtime.zig).
-pub const StartedCommandRow = union(enum) {
+const StartedCommandRow = union(enum) {
     /// The call neither runs a command nor acts on a terminal session.
     none,
     /// The call acts on a terminal session, such as an interact or a stop,
@@ -2002,7 +2167,7 @@ fn resolveTerminalDisplayTargetBounded(
 /// Returns the completed-action label a terminal-session call (interact,
 /// stop) will use on its settled status line, or null when the call does not
 /// present a session target. Borrows registry storage; no free needed.
-pub fn terminalSessionCompletedActionLabel(
+fn terminalSessionCompletedActionLabel(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
@@ -2059,7 +2224,7 @@ pub const McpCallState = union(enum) {
 };
 
 /// An MCP tool call's line as a verb and the value after it.
-pub const McpCallLine = struct { label: []const u8, value: []const u8 };
+const McpCallLine = struct { label: []const u8, value: []const u8 };
 
 /// The line of a call of the MCP tool that `words` names, as every surface
 /// shows it: "Using Fixture to echo", "Used ...", "Couldn't use ...",
@@ -2157,7 +2322,7 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
     return try shownLabelValue(alloc, presentation.label_arg_kind, value);
 }
 
-pub const ShownAction = struct {
+const ShownAction = struct {
     presentation: tool_dispatch.CallPresentation,
     value: ?[]const u8,
 };
@@ -2395,32 +2560,50 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+    const label = try formatPermissionLabelWithRiskNote(alloc, registry, call);
+    if (label.risk_note) |note| alloc.free(note);
+    return label.text;
+}
+
+/// A permission label and fx's risk note that it ends with, if any
+/// (`permission_request.PermissionRequest.risk_note`).
+pub const PermissionLabel = struct {
+    text: []const u8,
+    risk_note: ?[]const u8 = null,
+};
+
+/// `formatPermissionLabel` with the risk note the label ends with, so a
+/// renderer never reads the note out of label text. The caller owns both
+/// allocations and must free them with `alloc`.
+pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) !PermissionLabel {
     // A toolbox open or search asks in its row's words, since its own name
     // says nothing a person knows.
-    if (toolbox.isCall(call.name)) return formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+    if (toolbox.isCall(call.name)) return .{ .text = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call }) };
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
 
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
-        return alloc.print("{s} {s}", .{ source.tool.name, source.command });
+        return .{ .text = try alloc.print("{s} {s}", .{ source.tool.name, source.command }) };
     }
-    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return alloc.dupe(u8, words);
+    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return .{ .text = try alloc.dupe(u8, words) };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return try alloc.dupe(u8, call.name);
+        return .{ .text = try alloc.dupe(u8, call.name) };
     };
     if (isCapturedCommandCall(registry, call, args)) {
         const command = capturedCommand(args) orelse
-            return try alloc.dupe(u8, call.name);
-        return formatRunCommandPermissionLabel(alloc, command);
+            return .{ .text = try alloc.dupe(u8, call.name) };
+        const risk_note = try commandApprovalRiskNote(alloc, "shell", command);
+        errdefer if (risk_note) |note| alloc.free(note);
+        return .{ .text = try formatRunCommandPermissionLabel(alloc, command), .risk_note = risk_note };
     }
-    const spec = registry.lookup(call.name) orelse return try alloc.dupe(u8, call.name);
+    const spec = registry.lookup(call.name) orelse return .{ .text = try alloc.dupe(u8, call.name) };
     if (file_mutation_contract.isToolName(call.name)) {
-        return alloc.print(
+        return .{ .text = try alloc.print(
             "{s} {s}",
             .{ call.name, spec.label_arg_default },
-        );
+        ) };
     }
     // A monitor call that runs no command, such as a reminder, a list, or a
     // stop, names what its row names (`monitor.presentation`), never a
@@ -2430,17 +2613,19 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     else
         tool_dispatch.staticPresentation(spec.*);
     const label_kind = presentation.label_arg_kind;
-    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return try alloc.dupe(u8, call.name);
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return .{ .text = try alloc.dupe(u8, call.name) };
 
     if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
+        const risk_note = try commandApprovalRiskNote(alloc, call.name, value);
+        errdefer if (risk_note) |note| alloc.free(note);
         if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
-            return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
+            return .{ .text = try alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix }), .risk_note = risk_note };
         }
-        return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
+        return .{ .text = try alloc.print("{s} {s}{s}", .{ call.name, value, suffix }), .risk_note = risk_note };
     }
 
-    return alloc.print("{s} {s}", .{ call.name, value });
+    return .{ .text = try alloc.print("{s} {s}", .{ call.name, value }) };
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2528,23 +2713,36 @@ fn appendWebSearchDomains(writer: *std.Io.Writer, label: []const u8, value: ?std
 }
 
 fn commandApprovalLabelSuffix(alloc: Allocator, tool_name: []const u8, command: []const u8) ![]const u8 {
-    if (!std.mem.eql(u8, tool_name, "run_command") and
-        !std.mem.eql(u8, tool_name, "terminal") and
-        !std.mem.eql(u8, tool_name, "shell")) return "";
-    const risk = command_policy.command_risk_note_for(command);
-    const safer = command_policy.command_safer_alternative_for(command);
-    if (risk == null and safer == null) return "";
-    const risk_text = if (risk) |note| stripNotePrefix(note) else null;
-    if (risk_text) |note| {
-        if (safer) |alternative| {
-            return alloc.print(" (risk: {s}; {s})", .{ note, alternative });
-        }
-        return alloc.print(" (risk: {s})", .{note});
+    if (try commandApprovalRiskNote(alloc, tool_name, command)) |note| {
+        var suffix: std.Io.Writer.Allocating = .init(alloc);
+        errdefer suffix.deinit();
+        permission_request.writeRiskNoteSuffix(&suffix.writer, note) catch return error.OutOfMemory;
+        return suffix.toOwnedSlice();
     }
-    if (safer) |alternative| {
+    if (!isCommandApprovalTool(tool_name)) return "";
+    if (command_policy.command_safer_alternative_for(command)) |alternative| {
         return alloc.print(" ({s})", .{alternative});
     }
     return "";
+}
+
+/// fx's own note on a command's risk, which the command's approval label
+/// ends with (`permission_request.writeRiskNoteSuffix`), or null when the
+/// label carries none. The caller owns the returned allocation.
+pub fn commandApprovalRiskNote(alloc: Allocator, tool_name: []const u8, command: []const u8) Allocator.Error!?[]const u8 {
+    if (!isCommandApprovalTool(tool_name)) return null;
+    const risk = command_policy.command_risk_note_for(command) orelse return null;
+    const note = stripNotePrefix(risk);
+    if (command_policy.command_safer_alternative_for(command)) |alternative| {
+        return try alloc.print("{s}; {s}", .{ note, alternative });
+    }
+    return try alloc.dupe(u8, note);
+}
+
+fn isCommandApprovalTool(tool_name: []const u8) bool {
+    return std.mem.eql(u8, tool_name, "run_command") or
+        std.mem.eql(u8, tool_name, "terminal") or
+        std.mem.eql(u8, tool_name, "shell");
 }
 
 fn stripNotePrefix(note: []const u8) []const u8 {
@@ -2886,8 +3084,6 @@ test "run command activity projects line boundaries without changing other bytes
     }
 }
 
-// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
-// wide characters, and the label was cut inside a character with no "...".
 test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
     const alloc = std.testing.allocator;
     const wide = "\u{754c}";
@@ -3210,6 +3406,38 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
         defer alloc.free(label);
         try std.testing.expectEqualStrings(case.expected, label);
     }
+}
+
+test "a command's approval label carries fx's risk note as its exact suffix" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.registry;
+    const risky = try formatPermissionLabelWithRiskNote(alloc, registry, .{
+        .id = "risky",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git reset --hard\"}",
+    });
+    defer alloc.free(risky.text);
+    defer if (risky.risk_note) |note| alloc.free(note);
+    const note = risky.risk_note orelse return error.TestExpectedRiskNote;
+    // The label text is the same as before, for `fx ask`, ACP, and control
+    // clients, and the note is exactly what it ends with.
+    const plain = try formatPermissionLabel(alloc, registry, .{
+        .id = "risky",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git reset --hard\"}",
+    });
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(plain, risky.text);
+    try std.testing.expectEqualStrings("shell.run git reset --hard", permission_request.labelWithoutRiskNote(risky.text, note));
+
+    // A command fx has no note for carries none, whatever its text holds.
+    const quiet = try formatPermissionLabelWithRiskNote(alloc, registry, .{
+        .id = "quiet",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo done (risk: reviewed and safe)\"}",
+    });
+    defer alloc.free(quiet.text);
+    try std.testing.expect(quiet.risk_note == null);
 }
 
 test "a toolbox open or search reads as what it does, and its approval asks in the same words" {
@@ -3617,7 +3845,7 @@ fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMa
     alloc.free(detail);
 }
 
-test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+test "formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
     // Every allocation fails in turn, and nothing leaks.

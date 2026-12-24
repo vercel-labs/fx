@@ -1653,9 +1653,6 @@ test "a turn_cancelling event is version 6, which an fx that reads up to version
     try std.testing.expect(folded.open_cancelled);
 }
 
-// From #6780's deep review (FXC-5049): an event that held a steering handoff
-// stayed version 1, and an fx from before handoffs refused the journal as
-// invalid instead of reporting a newer one.
 test "an event with a steering handoff is a version an fx that reads up to version 6 reports as newer" {
     const alloc = std.testing.allocator;
     const plain = try testTurn(alloc, "prompt", "answer");

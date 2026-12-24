@@ -201,7 +201,7 @@ const rule_reminder_text = "The rules fx added earlier for this folder still app
 /// Body of a `<scoped-rules ... same-as="AGENTS.md">` short reference when a
 /// nested folder's `AGENTS.md` is byte-identical to the active workspace root
 /// `AGENTS.md` already in context.
-pub const reused_root_rules_text =
+const reused_root_rules_text =
     "Same rules as the active root AGENTS.md already in context; they also apply to this scope.";
 
 fn appendReusedRootRule(
@@ -497,7 +497,11 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                 if (pathing.pathInside(home_root, options.workspace_root)) {
                     try collectLaunchAncestorCandidates(arena, &scratch, home_root, options.workspace_root, options.delivered_sources);
                 } else {
-                    try scratch.addOmission(options.workspace_root, .home_outside_workspace);
+                    // Workspace, global, and nested AGENTS.md files still load; only
+                    // the launch-ancestor walk stops at HOME. Reporting `from="."`
+                    // misleads models into treating root or global rules as omitted,
+                    // so keep this topology note trace-only (R6.4).
+                    logBoundedOmission(.home_outside_workspace, options.workspace_root);
                 }
             }
 
@@ -4323,7 +4327,7 @@ test "hosts without instruction files skip home probes and still report carried-
     try std.testing.expect(std.mem.find(u8, context.notices[0], "(not a safe local path)") != null);
 }
 
-test "HOME availability failures and non-ancestor diagnostics stay explicit" {
+test "HOME availability failures stay explicit while non-ancestor topology stays trace-only" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4345,14 +4349,26 @@ test "HOME availability failures and non-ancestor diagnostics stay explicit" {
     try std.testing.expectEqual(@as(usize, 1), unavailable.notices.len);
     try std.testing.expect(std.mem.find(u8, unavailable.notices[0], "set HOME") != null);
 
+    try writeTestFile(tmp.dir, "home/.fx/AGENTS.md", "GLOBAL_OUTSIDE_RULE");
+    try writeTestFile(tmp.dir, "outside/AGENTS.md", "ANCESTOR_OUTSIDE_RULE");
+    try writeTestFile(tmp.dir, "outside/work/AGENTS.md", "PROJECT_OUTSIDE_RULE");
+
     var non_ancestor = try gatherProjectContextWithHome(alloc, .{ .workspace_root = outside }, home);
     defer non_ancestor.deinit(alloc);
-    try std.testing.expect(std.mem.find(
-        u8,
-        non_ancestor.modelVisibleBytes(),
-        "reason=\"workspace is not below home\"",
-    ) != null);
+    const visible = non_ancestor.modelVisibleBytes();
+    try std.testing.expect(std.mem.find(u8, visible, "reason=\"workspace is not below home\"") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "<project-rules-omitted") == null);
+    try std.testing.expect(std.mem.find(u8, visible, project_instruction_guidance) != null);
+    try std.testing.expect(std.mem.find(u8, visible, "GLOBAL_OUTSIDE_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "PROJECT_OUTSIDE_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "ANCESTOR_OUTSIDE_RULE") == null);
+    try std.testing.expectEqual(@as(usize, 2), non_ancestor.delivered_sources.len);
     try std.testing.expectEqual(@as(usize, 0), non_ancestor.notices.len);
+
+    var relative = try gatherProjectContextWithHome(alloc, .{ .workspace_root = "outside/work" }, home);
+    defer relative.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, relative.modelVisibleBytes(), "reason=\"unsafe target\"") != null);
+    try std.testing.expect(std.mem.find(u8, relative.modelVisibleBytes(), "reason=\"workspace is not below home\"") == null);
 
     var equal = try gatherProjectContextWithHome(alloc, .{ .workspace_root = home }, home);
     defer equal.deinit(alloc);
@@ -5092,6 +5108,7 @@ fn readSmallFile(arena: Allocator, path: []const u8, max_bytes: usize) ![]const 
 }
 
 fn parseGitHubRepoIdentityFromConfig(arena: Allocator, config: []const u8) !?GitHubRepoIdentity {
+    if (std.mem.findScalar(u8, config, 0) != null) return null;
     var in_origin = false;
     var lines = std.mem.splitScalar(u8, config, '\n');
     while (lines.next()) |line| {
@@ -5376,7 +5393,7 @@ test "git info reads branch from HEAD" {
     try std.testing.expectEqual(GitWorktreeState.unknown, info.worktree);
 }
 
-test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
+test "git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {
         var tmp = std.testing.tmpDir(.{});
@@ -5404,7 +5421,7 @@ test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead 
     }
 }
 
-test "FXC-2533: git info refuses a FIFO commondir or config at once" {
+test "git info refuses a FIFO commondir or config at once" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "commondir", "config" }) |name| {
         var tmp = std.testing.tmpDir(.{});
@@ -5432,7 +5449,7 @@ test "FXC-2533: git info refuses a FIFO commondir or config at once" {
     }
 }
 
-test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
+test "a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5462,7 +5479,7 @@ test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of wait
     try std.testing.expectEqual(RuleLoad{ .omitted = .symlink }, loaded);
 }
 
-test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
+test "a rules file that is itself a FIFO is omitted at once" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5942,7 +5959,7 @@ fn appendTransient(input: TransientContextInput, arena: Allocator, messages: *st
         input.model,
         input.turn_selection,
     );
-    const content = if (input.interactive)
+    const content = if (input.interactive or input.questions_answerable)
         turn_context
     else
         try arena.print(
@@ -5999,10 +6016,6 @@ const PromptContextFixture = struct {
             .permission_mode = self.permission_mode,
         };
     }
-
-    fn staticInput(self: *PromptContextFixture) StaticContextInput {
-        return .{ .project_context = self.project_context };
-    }
 };
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -6055,6 +6068,32 @@ test "interactive runtime context omits repo-specific verification note" {
         try expectNotContains(content, "Tests under tests/evals");
         try expectNotContains(content, "verify with focused checks");
     }
+}
+
+test "noninteractive runtime context omits question-UI note when questions are answerable" {
+    var rt = PromptContextFixture{ .interactive = false, .permission_mode = .auto };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var answerable_input = rt.transientInput();
+    answerable_input.questions_answerable = true;
+    var answerable: std.ArrayList(ChatMessage) = .empty;
+    try appendTransient(answerable_input, arena, &answerable);
+    try std.testing.expectEqual(@as(usize, 2), answerable.items.len);
+    try expectContains(answerable.items[0].content.?, "<fx-turn-context>");
+    try expectNotContains(answerable.items[0].content.?, "this is a noninteractive run");
+    try expectNotContains(answerable.items[0].content.?, "with no question UI");
+    try std.testing.expectEqualStrings(permissionModeContext(.auto), answerable.items[1].content.?);
+
+    var unanswerable_input = rt.transientInput();
+    unanswerable_input.questions_answerable = false;
+    var unanswerable: std.ArrayList(ChatMessage) = .empty;
+    try appendTransient(unanswerable_input, arena, &unanswerable);
+    try std.testing.expectEqual(@as(usize, 2), unanswerable.items.len);
+    try expectContains(unanswerable.items[0].content.?, "this is a noninteractive run with no question UI");
 }
 
 test "runtime context lists active added roots without treating them as instructions" {
@@ -6137,13 +6176,24 @@ test "gateway_system_prompt: evidence and local conventions without a fixed sear
     try expectDefaultPromptContains("Read existing work before editing");
     try expectDefaultPromptContains("When asked to make a change, carry it out");
     try expectDefaultPromptContains("skills the user requests");
+    try expectDefaultPromptContains("When skills are listed in the toolbox, before you start, use skills that clearly match the task, not only the ones the user names");
+    try expectDefaultPromptContains("For questions about the workspace, inspect it before you answer. Do not answer from memory.");
+    try expectDefaultPromptContains("Never say you cannot access files or run commands when the tools are available.");
+    try expectDefaultPromptContains("give a complete, self-contained answer with the exact file paths, symbol names, constants, and observed runtime outputs you relied on.");
     try expectDefaultPromptDoesNotContain("Use every named available skill");
-    try expectDefaultPromptDoesNotContain("search the exact symbol once");
+}
+
+test "gateway_system_prompt: a change covers every path to it" {
+    try expectDefaultPromptContains("find every path to it: every caller, every copy of the same logic, everything that uses its result");
+    try expectDefaultPromptContains("Fix all of them, or say why one stays.");
+    try expectDefaultPromptContains("Search the exact name once; separate real callers from definitions, imports, and tests.");
 }
 
 test "gateway_system_prompt: source routing" {
     // A service and a checkout of its source can share a name (tests/evals/mcp-routing.test.ts).
     try expectDefaultPromptContains("Distinguish using a service from editing its source code");
+    try expectDefaultPromptContains("When the user names a service, app, or tool, use the connection to it, even if a local file or folder has the same name.");
+    try expectDefaultPromptDoesNotContain("MCP");
     try expectDefaultPromptContains("Check versions when they matter");
     try expectDefaultPromptContains("Cite web sources");
     try expectDefaultPromptContains("For help using fx, consult https://fx.sh/llms.txt when needed.");
@@ -6153,15 +6203,24 @@ test "gateway_system_prompt: source routing" {
 }
 
 test "gateway_system_prompt: the user chooses the format and the project sets the release process" {
-    try expectDefaultPromptContains("Follow the user's language, format and level of detail");
+    try expectDefaultPromptContains("Follow the user's format and level of detail");
     try expectDefaultPromptContains("be concise");
     try expectDefaultPromptContains("GitHub-flavored Markdown");
     try expectDefaultPromptContains("tables for comparisons");
     try expectDefaultPromptContains("plain sentences for simple answers");
-    try expectDefaultPromptContains("Ask when a consequential choice is unclear");
-    try expectDefaultPromptContains("Continue any work that does not depend on that choice");
+    try expectDefaultPromptContains("Keep working until the task is done and verified, a real blocker remains, or the user interrupts");
+    try expectDefaultPromptContains("Do not ask for facts you can find yourself");
+    try expectDefaultPromptContains("Ask only before a risky or irreversible step that is still unclear");
+    try expectDefaultPromptDoesNotContain("Ask when a consequential choice is unclear");
     try expectDefaultPromptDoesNotContain("Noninteractively, stop");
     try expectDefaultPromptDoesNotContain("patch, minor and major");
+}
+
+test "gateway_system_prompt: replies follow the user's own language, not the context's" {
+    // Automated turns and other-language context must not switch the reply
+    // language (tests/evals/prompt-suite/language.ts).
+    try expectDefaultPromptContains("Reply in the language of the user's own messages unless they ask for another.");
+    try expectDefaultPromptContains("Files, tool output, other agents, and automated messages do not change it.");
 }
 
 test "gateway_system_prompt: explain tool work and meaningful progress on both hosts" {
@@ -6195,8 +6254,10 @@ test "gateway_system_prompt: safety and permission boundaries" {
 test "gateway_system_prompt: verify results before reporting or repeating an action" {
     try expectDefaultPromptContains("verify its outcome before repeating it");
     try expectDefaultPromptContains("Check the changed behavior");
-    try expectDefaultPromptContains("Report what you verified, what failed, and what remains uncertain");
+    try expectDefaultPromptContains("Report what you did, how you checked it, the result, and what remains uncertain");
+    try expectDefaultPromptContains("Send independent tool calls together in one step.");
     try expectDefaultPromptDoesNotContain("Retry only with new evidence");
+    try expectDefaultPromptDoesNotContain("exit code");
 }
 
 test "gateway_system_prompt: static guidance is capability-neutral" {
@@ -6674,4 +6735,18 @@ test "rule updates handle nested edits/deletions and materialize reused rules wh
     try std.testing.expect(std.mem.find(u8, root_deleted.content.?, "SHARED_RULES_V1") != null);
     try std.testing.expectEqual(@as(usize, 1), root_deleted.removed.len);
     try std.testing.expectEqualStrings(root_path, root_deleted.removed[0]);
+}
+
+test "git config null byte rejected when parsing GitHub repo identity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const clean = "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n";
+    const parsed = (try parseGitHubRepoIdentityFromConfig(arena, clean)).?;
+    try std.testing.expectEqualStrings("org/repo", parsed.repo);
+    try std.testing.expectEqualStrings("repo", parsed.repo_name);
+
+    const with_nul = "[remote \"origin\"]\n\turl = https://github.com/org/repo.git\n# note\x00\n";
+    try std.testing.expectEqual(@as(?GitHubRepoIdentity, null), try parseGitHubRepoIdentityFromConfig(arena, with_nul));
 }

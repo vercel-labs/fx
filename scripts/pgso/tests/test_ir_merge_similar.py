@@ -2517,13 +2517,354 @@ attributes #0 = { minsize nounwind }
             run = subprocess.run([str(exe)], check=False)
             self.assertEqual(0, run.returncode)
 
+    def test_preserves_matched_nobuiltin_and_non_ignorable_callsite_attrs(self) -> None:
+        # `cold-memops` marks lowered memcpy/memset/memmove calls `nobuiltin`.
+        # Matched non-ignorable callsite function-level attributes must stay on
+        # spliced calls while differing ignorable hints/assumptions are stripped.
+        ir = """
+declare ptr @memcpy(ptr, ptr, i64)
+
+define internal void @g1(ptr %d, ptr %s) #0 {
+  %a = call ptr @memcpy(ptr %d, ptr %s, i64 64) #1
+  %b = call ptr @memcpy(ptr %a, ptr %s, i64 128) #1
+  %c = call ptr @memcpy(ptr %b, ptr %s, i64 64) #1
+  %e = call ptr @memcpy(ptr %c, ptr %s, i64 64) #1
+  %f = call ptr @memcpy(ptr %e, ptr %s, i64 64) #1
+  %h = call ptr @memcpy(ptr %f, ptr %s, i64 64) #1
+  %i = call ptr @memcpy(ptr %h, ptr %s, i64 64) #1
+  ret void
+}
+
+define internal void @g2(ptr %d, ptr %s) #0 {
+  %a = call ptr @memcpy(ptr %d, ptr %s, i64 64) #2
+  %b = call ptr @memcpy(ptr %a, ptr %s, i64 256) #2
+  %c = call ptr @memcpy(ptr %b, ptr %s, i64 64) #2
+  %e = call ptr @memcpy(ptr %c, ptr %s, i64 64) #2
+  %f = call ptr @memcpy(ptr %e, ptr %s, i64 64) #2
+  %h = call ptr @memcpy(ptr %f, ptr %s, i64 64) #2
+  %i = call ptr @memcpy(ptr %h, ptr %s, i64 64) #2
+  ret void
+}
+
+define internal void @g3_no_nobuiltin(ptr %d, ptr %s) #0 {
+  %a = call ptr @memcpy(ptr %d, ptr %s, i64 64) #3
+  %b = call ptr @memcpy(ptr %a, ptr %s, i64 512) #3
+  %c = call ptr @memcpy(ptr %b, ptr %s, i64 64) #3
+  %e = call ptr @memcpy(ptr %c, ptr %s, i64 64) #3
+  %f = call ptr @memcpy(ptr %e, ptr %s, i64 64) #3
+  %h = call ptr @memcpy(ptr %f, ptr %s, i64 64) #3
+  %i = call ptr @memcpy(ptr %h, ptr %s, i64 64) #3
+  ret void
+}
+
+attributes #0 = { minsize nounwind }
+attributes #1 = { nobuiltin convergent nounwind cold memory(argmem: readwrite) "no-builtin-memcpy" }
+attributes #2 = { nobuiltin convergent "no-builtin-memcpy" }
+attributes #3 = { convergent "no-builtin-memcpy" }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=3)
+        self.assertEqual(1, summary["merged_groups"], summary)
+        self.assertEqual(2, summary["merged_fns"], summary)
+
+        attr_groups = {
+            m.group(1): m.group(2).strip()
+            for m in re.finditer(r"^attributes #(\d+) = \{([^}]*)\}", out_ir, re.M)
+        }
+        m_merged = re.search(r"define internal void @_pgso\.merged\.0\(.*?^\}", out_ir, re.M | re.S)
+        self.assertIsNotNone(m_merged)
+        assert m_merged is not None
+        memcpy_calls = re.findall(r"call ptr @memcpy\([^)]*\)[^\n]*", m_merged.group(0))
+        self.assertEqual(7, len(memcpy_calls))
+        for call_line in memcpy_calls:
+            m_attr = re.search(r"#(\d+)\s*$", call_line)
+            self.assertIsNotNone(m_attr, call_line)
+            assert m_attr is not None
+            group_text = attr_groups[m_attr.group(1)]
+            self.assertIn("nobuiltin", group_text)
+            self.assertIn("convergent", group_text)
+            self.assertIn('"no-builtin-memcpy"', group_text)
+            self.assertNotIn("nounwind", group_text)
+            self.assertNotIn("cold", group_text)
+            self.assertNotIn("memory(", group_text)
+
+        m_g3 = re.search(r"define internal void @g3_no_nobuiltin\(.*?^\}", out_ir, re.M | re.S)
+        self.assertIsNotNone(m_g3)
+        assert m_g3 is not None
+        self.assertNotIn("_pgso.merged.", m_g3.group(0))
+
+    def test_mask_operand_value_handles_keyword_globals_opcodes_and_const_exprs(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        cases = [
+            ('ptr @"foo.add"', "ptr $M0"),
+            ('ptr @"bar.add"', "ptr $M0"),
+            ("ptr @foo.or", "ptr $M0"),
+            ('ptr @"core.foo(u8)"', "ptr $M0"),
+            ("add nsw i32 5", "add nsw i32 $M0"),
+            ("add nuw i32 7", "add nuw i32 $M0"),
+            ("add nsw i64 ptrtoint (ptr @g to i64)", "add nsw i64 $M0"),
+            ("add nsw i64 add (i64 ptrtoint (ptr @g to i64), i64 1)", "add nsw i64 $M0"),
+            ('ptr getelementptr inbounds nuw (i8, ptr @"core.add(u8)", i64 8)', "ptr $M0"),
+            ("ptr getelementptr inbounds inrange(-4, 16) (i8, ptr @g, i64 4)", "ptr $M0"),
+            ("ptr addrspace(1) @g", "ptr addrspace(1) $M0"),
+            ("5", "$M0"),
+            ("i32 %12", None),
+            ("ptr addrspace(1)", None),
+        ]
+        for op_text, expected in cases:
+            with self.subTest(op_text=op_text):
+                self.assertEqual(expected, ir_merge_similar._mask_operand_value(op_text, "$M0"))
+
+        ir = """
+@"foo.add" = private constant [4 x i8] c"\\03\\00\\00\\00"
+@"bar.add" = private constant [4 x i8] c"\\07\\00\\00\\00"
+@"x.or(u8)" = private constant [4 x i8] c"\\02\\00\\00\\00"
+@"y.or(u8)" = private constant [4 x i8] c"\\05\\00\\00\\00"
+
+define internal i32 @k_a(i32 %x) #0 {
+  %a = load i8, ptr @"foo.add", align 1
+  %b = load i8, ptr @"x.or(u8)", align 1
+  %az = zext i8 %a to i32
+  %bz = zext i8 %b to i32
+  %s = add nsw i32 10, %x
+  %t1 = add i32 %s, %az
+  %t2 = add i32 %t1, %bz
+  %t3 = xor i32 %t2, 0
+  %t4 = or i32 %t3, 0
+  %t5 = add i32 %t4, 0
+  %t6 = xor i32 %t5, 0
+  %t7 = or i32 %t6, 0
+  %t8 = add i32 %t7, 0
+  ret i32 %t8
+}
+
+define internal i32 @k_b(i32 %x) #0 {
+  %a = load i8, ptr @"bar.add", align 1
+  %b = load i8, ptr @"y.or(u8)", align 1
+  %az = zext i8 %a to i32
+  %bz = zext i8 %b to i32
+  %s = add nsw i32 20, %x
+  %t1 = add i32 %s, %az
+  %t2 = add i32 %t1, %bz
+  %t3 = xor i32 %t2, 0
+  %t4 = or i32 %t3, 0
+  %t5 = add i32 %t4, 0
+  %t6 = xor i32 %t5, 0
+  %t7 = or i32 %t6, 0
+  %t8 = add i32 %t7, 0
+  ret i32 %t8
+}
+
+define i32 @main() #0 {
+  %r1 = call i32 @k_a(i32 1)
+  %r2 = call i32 @k_b(i32 2)
+  %sum = add i32 %r1, %r2
+  ; k_a: 10+1+3+2 = 16; k_b: 20+2+7+5 = 34; sum = 50
+  ret i32 %sum
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(50, rc)
+        self.assertEqual(1, summary["merged_groups"], summary)
+        self.assertEqual(2, summary["merged_fns"], summary)
+        self.assertEqual(0, summary["skipped_text_mismatch"], summary)
+
+    def test_merges_internal_and_private_local_functions(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        h_int = ir_merge_similar._normalize_fn_header("define internal i32 @a(i32 %x) #0 {")
+        h_priv = ir_merge_similar._normalize_fn_header("define private i32 @b(i32 %y) #0 {")
+        h_weak = ir_merge_similar._normalize_fn_header("define weak i32 @c(i32 %z) #0 {")
+        self.assertIsNotNone(h_int)
+        self.assertIsNotNone(h_priv)
+        self.assertIsNotNone(h_weak)
+        assert h_int is not None and h_priv is not None and h_weak is not None
+        self.assertEqual(h_int[0], h_priv[0])
+        self.assertNotEqual(h_int[0], h_weak[0])
+
+        ir = """
+define internal i32 @k0_int(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define private i32 @k0_priv(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @k1_int(i32 %x) #0 {
+  %a = add i32 %x, 10
+  %b = mul i32 %a, 2
+  %c = xor i32 %b, 0
+  %d = or i32 %c, 0
+  %e = add i32 %d, 0
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  ret i32 %g
+}
+
+define private i32 @k1_priv(i32 %x) #0 {
+  %a = add i32 %x, 14
+  %b = mul i32 %a, 2
+  %c = xor i32 %b, 0
+  %d = or i32 %c, 0
+  %e = add i32 %d, 0
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  ret i32 %g
+}
+
+define i32 @main() #0 {
+  %r1 = call i32 @k0_int(i32 2)
+  %r2 = call i32 @k0_priv(i32 2)
+  %r3 = call i32 @k1_int(i32 1)
+  %r4 = call i32 @k1_priv(i32 1)
+  %s1 = add i32 %r1, %r2
+  %s2 = add i32 %r3, %r4
+  %tot = add i32 %s1, %s2
+  ; k0: ((2+1)*3^5)+7 = (9^5)+7 = 12+7 = 19 (x2 = 38); k1: 22 + 30 = 52; tot = 90
+  ret i32 %tot
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(90, rc)
+        self.assertEqual(2, summary["merged_groups"], summary)
+        self.assertEqual(4, summary["merged_fns"], summary)
+        self.assertEqual(2, summary["k0_rauw_fns"], summary)
+        self.assertEqual(0, summary["skipped_text_mismatch"], summary)
+        self.assertIn("define internal i32 @k1_int(", out_ir)
+        self.assertIn("define private i32 @k1_priv(", out_ir)
+
+    def test_escaped_quote_skip_in_header_and_call_normalization(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        h1 = ir_merge_similar._normalize_fn_header(r'define internal void @a(ptr sret(%"x\")y") %p) #0 {')
+        h2 = ir_merge_similar._normalize_fn_header(r'define internal void @b(ptr sret(%"x\")y") %q) #0 {')
+        self.assertIsNotNone(h1)
+        self.assertEqual(h1[0], h2[0])
+
+        c1 = ir_merge_similar._normalize_inst_text(
+            r'call void @"f\"("(ptr %p, i32 7)',
+            ir_merge_similar.OP_CALL,
+            None,
+            {"%p": "$P0"},
+            {1: "$M0"},
+            2,
+            "",
+        )
+        self.assertEqual(r'call void @"f\"("(ptr $P0, i32 $M0)', c1)
+
+    def test_global_slot_skeleton_distinguishes_constant_types(self) -> None:
+        ir = """
+@g_as0 = internal constant i32 1
+@g_as1 = internal addrspace(1) constant i32 2
+
+define internal i32 @load_as0() #0 {
+  %a = load i32, ptr @g_as0, align 4
+  %b = add i32 %a, 1
+  %c = xor i32 %b, 0
+  %d = or i32 %c, 0
+  ret i32 %d
+}
+
+define internal i32 @load_as1() #0 {
+  %a = load i32, ptr addrspace(1) @g_as1, align 4
+  %b = add i32 %a, 1
+  %c = xor i32 %b, 0
+  %d = or i32 %c, 0
+  ret i32 %d
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"], summary)
+        self.assertEqual(0, summary["skipped_text_mismatch"], summary)
+
+    def test_k0_rauw_preserves_excluded_function(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        ir = """
+define internal i32 @excl_k0(i32 %x) #0 {
+  %a = add i32 %x, 4
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 2
+  %d = add i32 %c, 1
+  ret i32 %d
+}
+
+define internal i32 @cold_k0_1(i32 %x) #0 {
+  %a = add i32 %x, 4
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 2
+  %d = add i32 %c, 1
+  ret i32 %d
+}
+
+define internal i32 @cold_k0_2(i32 %x) #0 {
+  %a = add i32 %x, 4
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 2
+  %d = add i32 %c, 1
+  ret i32 %d
+}
+
+define i32 @main() #0 {
+  %r0 = call i32 @excl_k0(i32 1)
+  %r1 = call i32 @cold_k0_1(i32 1)
+  %r2 = call i32 @cold_k0_2(i32 1)
+  %s1 = add i32 %r0, %r1
+  %s2 = add i32 %s1, %r2
+  ; ((1+4)*3^2)+1 = (15^2)+1 = 13+1 = 14 (x3 = 42)
+  ret i32 %s2
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir, root / "in.bc")
+            out_bc = root / "out.bc"
+            summary = ir_merge_similar.merge_similar_cold(
+                LIBLLVM,
+                in_bc,
+                out_bc,
+                min_insts=4,
+                exclude_functions={"excl_k0"},
+            )
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_ir = _disassemble(out_bc)
+            rc = subprocess.run([str(LLVM_BIN / "lli"), str(out_bc)], check=False).returncode
+        self.assertEqual(42, rc)
+        self.assertEqual(1, summary["skipped_excluded"], summary)
+        self.assertEqual(1, summary["merged_groups"], summary)
+        self.assertEqual(2, summary["merged_fns"], summary)
+        self.assertEqual(2, summary["k0_rauw_fns"], summary)
+        self.assertIn("define internal i32 @excl_k0(", out_ir)
+        self.assertIn("call i32 @excl_k0(i32 1)", out_ir)
+
 
 
 class IrMergeSimilarErrorTests(unittest.TestCase):
     def test_an_error_names_the_library_path_escaped_with_no_traceback(self) -> None:
-        # The deep review of #4664: the pipeline copies this script's stderr
-        # to the terminal, and a missing --libllvm ended in a traceback that
-        # printed the path raw.
+        # The pipeline copies this script's stderr to the terminal, so a
+        # missing --libllvm must not end in a traceback that prints the path raw.
         script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
         with tempfile.TemporaryDirectory() as tmp:
             library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
@@ -2541,7 +2882,7 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
             self.assertNotIn(raw, result.stderr)
 
     def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # GitHub Actions reads "##[command]"
         # anywhere in a line.
         script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
         with tempfile.TemporaryDirectory() as tmp:
@@ -2555,8 +2896,8 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         self.assertIn("x ##\\x5berror title=forged]lib.so", result.stderr)
 
     def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
-        # The gate of #4681: display_text kept the line break, so a path could
-        # print a second line that looks like the pipeline's own.
+        # display_text keeps line breaks, so a path must not print a second
+        # line that looks like the pipeline's own.
         script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
         with tempfile.TemporaryDirectory() as tmp:
             library = f"{tmp}/a\n[pgso] fake line"
@@ -2570,8 +2911,8 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         self.assertIn("a\\x0a[pgso] fake line", result.stderr)
 
     def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
-        # The gate of #4681: str(path).encode() raised UnicodeEncodeError, a
-        # traceback, for a path that is not UTF-8.
+        # str(path).encode() raises UnicodeEncodeError, a traceback, for a
+        # path that is not UTF-8.
         from unittest import mock
 
         from scripts.pgso import ir_merge_similar
@@ -2602,7 +2943,7 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
 
 class IrMergeSimilarJsonOutputTests(unittest.TestCase):
     def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4753, as for ir_size.py: the pipeline copies this
+        # As for ir_size.py, the pipeline copies this
         # script's stdout to the CI log, and the summary can hold function
         # names from the bitcode.
         import contextlib

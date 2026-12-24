@@ -11,7 +11,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const process_door = @import("process_door.zig");
@@ -20,7 +19,6 @@ const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
@@ -87,47 +85,30 @@ pub fn serversLeftForExit() usize {
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone: still in use by calls that began on them, or stopping
-/// on a thread of their own (`Host.stop`). Until then, no other runtime takes a
-/// request that could start a server, so one never runs twice.
+/// their servers are gone and the host that holds them is freed: still in use
+/// by calls that began on them, or stopping on a thread of their own
+/// (`Host.stop`). Until then, no other runtime takes a request that could start
+/// a server, so one never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
-/// Retired runtimes from when they were replaced until the host that holds them
-/// is freed, after their servers are gone and their store cleanups have ended
-/// (`waitRetired`).
-var retired_unfreed: std.atomic.Value(u32) = .init(0);
 /// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
 
 fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
-    _ = retired_unfreed.fetchAdd(1, .acq_rel);
 }
 
-/// A retired runtime's servers are gone: the others may start theirs. Its store
-/// cleanups may still run, and its host is not freed yet.
-fn retiredServersGone() void {
+/// A retired runtime's servers are gone and its host is freed.
+pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
-}
-
-/// The host that held a retired runtime is freed, after `teardown` counted its
-/// servers as gone.
-pub fn retiredHostFreed() void {
-    _ = retired_unfreed.fetchSub(1, .acq_rel);
-}
-
-/// A retired runtime's servers are gone and its host is freed, in one step.
-fn retireEnded() void {
-    retiredServersGone();
-    retiredHostFreed();
 }
 
 /// How often a wait for the retired runtimes looks again, in milliseconds.
 const retire_poll_ms: u32 = 5;
 
-/// Waits until every retired runtime's servers are gone, its store cleanups have ended, and its host is freed.
+/// Waits until every retired runtime's servers are gone and its host is freed.
 pub fn waitRetired() void {
-    if (retired_unfreed.load(.acquire) != 0) input_loop_guard.noteBlockingWork(.mcp_retired_wait);
-    while (retired_unfreed.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
+    if (retiring.load(.acquire) != 0) input_loop_guard.noteBlockingWork(.mcp_retired_wait);
+    while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
 /// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
@@ -135,7 +116,7 @@ pub fn waitRetired() void {
 pub fn retiredGoneWithin(limit_ms: u32) bool {
     if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
     var waited: u32 = 0;
-    while (retired_unfreed.load(.acquire) != 0) : (waited += retire_poll_ms) {
+    while (retiring.load(.acquire) != 0) : (waited += retire_poll_ms) {
         if (waited >= limit_ms) return false;
         io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
     }
@@ -228,7 +209,6 @@ pub const State = enum {
 pub const Status = struct {
     name: []const u8,
     source: mcp_contract.ConfigSource,
-    mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
     /// What the server connects to or runs: its URL, or its command. `publish` takes it from the same server as the
     /// rest of the status, so a reader of one snapshot never pairs a status with another server's target, even while
@@ -329,7 +309,7 @@ pub const Logout = struct {
 };
 
 /// What fx already holds of a server's tool list (`Runtime.knownTools`).
-pub const KnownTools = union(enum) {
+const KnownTools = union(enum) {
     /// fx holds no list for the server.
     none,
     /// The server needs a login, so the list fx holds may be one a login it
@@ -417,12 +397,6 @@ pub const Notify = struct {
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
-// libfx has no mods. Every `struct {}` is its own type, so the stub is named
-// once and every signature that passes a mod pin set or the mods root uses it.
-const LibfxNone = struct {};
-pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
-pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
-
 pub const Options = struct {
     client_version: []const u8,
     /// Where sign-in credentials are kept. `.detect` names the home whose
@@ -447,9 +421,6 @@ pub const Options = struct {
     /// Sharing MCP servers with other fx sessions through one owner process.
     /// Null runs every server here, as before.
     share: ?Share = null,
-    /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
-    mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-    mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
     /// The absolute folder that keeps each server's tool names from the last list fx got
     /// (`saved_tool_names.zig`), so the next launch's toolbox menu names them before the server runs.
     /// Null keeps none.
@@ -584,12 +555,7 @@ const Request = struct {
         /// the terminal hung up at this question, so the answer is the null one.
         answer: struct { pending: Pending, json: ?[]u8, hung_up: bool = false },
         /// The config changed: see `reload`.
-        reload: struct {
-            configs: []const mcp_contract.McpServerConfig,
-            inherited: *const std.process.Environ.Map,
-            mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-            mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
-        },
+        reload: struct { configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map },
 
         /// Whether handling it could start a server.
         fn mayStart(k: Kind) bool {
@@ -790,231 +756,6 @@ pub const Runtime = struct {
     /// Finished requests, woken only once the snapshot that follows them is
     /// published, so a caller never reads a status older than its result.
     finished: std.ArrayList(*Request) = .empty,
-    /// Owner thread only: pins held per mod version while in the loaded list or
-    /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
-    pin_tracker: PinTracker = .{},
-
-    const PinTracker = if (build_options.libfx) struct {
-        fn deinit(_: *@This(), _: Allocator) void {}
-        fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
-        fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
-        fn prepare(_: *@This(), _: Allocator, _: std.Io, _: ModPinsArg, _: ModsRootArg, _: []mcp.engine.Config, _: []const usize, _: []const config.Server, _: ?*const mcp.engine.Engine) !void {}
-        fn rollback(_: *@This(), _: Allocator) void {}
-        fn commit(_: *@This(), _: Allocator, _: ModPinsArg) void {}
-        fn awaitCleanups(_: *@This(), _: std.Io) void {}
-    } else struct {
-        io: std.Io = undefined,
-        /// The store cleanups `sweepUnused` started, which `awaitCleanups` awaits.
-        cleanups: std.Io.Group = .init,
-        mods_root: ?[]u8 = null,
-        held_versions: std.ArrayList(HeldVersion) = .empty,
-        slot_tags: std.ArrayList(SlotTag) = .empty,
-        next_tag: u64 = 1,
-        staged_tags_start: usize = 0,
-        staged_root: ?[]u8 = null,
-
-        const HeldVersion = struct {
-            pin: mods.Pin,
-            in_list: bool = false,
-            slots: usize = 0,
-        };
-
-        const SlotTag = struct {
-            tag: u64,
-            mod_name: []u8,
-            token: [mods.pins.token_hex_bytes]u8,
-        };
-
-        fn deinit(pt: *@This(), gpa: Allocator) void {
-            pt.rollback(gpa);
-            for (pt.slot_tags.items) |st| gpa.free(st.mod_name);
-            pt.slot_tags.deinit(gpa);
-            for (pt.held_versions.items) |*hv| hv.pin.release(gpa, pt.io);
-            pt.held_versions.deinit(gpa);
-            if (pt.mods_root) |root| gpa.free(root);
-            pt.* = .{};
-        }
-
-        fn releaseAll(pt: *@This(), gpa: Allocator, collect: bool) void {
-            for (pt.held_versions.items) |*hv| hv.in_list = false;
-            pt.sweepUnused(gpa, collect);
-        }
-
-        fn prepare(
-            pt: *@This(),
-            gpa: Allocator,
-            io: std.Io,
-            next_pins_opt: ?*mods.ModPins,
-            next_mods_root: ?[]const u8,
-            local_configs: []mcp.engine.Config,
-            local_servers: []const usize,
-            resolved_servers: []const config.Server,
-            existing_engine: ?*const mcp.engine.Engine,
-        ) Allocator.Error!void {
-            pt.io = io;
-            pt.staged_tags_start = pt.slot_tags.items.len;
-            errdefer pt.rollback(gpa);
-
-            if (next_mods_root) |root| {
-                if (pt.mods_root == null or !std.mem.eql(u8, pt.mods_root.?, root)) {
-                    pt.staged_root = try gpa.dupe(u8, root);
-                }
-            }
-
-            if (next_pins_opt) |np| {
-                try pt.held_versions.ensureUnusedCapacity(gpa, np.pins.len);
-                for (local_configs, local_servers) |*c, j| {
-                    if (resolved_servers[j].source != .mod or c.transport != .stdio) continue;
-                    if (existing_engine) |eng| if (eng.keeps(c.*)) continue;
-                    const mod_name = resolved_servers[j].mod_name orelse continue;
-                    const pin_entry = for (np.pins) |p| {
-                        if (std.mem.eql(u8, p.name, mod_name)) break p;
-                    } else continue;
-                    const tag = pt.next_tag;
-                    const owned_name = try gpa.dupe(u8, mod_name);
-                    errdefer gpa.free(owned_name);
-                    try pt.slot_tags.append(gpa, .{
-                        .tag = tag,
-                        .mod_name = owned_name,
-                        .token = pin_entry.token,
-                    });
-                    c.host_tag = tag;
-                    pt.next_tag += 1;
-                }
-            }
-        }
-
-        fn rollback(pt: *@This(), gpa: Allocator) void {
-            if (pt.staged_root) |root| {
-                gpa.free(root);
-                pt.staged_root = null;
-            }
-            while (pt.slot_tags.items.len > pt.staged_tags_start) {
-                const st = pt.slot_tags.pop().?;
-                gpa.free(st.mod_name);
-            }
-        }
-
-        fn commit(pt: *@This(), gpa: Allocator, next_pins_opt: ?*mods.ModPins) void {
-            if (pt.staged_root) |root| {
-                if (pt.mods_root) |old| gpa.free(old);
-                pt.mods_root = root;
-                pt.staged_root = null;
-            }
-            for (pt.held_versions.items) |*hv| hv.in_list = false;
-            if (next_pins_opt) |np| {
-                for (np.pins) |*p| {
-                    if (pt.findHeld(p.name, &p.token)) |hv| {
-                        hv.in_list = true;
-                        p.release(gpa, np.io);
-                    } else {
-                        pt.held_versions.appendAssumeCapacity(.{
-                            .pin = p.*,
-                            .in_list = true,
-                            .slots = 0,
-                        });
-                    }
-                }
-                if (np.pins.len > 0) gpa.free(np.pins);
-                for (np.problems) |msg| gpa.free(msg);
-                if (np.problems.len > 0) gpa.free(np.problems);
-                if (np.resolved_root) |rr| gpa.free(rr);
-                np.* = .{};
-            }
-            for (pt.slot_tags.items[pt.staged_tags_start..]) |st| {
-                if (pt.findHeld(st.mod_name, &st.token)) |hv| hv.slots += 1;
-            }
-            pt.staged_tags_start = pt.slot_tags.items.len;
-            pt.sweepUnused(gpa, true);
-        }
-
-        /// Releases a version's pin only when its last slot is destroyed and the
-        /// active list no longer pins it (`tests/tla/mods/ModServe.tla` ServersPinned).
-        fn onSlotDestroyed(pt: *@This(), gpa: Allocator, tag: u64) void {
-            if (tag == 0) return;
-            const idx = for (pt.slot_tags.items, 0..) |st, i| {
-                if (st.tag == tag) break i;
-            } else return;
-            const st = pt.slot_tags.swapRemove(idx);
-            defer gpa.free(st.mod_name);
-            if (pt.findHeld(st.mod_name, &st.token)) |hv| {
-                if (hv.slots > 0) hv.slots -= 1;
-            }
-            pt.sweepUnused(gpa, true);
-        }
-
-        fn findHeld(pt: *@This(), mod_name: []const u8, token: *const [mods.pins.token_hex_bytes]u8) ?*HeldVersion {
-            for (pt.held_versions.items) |*hv| {
-                if (std.mem.eql(u8, hv.pin.name, mod_name) and std.mem.eql(u8, &hv.pin.token, token)) return hv;
-            }
-            return null;
-        }
-
-        fn sweepUnused(pt: *@This(), gpa: Allocator, collect: bool) void {
-            const bg_alloc = std.heap.c_allocator;
-            var names: std.ArrayList([]u8) = .empty;
-            var cleanup_ok = collect and pt.mods_root != null;
-
-            var i: usize = 0;
-            while (i < pt.held_versions.items.len) {
-                const hv = &pt.held_versions.items[i];
-                if (hv.in_list or hv.slots > 0) {
-                    i += 1;
-                    continue;
-                }
-                var removed = pt.held_versions.swapRemove(i);
-                if (cleanup_ok) {
-                    const seen = for (names.items) |existing| {
-                        if (std.mem.eql(u8, existing, removed.pin.name)) break true;
-                    } else false;
-                    if (!seen) {
-                        if (bg_alloc.dupe(u8, removed.pin.name)) |name_copy| {
-                            names.append(bg_alloc, name_copy) catch {
-                                bg_alloc.free(name_copy);
-                                cleanup_ok = false;
-                            };
-                        } else |_| {
-                            cleanup_ok = false;
-                        }
-                    }
-                }
-                removed.pin.release(gpa, pt.io);
-            }
-
-            if (!cleanup_ok or names.items.len == 0) {
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
-                if (collect and pt.mods_root != null and !cleanup_ok) {
-                    debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
-                }
-                return;
-            }
-            const root_copy = bg_alloc.dupe(u8, pt.mods_root.?) catch {
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
-                debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
-                return;
-            };
-            const owned_names = names.toOwnedSlice(bg_alloc) catch {
-                bg_alloc.free(root_copy);
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
-                debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
-                return;
-            };
-            mods.mod_pins.collectInGroup(&pt.cleanups, pt.io, bg_alloc, root_copy, owned_names, mods.realModPinsOps());
-        }
-
-        /// Waits until every store cleanup `sweepUnused` started has ended. Each waits on another fx's store
-        /// lock at most `mods.default_lock_deadline_ms` for each mod it collects.
-        fn awaitCleanups(pt: *@This(), io: std.Io) void {
-            // A cancel of the caller still waits for every task (`std.Io.Group.await`), so none runs after this, and
-            // stays requested for the caller.
-            pt.cleanups.await(io) catch |err| switch (err) {
-                error.Canceled => io.recancel(),
-            };
-        }
-    };
 
     const Flags = struct {
         needs_login: bool = false,
@@ -1195,21 +936,18 @@ pub const Runtime = struct {
             try local_engine.appendSlice(scratch.allocator(), resolved.engine);
             r.resolved.engine_server = try arena.dupe(usize, resolved.engine_server);
         }
-        try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
-        errdefer r.pin_tracker.deinit(gpa);
         const proxies = net_proxy.proxies();
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
         }, local_engine.items);
         errdefer r.engine.deinit();
-        r.pin_tracker.commit(gpa, options.mod_pins);
         try r.publish();
         if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
-    /// Replaced: from now until `teardown` counts its servers as gone, no other runtime starts a server.
+    /// Replaced: from now until the end of the retired count (`retireEnded`), no other runtime starts a server.
     /// This one still takes every request, so calls that began here finish.
     pub fn retire(r: *Runtime) void {
         if (!r.retired.swap(true, .acq_rel)) retireStarted();
@@ -1224,14 +962,12 @@ pub const Runtime = struct {
     /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
     /// freed after it.
     pub fn deinit(r: *Runtime) void {
-        if (r.teardown()) retiredHostFreed();
+        if (r.teardown()) retireEnded();
     }
 
-    /// Ends every waiting request, stops the servers, joins the owner, and awaits the store cleanups it started.
-    /// A retired runtime's servers count as gone before that wait, so a cleanup that waits on another fx's store lock
-    /// never holds back another runtime's servers. Returns whether the runtime was retired: then the caller frees the
-    /// memory it lives in and calls `retiredHostFreed`, so that nothing counts it as freed while that memory is still
-    /// allocated.
+    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
+    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
+    /// that memory is still allocated.
     pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
@@ -1240,8 +976,8 @@ pub const Runtime = struct {
         // The no-thread path is for tests only: one started with `startOwner(…, false)` ends its owner's steps here.
         // It is compiled only into tests, so other builds, such as the terminal wasm, never reach the owner's loop.
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
-        // The owner ended every request; let their callers leave first. A cancel does not end this short wait: it
-        // ends the cleanup wait below, and then stays requested for the caller.
+        // The owner ended every request; let their callers leave first. A cancel does not end this short wait, and
+        // stays requested for the caller.
         var canceled = false;
         while (r.active.load(.acquire) != 0) {
             std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch |err| switch (err) {
@@ -1252,13 +988,6 @@ pub const Runtime = struct {
             };
         }
         if (canceled) r.io.recancel();
-        // The owner stopped the servers and has ended: other runtimes may start theirs now, while the store cleanups
-        // the owner started still run (`tests/tla/mcp_host/HostSwap.tla` `NoServerBesideRetired`).
-        const was_retired = r.retired.load(.acquire);
-        if (was_retired) retiredServersGone();
-        // No more cleanups start: once they end, nothing of this runtime still runs. fx's own exit never tears a
-        // runtime down (`signalServersForExit`), so this wait is not part of its exit budget.
-        r.pin_tracker.awaitCleanups(r.io);
         r.queue.deinit(r.gpa);
         r.calls.deinit(r.gpa);
         r.tool_waiters.deinit(r.gpa);
@@ -1277,7 +1006,7 @@ pub const Runtime = struct {
         r.gpa.free(r.tools_epochs);
         r.snapshot_arena.deinit();
         r.arena.deinit();
-        r.pin_tracker.deinit(r.gpa);
+        const was_retired = r.retired.load(.acquire);
         r.* = undefined;
         return was_retired;
     }
@@ -1310,7 +1039,6 @@ pub const Runtime = struct {
         for (r.snapshot, out) |s, *o| {
             o.* = s;
             o.name = try alloc.dupe(u8, s.name);
-            if (s.mod_name) |m| o.mod_name = try alloc.dupe(u8, m);
             if (s.target) |t| o.target = try alloc.dupe(u8, t);
             if (s.version) |v| o.version = try alloc.dupe(u8, v);
             if (s.last_error) |e| o.last_error = try alloc.dupe(u8, e);
@@ -1381,6 +1109,99 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of every server in `names`, queued concurrently before
+    /// waiting on any so a fast server's listing resolves its waiter without
+    /// being re-listed while a slower sibling finishes. Pass an arena as
+    /// `alloc` (the same contract as `tools`); the caller must not use `alloc`
+    /// while this call waits. Results are parallel to `names` and owned by
+    /// `alloc`.
+    pub fn toolsBatch(
+        r: *Runtime,
+        alloc: Allocator,
+        names: []const []const u8,
+        cancel: ?*const std.atomic.Value(bool),
+    ) Error![]ToolsResult {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        if (names.len == 0) return &.{};
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
+        // Pin `r.active` before allocating from `r.gpa` so LIFO defers free the
+        // scratch slices before `r.active` can drop to 0 for `teardown()`.
+        _ = r.active.fetchAdd(1, .acq_rel);
+        defer _ = r.active.fetchSub(1, .acq_rel);
+        const results = try alloc.alloc(ToolsResult, names.len);
+        errdefer alloc.free(results);
+        const reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(reqs);
+        const cancel_reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(cancel_reqs);
+        const cancel_tried = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_tried);
+        const cancel_sent = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_sent);
+        for (names, reqs, cancel_reqs, cancel_tried, cancel_sent) |server, *req, *creq, *tried, *sent| {
+            req.* = .{ .kind = .{ .tools = server }, .alloc = alloc };
+            creq.* = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
+            tried.* = false;
+            sent.* = false;
+        }
+        const io = r.io;
+        var posted: usize = 0;
+        var post_err: ?Error = null;
+        for (reqs) |*req| {
+            r.post(req) catch |err| {
+                post_err = err;
+                break;
+            };
+            posted += 1;
+        }
+        // Only the owner ends a posted request, so a caller cancel or a
+        // mid-batch `post` failure must still await every posted request and
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        var canceled = false;
+        const cancel_poll_ms: u32 = 100;
+        while (true) {
+            const want_cancel = post_err != null or if (cancel) |flag| flag.load(.acquire) else false;
+            if (want_cancel) {
+                for (0..posted) |k| {
+                    if (reqs[k].done.isSet() or cancel_tried[k]) continue;
+                    cancel_tried[k] = true;
+                    // When stopping, the owner ends the request itself.
+                    cancel_sent[k] = if (r.post(&cancel_reqs[k])) |_| true else |err| blk: {
+                        if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ reqs[k].kind.starts() orelse "none", dropReason(err) });
+                        break :blk false;
+                    };
+                }
+            }
+            const next_pending: ?usize = for (0..posted) |k| {
+                if (!reqs[k].done.isSet()) break k;
+            } else null;
+            const idx = next_pending orelse break;
+            reqs[idx].done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(cancel_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
+        }
+        if (canceled) io.recancel();
+        for (0..posted) |k| {
+            if (cancel_sent[k]) cancel_reqs[k].done.waitUncancelable(io);
+        }
+        var first_err: ?Error = post_err;
+        for (0..posted) |k| {
+            switch (reqs[k].result) {
+                .tools => |t| results[k] = t,
+                .failed => |err| if (first_err == null or (post_err == null and err == error.Cancelled)) {
+                    first_err = err;
+                },
+                else => unreachable,
+            }
+        }
+        if (first_err) |err| return err;
+        return results;
+    }
+
     /// Reads, on the owner thread and without waiting, whether each stdio
     /// server's command names a program fx can find, so the status line
     /// names one that would fail before anything starts it
@@ -1445,17 +1266,7 @@ pub const Runtime = struct {
     /// `configs` and `inherited` are read only during the call. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
-        return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
-    }
-
-    pub fn reloadWithPins(
-        r: *Runtime,
-        configs: []const mcp_contract.McpServerConfig,
-        inherited: *const std.process.Environ.Map,
-        mod_pins: ModPinsArg,
-        mods_root: ModsRootArg,
-    ) Error!Reloaded {
-        var req: Request = .{ .kind = .{ .reload = .{ .configs = configs, .inherited = inherited, .mod_pins = mod_pins, .mods_root = mods_root } }, .alloc = r.gpa };
+        var req: Request = .{ .kind = .{ .reload = .{ .configs = configs, .inherited = inherited } }, .alloc = r.gpa };
         try r.submit(&req, null);
         return switch (req.result) {
             .reloaded => |done| done,
@@ -1817,7 +1628,7 @@ pub const Runtime = struct {
     }
 
     /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
-    /// account, shows none of them before its own list comes (Vercel Security Review vercel-labs/fx/234). The list
+    /// account, shows none of them before its own list comes. The list
     /// the engine still holds came for the login that ended, so only another list is kept again.
     fn forgetToolNames(r: *Runtime, i: usize) void {
         r.flags[i].names_settled = r.heldListFingerprint(i);
@@ -1915,6 +1726,10 @@ pub const Runtime = struct {
                     r.finish(req, .{ .failed = error.Stopped });
                     continue;
                 }
+                // Drain already-buffered engine events around each request so
+                // large batches (such as `toolsBatch` with 57+ idle-kept servers)
+                // cannot overflow the fixed-size `Engine.events` buffer.
+                r.drainEngineEvents();
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
                     r.finish(req, .{ .failed = switch (err) {
@@ -1923,8 +1738,17 @@ pub const Runtime = struct {
                         else => error.Failed,
                     } });
                 };
+                r.drainEngineEvents();
             }
             if (stopping or !after_reload) return stopping;
+        }
+    }
+
+    fn drainEngineEvents(r: *Runtime) void {
+        while (r.engine.pending()) |event| {
+            r.onEvent(event) catch |err| {
+                debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ event.server, @errorName(err) });
+            };
         }
     }
 
@@ -1971,9 +1795,15 @@ pub const Runtime = struct {
                 r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
             },
             .need => |name| {
-                if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
-                    debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
-                };
+                if (r.engineServer(name)) |i| {
+                    // Speculative prefetch with no waiter: leave servers needing login or with a sign-in
+                    // in flight idle so `.tools` and `.call` perform the single credential pickup without
+                    // sending unauthenticated probes (`tests/tla/mcp_host/HostLifecycle.tla` Need).
+                    if (r.loginFor(i) != null or r.flags[i].needs_login) return r.finish(req, .ok);
+                    r.needToolsOf(name) catch |err| {
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
+                    };
+                }
                 r.finish(req, .ok);
             },
             .need_unlisted => {
@@ -1994,7 +1824,7 @@ pub const Runtime = struct {
                 r.finish(req, .ok);
             },
             .reload => |c| {
-                const reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root);
+                const reloaded = try r.applyReload(c.configs, c.inherited);
                 if (r.commands_checked) r.checkCommandsNow();
                 r.finish(req, .{ .reloaded = reloaded });
             },
@@ -2998,13 +2828,7 @@ pub const Runtime = struct {
 
     /// The owner's side of `reload`. What can fail before a server is touched
     /// comes first; only the engine's own reload can fail after that.
-    fn applyReload(
-        r: *Runtime,
-        configs: []const mcp_contract.McpServerConfig,
-        inherited: *const std.process.Environ.Map,
-        mod_pins: ModPinsArg,
-        mods_root: ModsRootArg,
-    ) !Reloaded {
+    fn applyReload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) !Reloaded {
         // The resolved configs hold each server's headers, such as a bearer
         // token from the environment.
         var scratch_wiping: secret.Wiping = .init(r.gpa);
@@ -3040,7 +2864,7 @@ pub const Runtime = struct {
                 if (!next.shared[j]) continue;
                 const key = sh.keyOf(server.name) orelse continue;
                 const c = kept_next_engine[std.mem.findScalar(usize, next.engine_server, j) orelse continue];
-                if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name))) kept_shared[j] = true;
+                if (std.mem.eql(u8, &key, &share_key.of(c))) kept_shared[j] = true;
             }
             // Any other slot goes: its key changed, it was removed, or it is
             // no longer shared. Its calls end as cancelled through the
@@ -3114,11 +2938,8 @@ pub const Runtime = struct {
             dropped = true;
             r.dropServer(i, next.servers, &ended);
         };
-        try r.pin_tracker.prepare(r.gpa, r.io, mod_pins, mods_root, local_configs.items, local_servers.items, next.servers, &r.engine);
-        errdefer r.pin_tracker.rollback(r.gpa);
         // The engine copies what it keeps; the rest goes with `scratch`.
         try r.engine.reload(local_configs.items);
-        r.pin_tracker.commit(r.gpa, mod_pins);
         r.moveServers(to);
         r.mutex.lockUncancelable(r.io);
         const old_flags = r.flags;
@@ -3353,11 +3174,6 @@ pub const Runtime = struct {
         // Before the engine: the adapter's reader thread wakes it.
         if (r.shared) |*s| s.deinit();
         r.engine.deinit();
-        // A retired host was replaced while fx may stay running (including when
-        // loadHost returns null for zero servers), so collect its dropped mod
-        // versions once its servers stop (`tests/tla/mods/ModServe.tla`
-        // RemovedVersionsGo, `tests/tla/mcp_host/HostSwap.tla` Destroyed).
-        r.pin_tracker.releaseAll(r.gpa, r.retired.load(.acquire));
     }
 
     /// Rebuilds the status snapshot from the engine.
@@ -3399,7 +3215,7 @@ pub const Runtime = struct {
         const a = next_arena.allocator();
         const out = try a.alloc(Status, r.resolved.servers.len);
         for (r.resolved.servers, out, 0..) |s, *o, i| {
-            o.* = .{ .name = s.name, .source = s.source, .mod_name = s.mod_name, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing };
+            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing };
             if (s.held) |h| {
                 o.state = switch (h) {
                     .disabled => .disabled,
@@ -3848,7 +3664,11 @@ pub const Runtime = struct {
                     continue;
                 },
             }
-            try out.append(alloc, .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) });
+            const tool_name = try alloc.dupe(u8, tool.name);
+            errdefer alloc.free(tool_name);
+            const tool_raw = try alloc.dupe(u8, tool.raw);
+            errdefer alloc.free(tool_raw);
+            try out.append(alloc, .{ .name = tool_name, .raw = tool_raw });
         }
         return out.items;
     }
@@ -4201,11 +4021,6 @@ pub const Runtime = struct {
 
     fn log(_: *anyopaque, server: []const u8, line: []const u8) void {
         debug_trace.logf("mcp", "MCP server stderr server={s} line={s}", .{ server, line[0..@min(line.len, 512)] });
-    }
-
-    fn onSlotDestroyed(context: *anyopaque, host_tag: u64) void {
-        const r: *Runtime = @ptrCast(@alignCast(context));
-        r.pin_tracker.onSlotDestroyed(r.gpa, host_tag);
     }
 };
 
@@ -4914,20 +4729,30 @@ fn lostCallLine(buf: []u8, server: []const u8, transport: []const u8, why: []con
 fn copyCall(scratch: Allocator, alloc: Allocator, c: anytype) Allocator.Error!CallResult {
     const answer = c.answer orelse return .{ .ended = .{ .outcome = c.outcome, .maybe_ran = c.maybe_ran, .timed_out = c.timed_out } };
     return switch (answer) {
-        .result => |res| .{ .result = .{
-            .content = try alloc.dupe(u8, res.content),
-            .structured = if (res.structured) |s| try alloc.dupe(u8, s) else null,
-            .is_error = res.is_error,
-        } },
-        .failure => |f| .{
-            .failure = .{
-                .code = f.code,
-                .message = try alloc.dupe(u8, f.message),
-                // A -32042 lists URLs for the user to answer, through the questions the engine hands
-                // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
-                // gets that answer's words as before. A null data says nothing.
-                .data = if (f.code == url_elicitation_required) null else if (f.data) |data| try boundErrorData(scratch, alloc, data) else null,
-            },
+        .result => |res| blk: {
+            const content = try alloc.dupe(u8, res.content);
+            errdefer alloc.free(content);
+            const structured = if (res.structured) |s| try alloc.dupe(u8, s) else null;
+            break :blk .{ .result = .{
+                .content = content,
+                .structured = structured,
+                .is_error = res.is_error,
+            } };
+        },
+        .failure => |f| blk: {
+            const message = try alloc.dupe(u8, f.message);
+            errdefer alloc.free(message);
+            // A -32042 lists URLs for the user to answer, through the questions the engine hands
+            // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
+            // gets that answer's words as before. A null data says nothing.
+            const data = if (f.code == url_elicitation_required) null else if (f.data) |raw| try boundErrorData(scratch, alloc, raw) else null;
+            break :blk .{
+                .failure = .{
+                    .code = f.code,
+                    .message = message,
+                    .data = data,
+                },
+            };
         },
         // An answer that isn't a result ended the call: say how the engine ended it.
         .input_required, .invalid => .{ .ended = .{
@@ -4974,6 +4799,22 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
     // An owner that ends with an error is what a test's stop asks for; the
     // test fails on the state it checks, not on this thread.
     owner.serve(io, gpa, home, stop, owner.test_client_version) catch {};
+}
+
+/// Whether `event` is set within `ms` on `testing.io` (RULES.md R7.3).
+fn eventSetWithin(event: *std.Io.Event, ms: u32) bool {
+    event.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch return false;
+    return true;
+}
+
+/// Waits until the fake server process records at least `want` "slow" calls.
+/// Kept sleep: the fake server is a separate `sh` process that appends to a file.
+fn waitForSlowCalls(f: *const Fixture, want: usize) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (f.slowCalls() < want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.CallNeverReachedServer;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
 }
 
 /// Waits until an owner answers on `home`'s socket.
@@ -5367,29 +5208,40 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const Canceller = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-            flag.store(true, .release);
+        fn run(fixture: *const Fixture, flag: *std.atomic.Value(bool)) void {
+            defer flag.store(true, .release);
+            // Wait until the slow call reaches the fake server before cancelling.
+            waitForSlowCalls(fixture, 1) catch {};
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
-    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{&cancel});
-    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{ &f, &cancel });
+    const cancelled = r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null) catch |err| {
+        canceller.join();
+        return err;
+    };
     canceller.join();
     try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
 
     const Waiter = struct {
-        fn run(runtime: *Runtime, got: *?Error) void {
+        fn run(runtime: *Runtime, stop_flag: *std.atomic.Value(bool), got: *?Error) void {
             var a: std.heap.ArenaAllocator = .init(testing.allocator);
             defer a.deinit();
-            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch |err| {
+            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", stop_flag, null) catch |err| {
                 got.* = err;
             };
         }
     };
+    var waiter_cancel: std.atomic.Value(bool) = .init(false);
     var got: ?Error = null;
-    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &got });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &waiter_cancel, &got });
+    {
+        errdefer {
+            waiter_cancel.store(true, .release);
+            waiter.join();
+        }
+        try waitForSlowCalls(&f, 2);
+    }
     r.deinit();
     stopped = true;
     waiter.join();
@@ -5418,7 +5270,7 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
 
-// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// `fx mcp show` and `fx mcp add` ask for a list
 // with the host's closing flag or the terminal's hang-up, past the catalog.
 test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
     var f: Fixture = undefined;
@@ -5560,7 +5412,7 @@ test "the command check reads a shared server's command from the config it regis
     try testing.expect(!try commandMissingOf(statuses, "fake"));
 }
 
-// From the review of #6294: the sign-in job passes its cancel so a login
+// The sign-in job passes its cancel so a login
 // cancelled at exit never opens a listener or a browser.
 test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
     var f: Fixture = undefined;
@@ -5619,39 +5471,57 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
             const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
-        fn list(runtime: *Runtime, done: *std.atomic.Value(bool)) void {
+        fn list(runtime: *Runtime, done: *std.Io.Event) void {
             var la: std.heap.ArenaAllocator = .init(testing.allocator);
             defer la.deinit();
             const listed = runtime.tools(la.allocator(), "late", null) catch return;
-            if (listed == .tools and listed.tools.len == 1) done.store(true, .release);
+            if (listed == .tools and listed.tools.len == 1) done.set(testing.io);
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome });
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
+    {
+        errdefer {
+            cancel.store(true, .release);
+            caller.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     retireStarted();
     var holding = true;
     defer if (holding) retireEnded();
-    var listed: std.atomic.Value(bool) = .init(false);
+    var listed: std.Io.Event = .unset;
     const lister = try std.Thread.spawn(.{}, Caller.list, .{ &r, &listed });
     // A cancel can't start a server, so it isn't held.
     cancel.store(true, .release);
     caller.join();
+    var lister_joined = false;
+    defer if (!lister_joined) {
+        if (holding) {
+            retireEnded();
+            holding = false;
+        }
+        lister.join();
+    };
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-    try testing.expect(!listed.load(.acquire));
+    try testing.expect(!eventSetWithin(&listed, 300));
     try testing.expectEqual(State.idle, (try r.statuses(a))[1].state);
 
     retireEnded();
     holding = false;
     const ended_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    while ((try r.statuses(a))[1].state == .idle) std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    while ((try r.statuses(a))[1].state == .idle) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms > 10_000) return error.ServerNeverStarted;
+        // Kept sleep: polls `r.statuses` for the `late` server to leave `.idle`.
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
     // Looked at again within 50 ms, not at the next idle wake a second later.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms < 500);
     lister.join();
-    try testing.expect(listed.load(.acquire));
+    lister_joined = true;
+    try testing.expect(listed.isSet());
 }
 
 /// A runtime without an owner thread and a request on its queue that waits for a retired runtime and starts no server.
@@ -5719,8 +5589,8 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     defer arena.deinit();
 
     const Caller = struct {
-        fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome, done: *std.atomic.Value(bool)) void {
-            defer done.store(true, .release);
+        fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome, done: *std.Io.Event) void {
+            defer done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"late\"}", cancel, null) catch return;
@@ -5732,24 +5602,20 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     defer if (holding) retireEnded();
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: std.Io.Event = .unset;
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome, &done });
     // Nothing may start a server yet, so the call waits in the queue.
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-    const waited = !done.load(.acquire);
+    const waited = !eventSetWithin(&done, 200);
     cancel.store(true, .release);
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 2_000;
-    while (!done.load(.acquire) and std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
-        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
-    }
     // Ended by the cancel, while the retired host's servers still stop.
-    const ended_while_held = done.load(.acquire);
+    const ended_while_held = eventSetWithin(&done, 2_000);
     retireEnded();
     holding = false;
     caller.join();
     try testing.expect(waited);
     try testing.expect(ended_while_held);
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
+    // Kept sleep: confirms the cancelled server stays idle (no event announces no-start).
     std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
     try testing.expectEqual(State.idle, (try r.statuses(arena.allocator()))[0].state);
 }
@@ -5776,23 +5642,31 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
     try testing.expectEqual(@as(usize, 1), (try old.tools(a, "fake", null)).tools.len);
 
     const Lister = struct {
-        fn run(runtime: *Runtime, done: *std.atomic.Value(bool)) void {
+        fn run(runtime: *Runtime, done: *std.Io.Event) void {
             var la: std.heap.ArenaAllocator = .init(testing.allocator);
             defer la.deinit();
             const listed = runtime.tools(la.allocator(), "fake", null) catch return;
-            if (listed == .tools and listed.tools.len == 1) done.store(true, .release);
+            if (listed == .tools and listed.tools.len == 1) done.set(testing.io);
         }
     };
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: std.Io.Event = .unset;
     const lister = try std.Thread.spawn(.{}, Lister.run, .{ &next, &done });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-    try testing.expect(!done.load(.acquire));
+    var lister_joined = false;
+    defer if (!lister_joined) {
+        if (old_up) {
+            old.deinit();
+            old_up = false;
+        }
+        lister.join();
+    };
+    try testing.expect(!eventSetWithin(&done, 300));
     try testing.expectEqual(State.idle, (try next.statuses(a))[0].state);
 
     old.deinit();
     old_up = false;
     lister.join();
-    try testing.expect(done.load(.acquire));
+    lister_joined = true;
+    try testing.expect(done.isSet());
 }
 
 /// Server `name`'s process id, as the fake server says it.
@@ -5934,6 +5808,12 @@ test "a call in flight keeps an idle server up" {
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &outcome });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
     // Well past the idle limit, with the call in flight the whole time. A
     // fixed window is the point: the test proves the server did NOT stop in
     // it, which no event announces.
@@ -5943,6 +5823,7 @@ test "a call in flight keeps an idle server up" {
 
     cancel.store(true, .release);
     caller.join();
+    caller_joined = true;
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
 }
 
@@ -6017,7 +5898,7 @@ test "the /mcp menu's rows pair each status with its own server's target, and a 
 
     // The owner takes a reload that drops `a`, and publishes nothing else: the menu, which a background reload
     // lets read at any time, already has only `b`.
-    _ = try r.applyReload(&only_b, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    _ = try r.applyReload(&only_b, &f.inherited);
     try testing.expectEqual(@as(usize, 1), r.servers().len);
     const after = try menu.rowsOf(a, try r.statusesNow(a));
     try testing.expectEqual(@as(usize, 1), after.len);
@@ -6049,7 +5930,7 @@ test "a token from the environment that a server's header carries is wiped from 
         try r.startOwner(scan.allocator(), testing.io, &configs, &f.inherited, options, false);
         defer r.deinit();
         // A reload resolves the configs again.
-        _ = try r.applyReload(&configs, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+        _ = try r.applyReload(&configs, &f.inherited);
     }
     try scan.expectWiped();
 }
@@ -6104,7 +5985,7 @@ test "a reload that removes a server takes it out of the statuses in the same st
     };
 
     // The owner takes a reload that removes `a`, and no other publish follows.
-    _ = try r.applyReload(&only_b, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    _ = try r.applyReload(&only_b, &f.inherited);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const statuses = try r.statusesNow(arena.allocator());
@@ -6191,13 +6072,13 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     const Caller = struct {
         server: []const u8,
         cancel: std.atomic.Value(bool) = .init(false),
-        done: std.atomic.Value(bool) = .init(false),
+        done: std.Io.Event = .unset,
         ended: ?@FieldType(CallResult, "ended") = null,
         why: [128]u8 = undefined,
         why_len: usize = 0,
 
         fn run(c: *@This(), runtime: *Runtime) void {
-            defer c.done.store(true, .release);
+            defer c.done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             const result = runtime.call(ca.allocator(), c.server, "echo", "{\"text\":\"slow\"}", &c.cancel, null) catch return;
@@ -6212,21 +6093,32 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     var kept: Caller = .{ .server = "kept" };
     var gone: Caller = .{ .server = "gone" };
     const kept_thread = try std.Thread.spawn(.{}, Caller.run, .{ &kept, &r });
+    var kept_joined = false;
+    defer if (!kept_joined) {
+        kept.cancel.store(true, .release);
+        kept_thread.join();
+    };
     const gone_thread = try std.Thread.spawn(.{}, Caller.run, .{ &gone, &r });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    var gone_joined = false;
+    defer if (!gone_joined) {
+        gone.cancel.store(true, .release);
+        gone_thread.join();
+    };
+    try waitForSlowCalls(&f, 2);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server }};
     _ = try r.reload(&after, &f.inherited);
     gone_thread.join();
+    gone_joined = true;
     try testing.expectEqual(engine.Outcome.cancelled, gone.ended.?.outcome);
     // It reached the server, so it may have run there.
     try testing.expect(gone.ended.?.maybe_ran);
     try testing.expectEqualStrings("the MCP config changed, and fx stopped the server", gone.why[0..gone.why_len]);
     // The kept server's call is still out; only its cancel ends it.
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-    try testing.expect(!kept.done.load(.acquire));
+    try testing.expect(!eventSetWithin(&kept.done, 200));
     kept.cancel.store(true, .release);
     kept_thread.join();
+    kept_joined = true;
     try testing.expectEqual(engine.Outcome.cancelled, kept.ended.?.outcome);
     try testing.expectEqual(@as(usize, 0), kept.why_len);
 }
@@ -6889,6 +6781,129 @@ test "a tool list after another fx logged out of a stepped-up login goes by the 
     // It waits for the list; nothing will answer the address, so it ends here.
     try testing.expect(req.result == .none);
     r.endToolWaiters(0, .failed);
+}
+
+test "prepare leaves a server that needs a login or is signing in idle and starts normal ones" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    const alloc = testing.allocator;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const saved_login = "{\"access\":\"b1\",\"refresh\":\"rb1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://web.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://web.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+
+    // 1. needs_login (ordinary and step-up): prepare and prepareUnlisted keep the server idle.
+    for ([_]bool{ false, true }) |signed_in| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0] = .{ .needs_login = true, .signed_in = signed_in };
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+
+        try r.prepareUnlisted();
+        try testing.expect(!r.drain());
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var tools_req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+        try r.handle(&tools_req);
+        r.flush();
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        const refused = switch (tools_req.result) {
+            .tools => |t| t == .needs_login,
+            else => false,
+        };
+        try testing.expect(refused);
+    }
+
+    // 2. needs_login with a new login saved by another fx: prepare stays idle without reading
+    //    the store, and the following .tools call picks up the saved login and starts fetching.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const store: credentials.Store = .{ .home = f.home, .backend = .file };
+        try store.put(alloc, key, saved_login);
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0].needs_login = true;
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        try testing.expect(r.flags[0].needs_login);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var tools_req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+        try r.handle(&tools_req);
+        try testing.expect(!r.flags[0].needs_login and r.flags[0].signed_in);
+        try testing.expect(r.statusOf(0).?.phase != .idle);
+        r.endToolWaiters(0, .failed);
+        r.flush();
+    }
+
+    // 3. Active browser sign-in (with needs_login false and true): prepare leaves the server idle.
+    for ([_]bool{ false, true }) |needs_login| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0].needs_login = needs_login;
+        var listener = try loopback.Listener.open(r.io, null);
+        const l = r.gpa.create(Login) catch |err| {
+            listener.close(r.io);
+            return err;
+        };
+        l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false };
+        r.logins.append(r.gpa, l) catch |err| {
+            l.listener.close(r.io);
+            r.gpa.destroy(l);
+            return err;
+        };
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        r.endLogin(0);
+    }
+
+    // 4. needs_login with unread store: prepare stays idle and does not clear unread.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0] = .{ .needs_login = true, .unread = true };
+        r.store_unread = error.CredentialStoreUnreadable;
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        try testing.expect(r.flags[0].unread);
+    }
+
+    // 4. Normal server (needs_login == false, no active sign-in): prepare still starts connecting.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expect(r.statusOf(0).?.phase != .idle);
+    }
 }
 
 test "a login another fx logged out of keeps what the server's connect attempts did" {
@@ -8379,21 +8394,26 @@ test "a reload that changes a shared server's env ends this session's call on it
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var first: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &first });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server, .env = &two }};
     const done = try r.reload(&after, &f.inherited);
     caller.join();
+    caller_joined = true;
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     try testing.expect(!done.kept[0]);
@@ -8430,20 +8450,25 @@ test "a reload that removes a shared server ends this session's call on it, and 
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var first: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &first });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     const done = try r.reload(&.{}, &f.inherited);
     caller.join();
+    caller_joined = true;
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     // A subagent's view from before must stop matching, so the catalog bumps.
@@ -8556,9 +8581,12 @@ test "two runtimes share one server through one owner, and one leaving keeps the
     var cancel = std.atomic.Value(bool).init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &second, &cancel, &outcome });
-    // The second session's call must be in flight before the first leaves; a
-    // fixed window is needed because nothing tells the session that it is.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     // The second session hears where the server already is when it joins.
     try waitReady(&second, a);
@@ -8570,6 +8598,7 @@ test "two runtimes share one server through one owner, and one leaving keeps the
 
     cancel.store(true, .release);
     caller.join();
+    caller_joined = true;
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
     try testing.expect(try running(pid));
 }
@@ -8600,17 +8629,22 @@ test "an owner that dies ends a call in flight as lost, and the next call starts
     const first_pid = try pidOf(&r, a, "fake");
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var in_flight: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &in_flight });
-    // The call must be in flight when the owner dies; a fixed window is needed
-    // because nothing tells the session that the owner took it.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &in_flight });
+    {
+        errdefer {
+            cancel.store(true, .release);
+            caller.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     // The owner dies under the call: what it was running may have run.
     stop.store(true, .release);
@@ -8654,22 +8688,27 @@ test "deinit while a shared call waits ends it and returns" {
     _ = try pidOf(&r, arena.allocator(), "fake");
 
     const Waiter = struct {
-        fn run(runtime: *Runtime, err_out: *?Error, outcome: *?engine.Outcome) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), err_out: *?Error, outcome: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch |err| {
+            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
                 err_out.* = err;
                 return;
             };
             if (result == .ended) outcome.* = result.ended.outcome;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var err_out: ?Error = null;
     var outcome: ?engine.Outcome = null;
-    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &err_out, &outcome });
-    // The call must be waiting when the runtime is torn down; a fixed window
-    // is needed because nothing tells the session that the owner took it.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &cancel, &err_out, &outcome });
+    {
+        errdefer {
+            cancel.store(true, .release);
+            waiter.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     r.deinit();
@@ -8682,392 +8721,6 @@ test "deinit while a shared call waits ends it and returns" {
     } else if (err_out) |err| {
         try testing.expect(err == error.Stopped or err == error.Cancelled);
     } else return error.TheCallNeverEnded;
-}
-
-test "mod pin lifetime holds version across reload until retired server exits and counts per slot" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    // Server script that sleeps 350ms on slow tool call before replying and exits on stdin EOF.
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(server_body);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = server_body, .flags = .{ .permissions = .executable_file } });
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"},\"s2\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_token = pins_v1.pins[0].token;
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
-    defer testing.allocator.free(v1_srv);
-
-    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-        .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
-    var up = true;
-    defer if (up) r.deinit();
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    // Start both servers from v1 so both slots hold active child processes.
-    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s1", null)).tools.len);
-    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s2", null)).tools.len);
-
-    // Update alpha to v2 so v2 is available on disk while we test per-slot
-    // counting on v1.
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
-    defer testing.allocator.free(v2_path);
-    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
-    defer testing.allocator.free(v2_srv);
-
-    // Move only s1 to v2 while keeping s2 on v1 so v1 drops from `in_list`
-    // and its `s1` slot retires, leaving only `s2` on v1 (`slots == 1`).
-    const cfgs_mid = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-        .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    _ = try r.reloadWithPins(&cfgs_mid, &f.inherited, &pins_v2, mods_root);
-
-    // Even after retired s1(v1) exits, s2(v1) still keeps v1 pinned (slots count > 0 -> release_on_first_exit prevented).
-    try testing.io.sleep(.fromMilliseconds(150), .awake);
-    var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
-    defer mods_dir.close(testing.io);
-    var pins_dir = try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io);
-    if (pins_dir) |*pd| {
-        defer pd.close(testing.io);
-        var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
-        const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
-        switch (try mods.pins.tryAcquireExclusive(testing.io, pd.*, folder_v1)) {
-            .busy => {},
-            .acquired => |lf| {
-                var f_mut = lf;
-                f_mut.unlock(testing.io);
-                f_mut.close(testing.io);
-                return error.TestUnexpectedResult;
-            },
-        }
-    }
-
-    // Now drop s2(v1) by reloading to v2 only -> once retired s2(v1) exits, v1 pin releases and v1 folder is collected.
-    var pins_v2b = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2b.deinit(testing.allocator);
-    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-    };
-    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2b, mods_root);
-
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
-
-    // Normal deinit stops s1(v2) before releasing v2's pin.
-    r.deinit();
-    up = false;
-}
-
-test "reload keeps old mod pin held while retired server is still exiting (ModServe release_on_reload)" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(server_body);
-    // Ignore TERM and sleep 350ms after stdin EOF so the retired process outlives `reloadWithPins`.
-    const slow_exit_body = try testing.allocator.print("#!/bin/sh\ntrap '' TERM\n{s}\nsleep 0.35\n", .{server_body});
-    defer testing.allocator.free(slow_exit_body);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = slow_exit_body, .flags = .{ .permissions = .executable_file } });
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_token = pins_v1.pins[0].token;
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
-    defer testing.allocator.free(v1_srv);
-
-    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
-    defer r.deinit();
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
-
-    // Update to v2 and reload: v1 is completely absent from the new list, yet its retired slot is still running.
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
-    defer testing.allocator.free(v2_path);
-    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
-    defer testing.allocator.free(v2_srv);
-    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-    };
-
-    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
-
-    // Immediately after reloadWithPins returns, v1 MUST still be pinned while its retired server sleeps.
-    {
-        var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
-        defer mods_dir.close(testing.io);
-        var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
-        defer pins_dir.close(testing.io);
-        var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
-        const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
-        switch (try mods.pins.tryAcquireExclusive(testing.io, pins_dir, folder_v1)) {
-            .busy => {},
-            .acquired => |lf| {
-                var f_mut = lf;
-                f_mut.unlock(testing.io);
-                f_mut.close(testing.io);
-                return error.TestUnexpectedResult;
-            },
-        }
-    }
-
-    // Once the retired server finishes its 350ms sleep and exits, v1 is unpinned and collected.
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
-}
-
-test "HTTP mod server with same URL across versions does not pin old version across reload" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://127.0.0.1:1/mcp\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-
-    const cfgs_http = [_]mcp_contract.McpServerConfig{
-        .{ .name = "web", .source = .mod, .scope = .profile, .mod_name = "alpha", .transport = .http, .url = "https://127.0.0.1:1/mcp" },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_http, &f.inherited, opts);
-    defer r.deinit();
-
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://127.0.0.1:1/mcp\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    _ = try r.reloadWithPins(&cfgs_http, &f.inherited, &pins_v2, mods_root);
-
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
-}
-
-test "reload releases old pin and runs store cleanup detached without waiting on store lock" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(server_body);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = server_body, .flags = .{ .permissions = .executable_file } });
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_token = pins_v1.pins[0].token;
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
-    defer testing.allocator.free(v1_srv);
-
-    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
-    defer r.deinit();
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
-
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    // Hold alpha's store lock across the reload so synchronous collect would stall for `ops.lock_deadline_ms` (2s).
-    const ops = mods.realOps();
-    var store_lock = switch (try ops.acquire_lock(ops.ctx, ops.io, mods_root, "alpha", ops.lock_deadline_ms)) {
-        .acquired => |lock| lock,
-        .busy => return error.TestUnexpectedResult,
-    };
-    var store_lock_held = true;
-    defer if (store_lock_held) store_lock.release(ops.io);
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
-    defer testing.allocator.free(v2_path);
-    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
-    defer testing.allocator.free(v2_srv);
-    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-    };
-
-    const reload_started = io_mod.milliTimestamp();
-    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
-
-    // Wait until the retired slot is destroyed (v1's pin lock becomes free).
-    var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
-    defer mods_dir.close(testing.io);
-    var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
-    defer pins_dir.close(testing.io);
-    var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
-    const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
-
-    var pin_free = false;
-    for (0..40) |_| {
-        switch (try mods.pins.tryAcquireExclusive(testing.io, pins_dir, folder_v1)) {
-            .acquired => |lf| {
-                var f_mut = lf;
-                f_mut.unlock(testing.io);
-                f_mut.close(testing.io);
-                pin_free = true;
-                break;
-            },
-            .busy => try testing.io.sleep(.fromMilliseconds(25), .awake),
-        }
-    }
-    try testing.expect(pin_free);
-
-    // Runtime answers well under the 2s store lock deadline because cleanup is detached.
-    _ = try r.statuses(arena.allocator());
-    const elapsed_ms = io_mod.milliTimestamp() - reload_started;
-    try testing.expect(elapsed_ms < @as(i64, @intCast(ops.lock_deadline_ms)));
-
-    // While the store lock is held, v1's folder remains on disk.
-    try std.Io.Dir.accessAbsolute(testing.io, v1_path, .{});
-
-    // Releasing the store lock before the deadline lets the detached cleanup delete v1.
-    store_lock_held = false;
-    store_lock.release(ops.io);
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
 }
 
 test "a cancel of a task that waits on the owner for its request stays requested once the request ends" {
@@ -9110,4 +8763,175 @@ test "a cancel of a task that waits on the owner for its request stays requested
     const still_requested = calling.cancel(testing.io);
     try testing.expect(ending.await(testing.io));
     try testing.expect(still_requested);
+}
+
+test "toolsBatch cancels cleanly mid-flight when one server hangs" {
+    const hang_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+        \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"hang","version":"1"}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf x > "$1" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "hang", .data = hang_script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hang = try std.Io.Dir.path.join(a, &.{ f.home, "hang" });
+    const seen = try std.Io.Dir.path.join(a, &.{ f.home, "hang.seen" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fast1", .command = f.server },
+        .{ .name = "hang", .command = hang, .args = &.{seen} },
+        .{ .name = "fast2", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectEqual(@as(usize, 0), (try r.toolsBatch(a, &.{}, null)).len);
+    try testing.expectError(error.Cancelled, r.toolsBatch(a, &.{ "fast1", "hang" }, &cancel));
+
+    cancel.store(false, .release);
+    const Runner = struct {
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) Error!void {
+            var local: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local.deinit();
+            _ = try runtime.toolsBatch(local.allocator(), &.{ "fast1", "hang", "fast2" }, flag);
+        }
+    };
+    var task = try testing.io.concurrent(Runner.run, .{ &r, &cancel });
+    errdefer {
+        cancel.store(true, .release);
+        _ = task.cancel(testing.io) catch {};
+    }
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (true) {
+        if (f.tmp.dir.statFile(testing.io, "hang.seen", .{})) |_| break else |_| {}
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() >= deadline) return error.Timeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 20) catch 0;
+    }
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, task.await(testing.io));
+}
+
+test "toolsBatch holds active count across its r.gpa allocations and frees" {
+    const CheckActive = struct {
+        child: Allocator,
+        active: *const std.atomic.Value(u32),
+        allocs: usize = 0,
+        frees: usize = 0,
+        saw_zero: bool = false,
+
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var r: Runtime = undefined;
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.active = .init(0);
+    var check: CheckActive = .{ .child = testing.allocator, .active = &r.active };
+    r.gpa = check.allocator();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Stopped, r.toolsBatch(arena.allocator(), &.{"alpha"}, null));
+    try testing.expectEqual(@as(usize, 4), check.allocs);
+    try testing.expectEqual(@as(usize, 4), check.frees);
+    try testing.expect(!check.saw_zero);
+    try testing.expectEqual(@as(u32, 0), r.active.load(.acquire));
+}
+
+test "drain and toolsBatch resolve more than 56 idle-kept non-shared servers without dropping events" {
+    const server_count = 64;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var configs: [server_count]mcp_contract.McpServerConfig = undefined;
+    var names: [server_count][]const u8 = undefined;
+    for (0..server_count) |k| {
+        const name = try fmt_rt.allocPrint(a, "s{d}", .{k});
+        names[k] = name;
+        configs[k] = .{ .name = name, .command = f.server };
+    }
+    var opts = f.options();
+    opts.share = null;
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, opts, false);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, server_count), r.engine.slots.items.len);
+    for (r.engine.slots.items) |slot| slot.gate.kept = true;
+    for (r.flags) |*flag| flag.attempts.ready = true;
+
+    // Single `drain` pass with all 64 requests queued exceeds `Engine.events` (56).
+    var reqs: [server_count]Request = undefined;
+    for (names, &reqs) |name, *req| {
+        req.* = .{ .kind = .{ .tools = name }, .alloc = a };
+        try r.post(req);
+    }
+    try testing.expect(!r.drain());
+    r.flush();
+    try testing.expectEqual(@as(usize, 0), r.tool_waiters.items.len);
+    for (&reqs) |*req| {
+        try testing.expect(req.done.isSet());
+        try testing.expect(req.result == .tools);
+    }
+
+    // End-to-end `toolsBatch` with the owner thread running resolves all 64.
+    r.thread = try std.Thread.spawn(.{}, Runtime.run, .{&r});
+    const results = try r.toolsBatch(a, &names, null);
+    try testing.expectEqual(@as(usize, server_count), results.len);
+    for (results) |result| try testing.expect(result == .tools);
 }

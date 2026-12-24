@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -117,7 +118,7 @@ fn writeSessionAssemblyBody(
     }
 }
 
-pub const CapabilityProviders = struct {
+const CapabilityProviders = struct {
     load_mcp_host: ?mcp_host.LoadFn = null,
     skill_root_policy: skill_contract.RootPolicy,
     terminal_title: host.TerminalTitle,
@@ -339,9 +340,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Records skill discovery issues in the full transcript only. Most
-        /// roots belong to other agent tools, so the inline transcript stays
-        /// quiet. Claiming the body keeps later skill calls from repeating it.
+        /// Records skill discovery issues. Unreadable roots and unreadable skill
+        /// entries are shown inline as warnings so the user knows what was
+        /// skipped and why (R2.3); metadata and link diagnostics stay in the
+        /// full transcript because most roots belong to other agent tools.
+        /// Claiming the body keeps later refreshes and skill calls from repeating it.
         pub fn writeSkillDiagnosticsNotice(app: *App, agent: *AppAgent) !void {
             if (app.skills.diagnostics.len == 0) return;
             var notice_writer: std.Io.Writer.Allocating = .init(app.alloc);
@@ -350,9 +353,15 @@ pub fn Runtime(comptime App: type) type {
             const skills_body = notice_writer.toOwnedSlice() catch return error.OutOfMemory;
             defer app.alloc.free(skills_body);
             if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, skills_body);
+                if (!try agent.session.claimContextNotice(app.alloc, skills_body)) return;
             }
-            try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = skills_body, .visibility = .full_only }, true);
+            const inline_notice = skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
+            try app.writeDomainNotice(.{
+                .topic = "skills",
+                .tone = if (inline_notice) .warning else .neutral,
+                .body = skills_body,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
+            }, true);
         }
 
         /// Hands a Keychain-backed launch credential to an auth worker so the
@@ -542,12 +551,21 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                if (startup.theme_background_probe_write_uncertain or
+                    app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain)
+                {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                } else if (startup.theme_background_probe_asked) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
+                } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+                }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
                 // A terminal that only names itself kitty or Ghostty may have
                 // inherited the name: only its answer turns tool images on.
-                if (comptime @hasField(App, "tool_image_display")) {
+                if (comptime experiment_build.included and @hasField(App, "tool_image_display")) {
                     if (app.tool_image_display != null) {
                         app.terminal_input_runtime.terminal_theme_monitor.expectImageReply();
                         app.terminal.requestImageSupport() catch |err| {
@@ -556,12 +574,20 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (startup.theme_monitor_enabled) {
-                    app.terminal.enableThemeNotifications() catch |err| {
-                        debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-                    };
-                    app.terminal.requestThemeColorScheme() catch |err| {
-                        debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-                    };
+                    if (startup.theme_background_probe_asked) {
+                        // Send mode 2031 and the color-scheme query once the
+                        // launch background probe's DA1 fence (or deadline)
+                        // finishes, keeping the terminal's launch replies in
+                        // order without blocking the first frame.
+                        app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
+                    } else {
+                        app.terminal.enableThemeNotifications() catch |err| {
+                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                        };
+                        app.terminal.requestThemeColorScheme() catch |err| {
+                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                        };
+                    }
                 }
             }
             var prompt_history_unavailable = false;
@@ -657,21 +683,21 @@ pub fn Runtime(comptime App: type) type {
                 app.tool_placement = startup.tool_placement;
                 app.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, &.{});
             }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
+            if (comptime experiment_build.included and agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.workspace_capture = startup.workspace_capture;
             }
             // Worker-owned memory uses the C allocator, matching worker deinit.
             agent.worker.adoptTurnSettings(std.heap.c_allocator, try worker_runtime.AgentTurnSettings.fromStartup(&startup).clone(std.heap.c_allocator));
             app.context_enabled = startup.context_enabled;
-            if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
-            if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
+            if (comptime experiment_build.included and @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
             // A process reads experimental.intercom once, here, so a change takes
             // effect at its next launch (`tests/tla/intercom/IntercomSwitch.tla`
             // RunningKeepsLaunchValue); the model's driver reads this line.
-            debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
-            if (comptime @hasField(App, "intercom")) app.intercom.enabled = startup.intercom;
+            if (comptime experiment_build.included) debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
+            if (comptime experiment_build.included and @hasField(App, "intercom")) app.intercom.enabled = startup.intercom;
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;
@@ -700,7 +726,7 @@ pub fn Runtime(comptime App: type) type {
             app.statusline_session = startup.statusline_session;
             if (comptime @hasField(App, "session_title_generation")) {
                 app.session_title_generation = startup.session_title_generation;
-                if (comptime @hasField(App, "cache_warming")) app.cache_warming = startup.cache_warming;
+                if (comptime @hasField(App, "cache_warming")) app.cache_warming.store(startup.cache_warming, .release);
                 if (comptime @hasField(App, "rex_session_rename_enabled")) app.rex_session_rename_enabled = startup.rex_session_rename;
             }
             if (comptime @hasField(App, "workspace_identity")) {
@@ -713,7 +739,7 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_max,
                 );
             }
-            if (comptime @hasField(App, "user_hooks") and !host_target.is_wasm) {
+            if (comptime experiment_build.included and @hasField(App, "user_hooks") and !host_target.is_wasm) {
                 app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
                     .enabled = startup.experimental_hooks,
                     .home = shared_io.homeDir(),
@@ -740,7 +766,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 errdefer loaded.deinit(std.heap.c_allocator);
                 skill_runtime.traceDiagnostics("interactive_startup", loaded.diagnostics);
-                try app.skills.replaceLoadedWithMods(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+                try app.skills.replaceLoaded(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics);
                 loaded = .{};
             }
 
@@ -1676,6 +1702,36 @@ test "app_bootstrap_runtime keeps skill discovery warnings in the full transcrip
     try std.testing.expect(std.mem.find(u8, notice, "metadata is invalid (missing_name)") != null);
     try std.testing.expect(std.mem.endsWith(u8, notice, " [full-only]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "» skills:"));
+}
+
+test "app_bootstrap_runtime shows unreadable skill root diagnostics inline as a warning" {
+    const alloc = std.testing.allocator;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    const dir = try std.heap.c_allocator.dupe(u8, "/skills");
+    const diagnostics = try std.heap.c_allocator.alloc(skill_runtime.SkillDiagnostic, 1);
+    diagnostics[0] = .{
+        .path = try std.heap.c_allocator.dupe(u8, "/Users/example/.fx/skills"),
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    };
+    try app.skills.replaceLoaded(std.heap.c_allocator, dir, &.{}, diagnostics);
+
+    var capture = TestCapture.init(alloc);
+    active_capture = &capture;
+    defer active_capture = null;
+
+    try Runtime(TestApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    // Repeating the same unreadable diagnostic in the same session does not spam a second notice.
+    try Runtime(TestApp).writeSkillDiagnosticsNotice(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "! skills: skill discovery warning:"));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "/Users/example/.fx/skills") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "permission denied") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, " [full-only]") == null);
 }
 
 test "app_bootstrap_runtime collapses config diagnostics into one neutral summary" {

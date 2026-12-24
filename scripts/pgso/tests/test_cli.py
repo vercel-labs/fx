@@ -4,11 +4,13 @@ import contextlib
 import dataclasses
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -19,7 +21,7 @@ from scripts.pgso.__main__ import (
     parse_args,
     run_command,
 )
-from scripts.pgso import macos
+from scripts.pgso import macos, runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.runner import CommandResult
@@ -57,7 +59,7 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("hyperfine", arguments.hyperfine)
 
     def test_the_time_limit_is_some_seconds(self) -> None:
-        # The deep review of #4503 (follow-up 2): NaN and infinity passed.
+        # NaN and infinity are refused too.
         for limit in ("0", "-1", "nan", "inf"):
             with self.subTest(limit=limit), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments(), "--timeout-seconds", limit])
@@ -106,7 +108,7 @@ class PgsoCliTests(unittest.TestCase):
             self.assertNotIn("Traceback", cli.stderr)
             self.assertIn("invalid --shard", cli.stderr)
             self.assertLess(len(cli.stderr), 512)
-        for target in (None, "aarch64-macos"):
+        for target in (None, "x86_64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])
 
@@ -158,8 +160,7 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("passed", payload["status"])
 
     def test_read_only_reporting_refuses_a_manifest_that_is_not_utf_8(self) -> None:
-        # The gate of #4661: UnicodeDecodeError was not caught, so `report`
-        # ended in a traceback.
+        # UnicodeDecodeError is caught too, so `report` gives no traceback.
         output = self.root / "output"
         output.mkdir()
         (output / "manifest.json").write_bytes(b"\xff{}")
@@ -218,10 +219,9 @@ class PgsoCliTests(unittest.TestCase):
         self.assertFalse(payload["eligible"])
 
     def test_a_failure_the_manifest_cannot_record_stays_the_one_raised(self) -> None:
-        # The #5081 gate: when recorder.fail could not write the evidence
-        # manifest, that write's error took the place of the real one. Now
-        # the real error, a KeyboardInterrupt or a SystemExit too, is raised
-        # with the failed write as a note.
+        # When recorder.fail cannot write the evidence manifest, the real
+        # error, a KeyboardInterrupt or a SystemExit too, is raised with the
+        # failed write as a note.
         import os
         import re
 
@@ -263,7 +263,7 @@ class PgsoCliTests(unittest.TestCase):
             locked = mode_holds(lambda: (output / "probe").write_text(""))
         finally:
             os.chmod(output, 0o755)
-        # The deep review of #5147: only this part needs a real folder at 555,
+        # Only this part needs a real folder at 555,
         # so only it is left out when this user can write there (root), and
         # the cases above stay reported as run.
         if locked:
@@ -337,9 +337,9 @@ class PgsoCliTests(unittest.TestCase):
             no_merge_functions=None,
             cold_rodata_exclude_functions=None,
         ):
-            # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
-            self.assertIsNone(opt_size_functions)
-            self.assertIsNone(no_outline_functions)
+            # macOS runs CLI startup exemption, passing startup_exempt and startup_order.
+            self.assertEqual(paths.startup_exempt, opt_size_functions)
+            self.assertEqual(paths.startup_order, no_outline_functions)
             self.assertIsNone(no_merge_functions)
             self.assertIsNone(cold_rodata_exclude_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
@@ -380,6 +380,7 @@ class PgsoCliTests(unittest.TestCase):
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
             profile_evidence=mock.Mock(return_value={}),
             run_corpus=mock.Mock(side_effect=fake_run_corpus),
+            exempt_cold_startup_functions=mock.Mock(return_value={}),
             collect_no_merge_functions=mock.Mock(return_value=None),
             collect_cold_rodata_exclude_functions=mock.Mock(return_value=None),
             _profile_summary=mock.Mock(return_value={}),
@@ -390,6 +391,9 @@ class PgsoCliTests(unittest.TestCase):
             verify_candidate=mock.Mock(return_value=candidate),
             profile_linked_benchmark_evidence=mock.Mock(return_value={}),
             run_behavior_corpus=mock.Mock(return_value=CorpusResult()),
+            run_differential_corpus=mock.Mock(
+                return_value=mock.Mock(status="passed", passed=1, failed=0, results=())
+            ),
             measure_startup=mock.Mock(return_value=()),
             measure_heavy_workloads=mock.Mock(side_effect=capture_heavy),
         ) as mocks, mock.patch.object(
@@ -403,9 +407,8 @@ class PgsoCliTests(unittest.TestCase):
         return arguments, manifest_path, heavy_kwargs, hyperfine
 
     def test_the_all_command_names_a_record_it_cannot_read(self) -> None:
-        # The deep review of #4965: the control binary and merged profile
-        # records were a bare sha256_file and stat(), and the profile-use IR
-        # and candidate layout a bare read_text, each a raw OSError.
+        # The control binary and merged profile records, the profile-use IR,
+        # and the candidate layout each give a named error, not a raw OSError.
         from scripts.pgso.tests.test_unreadable_paths import denied
 
         layout = PipelinePaths.create(self.root / "layout")
@@ -500,6 +503,116 @@ class PgsoCliTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(PgsoError, "requires Hyperfine 1.20.0"):
                 _runtime_versions(arguments, paths)
+
+    def run_seed(self, output, build_control, emit_bitcode) -> None:
+        @dataclasses.dataclass(frozen=True)
+        class ToolchainInfo:
+            host_arch: str = "arm64"
+            target: str = "aarch64-macos"
+            zig_version: str = "0.17.1"
+            llvm_version: str = "22.1.8"
+            platform: object = macos
+
+        @dataclasses.dataclass(frozen=True)
+        class CorpusInfo:
+            manifest_path: pathlib.Path
+            manifest_sha256: str
+            intentional_exclusions: tuple[str, ...] = ()
+
+        arguments = parse_args([*self.required_arguments("build")[:-1], str(output)])
+        with (
+            mock.patch.multiple(
+                "scripts.pgso.__main__",
+                Toolchain=mock.DEFAULT,
+                _runtime_versions=mock.Mock(return_value=(self.root / "bun", self.root / "hyperfine", {"runtime": "ok"})),
+                load_corpus=mock.Mock(return_value=CorpusInfo(self.root / "corpus.json", "c" * 64)),
+                _git_output=mock.Mock(side_effect=["a" * 40, ""]),
+                build_control=mock.Mock(side_effect=build_control),
+                emit_bitcode=mock.Mock(side_effect=emit_bitcode),
+                build_instrumented=mock.Mock(return_value=()),
+                merge_profile_batch=mock.Mock(side_effect=lambda _tc, _p, out, _log: out.write_bytes(b"prof") and 0),
+                read_sha256=mock.Mock(return_value="s" * 64),
+                profile_evidence=mock.Mock(return_value={}),
+            ) as mocks,
+            mock.patch.object(macos, "read_control_identity", return_value={"minimum_macos": "15.0"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            mocks["Toolchain"].discover.return_value = ToolchainInfo()
+            run_command(arguments)
+
+    def test_build_command_runs_control_and_bitcode_concurrently_when_opted_in(self) -> None:
+        control = self.root / "control"
+        control.write_bytes(b"control")
+        for workers in (1, 2):
+            with self.subTest(workers=workers), mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": str(workers)}):
+                output = self.root / f"build-{workers}"
+                barrier = threading.Barrier(workers, timeout=5)
+                events: list[str] = []
+
+                def build(*args):
+                    events.append("control:start")
+                    barrier.wait()
+                    events.append("control:done")
+                    return control
+
+                def emit(*args):
+                    events.append("bitcode:start")
+                    barrier.wait()
+                    events.append("bitcode:done")
+                    return "b" * 64
+
+                self.run_seed(output, build, emit)
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("passed", payload["status"])
+                self.assertEqual("build-complete", payload["stage"])
+                self.assertEqual(
+                    ["validate", "validate", "control", "control", "bitcode", "bitcode", "instrumented", "instrumented", "build-complete"],
+                    [entry["name"] for entry in payload["stages"]],
+                )
+                if workers == 1:
+                    self.assertEqual(["control:start", "control:done", "bitcode:start", "bitcode:done"], events)
+                else:
+                    self.assertEqual({"control:start", "bitcode:start"}, set(events[:2]))
+
+    def test_build_command_records_the_stage_of_the_reported_error(self) -> None:
+        for failing in ("bitcode", "control", "both"):
+            with self.subTest(failing=failing), mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}):
+                output = self.root / f"fail-{failing}"
+                started = threading.Barrier(2, timeout=5)
+                cancelled = threading.Event()
+
+                def attempt(stage, *args):
+                    started.wait()
+                    if failing == stage or (failing == "both" and stage == "bitcode"):
+                        raise PgsoError(f"{stage} failed")
+                    self.assertTrue(runner._worker_cancel_event().wait(5))
+                    if failing == "both":
+                        raise PgsoError("control failed")
+                    cancelled.set()
+                    raise runner.PipelineCancelled("cancelled")
+
+                with self.assertRaises(PgsoError) as raised:
+                    self.run_seed(output, lambda *a: attempt("control"), lambda *a: attempt("bitcode"))
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("failed", payload["status"])
+                self.assertEqual(f"{payload['stage']} failed", str(raised.exception))
+                if failing != "both":
+                    self.assertTrue(cancelled.is_set())
+                    self.assertEqual(failing, payload["stage"])
+                self.assertFalse(payload["eligible"])
+
+    def test_help_documents_pgso_build_workers_and_invalid_value_fails_validation(self) -> None:
+        from scripts.pgso.__main__ import _parser
+
+        self.assertIn("PGSO_BUILD_WORKERS", _parser().format_help())
+        arguments = parse_args(self.required_arguments("build"))
+        with mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "0"}), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(PgsoError, "PGSO_BUILD_WORKERS"):
+                run_command(arguments)
+        payload = json.loads((arguments.output_dir / "manifest.json").read_text())
+        self.assertEqual("failed", payload["status"])
+        self.assertEqual("validate", payload["stage"])
+        self.assertFalse(payload["eligible"])
 
 
 if __name__ == "__main__":

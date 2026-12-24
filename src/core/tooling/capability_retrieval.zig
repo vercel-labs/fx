@@ -34,7 +34,7 @@ pub const Domain = enum {
     mcp,
 };
 
-pub const RelevancePolicy = enum {
+const RelevancePolicy = enum {
     compatible,
     intent,
 };
@@ -59,6 +59,10 @@ pub const Request = struct {
     /// Whether a page that says a server needs a login carries `toolbox {open}`'s own sentence for it as its
     /// message, for a command to print as it is, and not the guidance toolbox search gives the model.
     login_sentence: bool = false,
+    /// Whether an MCP search refreshes the queried servers' tool lists before
+    /// ranking. `false` reuses the already-loaded catalog snapshot for
+    /// continuation pages within a single operation.
+    refresh: bool = true,
 
     pub fn validate(self: Request) ValidationError!void {
         if (self.limit == 0 or self.limit > max_limit) return error.InvalidLimit;
@@ -143,7 +147,7 @@ pub const Page = struct {
     }
 };
 
-pub const RetrieveError = Allocator.Error || error{
+const RetrieveError = Allocator.Error || error{
     InvalidCursor,
     StaleCursor,
 };

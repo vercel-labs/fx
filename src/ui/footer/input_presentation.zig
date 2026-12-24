@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
@@ -29,13 +30,13 @@ pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
 pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
-pub const CappedInputRows = struct {
+const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
     input_extra: u16,
 };
 
-pub const RawInputGeometry = struct {
+const RawInputGeometry = struct {
     summary: visual_layout.Summary,
     window: visual_layout.VisibleWindow,
     total_lines: u16,
@@ -45,7 +46,7 @@ pub const RawInputGeometry = struct {
     picker_start_col: u16,
 };
 
-pub const ComposedInputRows = struct {
+const ComposedInputRows = struct {
     rows: std.ArrayList(std.ArrayList(u8)) = .empty,
 
     pub fn deinit(self: *ComposedInputRows, alloc: Allocator) void {
@@ -323,7 +324,7 @@ fn slashCompletionPickerActive(ctx: RenderContext, modal_active: bool, show_mode
     return slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) != null;
 }
 
-pub fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
+fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
     const prefix = slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) orelse return 0;
     return picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, prefix, ctx.skills_menu.items);
 }
@@ -356,7 +357,7 @@ pub fn measureRawInputGeometry(
     );
 }
 
-pub fn measureRawInputGeometryPrepared(
+fn measureRawInputGeometryPrepared(
     ctx: RenderContext,
     terminal_cols: u16,
     content_bottom: u16,
@@ -618,10 +619,12 @@ pub fn composeHintRow(
         ctx.trace_status
     else
         ctx.mcp_status;
+    var visible_background = ctx.background;
+    if (render_input.monitorWaitShown(ctx, approval_active)) visible_background.monitors = 0;
     var whole_background_buf: [max_background_note_len]u8 = undefined;
-    const whole_background = backgroundNote(ctx.background, .whole, &whole_background_buf);
+    const whole_background = backgroundNote(visible_background, .whole, &whole_background_buf);
     var short_background_buf: [max_background_note_len]u8 = undefined;
-    const short_background = backgroundNote(ctx.background, .short, &short_background_buf);
+    const short_background = backgroundNote(visible_background, .short, &short_background_buf);
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
     const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, whole_background, ctx.agent_label });
     var short_buf: [max_status_line_len + 192]u8 = undefined;
@@ -711,8 +714,8 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
-/// Room for the background note: two counts of up to 20 digits and their words.
-const max_background_note_len: usize = 96;
+/// Three counts of up to 20 digits and their labels.
+const max_background_note_len: usize = 112;
 
 /// How the right side names the background work: whole, or without the
 /// subagents' verb when the row is short.
@@ -727,9 +730,13 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
         writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
         if (form == .whole) writer.writeAll(" working") catch return "";
     }
-    if (work.monitors > 0) {
+    if (experiment_build.included and work.monitors > 0) {
         if (writer.end > 0) writer.writeAll(" · ") catch return "";
         writer.print("{d} monitor{s}", .{ work.monitors, if (work.monitors == 1) "" else "s" }) catch return "";
+    }
+    if (experiment_build.included and work.reminders > 0) {
+        if (writer.end > 0) writer.writeAll(" · ") catch return "";
+        writer.print("{d} reminder{s}", .{ work.reminders, if (work.reminders == 1) "" else "s" }) catch return "";
     }
     return writer.buffered();
 }
@@ -805,7 +812,11 @@ pub fn addStatusNote(alloc: Allocator, row: *std.ArrayList(u8), ctx: RenderConte
     const used = display_width.visibleWidthIgnoringAnsi(row.items);
     const style = if (ctx.status_note_warns) ui_render.red_style else ui_render.dim_style;
     var note_buf: [max_status_line_len]u8 = undefined;
-    if (used + note_gap_columns + min_note_columns <= width_usize) {
+    const needed_side_columns = if (ctx.status_note_replaces_hint)
+        display_width.visibleWidth(ctx.status_note)
+    else
+        min_note_columns;
+    if (used + note_gap_columns + needed_side_columns <= width_usize) {
         const note = cutNote(ctx.status_note, width_usize - used - note_gap_columns, &note_buf);
         try row_text.appendAbsoluteColumn(alloc, row, @intCast(width_usize - display_width.visibleWidth(note) + 1));
         try row.appendSlice(alloc, style);
@@ -882,7 +893,7 @@ pub fn dangerStatusText(
 
 /// What a catalog menu can do right now, so its hint names only keys that
 /// act: moving and choosing need items, and tab needs another tab to go to.
-pub const CatalogHintState = struct {
+const CatalogHintState = struct {
     has_items: bool = true,
     can_tab: bool = true,
 };
@@ -1379,8 +1390,8 @@ test "composer badge labels a later-turn image with its own id" {
 }
 
 test "composer rows that run out of memory while an image badge grows are freed" {
-    // From #4679's deep review: the badge hands the row to a writer, and a
-    // write that failed left the writer holding the row's bytes.
+    // The badge hands the row to a writer, and a failed write must not leave
+    // the writer holding the row's bytes.
     const path = "/tmp/" ++ text_utils.repeat("p", 300) ++ ".png";
     const images = [_]types.ImageAttachment{
         .{ .id = 2, .path = @constCast(path), .media_type = @constCast("image/png") },
@@ -1899,9 +1910,8 @@ test "footer suppresses slash rows for streaming model-shaped input" {
     try std.testing.expect(slashCompletionPickerCount(generic_ctx, false, false, false) > 0);
 }
 
-// From #5695's deep review (FXC-4044): the hint row measured its whole left
-// text on every frame only to see whether it fit, so a long hint cost each
-// frame more than a short one (R2.1). It reads now only up to its columns.
+// The hint row reads its left text only up to its columns to see whether it
+// fits, so a long hint costs a frame no more than a short one (R2.1).
 test "the hint row reads its left text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2][2]usize = undefined;
@@ -2542,6 +2552,8 @@ test "the background note names the working subagents and the monitors, whole an
         .{ .work = .{ .working_subagents = 3 }, .whole = "3 subagents working", .short = "3 subagents" },
         .{ .work = .{ .monitors = 1 }, .whole = "1 monitor", .short = "1 monitor" },
         .{ .work = .{ .monitors = 2 }, .whole = "2 monitors", .short = "2 monitors" },
+        .{ .work = .{ .reminders = 1 }, .whole = "1 reminder", .short = "1 reminder" },
+        .{ .work = .{ .monitors = 1, .reminders = 2 }, .whole = "1 monitor · 2 reminders", .short = "1 monitor · 2 reminders" },
         .{ .work = .{ .working_subagents = 2, .monitors = 1 }, .whole = "2 subagents working · 1 monitor", .short = "2 subagents · 1 monitor" },
     };
     for (cases) |case| {
@@ -2721,6 +2733,49 @@ test "a hidden agent's waiting note takes the subagents' count's place and keeps
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer row.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("helper needs approval · 1 monitor · main ↓", hintRowRightText(row.items, &right_buf));
+}
+
+test "monitor activity: hint row omits duplicate monitor count while activity row shows monitor wait, and keeps it during turns, approvals, or reminders" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var right_buf: [256]u8 = undefined;
+
+    // Idle with monitor wait row visible: no duplicate "1 monitor" on the status line.
+    var ctx = testRenderContext(&input);
+    ctx.background = .{ .monitors = 1 };
+    ctx.subagent_wait = "• waiting on 1 monitor (12s) · ↓ to view";
+    ctx.monitor_wait_active = true;
+    var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer idle_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", hintRowRightText(idle_row.items, &right_buf));
+
+    // Mixed idle: subagent count stays on status line, monitor count is not duplicated.
+    ctx.agent_label = "main ↓";
+    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
+    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (12s) · ↓ to view";
+    var mixed_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer mixed_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(mixed_row.items, &right_buf));
+
+    // Foreground turn active: activity row shows the turn, so status line shows both counts.
+    var busy_ctx = ctx;
+    busy_ctx.stream.active = true;
+    var busy_row = try composeHintRow(std.testing.allocator, false, busy_ctx, .hidden, 120);
+    defer busy_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(busy_row.items, &right_buf));
+
+    // Approval active: activity row is hidden, so status line keeps the monitor count.
+    var approval_row = try composeHintRow(std.testing.allocator, true, ctx, .hidden, 120);
+    defer approval_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(approval_row.items, &right_buf));
+
+    // Reminder-only (monitor_wait_active = false): status line shows "1 monitor".
+    var rem_ctx = testRenderContext(&input);
+    rem_ctx.background = .{ .monitors = 1 };
+    rem_ctx.monitor_wait_active = false;
+    var rem_row = try composeHintRow(std.testing.allocator, false, rem_ctx, .hidden, 120);
+    defer rem_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 monitor", hintRowRightText(rem_row.items, &right_buf));
 }
 
 test "compose hint row shows a status note in place of the trace status, in red when it says something failed" {

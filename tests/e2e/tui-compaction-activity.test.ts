@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -115,7 +115,7 @@ function checkpoints(bytes: Buffer): number {
   return parseCompleteJsonlLines<{ kind?: string }>(bytes.toString()).filter((line) => line.kind === "compacted").length;
 }
 
-test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
+test("checkpoints ignores a half-written last JSONL line", () => {
   expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"turn","text":"half'))).toBe(1);
   expect(checkpoints(Buffer.from('{"kind":"turn","text":"half'))).toBe(0);
   expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"compacted"}\n'))).toBe(2);
@@ -144,8 +144,11 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   }));
   // Failure attempts need an older exchange outside the retained suffix, but
   // must leave the next ordinary request below the automatic pressure threshold.
+  // A manual compaction of the one seed turn, a read and a reply, needs that
+  // turn past the room the kept turns get (about half the point where
+  // compaction is due), or it stays whole and there is nothing to compact.
   const seedTurns = trigger === "manual" && outcome !== "success" ? 3 : 1;
-  const lines = seedTurns > 1 ? 400 : trigger === "ordinary" ? 2 : trigger === "auto" || longResume ? 18_000 : 1600;
+  const lines = seedTurns > 1 ? 400 : trigger === "ordinary" ? 2 : trigger === "auto" || longResume ? 18_000 : trigger === "manual" ? 4_800 : 1600;
   const seedReply = (turn: number) => `${turn === 1 ? HEAD : `HISTORY_MIDDLE_${turn}`}\n${"history alpha beta gamma delta sample line\n".repeat(lines)}SEED_DONE_${turn}${turn === seedTurns ? `\n${TAIL}` : ""}`;
   const summaryHold = heldFakeGatewayFinalText();
   const ordinaryHold = heldFakeGatewayFinalText();
@@ -2080,7 +2083,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
     // Each run's tape is searched here, before the root goes, in fx's writes
     // joined as well as in the file: the file has a frame header between two
-    // writes (FXC-4196).
+    // writes.
     const neverWritten = scenario.neverWritten;
     const tapes = neverWritten
       ? stderrPaths.map((path) => neverWritten.filter((raw) => tapeHoldsText(tapePathOf(path), raw)))

@@ -527,7 +527,7 @@ const Listing = struct {
 
 pub const WriteOutcome = enum { complete, fail, die };
 
-pub const Reserve = enum { reserved, unsupported };
+const Reserve = enum { reserved, unsupported };
 
 /// Whether APFS keeps a write into blocks that `F_PREALLOCATE` held, and its
 /// sync, when the disk is full. The one switch for the reserve on macOS:
@@ -916,6 +916,8 @@ test "a failed open keeps its cause: EROFS is ReadOnly, and a socket or device i
 }
 
 test "a read-only file is written through its own handle and opens read-only only" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const s: Storage = .{ .io = testing.io };

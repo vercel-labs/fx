@@ -5,10 +5,9 @@
 // `fx replay`, and the highlight from the bytes fx wrote for it, so these
 // tests check what the terminal showed, not the live pane alone.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { keystrokeFrames, lastTranscriptRow, replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import { createConfiguredProviderFixture as configuredProvider } from "./fixtures/chat-completions";
@@ -16,6 +15,7 @@ import { onlySessionId } from "./saved-sessions";
 import {
   composerContains,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isComposerLine,
   isEmptyComposerLine,
@@ -95,7 +95,7 @@ async function launch(options: {
   /// Changes to fx's environment, such as `FX_MODEL: undefined`.
   env?: Record<string, string | undefined>;
 } = {}): Promise<Shell> {
-  const root = options.reuse?.root ?? mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
+  const root = options.reuse?.root ?? makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   if (!options.reuse) {
@@ -778,7 +778,7 @@ test.skipIf(!tmuxAvailable())("a /model choice wins over the launch's --model an
   await current.session.waitForPane((pane) => pane.includes("· plain"), 10_000);
   // This launch saved no turn yet, so the picker lists the first session only.
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -884,7 +884,7 @@ test.skipIf(!tmuxAvailable())("a /fast off choice wins over the launch's --fast 
   await current.session.sendText("/fast off");
   await current.session.waitForText("fast: off", 10_000);
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -923,7 +923,7 @@ async function resumedSpeedAfter(saveArgs: string, args: string, command: string
   await current.session.waitForText(notice, 10_000);
   // This launch saved no turn yet, so the picker lists the first session only.
   await current.session.sendText("/resume");
-  await current.session.waitForPane((pane) => pane.includes("enter resume"), 15_000);
+  await current.session.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15_000);
   await current.session.sendKeys("Enter");
   await current.session.waitForText("session resumed", 15_000);
   await current.session.waitForComposer(10_000);
@@ -1140,7 +1140,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
+  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=prompt_given_back query_bytes=1");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card closes the open /effort menu, and the prompt, not its query, comes back as the draft", async () => {
@@ -1175,7 +1175,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   await quit(current);
   // The card gives the prompt back before it opens the picker, and that
   // closes the menu first.
-  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=failed_prompt_restored query_bytes=1");
+  expect(readFileSync(current.trace, "utf8")).toContain("effort menu closed and its query cleared reason=prompt_given_back query_bytes=1");
 }, TIMEOUT);
 
 const ONE_PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -2007,7 +2007,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await session.sendKeys("C-u");
   await quit(current);
-  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=failed_prompt_restored menu=help query_bytes=0");
+  expect(readFileSync(current.trace, "utf8")).toContain("menu closed and its query cleared reason=prompt_given_back menu=help query_bytes=0");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("in the agent list, Space after a model name switches no model", async () => {
@@ -2163,14 +2163,22 @@ function showsDollarList(pane: string): boolean {
 test.skipIf(!tmuxAvailable())("a card's model picker closed over a $ draft gives the draft back with its $ list, unless Esc hid the list first", async () => {
   let gate = Promise.resolve();
   let asked = 0;
+  let reads = 0;
   const current = await launch({
     prepare: (workspace) => {
       const dir = join(workspace, ".agents", "skills", DOLLAR_SKILL);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "SKILL.md"), `---\nname: ${DOLLAR_SKILL}\ndescription: A skill for the menu test\n---\n\nbody\n`);
+      writeFileSync(join(workspace, "notes.txt"), "notes\n");
     },
     respond: (body) => {
       if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
+      // Each turn reads a file first, so it did work and keeps its prompt:
+      // only the person's draft comes back from the picker.
+      if (reads === asked) {
+        reads += 1;
+        return fakeGatewayToolCall(`quota_read_${reads}`, "read_file", { path: "notes.txt" });
+      }
       asked += 1;
       return gate.then(outOfCredits);
     },
@@ -2449,4 +2457,188 @@ test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+En
   expect(trace).toContain("open_model_catalog ignored reason=help_menu_active");
   expect(trace).toContain("open_model_catalog ignored reason=settings_menu_active");
   expect(trace).toContain("tab ignored reason=effort_menu_active");
+}, TIMEOUT);
+
+const CACHE_RESET_HINT = "(may reset prompt cache)";
+
+function effortConfirmationLines(scrollback: string, level: string, model: string): string[] {
+  const prefix = `Reasoning effort set to ${level} for ${model}`;
+  return scrollback.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes(prefix));
+}
+
+function hasAppendedCacheResetHint(line: string, level: string, model: string): boolean {
+  const escapedModel = model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`Reasoning effort set to ${level} for ${escapedModel}\\.?\\s+\\(may reset prompt cache\\)`).test(line);
+}
+
+test.skipIf(!tmuxAvailable())("/effort appends a cache-reset hint after a completed turn on a model without effort updates, omitting it on same-level changes and keeping Ctrl+T off-transcript", async () => {
+  const sonnet = "anthropic/claude-sonnet-4.5";
+  const current = await launch({
+    model: sonnet,
+    catalog: [{ ...catalog[0]!, id: sonnet }, catalog[1]!],
+    width: 200,
+    height: 30,
+  });
+  const { session, gateway } = current;
+
+  await session.sendText("/effort low");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to low for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+
+  // Command change to a different effective level.
+  await session.sendText("/effort high");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to high for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBe("high");
+
+  // Menu picker change to a different effective level.
+  await session.sendText("/effort");
+  await waitForEffortMenu(current, "high     current");
+  await session.sendLiteral("x");
+  await session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ x$/m.test(pane), 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to xhigh for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBe("xhigh");
+
+  // Running column picker change to a different effective level.
+  const statusLine = (pane: string) =>
+    pane.split("\n").map((line) => line.trimEnd()).findLast((line) => line.startsWith("auto · ")) ?? "";
+  await session.sendLiteral("/eff");
+  await session.sendKeys("Tab");
+  await session.waitForPane((pane) => /^┃ \/effort$/m.test(pane) && /^\s+default\s*$/m.test(pane), 5_000);
+  for (let step = 0; step < LEVELS.length; step++) {
+    const before = statusLine(await session.capturePane());
+    if (before === "auto · sonnet 4.5 · medium") break;
+    await session.sendKeys("Down");
+    await session.waitForPane((pane) => statusLine(pane) !== before, 5_000);
+  }
+  await session.waitForPane((pane) => statusLine(pane) === "auto · sonnet 4.5 · medium", 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes(`Reasoning effort set to medium for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(savedEffort(current)).toBe("medium");
+
+  // Same-level command must omit the cache-reset hint while keeping the confirmation text.
+  await session.sendText("/effort medium");
+  await session.waitForPane(
+    (pane) => count(pane, `Reasoning effort set to medium for ${sonnet}`) === 2 && /^┃ *$/m.test(pane),
+    5_000,
+  );
+  expect(savedEffort(current)).toBe("medium");
+
+  // Ctrl+T stays off-transcript and writes neither a confirmation nor the hint.
+  const beforeCtrlT = await session.captureFullScrollback();
+  await session.sendKeys("C-t");
+  await session.waitForPane((pane) => statusLine(pane) === "auto · sonnet 4.5 · high" && savedEffort(current) === "high", 5_000);
+  const afterCtrlT = await session.captureFullScrollback();
+
+  expect(gateway.requests).toHaveLength(1);
+  expect((JSON.parse(gateway.requests[0]!.body) as { reasoning?: string }).reasoning).toBe("low");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+
+  const reasoningLines = (text: string) =>
+    text.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes("Reasoning effort") || line.includes(CACHE_RESET_HINT));
+  expect(reasoningLines(afterCtrlT)).toEqual(reasoningLines(beforeCtrlT));
+
+  const lowLines = effortConfirmationLines(afterCtrlT, "low", sonnet);
+  const highLines = effortConfirmationLines(afterCtrlT, "high", sonnet);
+  const xhighLines = effortConfirmationLines(afterCtrlT, "xhigh", sonnet);
+  const mediumLines = effortConfirmationLines(afterCtrlT, "medium", sonnet);
+  expect(lowLines).toHaveLength(1);
+  expect(highLines).toHaveLength(1);
+  expect(xhighLines).toHaveLength(1);
+  expect(mediumLines).toHaveLength(2);
+
+  expect(lowLines[0]).not.toContain(CACHE_RESET_HINT);
+  expect(mediumLines[1]).not.toContain(CACHE_RESET_HINT);
+
+  expect(
+    {
+      command: hasAppendedCacheResetHint(highLines[0]!, "high", sonnet),
+      menu: hasAppendedCacheResetHint(xhighLines[0]!, "xhigh", sonnet),
+      column: hasAppendedCacheResetHint(mediumLines[0]!, "medium", sonnet),
+    },
+    `expected "${CACHE_RESET_HINT}" appended on each post-turn /effort change:\n` +
+      `  command: ${highLines[0]}\n  menu:    ${xhighLines[0]}\n  column:  ${mediumLines[0]}`,
+  ).toEqual({ command: true, menu: true, column: true });
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("/effort omits the cache-reset hint on an empty session and on a GPT-6 model with effort updates", async () => {
+  const sonnet = "anthropic/claude-sonnet-4.5";
+  const empty = await launch({
+    model: sonnet,
+    catalog: [{ ...catalog[0]!, id: sonnet }, catalog[1]!],
+    width: 200,
+    height: 30,
+  });
+  await empty.session.sendText("/effort low");
+  await empty.session.waitForPane((pane) => pane.includes(`Reasoning effort set to low for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  await empty.session.sendText("/effort high");
+  await empty.session.waitForPane((pane) => pane.includes(`Reasoning effort set to high for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  await empty.session.sendText("/effort");
+  await waitForEffortMenu(empty, "high     current");
+  await empty.session.sendLiteral("m");
+  await empty.session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ m$/m.test(pane), 5_000);
+  await empty.session.sendKeys("Enter");
+  await empty.session.waitForPane((pane) => pane.includes(`Reasoning effort set to medium for ${sonnet}`) && /^┃ *$/m.test(pane), 5_000);
+  expect(empty.gateway.requests).toHaveLength(0);
+  expect(savedEffort(empty)).toBe("medium");
+  const emptyScrollback = await empty.session.captureFullScrollback();
+  expect(readFileSync(empty.stderrPath, "utf8")).toBe("");
+  await quit(empty);
+
+  for (const level of ["low", "high", "medium"]) {
+    const lines = effortConfirmationLines(emptyScrollback, level, sonnet);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(CACHE_RESET_HINT);
+  }
+  expect(emptyScrollback).not.toContain(CACHE_RESET_HINT);
+
+  const gpt6 = "openai/gpt-6.1-sol";
+  const updating = await launch({
+    model: gpt6,
+    catalog: [{ ...catalog[0]!, id: gpt6 }, catalog[1]!],
+    width: 200,
+    height: 30,
+    respond: (body) => fakeGatewayFinalText(body.includes("second question") ? "ANSWER-2" : "ANSWER-1"),
+  });
+  await updating.session.sendText("/effort low");
+  await updating.session.waitForPane((pane) => pane.includes(`Reasoning effort set to low for ${gpt6}`) && /^┃ *$/m.test(pane), 5_000);
+  await updating.session.sendText("first question");
+  await updating.session.waitForReplyAndTurnEnd("ANSWER-1", 10_000);
+  await updating.session.waitForComposer(10_000);
+
+  await updating.session.sendText("/effort high");
+  await updating.session.waitForPane((pane) => pane.includes(`Reasoning effort set to high for ${gpt6}`) && /^┃ *$/m.test(pane), 5_000);
+  await updating.session.sendText("/effort");
+  await waitForEffortMenu(updating, "high     current");
+  await updating.session.sendLiteral("m");
+  await updating.session.waitForPane((pane) => pane.includes("Effort 1") && /^┃ m$/m.test(pane), 5_000);
+  await updating.session.sendKeys("Enter");
+  await updating.session.waitForPane((pane) => pane.includes(`Reasoning effort set to medium for ${gpt6}`) && /^┃ *$/m.test(pane), 5_000);
+
+  await updating.session.sendText("second question");
+  await updating.session.waitForReplyAndTurnEnd("ANSWER-2", 10_000);
+  await updating.session.waitForComposer(10_000);
+  const updatingScrollback = await updating.session.captureFullScrollback();
+  expect(readFileSync(updating.stderrPath, "utf8")).toBe("");
+  await quit(updating);
+
+  const req = (prompt: string) => updating.gateway.requests
+    .filter((request) => request.body.includes(prompt))
+    .map((request) => JSON.parse(request.body) as { prompt: unknown[]; reasoning?: string })[0]!;
+  expect(req("first question").reasoning).toBe("low");
+  expect(req("second question").reasoning).toBe("low");
+  expect(req("second question").prompt).toContainEqual({
+    role: "system",
+    content: "",
+    providerOptions: { openai: { reasoningEffortUpdate: "medium" } },
+  });
+  for (const level of ["low", "high", "medium"]) {
+    const lines = effortConfirmationLines(updatingScrollback, level, gpt6);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(CACHE_RESET_HINT);
+  }
+  expect(updatingScrollback).not.toContain(CACHE_RESET_HINT);
 }, TIMEOUT);

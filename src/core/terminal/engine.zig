@@ -27,9 +27,9 @@ const checkpoint_magic = "FXTE";
 pub fn supportsCheckpointRevision(revision: u16) bool {
     return revision >= checkpoint_legacy_revision and revision <= checkpoint_schema_revision;
 }
-pub const max_reply_effects: usize = 16;
-pub const max_reply_effect_bytes: usize = 256;
-pub const max_reply_effect_total_bytes: usize = 4096;
+const max_reply_effects: usize = 16;
+const max_reply_effect_bytes: usize = 256;
+const max_reply_effect_total_bytes: usize = 4096;
 const max_csi_params: usize = 16;
 const max_csi_intermediates: usize = 2;
 /// The longest OSC or DCS payload the engine reads. A longer one fails the
@@ -51,13 +51,13 @@ const hyperlink_compact_interval: usize = 256;
 const max_hyperlink_pool_bytes: usize = 4 * 1024 * 1024;
 const max_combining_pool_bytes: usize = 4 * 1024 * 1024;
 
-pub const FeedMode = enum {
+const FeedMode = enum {
     native_live,
     tmux_live,
     journal_replay,
 };
 
-pub const ProtocolReply = struct {
+const ProtocolReply = struct {
     bytes: []u8,
 };
 
@@ -1253,7 +1253,7 @@ pub const Grid = struct {
         if (self.rows != other.rows or self.cols != other.cols) return false;
         if (self.cursor_row != other.cursor_row or self.cursor_col != other.cursor_col or
             self.pending_wrap != other.pending_wrap or self.autowrap != other.autowrap or
-            !self.current_style.eql(other.current_style)) return false;
+            !stylesEqual(self, self.current_style, other, other.current_style)) return false;
         var row: u16 = 1;
         while (row <= self.rows) : (row += 1) {
             var col: u16 = 1;
@@ -2557,6 +2557,65 @@ pub const Grid = struct {
         if (!active_style.eql(.{})) try out.writeAll("\x1b[0m");
     }
 
+    /// Whether columns `1..end_col` of `row` contain a multi-codepoint cluster
+    /// whose column width terminals disagree on (ZWJ emoji, variation selector
+    /// sequence, or regional-indicator flag). Single-codepoint ambiguous UI
+    /// chrome such as bullets and box-drawing rails are excluded so mid-row
+    /// `document_append` keeps streaming without rewriting every bullet/tool row.
+    pub fn hasDisputedSequenceInPrefix(self: Grid, row: u16, end_col: u16) bool {
+        if (row == 0 or row > self.rows or end_col == 0) return false;
+        const limit = @min(end_col, self.cols);
+        const base = self.rowBase(row);
+        var col: u16 = 1;
+        while (col <= limit) : (col += 1) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) continue;
+            if (display_width.isRegionalIndicator(cell.codepoint)) return true;
+            if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| {
+                if (std.mem.find(u8, suffix, "\u{200D}") != null or hasVariationSelector(suffix)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Writes columns `1..end_col` of `row` contiguously from the current
+    /// cursor (expected at column 1 with default SGR), then resets any active
+    /// SGR and restores `self.current_style.hyperlink_id`.
+    pub fn writeRowPrefix(self: Grid, row: u16, end_col: u16, out: *std.Io.Writer) !void {
+        if (row == 0 or row > self.rows or end_col == 0) return;
+        const limit = @min(end_col, self.cols);
+        const base = self.rowBase(row);
+        var cur_style: Style = .{};
+        var cur_hyperlink: u32 = self.current_style.hyperlink_id;
+        var col: u16 = 1;
+        while (col <= limit) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) {
+                col += 1;
+                continue;
+            }
+            if (!cell.style.eql(cur_style)) {
+                try emitSgrTransition(out, cell.style);
+                cur_style = cell.style;
+            }
+            if (cell.style.hyperlink_id != cur_hyperlink) {
+                try emitHyperlinkTransition(out, self, cur_hyperlink, cell.style.hyperlink_id);
+                cur_hyperlink = cell.style.hyperlink_id;
+            }
+            try emitCodepoint(out, cell.codepoint);
+            if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| {
+                try out.writeAll(suffix);
+            }
+            col += cell.width;
+        }
+        if (!cur_style.eql(.{})) {
+            try out.writeAll("\x1b[0m");
+        }
+        if (cur_hyperlink != self.current_style.hyperlink_id) {
+            try emitHyperlinkTransition(out, self, cur_hyperlink, self.current_style.hyperlink_id);
+        }
+    }
+
     /// Re-emit the occupied margin glyph without advancing, restoring lazy wrap
     /// after cursor addressing. The caller enables autowrap and resumes source
     /// presentation after this sequence; no terminal state is mutated here.
@@ -2573,7 +2632,7 @@ pub const Grid = struct {
         try out.print("\x1b[{d};{d}H", .{ row, col });
         try emitSgrTransition(out, cell.style);
         // From the link the terminal holds, which an SGR reset keeps, so a
-        // close goes out only when a link is open (FXC-3787).
+        // close goes out only when a link is open.
         try emitHyperlinkTransition(out, self, self.current_style.hyperlink_id, cell.style.hyperlink_id);
         try emitCodepoint(out, cell.codepoint);
         if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| try out.writeAll(suffix);
@@ -2622,8 +2681,8 @@ pub const Grid = struct {
     }
 
     test "append pending wrap restore closes a link only when one is open" {
-        // FXC-3787: the restore wrote a link close before an unlinked margin
-        // cell with no link open, once for each append after a full row.
+        // The restore writes no link close before an unlinked margin cell
+        // with no link open, on any append after a full row.
         const alloc = std.testing.allocator;
         const open = "\x1b]8;;https://example.com\x1b\\";
         const close = "\x1b]8;;\x1b\\";
@@ -2775,19 +2834,19 @@ pub const Grid = struct {
         bottom_row: u16,
         out: *std.Io.Writer,
     ) !void {
-        return diffBandHoldingLink(prev, next, top_row, bottom_row, prev.current_style.hyperlink_id, out);
+        return diffBandHoldingStyle(prev, next, top_row, bottom_row, prev.current_style, out);
     }
 
-    /// `diffBand` for a terminal that holds `held_link`, 0 for none, where
-    /// `prev` may not know it: a band written earlier in the same frame
-    /// closed the link `prev` holds. A close goes out only while the terminal
-    /// holds a link, and the band leaves none open (FXC-3804).
-    pub fn diffBandHoldingLink(
+    /// `diffBand` for a terminal that holds `held_style`, where `prev` may not
+    /// know it: an earlier band in the same frame reset SGR and closed any open
+    /// link, leaving `.{}`. A link close goes out only while the terminal holds
+    /// a link, and the band leaves both SGR and hyperlink reset.
+    pub fn diffBandHoldingStyle(
         prev: Grid,
         next: Grid,
         top_row: u16,
         bottom_row: u16,
-        held_link: u32,
+        held_style: Style,
         out: *std.Io.Writer,
     ) !void {
         std.debug.assert(prev.rows == next.rows);
@@ -2796,11 +2855,8 @@ pub const Grid = struct {
         const top = @max(top_row, 1);
         const bot = @min(bottom_row, next.rows);
 
-        // Only the link follows what the terminal holds. The pen stays the
-        // model's, link included, so a later band's first cell with another
-        // link, or none, still writes its style after an earlier band reset.
-        var cur_style = prev.current_style;
-        var cur_hyperlink = held_link;
+        var cur_style = held_style;
+        var cur_hyperlink = held_style.hyperlink_id;
         var r: u16 = top;
         while (r <= bot) : (r += 1) {
             const prev_base = prev.rowBase(r);
@@ -2824,13 +2880,14 @@ pub const Grid = struct {
                 try out.writeAll("\x1b]8;;\x1b\\");
                 cur_hyperlink = 0;
             }
+            var erase_tail = false;
             if (rowHasUncertainWidth(prev, r) or rowHasUncertainWidth(next, r)) {
                 // A row with a cell whose width terminals disagree on is
                 // written whole: erased from its first column, then every cell
                 // of it. What the terminal then shows depends only on these
                 // bytes, so once it takes all of them the row is whole, as any
                 // other row is, and a cut never makes fx distrust a row above
-                // the one it fell in (FXC-3248).
+                // the one it fell in.
                 if (!cur_style.eql(.{})) {
                     try out.writeAll("\x1b[0m");
                     cur_style = .{};
@@ -2840,6 +2897,30 @@ pub const Grid = struct {
                 last = lastWrittenColumn(next, r);
                 if (last == 0) continue;
             } else {
+                const target_last = lastWrittenColumn(next, r);
+                if (last > target_last) {
+                    // Trailing default-blank cells erase cleanly with EL 0 so
+                    // shortened or cleared rows never emit trailing literal
+                    // spaces or leave default-fg attributes on empty rows.
+                    if (target_last == 0) {
+                        if (!cur_style.eql(.{})) {
+                            try out.writeAll("\x1b[0m");
+                            cur_style = .{};
+                        }
+                        try out.print("\x1b[{d};1H\x1b[K", .{r});
+                        continue;
+                    }
+                    if (target_last < first) {
+                        if (!cur_style.eql(.{})) {
+                            try out.writeAll("\x1b[0m");
+                            cur_style = .{};
+                        }
+                        try out.print("\x1b[{d};{d}H\x1b[K", .{ r, first });
+                        continue;
+                    }
+                    erase_tail = true;
+                    last = target_last;
+                }
                 try out.print("\x1b[{d};{d}H", .{ r, first });
                 // Repainting one wide glyph across another can leave both
                 // cells blank on real terminals unless the old span is
@@ -2873,11 +2954,11 @@ pub const Grid = struct {
                 }
                 const suffix = next.combiningSuffix(cell.combining_suffix_id);
                 const guard_margin_suffix = !prev.autowrap and
-                    cell.width == 2 and
-                    col + 1 == next.cols and
-                    suffix != null;
-                // With DECAWM disabled, terminals can drop suffix codepoints
-                // from a display unit whose base ends at the right margin.
+                    suffix != null and
+                    col + cell.width - 1 == next.cols;
+                // With DECAWM disabled, terminals (including tmux) can drop
+                // suffix codepoints or attach them to col - 1 when a base cell
+                // ends at the right margin without setting pending wrap.
                 if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
                 const disputed_width = suffix != null and hasVariationSelector(suffix.?);
                 // A terminal that draws this glyph one cell narrow never writes
@@ -2898,6 +2979,17 @@ pub const Grid = struct {
                     try out.print("\x1b[{d}G", .{col});
                 }
             }
+            if (erase_tail) {
+                if (cur_hyperlink != 0) {
+                    try out.writeAll("\x1b]8;;\x1b\\");
+                    cur_hyperlink = 0;
+                }
+                if (!cur_style.eql(.{})) {
+                    try out.writeAll("\x1b[0m");
+                    cur_style = .{};
+                }
+                try out.writeAll("\x1b[K");
+            }
         }
 
         if (!cur_style.eql(.{})) {
@@ -2906,6 +2998,75 @@ pub const Grid = struct {
         if (cur_hyperlink != 0) {
             try out.writeAll("\x1b]8;;\x1b\\");
         }
+    }
+
+    /// Returns true if `row` (1-based) contains any non-blank cell.
+    pub fn rowHasContent(self: Grid, row: u16) bool {
+        if (row == 0 or row > self.rows) return false;
+        return lastWrittenColumn(self, row) > 0;
+    }
+
+    /// Writes a single row from column 1 to its last non-blank column without
+    /// emitting any absolute cursor row address (`CUP`), for provisional
+    /// launch frames rendered relative to the shell's cursor.
+    pub fn writeRowRelative(self: Grid, row: u16, out: *std.Io.Writer) !void {
+        try out.writeAll("\r\x1b[0m\x1b[K");
+        if (row == 0 or row > self.rows) return;
+        const last = lastWrittenColumn(self, row);
+        if (last == 0) return;
+
+        const base = self.rowBase(row);
+        var cur_style: Style = .{};
+        var cur_hyperlink: u32 = 0;
+        var col: u16 = 1;
+        var after_regional_indicator = false;
+        while (col <= last) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) {
+                col += 1;
+                continue;
+            }
+            if (!cell.style.eql(cur_style)) {
+                try emitSgrTransition(out, cell.style);
+                cur_style = cell.style;
+            }
+            if (cell.style.hyperlink_id != cur_hyperlink) {
+                try emitHyperlinkTransition(out, self, cur_hyperlink, cell.style.hyperlink_id);
+                cur_hyperlink = cell.style.hyperlink_id;
+            }
+            if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
+            if (after_regional_indicator and display_width.isRegionalIndicator(cell.codepoint)) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+            const suffix = self.combiningSuffix(cell.combining_suffix_id);
+            const guard_margin_suffix = !self.autowrap and
+                suffix != null and
+                col + cell.width - 1 == self.cols;
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
+            const disputed_width = suffix != null and hasVariationSelector(suffix.?);
+            if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
+            try emitCodepoint(out, cell.codepoint);
+            after_regional_indicator = display_width.isRegionalIndicator(cell.codepoint);
+            if (suffix) |bytes| {
+                try out.writeAll(bytes);
+            }
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7l");
+            col += cell.width;
+            if (col <= last and disputed_width) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+        }
+        if (!cur_style.eql(.{})) try out.writeAll("\x1b[0m");
+        if (cur_hyperlink != 0) try out.writeAll("\x1b]8;;\x1b\\");
+    }
+
+    /// Shifts every row down by `shift` rows, clearing the top `shift` rows,
+    /// and shifts the cursor row by the same amount. Used when a provisional
+    /// launch settles onto its true physical `owned_top_row`.
+    pub fn shiftRowsDown(self: *Grid, shift: u16) void {
+        if (shift == 0 or self.rows == 0) return;
+        self.scrollDown(1, self.rows, shift);
+        self.cursor_row = @min(self.rows, self.cursor_row +| shift);
     }
 
     /// Dump the full grid as `| row |\n` lines for golden assertions.
@@ -3658,8 +3819,18 @@ fn physicalRowIndex(origin: u16, logical_row: u16, rows: u16) usize {
     return if (index < rows) index else index - rows;
 }
 
+fn stylesEqual(a_grid: Grid, a: Style, b_grid: Grid, b: Style) bool {
+    if (!a.fg.eql(b.fg) or !a.bg.eql(b.bg) or !a.flags.eql(b.flags)) return false;
+    if (a.hyperlink_id == 0 or b.hyperlink_id == 0) return a.hyperlink_id == b.hyperlink_id;
+    const a_url = a_grid.hyperlinkUrl(a.hyperlink_id) orelse return false;
+    const b_url = b_grid.hyperlinkUrl(b.hyperlink_id) orelse return false;
+    const a_params = a_grid.hyperlinkParams(a.hyperlink_id) orelse return false;
+    const b_params = b_grid.hyperlinkParams(b.hyperlink_id) orelse return false;
+    return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
+}
+
 fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
-    if (a.codepoint != b.codepoint or a.width != b.width or !a.style.eql(b.style)) {
+    if (a.codepoint != b.codepoint or a.width != b.width or !stylesEqual(a_grid, a.style, b_grid, b.style)) {
         return false;
     }
     if (a.combining_suffix_id == 0 or b.combining_suffix_id == 0) {
@@ -3669,12 +3840,7 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
         const b_suffix = b_grid.combiningSuffix(b.combining_suffix_id) orelse return false;
         if (!std.mem.eql(u8, a_suffix, b_suffix)) return false;
     }
-    if (a.style.hyperlink_id == 0) return true;
-    const a_url = a_grid.hyperlinkUrl(a.style.hyperlink_id) orelse return false;
-    const b_url = b_grid.hyperlinkUrl(b.style.hyperlink_id) orelse return false;
-    const a_params = a_grid.hyperlinkParams(a.style.hyperlink_id) orelse return false;
-    const b_params = b_grid.hyperlinkParams(b.style.hyperlink_id) orelse return false;
-    return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
+    return true;
 }
 
 /// Whether a cell's combining suffix holds VS15 or VS16, which terminals
@@ -3758,7 +3924,7 @@ fn applyHyperlinkRemap(style: *Style, remap: []const u32) void {
 
 /// Transitions between OSC 8 hyperlinks without closing a valid active link
 /// first. `prev_id` is the link the terminal holds, 0 for none: a close goes
-/// out only when it holds one (FXC-3787).
+/// out only when it holds one.
 fn emitHyperlinkTransition(out: *std.Io.Writer, grid: Grid, prev_id: u32, next_id: u32) !void {
     // OSC 8 permits opening a new link without explicitly closing the active one.
     if (next_id == 0) {
@@ -3983,8 +4149,6 @@ test "with colors off, a 38, 48, or 58 cut short takes only itself, as applySgr 
     }
 }
 
-// From #6048's review (FXC-4316): an OSC 8 with no second `;` links
-// nothing on the terminal, but the neutral writer dropped it as a link.
 test "with styles off, an OSC 8 that the terminal reads as no link passes as any other sequence" {
     const cases = [_]struct { in: []const u8, none: []const u8 }{
         .{ .in = "a\x1b]8;id=1\x07b", .none = "a\x1b]8;id=1\x07b" },
@@ -3992,7 +4156,7 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
-        // From #6516's deep review (FXC-4757): a whole OSC 8 that opens no
+        // A whole OSC 8 that opens no
         // link must not stop the links after it from being taken out.
         .{ .in = "a\x1b]8;id=1\x07b\x1b]8;;https://a.example\x07c\x1b]8;;\x07d", .none = "a\x1b]8;id=1\x07bcd" },
         .{ .in = "a\x1b]8;id=1\x1b\\b\x1b]8;;https://a.example\x1b\\c\x1b]8;;\x1b\\d", .none = "a\x1b]8;id=1\x1b\\bcd" },
@@ -4010,9 +4174,6 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
     }
 }
 
-// From #6088's review (FXC-4340): the neutral writer ended an OSC 8 at an ESC
-// that no `\` follows, where the terminal reads on to its BEL or ST, so it
-// kept the link's opener and left the link open.
 test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
     const cases = [_]struct { in: []const u8, none: []const u8 }{
         .{ .in = "\x1b]8;;https://a.example\x1b[31m\x07x\x1b]8;;\x07", .none = "x" },
@@ -4032,9 +4193,6 @@ test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
     }
 }
 
-// From #6186's deep review (FXC-4608): each OSC 8 opener that no BEL or ST
-// ends read on to the end of the bytes, so many of them took quadratic time.
-// Twice the openers read at most twice the bytes.
 test "with styles off, many OSC 8 openers that nothing ends are read in linear time" {
     for ([_]RawStyles{ .none, .no_colors }) |styles| {
         var read: [2]usize = undefined;
@@ -5349,10 +5507,6 @@ test "SGR truecolor 38;2;R;G;B" {
     try testing.expect(c.style.fg.eql(.{ .rgb = .{ .r = 10, .g = 20, .b = 30 } }));
 }
 
-// From #6135's gate (FXC-4359): SGR 58, the underline color, took none of its
-// color's operands, so the 3 of `58;5;3` turned italic on, and the 1;2;3 of
-// `58;2;1;2;3` bold, dim, and italic. The grid draws no underline color, so 58
-// takes its operands as 38 and 48 do and changes nothing.
 test "SGR 58 takes its color's operands and sets no attribute" {
     const cases = [_]struct { in: []const u8, want: Style }{
         .{ .in = "\x1b[58;5;3mx", .want = .{} },
@@ -5532,7 +5686,10 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
     try Grid.diffBand(prev, next, 1, 1, &diff.writer);
-    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[4X") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[3X") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[K") != null);
+    try prev.feed(diff.written());
+    try expectRow(prev, 1, "  日B");
 
     // A flag's width is one terminals disagree on, so its row is erased and
     // written whole instead (`uncertainWidthCell`).
@@ -6200,7 +6357,6 @@ test "a grid that drops what passes its limits draws on past a long link, string
 }
 
 test "a string a grid drops ends where a terminal ends it, in any reads, and the next link works" {
-    // From #4644's review: the drop's edges had no tests of their own.
     const alloc = testing.allocator;
     const past = text_utils.repeat("x", max_string_bytes + 8);
     const close = "\x1b]8;;\x1b\\";
@@ -6247,9 +6403,8 @@ test "a string a grid drops ends where a terminal ends it, in any reads, and the
 }
 
 test "a link opener too long to keep ends the link open before it, in any reads" {
-    // From #4772's ship gate: a dropped opener applied nothing, so the text
-    // after it kept the link open before it, and drew linked to an address
-    // that is not its own.
+    // A dropped opener still ends the link before it, or the text after it
+    // would draw linked to an address that is not its own.
     const alloc = testing.allocator;
     const past = text_utils.repeat("x", max_string_bytes + 8);
     const short = "\x1b]8;;https://short.example\x1b\\";
@@ -6285,7 +6440,6 @@ test "a link opener too long to keep ends the link open before it, in any reads"
 }
 
 test "a link the pool cannot hold fails a strict grid, and draws unlinked in a grid that drops" {
-    // From #4644's review: a full pool failed the feed even under `.drop`.
     const alloc = testing.allocator;
     // Each link holds its own cell, so compacting the pool frees none, and
     // the longest links fill its bytes after about a thousand.
@@ -6701,7 +6855,7 @@ test "OSC 10 sets the default text color the grid records, OSC 110 clears it, an
     // A query or a color form fx never writes keeps the record.
     try grid.feed("\x1b]10;?\x1b\\\x1b]10;rgb:ff/ff/ff\x07\x1b]10;#zzzzzz\x07");
     // `std.fmt.parseInt` reads a sign and underscores; a color holds six hex
-    // digits and nothing else (deep review of #6470: F1).
+    // digits and nothing else.
     try grid.feed("\x1b]10;#+12345\x07\x1b]10;#12_345\x07");
     try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
     var copy = try Grid.init(testing.allocator, 10, 2);
@@ -6722,4 +6876,103 @@ test "rowsMatch is false for a row outside either grid, row 0 included" {
     try std.testing.expect(Grid.rowsMatch(a, b, 1));
     try std.testing.expect(!Grid.rowsMatch(a, b, 0));
     try std.testing.expect(!Grid.rowsMatch(a, b, 3));
+}
+
+test "diffBand positions cursor accurately after decomposed kana combining marks" {
+    var prev = try Grid.init(testing.allocator, 40, 1);
+    defer prev.deinit();
+    try prev.feed("か\u{3099}き\u{3099}く\u{3099}");
+    // Three two-cell kana with combining marks occupy columns 1..6; next col is 7.
+    try testing.expectEqual(@as(u16, 7), prev.cursor_col);
+    try testing.expectEqualStrings("\u{3099}", prev.combiningSuffix(prev.cellAt(1, 1).?.combining_suffix_id).?);
+
+    var next = try Grid.init(testing.allocator, 40, 1);
+    defer next.deinit();
+    try next.feed("か\u{3099}き\u{3099}く\u{3099}け\u{3099}こ\u{3099} and tail");
+
+    var diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    // Must resume at column 7 right after く\u{3099}, never drifted to column 13.
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;7H") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;13H") == null);
+
+    try prev.feed(diff.written());
+    try expectRow(prev, 1, "か\u{3099}き\u{3099}く\u{3099}け\u{3099}こ\u{3099} and tail");
+}
+
+test "diffBand erases trailing default-blank cells with EL instead of literal spaces" {
+    // Shortening a long line emits ESC[K rather than writing trailing space cells.
+    var prev = try Grid.init(testing.allocator, 30, 2);
+    defer prev.deinit();
+    try prev.feed("\x1b[1;1H  long previous content here!\x1b[2;1H\x1b[38;5;245mstyled row to clear\x1b[0m");
+
+    var next = try Grid.init(testing.allocator, 30, 2);
+    defer next.deinit();
+    try next.feed("\x1b[1;1H  short");
+
+    var diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 2, &diff.writer);
+
+    // Row 1 writes "short" then ESC[K (no run of 10+ trailing literal spaces).
+    try testing.expect(std.mem.find(u8, diff.written(), "short\x1b[K") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "          ") == null);
+    // Row 2 clears from col 1 with ESC[K rather than spaces.
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[2;1H\x1b[K") != null);
+
+    try prev.feed(diff.written());
+    try expectRow(prev, 1, "  short");
+    try expectRow(prev, 2, "");
+}
+
+test "rowsMatchAt and sameVisibleState match identical OSC 8 hyperlinks across grids with different pool IDs" {
+    var shadow = try Grid.init(testing.allocator, 24, 3);
+    defer shadow.deinit();
+    try shadow.feed(
+        "\x1b[1;1H\x1b]8;id=fx-1;https://example.com/1\x1b\\link 1\x1b]8;;\x1b\\" ++
+            "\x1b[2;1H\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\",
+    );
+
+    var expected = try Grid.init(testing.allocator, 24, 3);
+    defer expected.deinit();
+    try expected.feed("\x1b[1;1H\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\");
+
+    // Different grids assign independent pool IDs (2 vs 1) for the same link.
+    try testing.expect(shadow.cellAt(2, 1).?.style.hyperlink_id != expected.cellAt(1, 1).?.style.hyperlink_id);
+    try testing.expect(Grid.rowsMatchAt(expected, 1, shadow, 2));
+
+    var other = try Grid.init(testing.allocator, 24, 3);
+    defer other.deinit();
+    try other.feed("\x1b[1;1H\x1b]8;id=fx-1;https://example.com/1\x1b\\x\x1b]8;;\x1b\\");
+    try other.feed("\x1b[1;1H\x1b[2K\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\");
+    try testing.expect(other.cellAt(1, 1).?.style.hyperlink_id != expected.cellAt(1, 1).?.style.hyperlink_id);
+    try testing.expect(expected.sameVisibleState(other));
+}
+
+test "long reply burst: diffBand and writeRowRelative guard single-width combining mark at right margin with DECAWM" {
+    const alloc = testing.allocator;
+    var prev = try Grid.init(alloc, 10, 2);
+    defer prev.deinit();
+    prev.autowrap = false;
+
+    var next = try Grid.init(alloc, 10, 2);
+    defer next.deinit();
+    try next.feed("12345678 a\u{0308}");
+
+    var diff: std.Io.Writer.Allocating = .init(alloc);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
+
+    try prev.feed(diff.written());
+    try testing.expectEqual(@as(u21, 'a'), prev.cellAt(1, 10).?.codepoint);
+    try testing.expectEqualStrings("\u{0308}", prev.combiningSuffix(prev.cellAt(1, 10).?.combining_suffix_id).?);
+    try testing.expectEqual(@as(u32, 0), prev.cellAt(1, 9).?.combining_suffix_id);
+
+    next.autowrap = false;
+    var rel: std.Io.Writer.Allocating = .init(alloc);
+    defer rel.deinit();
+    try next.writeRowRelative(1, &rel.writer);
+    try testing.expect(std.mem.find(u8, rel.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
 }

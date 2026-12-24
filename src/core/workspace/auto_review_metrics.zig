@@ -6,6 +6,7 @@
 //! clear, so a session of cleared commands can't push out the one that was
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
@@ -13,15 +14,15 @@ const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 
-pub const recent_capacity: usize = 64;
-pub const held_capacity: usize = 32;
-pub const max_tool_name_len: usize = 64;
-pub const max_action_kind_len: usize = 16;
-pub const max_reason_len: usize = 48;
+pub const recent_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 64;
+pub const held_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 8 else 32;
+const max_tool_name_len: usize = 64;
+const max_action_kind_len: usize = 16;
+const max_reason_len: usize = 48;
 /// Bytes kept of the reviewed command, file path, or tool arguments.
-pub const max_action_len: usize = 240;
+const max_action_len: usize = 240;
 /// Bytes kept of the reviewer's rationale.
-pub const max_rationale_len: usize = 1024;
+const max_rationale_len: usize = 1024;
 
 /// Sends kept for one review, as the review's own log keeps them
 /// (`auto_classifier.AttemptLog.capacity`): two minutes of tries can send
@@ -29,19 +30,21 @@ pub const max_rationale_len: usize = 1024;
 /// the rest.
 pub const max_attempts: usize = 16;
 /// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
-pub const max_error_name_len: usize = 40;
+const max_error_name_len: usize = 40;
 /// Bytes kept of AI Gateway's reason for a refused send, as the review's
 /// own log keeps it (`review_retry.max_gateway_reason_bytes`).
-pub const max_gateway_reason_len: usize = 160;
+const max_gateway_reason_len: usize = 160;
 
 /// What one send to the reviewer returned.
-pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
 
 /// One send to the reviewer: its result, how long it took, and for a failed
 /// send what failed.
 pub const Attempt = struct {
     result: AttemptResult,
     elapsed_ms: u32,
+    /// Unix time in milliseconds when this send started; 0 when unknown.
+    started_at_ms: i64 = 0,
     error_name_buf: [max_error_name_len]u8 = @splat(0),
     error_name_len: u8 = 0,
     /// The reviewer's HTTP status, or 0 when none came.

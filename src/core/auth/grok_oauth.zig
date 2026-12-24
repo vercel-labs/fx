@@ -720,7 +720,9 @@ fn requestRefreshToken(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGrokOAuthResponse;
     const object = parsed.value.object;
-    const access_token = try dupeRequiredString(alloc, object, "access_token");
+    const access_token_val = object.get("access_token") orelse return error.InvalidGrokOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGrokOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = if (object.get("refresh_token")) |value| blk: {
         if (value != .string or value.string.len == 0) return error.InvalidGrokOAuthResponse;
@@ -802,7 +804,7 @@ fn fetchAccountId(
     access_token: []const u8,
     outlives_cancel: bool,
 ) ![]u8 {
-    // userinfo has no personal identity for a Team token (#461).
+    // userinfo has no personal identity for a Team token.
     if (try teamPrincipalId(alloc, access_token)) |team_id| return team_id;
 
     const endpoint_url = try configuredEndpoint(alloc, e2e_userinfo_url_env, userinfo_url);
@@ -1085,7 +1087,7 @@ fn testAccessToken(alloc: Allocator, payload: []const u8) ![]u8 {
 }
 
 /// A userinfo endpoint that counts its requests. With `refuse_all` it answers
-/// 403, as the reporters of #461 say xAI's does for a Team token.
+/// 403, as xAI's does for a Team token.
 const TestUserInfo = struct {
     refuse_all: bool,
     requests: usize = 0,

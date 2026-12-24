@@ -40,7 +40,7 @@ pub fn loadVisibleSkillsForTool(
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
     const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
-    return skill_runtime.loadDiscoveryWithMods(
+    return skill_runtime.loadVisibleSkills(
         alloc,
         workspace_root,
         home,
@@ -273,7 +273,7 @@ pub fn looksLikeInstallCommand(input: []const u8) bool {
     return looksLikeSkillsInstallCommand(std.mem.trim(u8, input, " \t\r\n"));
 }
 
-pub fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
+fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
     try skill_contract.validateManagedSkillName(name);
 
     var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), skills_dir, .{});
@@ -281,7 +281,7 @@ pub fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
     try dir.deleteTree(io_mod.getIo(), name);
 }
 
-pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u8) ![]const u8 {
+fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u8) ![]const u8 {
     try skill_contract.validateManagedSkillName(name);
 
     try io_mod.makeDirRecursive(skills_dir);
@@ -1261,7 +1261,7 @@ test "fx loads skills only from its own folders and the .agents folders" {
     const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx/skills" });
     defer alloc.free(managed);
 
-    var discovery = try skill_runtime.loadDiscoveryWithMods(alloc, workspace, home, managed, root_policy);
+    var discovery = try skill_runtime.loadVisibleSkills(alloc, workspace, home, managed, root_policy);
     defer discovery.deinit(alloc);
 
     for (folders) |folder| {
@@ -1894,7 +1894,7 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
     try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
 }
 
-test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
+test "installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -2394,10 +2394,6 @@ test "built-in skills command refuses to remove compatibility roots" {
         },
         else => return error.TestExpectedEqual,
     }
-}
-
-test "a mod skill root is not a workspace root" {
-    for (workspace_roots) |root| try std.testing.expect(root.source != .mod);
 }
 
 const copy_race_threads = 8;

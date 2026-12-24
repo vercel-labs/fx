@@ -416,7 +416,7 @@ fn setChildDefaults(io: std.Io) void {
 }
 
 /// Why a child that `spawnOutliving` starts must outlive fx.
-pub const Outlives = enum {
+const Outlives = enum {
     /// The shared MCP owner serves every fx on the profile; it stops the
     /// servers only a session held when that session's connection ends.
     mcp_owner,
@@ -1124,6 +1124,7 @@ fn groupLives(pid: std.posix.pid_t) bool {
 }
 
 var seen_pid: std.atomic.Value(std.posix.pid_t) = .init(0);
+var seen_event: std.Io.Event = .unset;
 var seen_listed: std.atomic.Value(bool) = .init(false);
 var seen_int: ?std.posix.Sigaction.handler_fn = null;
 var seen_hup: ?std.posix.Sigaction.handler_fn = null;
@@ -1137,6 +1138,7 @@ fn recordListing(pid: std.posix.pid_t) void {
     std.posix.sigaction(.HUP, null, &hup_action);
     seen_hup = hup_action.handler.handler;
     seen_pid.store(pid, .seq_cst);
+    seen_event.set(std.testing.io);
 }
 
 /// Puts the `fx mcp call` access of an outer fx's command, and one other
@@ -1262,7 +1264,7 @@ test "a child given a changed copy of fx's environment gets none of the fx mcp c
     var outer = try OuterAccess.set();
     defer outer.restore();
     io_mod.setEnvironMap(&outer.view);
-    // As `fx mod add` gives git and `fx doctor` gives gh: fx's environment and a name of the caller's own.
+    // As `fx doctor` gives gh: fx's environment and a name of the caller's own.
     var given = try io_mod.cloneEnvironMap(std.testing.allocator);
     defer given.deinit();
     try given.put("PROCESS_DOOR_TEST_GIVEN", "given");
@@ -1384,15 +1386,15 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
     const Stopper = struct {
         fn run(abort: *std.atomic.Value(bool)) void {
             // Waits for the run to list its group; the test's 10 s limit ends a
-            // run that never does, and a run that fails first sets `abort`.
-            while (seen_pid.load(.seq_cst) == 0) {
-                if (abort.load(.seq_cst)) return;
-                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch return;
-            }
+            // run that never does, and a run that exits first sets `abort` and
+            // `seen_event`.
+            seen_event.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return;
+            if (abort.load(.seq_cst) or seen_pid.load(.seq_cst) == 0) return;
             stopAll();
         }
     };
     seen_pid.store(0, .seq_cst);
+    seen_event = .unset;
     test_after_listing = recordListing;
     defer test_after_listing = null;
     defer resetStopForTest();
@@ -1403,8 +1405,11 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
         // Joins the stopper on each exit, before the stop is reset above, so
         // it never calls stopAll after this test ends.
         const thread = try std.Thread.spawn(.{}, Stopper.run, .{&abort});
-        defer thread.join();
-        errdefer abort.store(true, .seq_cst);
+        defer {
+            abort.store(true, .seq_cst);
+            seen_event.set(std.testing.io);
+            thread.join();
+        }
         break :result try run(std.testing.allocator, std.testing.io, .{
             .argv = &.{ "/bin/sh", "-c", "sleep 30 & sleep 30" },
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } },

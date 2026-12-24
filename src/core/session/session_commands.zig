@@ -200,7 +200,6 @@ fn postCommitResolutionError(
             .manual_backup_available,
             .private_state_permissions_tightened,
             .reserved_provider_id,
-            .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
             => {},
@@ -347,7 +346,7 @@ pub fn Commands(comptime App: type) type {
         fn statusSnapshot(app: *App, agent: *AppAgent, preferred: ?types.CredentialSource, settings_error: ?[]const u8) !info_panel.Snapshot {
             const provider = provider_runtime.providerOf(app, agent);
             const auth = app.auth.statusSnapshot(provider, preferred);
-            const auth_help = try auth.missingHelpFor(app.alloc, .interactive, provider_runtime.configuredDefinition(app, provider));
+            const auth_help = try auth.missingHelpFor(app.alloc, .interactive);
             defer if (auth_help) |text| app.alloc.free(text);
             const fx_home = try profile_paths.activeRoot(app.alloc, io_mod.homeDir());
             defer if (fx_home) |path| app.alloc.free(path);
@@ -484,12 +483,15 @@ pub fn Commands(comptime App: type) type {
                 return;
             }
 
+            const wait_gen = activeMissingModelWaitGeneration(agent);
             const resolved = (try resolveModelQuery(app, query)) orelse {
                 // No catalog is loaded yet: the query waits for the load off
-                // the input loop, and `applyHeldModelQuery` finishes it. When
-                // no load can start, it resolves now against what fx has.
+                // the input loop, and `applyHeldModelQuery` finishes it against
+                // the exact wait generation captured here.
                 if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
-                    if (!try app.holdModelQueryForCatalog(query)) return applyHeldModelQuery(app, agent, query);
+                    if (!try app.holdModelQueryForCatalog(query, wait_gen)) {
+                        return applyHeldModelQuery(app, agent, query, wait_gen);
+                    }
                     const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
                     defer app.alloc.free(message);
                     try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
@@ -497,7 +499,7 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(resolved);
-            try setResolvedModel(app, agent, resolved, true);
+            try setResolvedModel(app, agent, resolved, true, wait_gen);
         }
 
         /// Tells the person a `/model <name>` that waited for the catalog was
@@ -514,10 +516,10 @@ pub fn Commands(comptime App: type) type {
         /// load has ended, or that could not wait: the name resolves against
         /// the loaded list, or goes as typed when there is none, as a typed
         /// name no model matches does.
-        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
+        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8, wait_gen: u64) !void {
             const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
-            try setResolvedModel(app, agent, resolved, true);
+            try setResolvedModel(app, agent, resolved, true, wait_gen);
         }
 
         /// `/permissions` with a mode or `reset`. Bare `/permissions` opens its
@@ -1028,6 +1030,12 @@ pub fn Commands(comptime App: type) type {
             try changeFastModeFrom(app, agent, enabled, availability, announce, persist);
         }
 
+        fn invalidateCacheWarming(agent: *AppAgent, why: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session")) return;
+            if (comptime !@hasDecl(@FieldType(AppAgent, "session"), "invalidateCacheWarming")) return;
+            agent.session.invalidateCacheWarming(why, false);
+        }
+
         /// Changes fast mode from `availability` without taking it as the
         /// person's choice, as for the start model fx picks for the person
         /// (`adoptStartModel`): the launch's `--fast` and `--ultrafast` stay.
@@ -1037,7 +1045,11 @@ pub fn Commands(comptime App: type) type {
             // Fast mode on turns ultrafast off.
             const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
-            agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            const next_fast = fastModeOf(app, agent);
+            if (previous != next_fast or previous_ultrafast != ultrafast) {
+                invalidateCacheWarming(agent, if (previous != next_fast) "fast" else "ultrafast");
+            }
+            agent.worker.syncQueuedPromptFastMode(next_fast);
             if (previous_ultrafast != ultrafast) agent.worker.syncQueuedPromptUltrafastMode(ultrafast);
             debug_trace.logf(
                 "session",
@@ -1113,8 +1125,12 @@ pub fn Commands(comptime App: type) type {
                 storeFastMode(app, agent, false);
                 personChose(app, agent, .fast_mode);
             }
+            const next_fast = fastModeOf(app, agent);
+            if (previous_ultrafast != enabled or previous_fast != next_fast) {
+                invalidateCacheWarming(agent, if (previous_ultrafast != enabled) "ultrafast" else "fast");
+            }
             agent.worker.syncQueuedPromptUltrafastMode(enabled);
-            if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            if (previous_fast != next_fast) agent.worker.syncQueuedPromptFastMode(next_fast);
             debug_trace.logf(
                 "session",
                 "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
@@ -1196,8 +1212,10 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
+            const previous = agent.effort;
             agent.effort = effort;
             personChose(app, agent, .effort);
+            if (!std.mem.eql(u8, previous.label(), effort.label())) invalidateCacheWarming(agent, "effort");
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1210,16 +1228,38 @@ pub fn Commands(comptime App: type) type {
                 );
             }
 
-            if (report == .named) try announceEffortSelection(app, agent);
+            if (report == .named) try announceEffortSelection(app, agent, previous);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether changing `agent` on `model` from `previous` may reset a
+        /// cached prompt prefix: prior completed history exists, the provider
+        /// does not deliver effort changes as conversation updates
+        /// (`effortUpdates`), and the effective level
+        /// (`model_capabilities.effectiveEffort`) changed.
+        fn mayResetPromptCache(app: *App, agent: *AppAgent, model: []const u8, previous: types.ReasoningEffort) bool {
+            const has_history = if (comptime agents.hasAgentField(App, "session") and @hasDecl(@FieldType(AppAgent, "session"), "historyLen"))
+                agent.session.historyLen() > 0
+            else
+                false;
+            if (!has_history or previous.eql(agent.effort)) return false;
+            const takes_updates = if (comptime @hasDecl(App, "agentStreamProvider"))
+                app.agentStreamProvider(agent).effortUpdates(model)
+            else
+                false;
+            if (takes_updates) return false;
+            const capabilities = model_capabilities.resolveForApp(App, app, model);
+            return !model_capabilities.effectiveEffort(capabilities, previous).eql(model_capabilities.effectiveEffort(capabilities, agent.effort));
         }
 
         /// Names the effort now in use, as `/model` names the model it
         /// switched to. A running turn keeps the effort it started with.
-        fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
+        fn announceEffortSelection(app: *App, agent: *AppAgent, previous: types.ReasoningEffort) !void {
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
-            const line = try app.alloc.print("{s}{s} for {f}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) });
+            const model = provider_runtime.modelOf(app, agent);
+            const suffix: []const u8 = if (mayResetPromptCache(app, agent, model, previous)) " (may reset prompt cache)" else "";
+            const line = try app.alloc.print("{s}{s} for {f}{s}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(model), suffix });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1359,6 +1399,10 @@ pub fn Commands(comptime App: type) type {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Capture the active missing-model wait once at user submission so
+            // deferred effort/speed/model hooks cannot claim a later wait.
+            var stamped_pick = pick;
+            stamped_pick.expected_missing_model_wait_gen = activeMissingModelWaitGeneration(target);
             // Before a hook check can hold the choice: the newer choice wins
             // even while the check runs.
             dropHeldModelQueryFor(app, target);
@@ -1370,9 +1414,9 @@ pub fn Commands(comptime App: type) type {
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const sets_effort = picked.reasoning_efforts.len > 0 or pick.effort_stands;
-            if (sets_effort and try holdEffortChange(app, target, effort, .none, pick)) return;
-            try continuePickedModel(app, target, pick, effort, picked);
+            const sets_effort = picked.reasoning_efforts.len > 0 or stamped_pick.effort_stands;
+            if (sets_effort and try holdEffortChange(app, target, effort, .none, stamped_pick)) return;
+            try continuePickedModel(app, target, stamped_pick, effort, picked);
         }
 
         /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
@@ -1424,6 +1468,7 @@ pub fn Commands(comptime App: type) type {
                 .to = pick.model,
                 .announce = false,
                 .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode, .effort_stands = pick.effort_stands },
+                .expected_missing_model_wait_gen = pick.expected_missing_model_wait_gen,
             }, picked);
         }
 
@@ -1649,13 +1694,14 @@ pub fn Commands(comptime App: type) type {
             return try app.alloc.dupe(u8, query);
         }
 
-        fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+        fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool, expected_missing_model_wait_gen: u64) !void {
             dropHeldModelQueryFor(app, agent);
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
                 .announce = announce,
                 .picker = null,
+                .expected_missing_model_wait_gen = expected_missing_model_wait_gen,
             }, null);
         }
 
@@ -1770,6 +1816,14 @@ pub fn Commands(comptime App: type) type {
             if (!started) try applyModelChange(app, agent, change, picked);
         }
 
+        fn activeMissingModelWaitGeneration(agent: *AppAgent) u64 {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "activeMissingModelWaitGeneration")) return 0;
+            if (comptime agents.hasAgentField(App, "role")) {
+                if (agent.role == .subagent) return 0;
+            }
+            return agent.worker.activeMissingModelWaitGeneration();
+        }
+
         /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
         /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
         /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
@@ -1784,11 +1838,51 @@ pub fn Commands(comptime App: type) type {
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app, agent);
             if (change.picker) |choice| {
-                try finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
+                try finishPickerChoiceFrom(
+                    app,
+                    agent,
+                    change.to,
+                    choice,
+                    picked orelse model_capabilities.resolveForApp(App, app, change.to),
+                    change.expected_missing_model_wait_gen,
+                );
             } else {
                 try finishTypedChange(app, agent, change, model_changed);
             }
             continueWaitingRequest(app, agent, change.to);
+        }
+
+        fn modelConfirmedInCatalog(app: *App, model: []const u8) !bool {
+            if (comptime @hasField(App, "model_cache") and @hasDecl(@TypeOf(app.model_cache), "metadataForModel")) {
+                return app.model_cache.metadataForModel(model) != null;
+            }
+            if (comptime !@hasDecl(App, "snapshotCachedModelIds")) return false;
+            var ids = (try app.snapshotCachedModelIds(app.alloc)) orelse return false;
+            defer freeStringList(app.alloc, &ids);
+            for (ids.items) |id| {
+                if (std.mem.eql(u8, id, model)) return true;
+            }
+            return false;
+        }
+
+        fn continueMissingModelWait(app: *App, agent: *AppAgent, model: []const u8, expected_wait_gen: u64) !bool {
+            // Fast path: avoid any catalog lookup when nothing waits.
+            if (expected_wait_gen == 0) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "tryContinueMissingModelWait")) return false;
+            if (comptime agents.hasAgentField(App, "role")) {
+                if (agent.role == .subagent) return false;
+            }
+            if (!try modelConfirmedInCatalog(app, model)) return false;
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) return false;
+            const queued = app.auth.queuedPromptCredential() orelse return false;
+            return agent.worker.tryContinueMissingModelWait(.{
+                .expected_generation = expected_wait_gen,
+                .provider = provider_runtime.providerOf(app, agent),
+                .credential_source = queued.source,
+                .account_id = queued.account,
+                .gateway_team = queued.gateway_team,
+                .model = model,
+            });
         }
 
         /// A typed change's steps once its model applies: the speed a new model drops, the announcement, and the saved
@@ -1800,7 +1894,8 @@ pub fn Commands(comptime App: type) type {
             if (model_changed and agent.worker.ultrafastMode()) {
                 try applyUltrafastMode(app, agent, false, false, false);
             }
-            if (change.announce) try announceModelSelection(app, agent);
+            const resumed_wait = try continueMissingModelWait(app, agent, change.to, change.expected_missing_model_wait_gen);
+            if (change.announce) try announceModelSelectionWithContinue(app, agent, resumed_wait);
             try persistPreferenceTargets(
                 app,
                 agent,
@@ -1817,12 +1912,12 @@ pub fn Commands(comptime App: type) type {
 
         /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
         fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
-            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model));
+            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model), 0);
         }
 
         /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
         /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
-        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities) !void {
+        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
@@ -1841,7 +1936,8 @@ pub fn Commands(comptime App: type) type {
             }
             patch.fast_mode = fastModeOf(app, agent);
             patch.ultrafast_mode = agent.worker.ultrafastMode();
-            try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands);
+            const resumed_wait = try continueMissingModelWait(app, agent, model, expected_wait_gen);
+            try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands, resumed_wait);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
         }
 
@@ -1909,6 +2005,7 @@ pub fn Commands(comptime App: type) type {
         fn applyResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8) !void {
             if (!std.mem.eql(u8, provider_runtime.modelOf(app, agent), resolved)) {
                 try provider_runtime.replaceModelFor(app, agent, resolved);
+                invalidateCacheWarming(agent, "model");
             }
             const selected = provider_runtime.modelOf(app, agent);
             try agent.worker.syncQueuedPromptModel(std.heap.c_allocator, selected);
@@ -1939,6 +2036,7 @@ pub fn Commands(comptime App: type) type {
             app_session_runtime.Runtime(App).saveStartModel(app, agent, model);
             if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
             if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
+                invalidateCacheWarming(agent, "ultrafast");
                 agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
                 app.shell.render_requests.request(.footer);
             }
@@ -1950,7 +2048,7 @@ pub fn Commands(comptime App: type) type {
         /// continues its waiting request with the model; another instance
         /// takes it for its next turn. `effort_stands` is
         /// `PickerChoice.effort_stands`. Caller owns the returned text.
-        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) ![]u8 {
+        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool, resumed_wait: bool) ![]u8 {
             const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
             else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
@@ -1968,7 +2066,7 @@ pub fn Commands(comptime App: type) type {
             if (agent != agents.screenAgentOf(app)) {
                 var name_buf: [32]u8 = undefined;
                 const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
-                const verb: []const u8 = if (subagent)
+                const verb: []const u8 = if (subagent or resumed_wait)
                     " continues with "
                 else if (active_response)
                     "'s next turn will use "
@@ -1982,7 +2080,12 @@ pub fn Commands(comptime App: type) type {
                     speed,
                 });
             }
-            const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
+            const prefix: []const u8 = if (resumed_wait)
+                "Continuing with "
+            else if (active_response)
+                "Next turn will use "
+            else
+                "Switched to ";
             return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
@@ -1992,15 +2095,15 @@ pub fn Commands(comptime App: type) type {
             return "";
         }
 
-        fn announceModelSelection(app: *App, agent: *AppAgent) !void {
+        fn announceModelSelectionWithContinue(app: *App, agent: *AppAgent, resumed_wait: bool) !void {
             const selected = provider_runtime.modelOf(app, agent);
-            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false);
+            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false, resumed_wait);
         }
 
         /// The announcement of `selected`, from `capabilities`, the one read its caller made of `selected`.
         /// `effort_stands` is `PickerChoice.effort_stands`.
-        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) !void {
-            const line = try modelChangeLine(app, agent, selected, capabilities, effort_stands);
+        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool, resumed_wait: bool) !void {
+            const line = try modelChangeLine(app, agent, selected, capabilities, effort_stands, resumed_wait);
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             try announceTokenPass(app, agent, selected, capabilities);
@@ -2430,9 +2533,16 @@ test "allowlist notices draw escapes in rule names and patterns as text" {
 
 const FakeSession = struct {
     history_len: usize = 0,
+    warming_invalidations: usize = 0,
+    warming_cancels: usize = 0,
 
-    fn historyLen(self: *FakeSession) usize {
+    pub fn historyLen(self: *FakeSession) usize {
         return self.history_len;
+    }
+
+    pub fn invalidateCacheWarming(self: *FakeSession, _: []const u8, cancel_in_flight: bool) void {
+        self.warming_invalidations += 1;
+        if (cancel_in_flight) self.warming_cancels += 1;
     }
 };
 
@@ -2566,9 +2676,11 @@ const FakeApp = struct {
     main_agent: struct {
         effort: types.ReasoningEffort = .auto,
         session: FakeSession = .{},
+        stream: struct { active: bool = false } = .{},
         worker: FakeWorker = .{},
         session_persistence: session_persistence.Persistence = .{},
     } = .{},
+    effort_updates: bool = false,
     cached_ids: ?[]const []const u8 = null,
     gateway_metadata_model: ?[]const u8 = null,
     gateway_metadata: model_capabilities.GatewayMetadata = .{},
@@ -2790,6 +2902,18 @@ const FakeApp = struct {
             .settings_failure_cleanup = cleanup,
             .session_error = self.preference_session_error,
         };
+    }
+
+    const FakeStreamProvider = struct {
+        takes_effort_updates: bool,
+
+        pub fn effortUpdates(self: FakeStreamProvider, _: []const u8) bool {
+            return self.takes_effort_updates;
+        }
+    };
+
+    pub fn agentStreamProvider(self: *const FakeApp, _: anytype) FakeStreamProvider {
+        return .{ .takes_effort_updates = self.effort_updates };
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -3123,7 +3247,7 @@ test "a typed /model for a waiting subagent continues its request on that model,
     try std.testing.expectEqualStrings("openai/gpt-4o-mini", worker.continueModel());
 
     // A `/model <name>` that waited for the model list goes on the same way.
-    try Commands(FakeApp).applyHeldModelQuery(&app, app.agent(), "custom/provider-model");
+    try Commands(FakeApp).applyHeldModelQuery(&app, app.agent(), "custom/provider-model", 0);
     try std.testing.expectEqual(@as(usize, 2), worker.model_picks);
     try std.testing.expectEqualStrings("custom/provider-model", worker.continueModel());
 
@@ -4374,6 +4498,111 @@ test "session_commands cycleEffort steps through default and the model's levels,
     try std.testing.expect(app.agent().worker.synced_model == null);
 }
 
+test "session_commands /effort appends cache-reset hint only when effective level changes with history on a model without effort updates" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const home = try SessionCommandTestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    const model = "acme/thinker";
+    var app = try FakeApp.init(alloc, workspace_root, model);
+    defer app.deinit();
+    const three = [_]types.ReasoningEffort{
+        .literal("low"),
+        .literal("medium"),
+        .literal("high"),
+    };
+    app.setGatewayControls(model, &three, false);
+
+    // Empty session: omit hint both idle and mid-turn.
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().stream.active = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Next turn will use reasoning effort low for acme/thinker\n", app.text());
+
+    // With history and effortUpdates == false: append hint on idle and active changes.
+    app.agent().session.history_len = 1;
+    app.agent().stream.active = false;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker (may reset prompt cache)\n", app.text());
+    app.agent().stream.active = true;
+    app.clearTranscript();
+    try Commands(FakeApp).selectEffort(&app, app.agent(), .literal("low"));
+    try std.testing.expectEqualStrings("» Next turn will use reasoning effort low for acme/thinker (may reset prompt cache)\n", app.text());
+    app.agent().stream.active = false;
+
+    // Deferred hook approval preserves `.named` and appends the hint when changed.
+    app.clearTranscript();
+    try Commands(FakeApp).applyEffortChange(&app, app.agent(), .literal("high"), .named);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker (may reset prompt cache)\n", app.text());
+
+    // Same-level change and `.auto` aliases omit the hint.
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().effort = .auto;
+    for ([_][]const u8{ "default", "auto", "adaptive" }) |alias| {
+        app.clearTranscript();
+        try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), alias) == .done);
+        try std.testing.expectEqualStrings("» Reasoning effort set to default for acme/thinker\n", app.text());
+    }
+
+    // `.auto` <-> `medium` changes wire `reasoning` on non-effortUpdates models.
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "medium") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to medium for acme/thinker (may reset prompt cache)\n", app.text());
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "default") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to default for acme/thinker (may reset prompt cache)\n", app.text());
+
+    // `effortUpdates == true`: omit hint both idle and active.
+    app.effort_updates = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().stream.active = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Next turn will use reasoning effort low for acme/thinker\n", app.text());
+    app.agent().stream.active = false;
+    app.effort_updates = false;
+
+    // Cross-model clamped levels: `max` -> `high` and `minimal` -> `low` are unchanged on `[low, high]`.
+    const two = [_]types.ReasoningEffort{ .literal("low"), .literal("high") };
+    app.setGatewayControls(model, &two, false);
+    app.agent().effort = .literal("max");
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "high") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to high for acme/thinker\n", app.text());
+    app.agent().effort = .literal("max");
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to low for acme/thinker (may reset prompt cache)\n", app.text());
+    app.agent().effort = .literal("minimal");
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, app.agent(), "low") == .done);
+    try std.testing.expectEqualStrings("» Reasoning effort set to low for acme/thinker\n", app.text());
+
+    // Excluded paths: Ctrl+T stays off-transcript, `/settings` emits only its saved notice.
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, app.agent());
+    try std.testing.expectEqualStrings("", app.text());
+    app.clearTranscript();
+    try Commands(FakeApp).selectEffortFromSettings(&app, app.agent(), .literal("low"));
+    try std.testing.expectEqualStrings("» effort: saved to global settings (scope=global)\n", app.text());
+}
+
 test "session_commands model selection clears fast mode when the selected model has no fast control" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
@@ -4926,15 +5155,91 @@ test "wait card: a model change for a subagent is told in its name and its own s
 
     // The subagent's choice is not the screen's: the line names it, and the
     // speed is the subagent's, not the screen's.
-    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
     defer alloc.free(line);
     try std.testing.expectEqualStrings("payer continues with openai/gpt-5-mini (effort: default, speed: fast)", line);
 
     // The screen's own notice keeps its wording and its speed.
     app.fast_mode = true;
-    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+
+    app.main_agent.stream.active = true;
+    const resuming_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, true);
+    defer alloc.free(resuming_line);
+    try std.testing.expectEqualStrings("Continuing with openai/gpt-5-mini (effort: default, speed: fast)", resuming_line);
+}
+
+test "continueMissingModelWait reads queuedPromptCredential when current gatewayTeam is null for a refresh-due login" {
+    const FakeCred = struct {
+        source: types.CredentialSource,
+        account: ?[]const u8,
+        gateway_team: ?[]const u8,
+    };
+    const FakeAuth = struct {
+        queued: ?FakeCred,
+        pub fn queuedPromptCredential(self: *const @This()) ?FakeCred {
+            return self.queued;
+        }
+        pub fn gatewayTeam(_: *const @This()) ?[]const u8 {
+            return null;
+        }
+        pub fn accountId(_: *const @This()) ?[]const u8 {
+            return null;
+        }
+    };
+    const FakeCache = struct {
+        pub fn metadataForModel(_: *@This(), id: []const u8) ?model_capabilities.GatewayMetadata {
+            return if (std.mem.eql(u8, id, "beta-provider/model-beta")) .{} else null;
+        }
+    };
+    const FakeSelection = struct {
+        pub fn selection(_: *const @This()) struct { provider: model_provider.ProviderId } {
+            return .{ .provider = .gateway };
+        }
+    };
+    const DueLoginApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        auth: FakeAuth,
+        model_cache: FakeCache = .{},
+        provider_selection: FakeSelection = .{},
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+    };
+    var app = DueLoginApp{
+        .alloc = std.testing.allocator,
+        .auth = .{ .queued = .{ .source = .fx_login, .account = "acct_x1", .gateway_team = "team_a" } },
+    };
+    app.main_agent.worker.active_turn_id = 11;
+    const gen = app.main_agent.worker.beginMissingModelWait(.{
+        .turn_id = 11,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct_x1",
+        .gateway_team = "team_a",
+    });
+    try std.testing.expect(gen > 0);
+    // Refresh-due login still resumes when queuedPromptCredential reports matching authority.
+    try std.testing.expect(try Commands(DueLoginApp).continueMissingModelWait(&app, &app.main_agent, "beta-provider/model-beta", gen));
+    try std.testing.expect(app.main_agent.worker.missingModelPickPending());
+
+    // Null queuedPromptCredential (e.g. non-refreshable expired or signed out) fails closed.
+    app.main_agent.worker.clearMissingModelWait(gen);
+    app.auth.queued = null;
+    const gen2 = app.main_agent.worker.beginMissingModelWait(.{
+        .turn_id = 11,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct_x1",
+        .gateway_team = "team_a",
+    });
+    try std.testing.expect(!try Commands(DueLoginApp).continueMissingModelWait(&app, &app.main_agent, "beta-provider/model-beta", gen2));
+    try std.testing.expect(!app.main_agent.worker.missingModelPickPending());
 }
 
 test "a model change for another instance names it and says it switched, or that its next turn will use the model" {
@@ -4944,12 +5249,12 @@ test "a model change for another instance names it and says it switched, or that
     const C = Commands(ModelNoticeFakeApp);
 
     // An instance's request ended, so it does not continue: it switched.
-    const idle_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    const idle_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
     defer alloc.free(idle_line);
     try std.testing.expectEqualStrings("fx 2 switched to openai/gpt-5-mini (effort: default, speed: fast)", idle_line);
 
     app.child_agent.stream.active = true;
-    const running_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    const running_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, false);
     defer alloc.free(running_line);
     try std.testing.expectEqualStrings("fx 2's next turn will use openai/gpt-5-mini (effort: default, speed: fast)", running_line);
 }
@@ -4977,11 +5282,11 @@ test "a model change's line draws escapes in the model id and the subagent's nam
     app.child_agent.role = .subagent;
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
 
-    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false, false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
 
-    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false, false);
     defer alloc.free(child_line);
     try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }
@@ -4999,4 +5304,56 @@ test "a model choice for another instance or a subagent leaves the first instanc
     try std.testing.expect(!app.token_pass_check.start_settled);
     Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
     try std.testing.expect(app.token_pass_check.start_settled);
+}
+
+test "cache warming stop: session commands invalidate warming only on actual change" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws);
+    var app = try FakeApp.init(alloc, ws, "anthropic/claude-opus-5.5");
+    defer app.deinit();
+    const C = Commands(FakeApp);
+    const agent = &app.main_agent;
+
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-opus-5.5");
+    try std.testing.expectEqual(@as(usize, 0), agent.session.warming_invalidations);
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-sonnet-5.5");
+    try std.testing.expectEqual(@as(usize, 1), agent.session.warming_invalidations);
+
+    try C.applyEffort(&app, agent, .auto, .none, false);
+    try std.testing.expectEqual(@as(usize, 1), agent.session.warming_invalidations);
+    try C.applyEffort(&app, agent, .literal("high"), .none, false);
+    try std.testing.expectEqual(@as(usize, 2), agent.session.warming_invalidations);
+
+    try C.changeFastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 2), agent.session.warming_invalidations);
+    try C.changeFastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 3), agent.session.warming_invalidations);
+    try C.changeFastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 4), agent.session.warming_invalidations);
+
+    try C.applyUltrafastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 4), agent.session.warming_invalidations);
+    try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 5), agent.session.warming_invalidations);
+    try C.applyUltrafastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 6), agent.session.warming_invalidations);
+
+    // Same-model picker follow-up: unchanged model does not bump, effort/fast do.
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-sonnet-5.5");
+    try C.applyEffort(&app, agent, .literal("low"), .none, false);
+    try C.changeFastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 8), agent.session.warming_invalidations);
+
+    // Turning ultrafast on clears fast with a single invalidation.
+    try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 9), agent.session.warming_invalidations);
+    try std.testing.expect(!app.fast_mode);
+
+    // adoptStartModel ultrafast branch invalidates when changing ultrafast off.
+    try C.adoptStartModel(&app, agent, "anthropic/claude-sonnet-5.5", .{ .fast_mode = false, .ultrafast_mode = false });
+    try std.testing.expectEqual(@as(usize, 10), agent.session.warming_invalidations);
+    try std.testing.expectEqual(@as(usize, 0), agent.session.warming_cancels);
 }

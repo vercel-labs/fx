@@ -1,7 +1,7 @@
 """Checks the job rules of the workflows in .github/workflows.
 
 Every job that runs steps, in every workflow, sets `timeout-minutes`, so a
-hung step stops long before GitHub's 6-hour default. In ci.yml, each job that
+hung step stops long before GitHub's 6-hour default. In pr.yml, each job that
 downloads the `fx-linux-x86_64` build runs on the same runner image as the
 `build` job that makes it, because that fx links the image's glibc.
 """
@@ -16,8 +16,8 @@ import unittest
 from scripts import zig_text
 from scripts.tests.workflow_text import WORKFLOWS, has_line, header_line, key_value, workflow_files, workflow_job_span, workflow_jobs
 
-CI = WORKFLOWS / "ci.yml"
-MACOS = WORKFLOWS / "macos.yml"
+CI = WORKFLOWS / "pr.yml"
+MACOS = WORKFLOWS / "pr.yml"
 BUILD_ZIG = WORKFLOWS.parents[1] / "build.zig"
 
 
@@ -30,8 +30,8 @@ def job_key(job: str, key: str) -> str | None:
 
 FX_BUILD = "fx-linux-x86_64"
 
-# The jobs that run the checks and model checks that need no fx binary.
-CHECK_JOBS = ("checks", "checks-recovery-model", "checks-recovery-driver", "checks-models")
+# The jobs that run the checks and script tests that need no fx binary.
+CHECK_JOBS = ("shellcheck", "static", "script-tests", "more-script-tests", "deprecated")
 
 
 def downloads_fx_build(job: str) -> bool:
@@ -73,10 +73,10 @@ def unlimited_jobs(workflow: str) -> list[str]:
     return found
 
 
-# A `drivers` block outside `jobs:` with every line the drivers tests change,
+# A `e2e` block outside `jobs:` with every line the e2e tests change,
 # so a lookup that does not stay inside `jobs:` changes it instead.
 DECOY_DRIVERS = (
-    "  drivers:\n"
+    "  e2e:\n"
     "    runs-on: ubuntu-24.04\n"
     "    timeout-minutes: 5\n"
     "    steps:\n"
@@ -105,28 +105,28 @@ class CiJobLimitTests(unittest.TestCase):
     def test_a_job_without_a_time_limit_is_found(self) -> None:
         for case, workflow in with_decoy_drivers(CI.read_text(encoding="utf-8")).items():
             with self.subTest(case):
-                start, end = workflow_job_span(workflow, "drivers")
+                start, end = workflow_job_span(workflow, "e2e")
                 limit = re.compile(r"(?m)^    timeout-minutes: [0-9]+\n")
                 found = limit.search(workflow, start, end)
                 self.assertIsNotNone(found)
                 broken = workflow[: found.start()] + workflow[found.end() :]
-                self.assertIn("drivers has no timeout-minutes", problems(broken))
+                self.assertIn("e2e has no timeout-minutes", problems(broken))
 
     def test_an_fx_download_on_another_image_is_found(self) -> None:
         for case, workflow in with_decoy_drivers(CI.read_text(encoding="utf-8")).items():
             with self.subTest(case):
-                start, end = workflow_job_span(workflow, "drivers")
+                start, end = workflow_job_span(workflow, "e2e")
                 image = workflow.index("runs-on: ubuntu-24.04", start, end)
                 broken = workflow[:image] + "runs-on: ubuntu-latest" + workflow[image + len("runs-on: ubuntu-24.04") :]
-                self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
+                self.assertIn("e2e downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
 
     def test_an_fx_download_written_another_way_is_found(self) -> None:
         line = "          name: fx-linux-x86_64\n"
         for case, workflow in with_decoy_drivers(CI.read_text(encoding="utf-8")).items():
-            start, end = workflow_job_span(workflow, "drivers")
+            start, end = workflow_job_span(workflow, "e2e")
             image = workflow.index("runs-on: ubuntu-24.04", start, end)
             moved = workflow[:image] + "runs-on: ubuntu-latest" + workflow[image + len("runs-on: ubuntu-24.04") :]
-            name = moved.index(line, *workflow_job_span(moved, "drivers"))
+            name = moved.index(line, *workflow_job_span(moved, "e2e"))
             for written in (
                 '          name: "fx-linux-x86_64"\n',
                 "          name: 'fx-linux-x86_64'\n",
@@ -135,7 +135,7 @@ class CiJobLimitTests(unittest.TestCase):
             ):
                 with self.subTest(case=case, written=written.strip()):
                     broken = moved[:name] + written + moved[name + len(line) :]
-                    self.assertIn("drivers downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
+                    self.assertIn("e2e downloads fx-linux-x86_64 on ubuntu-latest, not on build's ubuntu-24.04", problems(broken))
 
     def test_every_job_in_every_workflow_has_a_time_limit(self) -> None:
         self.assertGreater(len(workflow_files()), 10)
@@ -144,22 +144,21 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
 
     def test_a_limit_that_is_not_a_positive_whole_number_is_found(self) -> None:
-        # The deep review of #6161: `30#note`, which YAML reads as the string
-        # "30#note", read as 30.
+        # YAML reads `30#note` as the string "30#note", not as 30.
         for limit in ("0", "-5", "1.5", "ten", "²", "١٠", "30#note"):
             with self.subTest(limit=limit):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: {limit}\n    steps: []\n"
                 self.assertEqual(["a"], unlimited_jobs(workflow))
 
     def test_a_job_header_with_a_glued_hash_does_not_join_the_job_above(self) -> None:
-        # The gate of #6193: `  lint-scripts:#note` joined the job above, so
-        # that job's limit stood in for the one removed from lint-scripts.
+        # `  shellcheck:#note` would join the job above, so that job's limit
+        # would stand in for the one removed from shellcheck.
         ci = CI.read_text(encoding="utf-8")
-        start, end = workflow_job_span(ci, "lint-scripts")
+        start, end = workflow_job_span(ci, "shellcheck")
         job = ci[start:end]
         self.assertTrue(has_line(job, "timeout-minutes: 10", "    "))
-        broken = ci[:start].replace("\n  lint-scripts:\n", "\n  lint-scripts:#note\n") + job.replace("    timeout-minutes: 10\n", "", 1) + ci[end:]
-        self.assertIn("\n  lint-scripts:#note\n", broken)
+        broken = ci[:start].replace("\n  shellcheck:\n", "\n  shellcheck:#note\n") + job.replace("    timeout-minutes: 10\n", "", 1) + ci[end:]
+        self.assertIn("\n  shellcheck:#note\n", broken)
         with self.assertRaisesRegex(AssertionError, "no job header"):
             unlimited_jobs(broken)
 
@@ -170,8 +169,8 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertEqual([], unlimited_jobs(workflow))
 
     def test_the_job_key_reader_reads_no_comment_or_space_as_a_value(self) -> None:
-        # The deep review of #6760: `    runs-on: # note` read as the image
-        # "# note", and `    runs-on:   ` as " ". YAML reads no value there.
+        # YAML reads no value in `    runs-on: # note` or `    runs-on:   `,
+        # not the image "# note" or " ".
         for line in ("    runs-on: # note", "    runs-on:   ", "    runs-on:"):
             with self.subTest(line=line):
                 self.assertEqual("", job_key(f"{line}\n    steps: []\n", "runs-on"))
@@ -218,36 +217,32 @@ class CiJobLimitTests(unittest.TestCase):
         self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
 
     def test_build_and_test_requires_every_check_job(self) -> None:
-        # The checks and model checks that need no fx binary run in these
-        # jobs side by side, and a failure in any of them fails Build & Test.
+        # The checks and script tests that need no fx binary run in these
+        # jobs side by side, and a failure in any of them fails CI.
         jobs = workflow_jobs(CI.read_text(encoding="utf-8"))
-        gate = jobs["zig"]
-        self.assertEqual("Build & Test", job_key(gate, "name"))
-        needs = [name.strip() for name in job_key(gate, "needs").strip("[]").split(",")]
+        gate = jobs["ci"]
+        self.assertEqual("CI", job_key(gate, "name"))
+        needs = re.findall(r"(?m)^      - ([A-Za-z0-9_-]+)$", gate)
         for name in CHECK_JOBS:
             self.assertIn(name, jobs)
             self.assertIn(name, needs)
-        counted = re.search(r"jq -e 'length == (\d+) and all\(\.\[\]; \. == \"success\"\)'", gate)
-        self.assertIsNotNone(counted)
-        self.assertEqual(len(needs), int(counted.group(1)))
+        self.assertIn("python3 -m scripts.ci_gate", gate)
 
     def test_build_and_test_requires_the_macos_compile_of_every_unit_test(self) -> None:
-        # A pull request that the macOS detector skips still compiles its
+        # A pull request that skips native macOS still compiles its
         # macOS code, on Linux, with the optimize mode the macOS unit tests use.
         jobs = workflow_jobs(CI.read_text(encoding="utf-8"))
-        needs = [name.strip() for name in job_key(jobs["zig"], "needs").strip("[]").split(",")]
+        needs = re.findall(r"(?m)^      - ([A-Za-z0-9_-]+)$", jobs["ci"])
         self.assertIn("macos-compile", needs)
         job = jobs["macos-compile"]
         self.assertEqual("ubuntu-latest", job_key(job, "runs-on"))
-        # It runs on every pull request and push; only the dev gate leaves it out.
-        self.assertEqual(["${{ !inputs.dev_gate }}"], re.findall(r"(?m)^\s+if:[ \t]+(.+?)[ \t]*$", job))
         self.assertIsNone(re.search(r"continue-on-error", job))
         self.assertTrue(has_line(job, "target: [aarch64-macos, x86_64-macos]"))
         self.assertTrue(has_line(job, "TARGET: ${{ matrix.target }}"))
         imports = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
         self.assertTrue(has_line(job, imports))
         self.assertTrue(has_line(job, 'zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all'))
-        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["unit"]
+        unit = workflow_jobs(MACOS.read_text(encoding="utf-8"))["macos-unit-build"]
         self.assertTrue(has_line(unit, imports))
         self.assertIn("-Doptimize=ReleaseSafe", unit)
         # The step compiles a twin of every binary that `zig build test` runs.

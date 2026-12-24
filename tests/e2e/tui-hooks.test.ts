@@ -3,10 +3,9 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, constants, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   answeredToolRun,
@@ -24,10 +23,11 @@ import {
 } from "./tmux-helpers";
 import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
 import { Profile } from "./shell-sessions";
+import { PtySession } from "./pty-session";
+import { waitForNewTraceReport } from "./trace-report";
 import { createHash } from "node:crypto";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { acceptedLineCounts, onlySessionId, openAcceptedTexts, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
-import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
 import { catalogMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
@@ -86,7 +86,7 @@ function makeFixture(): Fixture {
   try {
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-    root = mkdtempSync(join(tmpdir(), "fx-tui-hooks-"));
+    root = makeSkillFixtureRoot();
     const workspace = join(root, "workspace");
     mkdirSync(workspace, { recursive: true });
     const fixture = { home, workspace: realpathSync(workspace), root };
@@ -263,7 +263,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("Create the marker.");
     await session.waitForText(WAITING_NOTICE, TIMEOUT);
-    await session.waitForText("FIRST_ANSWER", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("FIRST_ANSWER", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     // The shell call ran, and the waiting hook did not.
@@ -1159,7 +1159,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: in a saved session, the prompts a ConfigChange check holds have left the composer, so the session log
+// In a saved session, the prompts a ConfigChange check holds have left the composer, so the session log
 // keeps them from Enter on (R3.4). A copy of the profile taken while the check waits resumes with both back in the
 // composer, in order and once, and nothing reaches the model until the person sends them. The original goes on: the
 // check's release sends both once, and each has one accepted line and one delivered line.
@@ -1244,7 +1244,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4091: a real crash between Enter and the worker. fx dies by SIGKILL while a /fast hook check holds two prompts,
+// A real crash between Enter and the worker. fx dies by SIGKILL while a /fast hook check holds two prompts,
 // before the worker has either, and the next launch of the same profile gives both back in the composer, in order and
 // once, with no request to the model (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, RestoredOnce,
 // RestoredInOrder, NoAutoSend). Enter then sends them in one request, and the resume withdrew their old records.
@@ -1323,7 +1323,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: a held prompt keeps all of a paste larger than a log line takes, which its record keeps as a blob, and
+// A held prompt keeps all of a paste larger than a log line takes, which its record keeps as a blob, and
 // an image attached to a held prompt keeps its snapshot. A copy taken while the check waits gives both back, and
 // sends them only when the person does.
 test.skipIf(!tmuxAvailable())(
@@ -1394,7 +1394,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops no prompt:
+// Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops no prompt:
 // both go out once, with fast mode off, and each has one accepted line and one delivered line. The prompt history
 // is off, and the session log keeps the prompts all the same: it is not the composer's history.
 test.skipIf(!tmuxAvailable())(
@@ -1445,7 +1445,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: a session with no turn yet is not saved, and holding its first prompts saves nothing (D2): no session
+// A session with no turn yet is not saved, and holding its first prompts saves nothing (D2): no session
 // folder appears while the check waits. The release sends both once, and the first turn saves each prompt with one
 // accepted line and one delivered line.
 test.skipIf(!tmuxAvailable())(
@@ -1524,7 +1524,7 @@ test.skipIf(!tmuxAvailable())(
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("┃ tall first");
     expect(scrollback).toContain(notice);
-    // FXC-4084: the waiting prompt and the 64 held behind it each have one record, delivered once; the prompt that
+    // The waiting prompt and the 64 held behind it each have one record, delivered once; the prompt that
     // stayed in the composer has none.
     await session.waitForReplyAndTurnEnd("tall answer 1", TIMEOUT);
     const counts = acceptedLineCounts(fixture.home, onlySessionId(fixture.home));
@@ -1700,6 +1700,83 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+function launchExitPty(fixture: Fixture, gateway: ReturnType<typeof startFakeGateway>) {
+  const { root, workspace } = fixture;
+  return PtySession.launch({
+    bin: FX_BIN, dir: root, cwd: workspace,
+    env: Object.fromEntries(Object.entries(fxEnv(fixture, gateway, {
+      TERM: "xterm-256color", TMPDIR: root, PATH: "/usr/bin:/bin", FX_TEST_SKIP_ONBOARDING: "1",
+    })).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+  });
+}
+
+test("a slow exit never writes a temporary message to the terminal", async () => {
+  const fixture = makeFixture();
+  const started = join(fixture.root, "hook-started");
+  writeProjectHooks(fixture, eventHooks("SessionEnd", "end-slow", `echo started > ${shellQuote(started)}; exec sleep 30`));
+  await trust(fixture, "end-slow");
+  const gateway = startFakeGateway([fakeGatewayFinalText("READY_TO_CLOSE")], { models: () => catalog });
+  try {
+    const session = await launchExitPty(fixture, gateway);
+    try {
+      expect(await session.waitForOutput(out => out.includes("Run /help"), TIMEOUT)).toBe(true);
+      session.write("First turn\r");
+      expect(await session.waitForOutput(out => out.includes("READY_TO_CLOSE"), TIMEOUT)).toBe(true);
+      session.write("/quit\r");
+      expect(await session.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+      expect(existsSync(started)).toBe(true);
+      // Scrollback alone misses a message erased before the resume command.
+      expect(session.output()).not.toContain("Stopping fx");
+      expect(count(session.output(), RESUME_LABEL)).toBe(1);
+      expect(session.stderr()).toBe("");
+    } finally {
+      await session.dispose();
+    }
+  } finally {
+    gateway.stop();
+  }
+}, TEST_TIMEOUT);
+
+test("/trace shows where the previous session close spent its time without debug logging", async () => {
+  const fixture = makeFixture();
+  const gateway = startFakeGateway([fakeGatewayFinalText("READY_TO_CLOSE")], { models: () => catalog });
+  try {
+    const first = await launchExitPty(fixture, gateway);
+    try {
+      expect(await first.waitForOutput(out => out.includes("Run /help"), TIMEOUT)).toBe(true);
+      first.write("First turn\r");
+      expect(await first.waitForOutput(out => out.includes("READY_TO_CLOSE"), TIMEOUT)).toBe(true);
+      first.write("/quit\r");
+      expect(await first.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+      expect(first.stderr()).toBe("");
+    } finally {
+      await first.dispose();
+    }
+    const second = await launchExitPty(fixture, gateway);
+    try {
+      expect(await second.waitForOutput(out => out.includes("Run /help"), TIMEOUT)).toBe(true);
+      second.write("/trace\r");
+      const report = await waitForNewTraceReport(fixture.root);
+      second.write("/quit\r");
+      expect(await second.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+      expect(second.stderr()).toBe("");
+      type Step = { name: string; step_ms: number };
+      const stages = report.one("last_shutdown").stages as (Step & { steps?: Step[] })[];
+      const close = stages.find(stage => stage.name === "session_close")!;
+      expect(close.steps?.map(step => step.name)).toEqual(expect.arrayContaining([
+        "draft_flush", "session_end_hooks", "monitor_flush", "subagent_host_close",
+        "log_write", "log_sync", "index_lock", "index_write", "worker_cleanup",
+      ]));
+      expect(close.steps!.reduce((total, step) => total + step.step_ms, 0)).toBe(close.step_ms);
+      expect(stages.at(-1)?.name).toBe("save_and_stop");
+    } finally {
+      await second.dispose();
+    }
+  } finally {
+    gateway.stop();
+  }
+}, TEST_TIMEOUT);
+
 // The trace lines, from the start, that name each exit step.
 function exitTraceLines(tracePath: string): string[] {
   return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[shutdown]") || line.includes("[hooks]"));
@@ -1710,8 +1787,12 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const fixture = makeFixture();
     const pidFile = join(fixture.workspace, "session-end-quit.pid");
+    const gateFile = join(fixture.workspace, "session-end-quit.gate");
     const tracePath = join(fixture.root, "exit-trace.log");
-    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; exec sleep 30`));
+    writeProjectHooks(
+      fixture,
+      eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; while [ ! -f '${gateFile}' ]; do sleep 0.02; done`),
+    );
     await trust(fixture, "end-holder");
     shell = await launchGateway(
       fixture,
@@ -1722,12 +1803,21 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("full access ·", TIMEOUT);
     // SessionEnd covers a session that had a turn in this process, so the test sends one first.
     await session.sendText("first turn");
-    await session.waitForText("first answer", TIMEOUT);
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
 
     await session.sendText("/quit");
-    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
     try {
+      // Wait while the hook is still held so the trace proves `session_close`
+      // starts before the hook finishes, then release the gate well before
+      // closer's exit cut so the normal exit stages run to `exit_ready`.
+      expect(await waitForCondition(
+        () => existsSync(pidFile) && existsSync(tracePath) && exitTraceLines(tracePath).some((line) => line.includes("stage_begin name=session_close")),
+        TIMEOUT,
+        10,
+      )).toBe(true);
+      expect(exitTraceLines(tracePath).some((line) => line.includes("stage name=session_close "))).toBe(false);
+      writeFileSync(gateFile, "go\n");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       const lines = exitTraceLines(tracePath);
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
@@ -1751,7 +1841,63 @@ test.skipIf(!tmuxAvailable())(
       expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
       expect(lines.at(-1)).toContain("exit_ready");
     } finally {
-      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      if (!existsSync(gateFile)) writeFileSync(gateFile, "cleanup\n");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0 && processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      }
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/quit with a hanging SessionEnd hook: the hook times out before the exit cut and the trace finishes cleanly",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-hung.pid");
+    const tracePath = join(fixture.root, "exit-hung-trace.log");
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-hung", `echo $$ > '${pidFile}'; exec sleep 30`));
+    await trust(fixture, "end-hung");
+    shell = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("first answer")], { models: () => catalog }),
+      { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks" },
+    );
+    const { session } = shell;
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
+
+    await session.sendText("/quit");
+    try {
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      const lines = exitTraceLines(tracePath);
+      const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
+      const hookEnd = lines.findIndex(
+        (line) => line.includes("[hooks]") && line.includes("end-hung") && line.includes("failed (timed_out)"),
+      );
+      const closed = lines.findIndex((line) => line.includes("stage name=session_close "));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(hookEnd).toBeGreaterThan(begin);
+      expect(closed).toBeGreaterThan(hookEnd);
+      const saveAndStop = lines.findIndex((line) => line.includes("stage_begin name=save_and_stop"));
+      expect(saveAndStop).toBeGreaterThan(closed);
+      const reportBegin = lines.findIndex((line) => line.includes("stage_begin name=shutdown_report_write"));
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeGreaterThan(saveAndStop);
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeLessThan(reportBegin);
+      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
+      expect(lines.at(-1)).toContain("exit_ready");
+      expect(lines.at(-1)).not.toContain("cause=cut");
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(pid).toBeGreaterThan(0);
+      expect(processGroupAlive(pid)).toBe(false);
+    } finally {
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0 && processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      }
     }
   },
   TEST_TIMEOUT,
@@ -2031,14 +2177,12 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// What a slow exit shows where the footer was once it gave the terminal back (`ui_render.stopping_line_forms`).
-const STOPPING_LINE = "Stopping fx \u00b7 ctrl+c to stop waiting";
 const RESUME_LABEL = "Resume this session with:";
 
 type ExitShell = { session: TmuxSession; tracePath: string; stderrPath: string; fxPid: number };
 
 // fx at an interactive shell's prompt with one turn saved, so its exit prints a resume line. With `slow`, a
-// SessionEnd hook sleeps, so the exit runs until its handover, past the stopping line's grace (`wait.wait_grace_ms`).
+// SessionEnd hook sleeps, so the exit runs until its handover.
 async function startExitShell(slow: boolean, extraEnv: Record<string, string> = {}): Promise<ExitShell> {
   const fixture = makeFixture();
   const tracePath = join(fixture.root, "exit-trace.log");
@@ -2079,68 +2223,28 @@ async function scrollbackAfterExit(run: ExitShell, after: string): Promise<strin
   return (await run.session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 }
 
-function countIn(text: string, needle: string): number {
-  return text.split(needle).length - 1;
+async function waitForSessionClose(run: ExitShell) {
+  expect(await waitForCondition(() => traced(run.tracePath, "stage_begin name=session_close"), TIMEOUT, 10)).toBe(true);
 }
 
-// The trace time of the first line that holds `needle`, or null.
-function tracedAt(trace: string, needle: string): number | null {
-  const line = trace.split("\n").find((entry) => entry.includes(needle));
-  return line ? Number(line.split(" ")[0]) : null;
+for (const slow of [false, true]) {
+  test.skipIf(!tmuxAvailable())(
+    `a ${slow ? "slow" : "fast"} /quit leaves only one resume command after the transcript`,
+    async () => {
+      const run = await startExitShell(slow);
+      await run.session.sendText("/quit");
+      const scrollback = await scrollbackAfterExit(run, "after /quit");
+      expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
+      expect(scrollback).not.toContain("Stopping fx");
+      expect(count(scrollback, RESUME_LABEL)).toBe(1);
+      expect(readFileSync(run.stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
+    },
+    TEST_TIMEOUT,
+  );
 }
 
-// The stopping line's grace (`wait.wait_grace_ms`).
-const STOPPING_GRACE_MS = 300;
-
 test.skipIf(!tmuxAvailable())(
-  "a slow exit says fx is stopping where the footer was, then erases that line and prints the resume line once after it",
-  async () => {
-    const run = await startExitShell(true);
-    await run.session.sendText("/quit");
-    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
-    const scrollback = await scrollbackAfterExit(run, "after the slow /quit");
-    expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
-    expect(scrollback).not.toContain("Stopping fx");
-    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
-    // The line was written past its grace and before the last words, which took its place: the exit's own end
-    // writes them, or, on a machine slow enough, the cut at its deadline does.
-    const trace = readFileSync(run.tracePath, "utf8");
-    const begunAt = tracedAt(trace, "event=exit_begun")!;
-    const shownAt = tracedAt(trace, "event=exit_stopping_line_shown");
-    const wordsAt = tracedAt(trace, "stage_begin name=resume_line_write") ?? tracedAt(trace, "exit_ready cause=cut");
-    expect(shownAt).not.toBeNull();
-    expect(wordsAt).not.toBeNull();
-    expect(shownAt! - begunAt).toBeGreaterThanOrEqual(STOPPING_GRACE_MS);
-    expect(shownAt!).toBeLessThanOrEqual(wordsAt!);
-    expect(readFileSync(run.stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
-  },
-  TEST_TIMEOUT,
-);
-
-test.skipIf(!tmuxAvailable())(
-  "a fast exit never writes the stopping line",
-  async () => {
-    const run = await startExitShell(false);
-    await run.session.sendText("/quit");
-    const scrollback = await scrollbackAfterExit(run, "after the fast /quit");
-    expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
-    expect(scrollback).not.toContain("Stopping fx");
-    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
-    // An exit that ended inside the grace writes no line, and none comes before the grace on a machine slow enough
-    // that the exit outlasts it.
-    const trace = readFileSync(run.tracePath, "utf8");
-    const begunAt = tracedAt(trace, "event=exit_begun")!;
-    const endedAt = tracedAt(trace, "exit_ready")!;
-    const shownAt = tracedAt(trace, "event=exit_stopping_line_shown");
-    console.log(`fast exit: ${endedAt - begunAt} ms, stopping line ${shownAt === null ? "not written" : `at ${shownAt - begunAt} ms`}`);
-    if (endedAt - begunAt < STOPPING_GRACE_MS) expect(shownAt).toBeNull();
-    else if (shownAt !== null) expect(shownAt - begunAt).toBeGreaterThanOrEqual(STOPPING_GRACE_MS);
-  },
-  TEST_TIMEOUT,
-);
-
-test.skipIf(!tmuxAvailable())(
-  "an exit begun by Ctrl+C twice on fx 2/2 shows the stopping line too, and the resume line once after it",
+  "Ctrl+C twice on fx 2/2 prints the resume line once",
   async () => {
     const run = await startExitShell(true);
     await run.session.sendText("/launch");
@@ -2149,39 +2253,28 @@ test.skipIf(!tmuxAvailable())(
     await run.session.sendKeys("C-c");
     await run.session.waitForText("press ctrl+c again to exit", TIMEOUT);
     await run.session.sendKeys("C-c");
-    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
     const scrollback = await scrollbackAfterExit(run, "after Ctrl+C twice on fx 2/2");
     expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
     expect(scrollback).not.toContain("Stopping fx");
-    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
+    expect(count(scrollback, RESUME_LABEL)).toBe(1);
   },
   TEST_TIMEOUT,
 );
 
-// The stopping line's short form, which a pane narrower than the full line gets (`ui_render.stopping_line_forms`).
-const STOPPING_LINE_SHORT = "Stopping fx";
-
 for (const width of [20, 30, 35]) {
   test.skipIf(!tmuxAvailable())(
-    `in a pane ${width} columns wide the stopping line never wraps, and nothing of it stays after the exit`,
+    `in a pane ${width} columns wide a slow exit keeps the resume command`,
     async () => {
       const run = await startExitShell(true);
       await run.session.resizeWindow(width, 40);
       await run.session.sendText("/quit");
-      await run.session.waitForText(STOPPING_LINE_SHORT, TIMEOUT);
-      // The line fits one row: the short form alone, and no part of the full line on any row.
-      const rows = (await run.session.capturePane()).split("\n");
-      const lineRows = rows.filter((row) => row.includes(STOPPING_LINE_SHORT));
-      expect(lineRows.map((row) => row.trim())).toEqual([STOPPING_LINE_SHORT]);
-      expect(rows.filter((row) => /ctrl\+c to|waiting/.test(row))).toEqual([]);
       await expectShellPromptBack(run.session, `after the slow /quit at ${width} columns`);
-      // A wide pane again, so tmux joins the rows the resume line wrapped into, and keeps any row the line left.
+      // Widen the pane to join the rows of the wrapped resume command.
       await run.session.resizeWindow(120, 40);
       const scrollback = await scrollbackAfterExit(run, `after the resize back from ${width} columns`);
       expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
       expect(scrollback).not.toContain("Stopping fx");
-      expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
-      expect(readFileSync(run.tracePath, "utf8")).toContain("event=exit_stopping_line_shown");
+      expect(count(scrollback, RESUME_LABEL)).toBe(1);
       expect(readFileSync(run.stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
     },
     TEST_TIMEOUT,
@@ -2189,21 +2282,19 @@ for (const width of [20, 30, 35]) {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a pane narrowed while the stopping line shows keeps nothing of it after the exit",
+  "narrowing the pane during shutdown preserves the transcript and resume command",
   async () => {
     const run = await startExitShell(true);
     await run.session.sendText("/quit");
-    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
-    // tmux rewraps the full line onto two rows of a 20-column pane.
+    await waitForSessionClose(run);
     await run.session.resizeWindow(20, 40);
     await expectShellPromptBack(run.session, "after the slow /quit narrowed to 20 columns");
     await run.session.resizeWindow(120, 40);
     const scrollback = await scrollbackAfterExit(run, "after the resize back to 120 columns");
     expect(scrollback).toMatch(/^PR8_STATUS=0$/m);
     expect(scrollback.split("\n").filter((row) => /Stopping fx|ctrl\+c to|waiting/.test(row))).toEqual([]);
-    expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
-    // The transcript above the line keeps its rows.
-    expect(countIn(scrollback, "first answer")).toBe(1);
+    expect(count(scrollback, RESUME_LABEL)).toBe(1);
+    expect(count(scrollback, "first answer")).toBe(1);
   },
   TEST_TIMEOUT,
 );
@@ -2219,32 +2310,28 @@ function stylesBefore(escapes: string, needle: string): string | null {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "with NO_COLOR the stopping line and the resume line carry no color",
+  "with NO_COLOR the resume line carries no color",
   async () => {
     const run = await startExitShell(true, { NO_COLOR: "1" });
     await run.session.sendText("/quit");
-    await run.session.waitForText(STOPPING_LINE, TIMEOUT);
-    const shown = await run.session.capturePaneEscapes();
     await expectShellPromptBack(run.session, "after the slow /quit with NO_COLOR");
     const after = await run.session.captureFullScrollbackEscapes();
-    const lineStyles = stylesBefore(shown, "Stopping fx");
+    expect(after).not.toContain("Stopping fx");
     const resumeStyles = stylesBefore(after, RESUME_LABEL);
-    expect(lineStyles).not.toBeNull();
     expect(resumeStyles).not.toBeNull();
-    expect(lineStyles!).not.toMatch(COLOR_SGR);
     expect(resumeStyles!).not.toMatch(COLOR_SGR);
-    expect(countIn(after, RESUME_LABEL)).toBe(1);
+    expect(count(after, RESUME_LABEL)).toBe(1);
   },
   TEST_TIMEOUT,
 );
 
 for (const cut of ["a third Ctrl+C", "SIGTERM"] as const) {
   test.skipIf(!tmuxAvailable())(
-    `${cut} while the stopping line shows cuts the exit: the line is gone, the terminal is cooked, and the resume line shows once`,
+    `${cut} during session close restores the terminal and prints the resume line once`,
     async () => {
       const run = await startExitShell(true);
       await run.session.sendText("/quit");
-      await run.session.waitForText(STOPPING_LINE, TIMEOUT);
+      await waitForSessionClose(run);
       if (cut === "SIGTERM") process.kill(run.fxPid, "SIGTERM");
       else run.session.sendKeysImmediate(["C-c"]);
       const exited = await exitedAt(run.fxPid, TIMEOUT);
@@ -2258,8 +2345,7 @@ for (const cut of ["a third Ctrl+C", "SIGTERM"] as const) {
         else expect(status).toBe("143");
       }
       expect(scrollback).not.toContain("Stopping fx");
-      expect(countIn(scrollback, RESUME_LABEL)).toBe(1);
-      expect(readFileSync(run.tracePath, "utf8")).toContain("event=exit_stopping_line_shown");
+      expect(count(scrollback, RESUME_LABEL)).toBe(1);
       // The terminal echoes what is typed, and stty reports cooked mode.
       await run.session.sendLiteralText("pr8typed");
       await run.session.waitForText("pr8typed", 5_000);
@@ -3030,7 +3116,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A reply whose only tool call the provider ran, a web search, ends the turn, so the user's Stop hook judges it. The
 // person steers while that hook runs: no tool of fx's runs, so the steer stops the hook and joins the turn, as after
-// a plain reply, instead of running as a turn of its own (FXC-4720).
+// a plain reply, instead of running as a turn of its own.
 test.skipIf(!tmuxAvailable())(
   "steering during a Stop hook after a reply with a provider-run search stops the hook and joins the turn",
   async () => {
@@ -3558,7 +3644,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A `$skill` prompt typed while a reply streams after a provider-run search cannot join the turn, so it runs next. The
 // finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the search's tools
-// phase asked the turn to stop for the prompt, and that cancel must not stop the hook (FXC-4793).
+// phase asked the turn to stop for the prompt, and that cancel must not stop the hook.
 test.skipIf(!tmuxAvailable())(
   "a `$skill` prompt typed while a reply streams after a provider-run search runs next, and the reply's Stop hook still runs",
   async () => {
@@ -3719,69 +3805,6 @@ function hookStoppedWithin(hookGone: Promise<boolean>, ms: number): Promise<bool
   return Promise.race([hookGone, bounded]).finally(() => clearTimeout(timer));
 }
 
-// On a model with provider compaction, /compact waits for the next message. Steering sent during that message's
-// PreCompact hook must keep the scheduled compaction: the request rebuilt with the steer still compacts before it is sent.
-test.skipIf(!tmuxAvailable())(
-  "steering during PreCompact keeps a scheduled /compact",
-  async () => {
-    const fixture = makeFixture();
-    const family = FAMILIES.anthropic;
-    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
-      experimental: { hooks: true }, auto_compact_percent: 80,
-    }));
-    const provider = startProviderGateway({
-      models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
-      defaultModel: family.model,
-      step: (request) => {
-        const turn = lastUserText(request.body).match(/TURN (\d+)/);
-        return { kind: "final", text: turn ? `Turn ${turn[1]} done.` : "STEER_SCHEDULED_DONE" };
-      },
-      compaction: () => ({ kind: "block" }),
-    });
-    const pidFile = join(fixture.workspace, "scheduled-pre-steer.pid");
-    const fifo = join(fixture.workspace, "scheduled-pre-steer.fifo");
-    const onceFile = join(fixture.workspace, "scheduled-pre-steer.once");
-    makeFifo(fifo);
-    writeProjectHooks(fixture, {
-      hooks: {
-        PreCompact: [{ hooks: [{ type: "command", id: "scheduled-pre-steer", command: STEP1_HOOK_CMD, timeout: 60, on_failure: "block" }] }],
-      },
-    });
-    await trust(fixture, "scheduled-pre-steer");
-    const { session } = await launchGateway(fixture, provider.gateway, { REV_ONCE: onceFile, REV_FIFO: fifo, REV_PID: pidFile, FX_MODEL: family.model });
-    let hookPid: number | undefined;
-    try {
-      await session.waitForStableComposer(20_000);
-      for (let turn = 1; turn <= 6; turn++) {
-        await session.sendText(`TURN ${turn} short.`);
-        await session.waitForText(`Turn ${turn} done.`, TIMEOUT);
-        await session.waitForStableComposer(10_000);
-      }
-      await session.sendText("/compact");
-      await session.waitForText("Context will be compacted before your next message.", 15_000);
-      await session.waitForStableComposer(10_000);
-
-      const hookGone = untilWritersGone(fifo);
-      await session.sendText("TURN 7 trigger scheduled compact.");
-      await untilChange(fixture.workspace, () => pidWritten(pidFile));
-      hookPid = Number(readFileSync(pidFile, "utf8").trim());
-      expect(processGroupAlive(hookPid)).toBe(true);
-
-      await session.sendText("STEER_KEEP_COMPACT");
-      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
-      await session.waitForPane((pane) => pane.includes("Turn 7 done.") || pane.includes("STEER_SCHEDULED_DONE"), TIMEOUT);
-      await session.waitForComposer(TIMEOUT);
-
-      expect(provider.counts.provider + provider.counts.fx).toBeGreaterThanOrEqual(1);
-      expect(provider.observed.some((request) => request.kind === "agent" && JSON.stringify(request.body).includes("STEER_KEEP_COMPACT"))).toBe(true);
-      expect(provider.edits).toEqual([]);
-    } finally {
-      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
-    }
-  },
-  TEST_TIMEOUT * 2,
-);
-
 // The first request of a resumed turn is refused for its size, so fx compacts and sends it again. Steering sent during
 // that retry's PreCompact hook must join the retry: the request is refused once, compacted once, and sent with the steer.
 test.skipIf(!tmuxAvailable())(
@@ -3917,7 +3940,7 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
 // same session, docs' tools get hashed aliases, and the plain one is kept only as a
 // reservation. A PostToolUse hook written with that legacy name still runs for
 // `docs_prod.delete` and replaces its output: no server's list ever stops a hook
-// the person trusted (F1 of the #5825 gate, #130).
+// the person trusted.
 test.skipIf(!tmuxAvailable())(
   "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
   async () => {

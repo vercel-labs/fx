@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 pub const env_name = "FX_GATEWAY_BASE_URL";
 
 /// The most bytes of the value the warning shows before `…`.
-pub const max_shown_bytes = 200;
+const max_shown_bytes = 200;
 
 pub const Refusal = enum {
     invalid_url,
@@ -165,7 +165,7 @@ test "decide names the credentials, not a bad URL, for a user and password befor
     }
 }
 
-// The warning shows the value as `url_reader.writeDisplay` shows every URL (FXC-3024): user info and credential
+// The warning shows the value as `url_reader.writeDisplay` shows every URL: user info and credential
 // values are hidden, the rest of the query and the fragment show, and a value no URL reader reads the same way shows
 // as `[redacted URL]`.
 test "warningText hides credentials and credential values, and keeps the rest of the URL" {

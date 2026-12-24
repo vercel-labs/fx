@@ -42,7 +42,7 @@ PGSO_LINUX_WORKFLOW_PATH = (
 PGSO_LINUX_X86_64_WORKFLOW_PATH = (
     REPO_ROOT / ".github" / "workflows" / "pgso-linux-x86_64.yml"
 )
-DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
+DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev.yml"
 PGSO_SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 SIGNING_IDENTITY = "Developer ID Application: Vercel, Inc (JW6Y669B67)"
 TEST_CDHASH = "0123456789abcdef0123456789abcdef01234567"
@@ -882,9 +882,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             self.assert_libfx_publish_step_is_guarded(broken)
 
     def test_moving_the_publish_env_moves_only_its_block(self) -> None:
-        # The gate of #6193: with env: after run: |, the move cut from env:
-        # to the next `        run: |` text, in a later job, and the guard
-        # still failed on that cut, so assertRaises passed on a wrong match.
+        # With env: after run: |, the move must not cut from env: to the next
+        # `        run: |` text in a later job: the guard would still fail on
+        # that cut, so assertRaises would pass on a wrong match.
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
         env = step[step.index("        env:\n") : step.index("        run: |\n")]
@@ -898,9 +898,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         )
 
     def test_moving_the_publish_env_keeps_its_comments_and_trailing_spaces(self) -> None:
-        # The deep review of #6193: a comment at the step key indent inside
-        # env: ended the block, so only the env: line moved, and `env:  `
-        # with trailing spaces was no env: line.
+        # A comment at the step key indent inside env: does not end the
+        # block, so the whole block moves, and `env:  ` with trailing spaces
+        # is an env: line.
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
         for header in ("        env:\n        # note\n", "        env:  \n", "        env:\t# note\n"):
@@ -914,9 +914,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                     self.assertNotIn(line, workflow_step(moved, LIBFX_PUBLISH_STEP_NAME))
 
     def test_moving_the_publish_env_needs_the_steps_own_env_line(self) -> None:
-        # The gate of #6193: the move read the first `        env:` text after
-        # the step's name, a deeper copy too, so it cut a step with no env:
-        # of its own, and the guard failed on that cut instead.
+        # The move reads only the step's own `        env:` line, not a deeper
+        # copy, so a step with no env: of its own fails as such, not on a
+        # wrong cut.
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
         broken = workflow.replace(step, step.replace("        env:\n", "        with:\n          env:\n", 1), 1)
@@ -1026,16 +1026,26 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
         sign_release = workflow_job(release, "sign-macos")
-        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64, build-macos-x86_64]"))
+        self.assertTrue(
+            has_line(
+                sign_release,
+                "needs: [check-version, build-macos-arm64, build-macos-arm64-fast, build-macos-x86_64, package-linux]",
+            )
+        )
         self.assertTrue(has_line(sign_release, "environment: apple-signing"))
         self.assertIn(
             'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"',
             sign_release,
         )
         self.assertIn(
-            "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
+            "needs: [check-version, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]",
             release,
         )
+        for fast_job in ("build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"):
+            fast_body = workflow_job(release, fast_job)
+            self.assertNotIn("environment:", fast_body)
+            for secret_name in SECRET_NAMES:
+                self.assertNotIn(secret_name, fast_body)
         workflow_call = trigger_blocks(pgso)["workflow_call"]
         aggregate = workflow_job(pgso, "aggregate")
         self.assertIn(
@@ -1135,7 +1145,10 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 )
 
         package = self.release_job("package-linux")
-        self.assertIn("needs: [check-version, build-linux-aarch64, build-linux-x86_64]", package)
+        self.assertIn(
+            "needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]",
+            package,
+        )
         self.assertIn("runs-on: ${{ matrix.runner }}", package)
         for name, runner, arch, build in (
             ("linux-aarch64", "ubuntu-24.04-arm", "aarch64", "build-linux-aarch64"),
@@ -1146,7 +1159,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                     f"          - name: {name}\n"
                     f"            runner: {runner}\n"
                     f"            arch: {arch}\n"
-                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id }}}}\n",
+                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id || needs.{build}-fast.outputs.artifact-id }}}}\n",
                     package,
                 )
         self.assertIn('test "$(uname -m)" = "$ARCH"', package)
@@ -1170,9 +1183,10 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
                 logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
                 self.assertTrue(has_line(logs, "if: always()"))
-                self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/manifest.json\n", logs)
                 self.assertNotIn("id: upload", logs)
-                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
+                self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
     def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
         package = self.release_job("package-linux")
@@ -1288,7 +1302,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]\n", self.release)
+        self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]\n", self.release)
 
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
@@ -1347,7 +1361,8 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         # release published by hand with sign-macos-arm64-from-run.yml.
         self.assertTrue(has_line(
             self.sign,
-            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}",
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && "
+            "needs.build-macos-x86_64.result == 'success' }}",
             "    ",
         ))
         order = [
@@ -1364,7 +1379,12 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         positions = [step_index(self.sign, name) for name in order]
         self.assertEqual(sorted(positions), positions)
         stop = workflow_step(self.sign, "      - name: Stop when the arm64 candidate did not qualify\n")
-        self.assertTrue(has_line(stop, "if: needs.build-macos-arm64.result != 'success'"))
+        self.assertTrue(
+            has_line(
+                stop,
+                "if: (needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result != 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-macos-arm64-fast.result != 'success')",
+            )
+        )
         self.assertTrue(has_line(stop, "exit 1"))
         self.assertNotIn("continue-on-error", stop)
 
@@ -1492,9 +1512,9 @@ def moved_after_with_comment(job: str, mark: str) -> str:
 
 
 class RawReadDecoyTests(unittest.TestCase):
-    """The deep review of #6122: these reads found a step's script or a
-    command by a raw substring, so a comment or a deeper copy could stand in
-    for the real line."""
+    """These reads find a step's script or a command by its own line, not by
+    a raw substring, so a comment or a deeper copy cannot stand in for the
+    real line."""
 
     def test_a_step_that_lost_its_run_block_is_found(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -1520,8 +1540,8 @@ class RawReadDecoyTests(unittest.TestCase):
                     step_script(broken)
 
     def test_a_missing_mark_of_either_kind_is_out_of_order(self) -> None:
-        # The deep review of #6161: a missing step name line raised
-        # ValueError, while a missing command was False.
+        # A missing step name line is False, as a missing command is, not a
+        # ValueError.
         job = "    steps:\n      - run: echo hi\n"
         for order in (SIGN_RELEASE_ORDERS[1], PACKAGE_LINUX_ORDER, ("echo hi", "missing command")):
             with self.subTest(order=order[1]):
@@ -1557,7 +1577,14 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
         "needs.check-version.outputs.publish == 'true'"
         " && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)"
     )
-    RELEASE_NEEDS = ["check-version", "package-linux", "build-macos-arm64", "sign-macos", "verify-macos-x86_64"]
+    RELEASE_NEEDS = [
+        "check-version",
+        "build-macos-x86_64",
+        "package-linux",
+        "sign-macos",
+        "verify-macos-x86_64",
+        "verify-release",
+    ]
 
     def setUp(self) -> None:
         self.workflow = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
@@ -1803,6 +1830,39 @@ class SignFromRunWorkflowTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(line.startswith('"${binary_path}"'), line)
                 self.assertFalse(line.startswith("${binary_path}"), line)
+
+    def test_mac_signing_refuses_changed_bytes_or_wrong_architecture(self) -> None:
+        jobs = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
+        steps = jobs["sign-macos"]["steps"]
+        names = [step.get("name") for step in steps]
+        index = names.index("Verify the arm64 bytes before signing")
+        self.assertLess(names.index("Download eligible candidate"), index)
+        self.assertLess(index, names.index("Sign and notarize stable release candidate"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            directory = root / "fx-pgso-aggregate"
+            binary = directory / "candidate/fx"
+            binary.parent.mkdir(parents=True)
+            expected = hashlib.sha256(b"verified").hexdigest()
+            manifest = {"evidence": {"artifacts": {"candidate": {"sha256": expected}}}}
+            (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            tool = root / "xcrun"
+            tool.write_text('#!/bin/sh\ntest "$1" = lipo && test "$2" = -archs && echo "$ARCH"\n', encoding="utf-8")
+            tool.chmod(0o700)
+            for content, arch, valid in (
+                (b"verified", "arm64", True),
+                (b"changed", "arm64", False),
+                (b"verified", "x86_64", False),
+            ):
+                with self.subTest(content=content, arch=arch):
+                    binary.write_bytes(content)
+                    env = dict(RUNNER_TEMP=tmp, ARCH=arch, PATH=tmp + os.pathsep + os.environ["PATH"])
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", steps[index]["run"]],
+                        env=env,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
 
 
 if __name__ == "__main__":

@@ -107,7 +107,7 @@ test "the stream sends the open line as a tail and not as committed text" {
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "Plain **bo");
 
     // The open bold waits for its partner, so the tail shows only "Plain" and
-    // never shows "bo" in a style that could still change (FXC-2779).
+    // never shows "bo" in a style that could still change.
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
     try std.testing.expectEqual(@as(usize, 1), capture_state.calls);
     try std.testing.expectEqualStrings("Plain", capture_state.history.items[0]);
@@ -300,7 +300,7 @@ test "an equal open line after a committed rule is sent again" {
     try expectTailSentAgainAfterCommit("\n\n---\n\nREPEAT ", 1);
 }
 
-test "a live tail sink shows partial words and unfinished bold across staged and resolved paths" {
+test "a live tail sink withholds under-threshold bytes and shows partial words and unfinished bold once accepted" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
@@ -318,15 +318,16 @@ test "a live tail sink shows partial words and unfinished bold across staged and
     };
     defer stream_ctx.deinit();
 
-    // Four bytes stays under the 5-byte language probe threshold and goes through
-    // the staged tail preview path.
+    // Four bytes stays under the 5-byte language probe threshold, so nothing is
+    // drawn on screen yet while the reply could still be rejected.
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "read");
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
-    try std.testing.expectEqual(@as(usize, 1), capture_state.calls);
-    try std.testing.expectEqualStrings("read", capture_state.last_text.items);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.last_text.items.len);
 
-    // Completing the word resolves the language gate and updates the live tail in place.
+    // Completing the word resolves the language gate and shows the full live tail.
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "ing");
+    try std.testing.expect(stream_ctx.response_language_accepted);
     try std.testing.expectEqualStrings("reading", capture_state.last_text.items);
 
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, " **bo");
@@ -349,7 +350,7 @@ fn formatFixedLine(buf: []u8, prefix: []const u8, number: usize, width: usize) [
     return buf[0..width];
 }
 
-test "staged language preview keeps all 45x105 visible lines past 4 KiB and shows the next eligible chunk immediately" {
+test "held language gate keeps all 45x105 lines past 4 KiB off screen until accept and commits identically" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
@@ -379,26 +380,17 @@ test "staged language preview keeps all 45x105 visible lines past 4 KiB and show
     }
     try std.testing.expect(all_input.items.len > 4096);
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
-    try std.testing.expect(capture_state.last_text.items.len > 4096);
-    for (1..46) |number| {
-        var marker_buf: [8]u8 = undefined;
-        const marker = std.mem.print(&marker_buf, "vis-{d:0>3}", .{number}) catch unreachable;
-        try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, marker) != null);
-    }
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.last_text.items.len);
 
     const extra_eligible = "EXTRA_VISIBLE_45X105";
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, extra_eligible);
     try all_input.appendSlice(alloc, extra_eligible);
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
-    try std.testing.expectEqual(@as(usize, 0), capture_state.last_delta_bytes);
-    try std.testing.expect(capture_state.max_call_bytes <= 128);
-    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "vis-001") != null);
-    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "vis-045") != null);
-    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "EXTRA_VISIBLE_45X105") != null);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
 
-    const calls_before_empty = capture_state.calls;
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "");
-    try std.testing.expectEqual(calls_before_empty, capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
 
     try stream_ctx.accept_staged_response_language();
     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
@@ -431,10 +423,11 @@ test "staged language preview keeps all 45x105 visible lines past 4 KiB and show
 
     try std.testing.expectEqualStrings(baseline_joined.items, staged_joined.items);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, staged_joined.items, "vis-001"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, staged_joined.items, "vis-045"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, staged_joined.items, "EXTRA_VISIBLE_45X105"));
 }
 
-test "staged language preview stays current past 4 KiB while active language probe is undecided, and rejection clears without commit" {
+test "held language gate draws nothing past 4 KiB while probe is undecided, and rejection drops without commit" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
@@ -467,17 +460,17 @@ test "staged language preview stays current past 4 KiB while active language pro
     try std.testing.expect(raw_bytes > 4096);
     try std.testing.expect(stream_ctx.holdsTextForLanguageCheck());
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
-    try std.testing.expect(capture_state.last_text.items.len > 4096);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
 
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "probe-active-next");
     try std.testing.expect(stream_ctx.holdsTextForLanguageCheck());
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
-    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "code-001") != null);
-    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "probe-active-next") != null);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
 
     stream_ctx.drop_staged_response_language_candidate();
     try std.testing.expect(!stream_ctx.holdsTextForLanguageCheck());
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
     try std.testing.expectEqual(@as(usize, 0), capture_state.last_events);
 
     try stream_ctx.beginRecoveryAttempt();
@@ -494,7 +487,7 @@ test "staged language preview stays current past 4 KiB while active language pro
     try std.testing.expect(std.mem.find(u8, committed.items, "probe-active-next") == null);
 }
 
-test "staged language preview preserves cancellation policy across long Latin and mismatched replies" {
+test "held language gate preserves cancellation policy across long Latin and mismatched replies without drawing" {
     const alloc = std.testing.allocator;
 
     {
@@ -517,9 +510,8 @@ test "staged language preview preserves cancellation policy across long Latin an
         for (1..251) |number| {
             const line = formatFixedLine(&line_buf, "long", number, 52);
             runtime_assistant_stream.onStreamContentChunk(&stream_ctx, line);
-            try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, line[0..8]) != null);
+            try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
         }
-        try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "long-001") != null);
         try std.testing.expectEqualStrings("", stream_ctx.accepted_source());
         const cancelled_source = stream_ctx.interruption_source_or("");
         try std.testing.expect(std.mem.startsWith(u8, cancelled_source, "long-001 "));
@@ -546,10 +538,300 @@ test "staged language preview preserves cancellation policy across long Latin an
         for (1..90) |number| {
             const line = std.mem.print(&line_buf, "第{d:0>3}行：我会先检查锁文件和依赖清单配置。\n", .{number}) catch unreachable;
             runtime_assistant_stream.onStreamContentChunk(&stream_ctx, line);
-            try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, line[0..9]) != null);
+            try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
         }
         try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
         try std.testing.expectEqualStrings("", stream_ctx.accepted_source());
         try std.testing.expectEqualStrings("", stream_ctx.interruption_source_or(""));
+    }
+}
+
+test "text_and_tail delivers committed text and replacement tail atomically and rolls back on error" {
+    const alloc = std.testing.allocator;
+    const AtomicCapture = struct {
+        alloc: std.mem.Allocator,
+        atomic_calls: usize = 0,
+        tail_only_calls: usize = 0,
+        fail_next: bool = false,
+        committed: std.ArrayList(u8) = .empty,
+        last_tail: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.committed.deinit(self.alloc);
+            self.last_tail.deinit(self.alloc);
+        }
+
+        fn pushTail(raw: *anyopaque, a: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.tail_only_calls += 1;
+            self.last_tail.clearRetainingCapacity();
+            for (update.events) |ev| if (ev == .text) try self.last_tail.appendSlice(self.alloc, ev.text);
+            update.deinit(a);
+        }
+
+        fn pushTextAndTail(raw: *anyopaque, a: std.mem.Allocator, text: []const u8, update: assistant_presentation.AssistantTailUpdate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail_next) {
+                self.fail_next = false;
+                return error.OutOfMemory;
+            }
+            self.atomic_calls += 1;
+            try self.committed.appendSlice(self.alloc, text);
+            self.last_tail.clearRetainingCapacity();
+            for (update.events) |ev| if (ev == .text) try self.last_tail.appendSlice(self.alloc, ev.text);
+            update.deinit(a);
+        }
+    };
+
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var cap = AtomicCapture{ .alloc = alloc };
+    defer cap.deinit();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = .{
+            .ctx = &cap,
+            .table = TailCapture.unexpectedTable,
+            .code_block = TailCapture.unexpectedCodeBlock,
+            .thematic_rule = TailCapture.unexpectedRule,
+            .assistant_tail = AtomicCapture.pushTail,
+            .text_and_tail = AtomicCapture.pushTextAndTail,
+            .open_line_preview = .live,
+        },
+    };
+    defer stream_ctx.deinit();
+
+    // First line waits in pending_top_level_line (tail only).
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "first line\n");
+    try std.testing.expectEqual(@as(usize, 0), cap.atomic_calls);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_only_calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+
+    // Second chunk commits "first line\nsecond line\n" (once "third" rules out
+    // setext/definition) and leaves "third" as tail in ONE atomic call.
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "second line\nthird");
+    try std.testing.expectEqual(@as(usize, 1), cap.atomic_calls);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_only_calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expectEqualStrings("first line\nsecond line\n", cap.committed.items);
+    try std.testing.expectEqualStrings("third", cap.last_tail.items);
+
+    // Failure in text_and_tail must trigger rollback, keep committed unchanged, and free update without leaking.
+    cap.fail_next = true;
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, " more\nfourth");
+    try std.testing.expect(!cap.fail_next);
+    try std.testing.expectEqual(@as(usize, 1), cap.atomic_calls);
+    try std.testing.expectEqualStrings("first line\nsecond line\n", cap.committed.items);
+}
+
+test "unaccepted response-language text is never drawn as a staged tail before rejection or tool start" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc };
+    defer capture_state.deinit();
+    var sink = capture_state.sink();
+    sink.open_line_preview = .live;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .step_id = 2,
+        .alloc = alloc,
+        .semantic_presentation = sink,
+        .response_language_expected = .latin,
+        .response_language_hold_until_completion = false,
+    };
+    defer stream_ctx.deinit();
+
+    runtime_assistant_stream.onStreamContentChunk(
+        &stream_ctx,
+        "我现在检查一下仓库里的文件配置和日志信息，确认为什么会出现这个现象。\n",
+    );
+    try std.testing.expect(stream_ctx.holdsTextForLanguageCheck());
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.last_text.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+
+    runtime_assistant_stream.onStreamToolStart(&stream_ctx, "c1", "shell", null, null);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expect(!stream_ctx.saw_visible_text);
+
+    stream_ctx.drop_staged_response_language_candidate();
+    try std.testing.expect(!stream_ctx.holdsTextForLanguageCheck());
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+}
+
+test "beforeToolRow resolves held English prose before tool start so prose stays ahead of tool rows" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc };
+    defer capture_state.deinit();
+    var sink = capture_state.sink();
+    sink.open_line_preview = .live;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .step_id = 2,
+        .alloc = alloc,
+        .semantic_presentation = sink,
+        .response_language_expected = .latin,
+        .response_language_hold_until_completion = true,
+    };
+    defer stream_ctx.deinit();
+
+    runtime_assistant_stream.onStreamContentChunk(
+        &stream_ctx,
+        "Now I am checking the three workspace commands in pure English.",
+    );
+    // While held until completion, nothing is drawn yet and nothing is committed.
+    try std.testing.expect(stream_ctx.holdsTextForLanguageCheck());
+    try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+
+    // When the first tool starts, pre-tool prose is complete and must accept and flush BEFORE the tool row.
+    runtime_assistant_stream.onStreamToolStart(&stream_ctx, "c1", "shell", null, null);
+    try std.testing.expect(stream_ctx.response_language_accepted);
+    try std.testing.expect(stream_ctx.saw_visible_text);
+    try std.testing.expect(stream_ctx.provisional_statuses.presentation_group_id != null);
+    try std.testing.expectEqual(@as(u32, 2), stream_ctx.provisional_statuses.presentation_group_id.?.anchor_step_id);
+
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    for (hooks.texts.items) |span| try committed.appendSlice(alloc, span);
+    try std.testing.expect(std.mem.find(u8, committed.items, "Now I am checking the three workspace commands in pure English.") != null);
+}
+
+test "resolveHeldResponseLanguageOnCancel commits eligible held text once and drops wrong-language text" {
+    const alloc = std.testing.allocator;
+
+    // 1. Eligible/undecidable held text (e.g. code block with no prose evidence) commits once on cancel.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        var capture_state = TailCapture{ .alloc = alloc };
+        defer capture_state.deinit();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .semantic_presentation = capture_state.sink(),
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = true,
+        };
+        defer stream_ctx.deinit();
+
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "alpha line\nEXTRA_CANCEL_LINE");
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
+        try std.testing.expect(stream_ctx.response_language_accepted);
+
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        for (hooks.texts.items) |span| try committed.appendSlice(alloc, span);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, committed.items, "alpha line"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, committed.items, "EXTRA_CANCEL_LINE"));
+    }
+
+    // 2. Wrong-language held text (CJK on English session) is dropped on cancel and never committed.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        var capture_state = TailCapture{ .alloc = alloc };
+        defer capture_state.deinit();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .semantic_presentation = capture_state.sink(),
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = false,
+        };
+        defer stream_ctx.deinit();
+
+        runtime_assistant_stream.onStreamContentChunk(
+            &stream_ctx,
+            "我现在检查一下仓库里的文件配置和日志信息，确认为什么会出现这个现象。\n",
+        );
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+
+        try stream_ctx.resolveHeldResponseLanguageOnCancel();
+        try std.testing.expect(!stream_ctx.response_language_accepted);
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqual(@as(usize, 0), capture_state.calls);
+        try std.testing.expectEqualStrings("", stream_ctx.interruption_source_or(""));
+    }
+}
+
+test "held response-language chunks mirror while staging and clear on accept, drop, recovery, and deinit" {
+    const alloc = std.testing.allocator;
+    const WorkerRuntime = @import("../../worker_runtime.zig").WorkerRuntime;
+    const Script = @import("../../../shared/language_script.zig").Script;
+
+    // 1. WorkerRuntime mirror append / take / clear semantics.
+    {
+        var worker: WorkerRuntime = .{};
+        defer worker.deinit(alloc);
+        worker.appendHeldLanguageChunk(alloc, .latin, "```txt\nrow-001\n");
+        worker.appendHeldLanguageChunk(alloc, .latin, "row-002\n");
+        const snap = worker.takeHeldLanguageText(alloc).?;
+        defer alloc.free(snap.text);
+        try std.testing.expectEqual(@as(?Script, .latin), snap.expected);
+        try std.testing.expectEqualStrings("```txt\nrow-001\nrow-002\n", snap.text);
+        try std.testing.expect(worker.takeHeldLanguageText(alloc) == null);
+
+        worker.appendHeldLanguageChunk(alloc, .latin, "stale");
+        worker.clearHeldLanguageText();
+        try std.testing.expect(worker.takeHeldLanguageText(alloc) == null);
+    }
+
+    // 2. StreamChunkContext mirrors held chunks and clears on accept, drop, and deinit.
+    {
+        const Holder = struct {
+            var worker: WorkerRuntime = .{};
+            fn note(_: *anyopaque, script: ?Script, chunk: []const u8) void {
+                worker.appendHeldLanguageChunk(std.testing.allocator, script, chunk);
+            }
+            fn clear(_: *anyopaque) void {
+                worker.clearHeldLanguageText();
+            }
+        };
+        Holder.worker = .{};
+        defer Holder.worker.deinit(alloc);
+
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        deps.note_held_language_chunk = Holder.note;
+        deps.clear_held_language_text = Holder.clear;
+
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = true,
+        };
+        defer stream_ctx.deinit();
+
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "```txt\nexrow-001\n");
+        const snap1 = Holder.worker.takeHeldLanguageText(alloc).?;
+        defer alloc.free(snap1.text);
+        try std.testing.expectEqualStrings("```txt\nexrow-001\n", snap1.text);
+
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "exrow-002\n");
+        try stream_ctx.accept_staged_response_language();
+        try std.testing.expect(Holder.worker.takeHeldLanguageText(alloc) == null);
     }
 }

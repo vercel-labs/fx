@@ -13,7 +13,7 @@ const max_explanation_bytes: usize = 256;
 const max_subagent_origin_bytes: usize = 128;
 /// The longest MCP server or tool name a request carries. MCP tool names are
 /// at most 128 characters, and fx's own server names are short config keys.
-pub const max_mcp_name_bytes: usize = 256;
+const max_mcp_name_bytes: usize = 256;
 pub const FileApprovalIntent = file_mutation_contract.FileApprovalIntent;
 pub const FileApprovalScope = file_mutation_contract.FileApprovalScope;
 
@@ -46,6 +46,11 @@ pub const PermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    /// fx's own note on the action's risk, which `label` ends with as
+    /// `riskNoteSuffix`. A renderer draws it as the reason and takes exactly
+    /// that suffix off the label (`labelWithoutRiskNote`); it never searches
+    /// label text, which holds the agent's own words, for a note.
+    risk_note: ?[]const u8 = null,
 
     pub fn eql(a: PermissionRequest, b: PermissionRequest) bool {
         if (a.id != b.id) return false;
@@ -60,6 +65,8 @@ pub const PermissionRequest = struct {
         if (a.command) |command| if (!std.mem.eql(u8, command, b.command.?)) return false;
         if (a.amendment_allowed != b.amendment_allowed) return false;
         if (a.confirmation_only != b.confirmation_only) return false;
+        if ((a.risk_note == null) != (b.risk_note == null)) return false;
+        if (a.risk_note) |note| if (!std.mem.eql(u8, note, b.risk_note.?)) return false;
         if (a.file) |a_file| {
             const b_file = b.file orelse return false;
             return fileApprovalRequestEql(a_file, b_file);
@@ -67,6 +74,38 @@ pub const PermissionRequest = struct {
         return b.file == null;
     }
 };
+
+/// How a label carries fx's risk note at its end: ` (risk: <note>)`.
+const risk_note_open = " (risk: ";
+const risk_note_close = ")";
+
+/// Writes the suffix that ends a label carrying `note` (`PermissionRequest.risk_note`).
+pub fn writeRiskNoteSuffix(writer: *std.Io.Writer, note: []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(risk_note_open);
+    try writer.writeAll(note);
+    try writer.writeAll(risk_note_close);
+}
+
+/// `label` without the suffix that carries `risk_note`, when it ends with
+/// exactly that suffix; otherwise `label` as it is. Borrows `label`.
+pub fn labelWithoutRiskNote(label: []const u8, risk_note: ?[]const u8) []const u8 {
+    const note = risk_note orelse return label;
+    const suffix_len = risk_note_open.len + note.len + risk_note_close.len;
+    if (label.len < suffix_len) return label;
+    const suffix = label[label.len - suffix_len ..];
+    if (!std.mem.startsWith(u8, suffix, risk_note_open) or
+        !std.mem.eql(u8, suffix[risk_note_open.len..][0..note.len], note) or
+        !std.mem.endsWith(u8, suffix, risk_note_close)) return label;
+    return label[0 .. label.len - suffix_len];
+}
+
+test "a label gives up exactly the risk note suffix it was given" {
+    try std.testing.expectEqualStrings("shell.run rm -rf build", labelWithoutRiskNote("shell.run rm -rf build (risk: deletes files)", "deletes files"));
+    // Without the note, or with another one, the label stays whole.
+    try std.testing.expectEqualStrings("shell.run x (risk: deletes files)", labelWithoutRiskNote("shell.run x (risk: deletes files)", null));
+    try std.testing.expectEqualStrings("shell.run x (risk: deletes files)", labelWithoutRiskNote("shell.run x (risk: deletes files)", "other"));
+    try std.testing.expectEqualStrings("x", labelWithoutRiskNote("x", "a note longer than the label"));
+}
 
 test "permission request exposes amendment capability" {
     try std.testing.expect(@hasField(PermissionRequest, "amendment_allowed"));
@@ -201,7 +240,7 @@ test "permission request bounds the subagent origin" {
     );
 }
 
-pub const PreviewCloneError = diff_mod.PreviewValidationError || error{
+const PreviewCloneError = diff_mod.PreviewValidationError || error{
     OutOfMemory,
     RequestProjectionTooLarge,
 };
@@ -214,6 +253,8 @@ pub const RequestCloneError = PreviewCloneError || error{
     SubagentOriginTooLong,
     ToolArgumentsPreviewTooLong,
     RequestIdExhausted,
+    /// The request's risk note is not the suffix its label ends with.
+    RiskNoteNotInLabel,
 };
 
 pub const OwnedPermissionRequest = struct {
@@ -227,6 +268,7 @@ pub const OwnedPermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    risk_note: ?[]u8 = null,
 
     pub fn dupe(
         alloc: Allocator,
@@ -249,12 +291,15 @@ pub const OwnedPermissionRequest = struct {
         errdefer deinitMcpToolName(alloc, mcp_tool);
         const command = if (request.command) |value| try alloc.dupe(u8, value) else null;
         errdefer if (command) |value| alloc.free(value);
+        const risk_note = if (request.risk_note) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (risk_note) |value| alloc.free(value);
         const file = if (request.file) |file_request|
             try dupeFileApprovalRequest(alloc, file_request)
         else
             null;
 
         return .{
+            .risk_note = risk_note,
             .id = request.id,
             .label = label,
             .origin = origin,
@@ -280,6 +325,7 @@ pub const OwnedPermissionRequest = struct {
             .file = self.file,
             .amendment_allowed = self.amendment_allowed,
             .confirmation_only = self.confirmation_only,
+            .risk_note = self.risk_note,
         };
     }
 
@@ -287,6 +333,7 @@ pub const OwnedPermissionRequest = struct {
         if (self.file) |file_request| {
             deinitFileApprovalRequest(alloc, file_request);
         }
+        if (self.risk_note) |note| alloc.free(note);
         if (self.command) |command| alloc.free(command);
         if (self.tool_arguments_preview) |preview| alloc.free(preview);
         deinitMcpToolName(alloc, self.mcp_tool);
@@ -357,16 +404,29 @@ pub const OwnedPermissionResponse = struct {
     allocator: Allocator,
     decision: types.ToolPermissionDecision,
     feedback: ?[]u8 = null,
+    /// Optional explicit denial reason when `decision == .deny` (for example,
+    /// `.parent_denied` or `.parent_unanswered`). Null defaults to `.user_denied`.
+    denial_reason: ?types.ToolPermissionDenialReason = null,
 
     pub fn init(
         alloc: Allocator,
         decision: types.ToolPermissionDecision,
         feedback: ?[]u8,
     ) OwnedPermissionResponse {
+        return initWithReason(alloc, decision, feedback, null);
+    }
+
+    pub fn initWithReason(
+        alloc: Allocator,
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]u8,
+        denial_reason: ?types.ToolPermissionDenialReason,
+    ) OwnedPermissionResponse {
         return .{
             .allocator = alloc,
             .decision = decision,
             .feedback = feedback,
+            .denial_reason = denial_reason,
         };
     }
 
@@ -386,7 +446,7 @@ fn checkedConstMul(comptime a: usize, comptime b: usize) usize {
         @compileError("file permission request capacity overflows usize");
 }
 
-pub const max_file_request_footprint_bytes = checkedConstAdd(
+const max_file_request_footprint_bytes = checkedConstAdd(
     checkedConstAdd(
         checkedConstAdd(
             checkedConstAdd(
@@ -497,7 +557,7 @@ fn requestOriginLen(origin: RequestOrigin) RequestCloneError!usize {
     };
 }
 
-pub fn dupeFileApprovalRequest(
+fn dupeFileApprovalRequest(
     alloc: Allocator,
     request: FileApprovalRequest,
 ) RequestCloneError!FileApprovalRequest {
@@ -517,7 +577,7 @@ pub fn dupeFileApprovalRequest(
     };
 }
 
-pub fn deinitFileApprovalRequest(
+fn deinitFileApprovalRequest(
     alloc: Allocator,
     request: FileApprovalRequest,
 ) void {
@@ -583,11 +643,18 @@ fn preflightRequest(request: PermissionRequest) RequestCloneError!void {
     if (request.mcp_tool != null and boundedMcpToolName(request.mcp_tool) == null) {
         return error.McpToolNameTooLong;
     }
+    // The note is the end of the label, so the label's bound bounds it too.
+    // A file change's label carries none.
+    if (request.risk_note) |note| {
+        if (request.file != null) return error.RiskNoteNotInLabel;
+        if (labelWithoutRiskNote(request.label, note).len == request.label.len) return error.RiskNoteNotInLabel;
+    }
     if (request.file != null) {
         _ = try fileRequestFootprint(request);
         return;
     }
     var footprint = request.label.len;
+    if (request.risk_note) |note| footprint = try checkedAddFootprint(footprint, note.len);
     footprint = try checkedAddFootprint(
         footprint,
         try requestOriginLen(request.origin),

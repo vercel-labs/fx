@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import types
@@ -57,15 +59,16 @@ class TransformedUnitTestsTests(unittest.TestCase):
     def test_the_unit_test_artifact_has_its_own_layout(self) -> None:
         self.assertEqual("fx-test", self.paths.control_binary.name)
         self.assertEqual("unit-tests.bc", self.paths.bitcode.name)
-        self.assertEqual(("aarch64-linux", "x86_64-linux"), unit_tests.TARGETS)
+        self.assertEqual(("aarch64-linux", "x86_64-linux", "aarch64-macos"), unit_tests.TARGETS)
 
-    def test_every_function_is_marked_minsize_before_the_profile_use_passes(self) -> None:
+    def test_every_function_is_marked_minsize_and_cold_before_the_profile_use_passes(self) -> None:
         argv = unit_tests.optimize_argv(self.toolchain(), self.paths)
 
         self.assertEqual(
             (
                 str(self.root / "opt"),
                 "-force-attribute=minsize",
+                "-force-attribute=cold",
                 f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
                 str(self.paths.bitcode),
                 "-o",
@@ -73,7 +76,60 @@ class TransformedUnitTestsTests(unittest.TestCase):
             ),
             argv,
         )
-        self.assertFalse(any("profile" in item for item in argv[1:3]))
+        self.assertFalse(any("profile" in item for item in argv[1:4]))
+
+    def test_x86_64_unit_test_flags_actually_run_machine_outliner_under_conservative_pgo(self) -> None:
+        llvm_bin = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+        llvm_as = llvm_bin / "llvm-as"
+        opt = llvm_bin / "opt"
+        llc = llvm_bin / "llc"
+        if not (llvm_as.is_file() and opt.is_file() and llc.is_file()):
+            self.skipTest("pinned LLVM 22 tools are not installed")
+
+        ir = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-musl"\n'
+            "declare void @sink(i64, i64, i64, i64) noinline\n"
+            + "".join(
+                f"define i64 @f{i}(i64 %a, i64 %b) noinline {{\n"
+                "  %x = add i64 %a, 11\n"
+                "  %y = mul i64 %x, 3\n"
+                "  %z = xor i64 %y, %b\n"
+                "  %w = sub i64 %z, 7\n"
+                "  call void @sink(i64 %x, i64 %y, i64 %z, i64 %w)\n"
+                f"  %r = add i64 %w, {i}\n"
+                "  ret i64 %r\n"
+                "}\n"
+                for i in range(1, 5)
+            )
+        )
+        ll_path = self.root / "x86_outliner.ll"
+        ll_path.write_text(ir, encoding="utf-8")
+        self.paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.profile_use_base_bitcode.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(llvm_as), str(ll_path), "-o", str(self.paths.bitcode)], check=True)
+
+        x86_toolchain = types.SimpleNamespace(
+            opt=opt,
+            llc=llc,
+            tools=linux.Tools(ld_lld=self.root / "ld.lld", readelf=self.root / "llvm-readelf"),
+            platform=linux.X86_64,
+            target=linux.X86_64.TARGET,
+        )
+        subprocess.run(unit_tests.optimize_argv(x86_toolchain, self.paths), check=True)
+
+        # Point object_argv at the optimized bitcode and emit text assembly so we can
+        # verify MachineOutliner actually outlines under -enable-machine-outliner=conservative-pgo.
+        self.paths.profile_use_bitcode.write_bytes(self.paths.profile_use_base_bitcode.read_bytes())
+        asm_path = self.root / "x86_outliner.s"
+        obj_argv = list(unit_tests.object_argv(x86_toolchain, self.paths))
+        obj_argv[obj_argv.index("-filetype=obj")] = "-filetype=asm"
+        obj_argv[-1] = str(asm_path)
+        subprocess.run(obj_argv, check=True)
+
+        asm = asm_path.read_text(encoding="utf-8")
+        self.assertIn("OUTLINED_FUNCTION_", asm)
+        self.assertIn("callq\tOUTLINED_FUNCTION_", asm)
 
     def test_the_object_uses_the_fx_candidate_code_generation(self) -> None:
         argv = unit_tests.object_argv(self.toolchain(), self.paths)
@@ -221,8 +277,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertIn("reached unreachable code", first["stderr"])
 
     def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
-        # The deep review of #4639: the names come from the run's stderr and
-        # went into the annotation raw.
+        # The names come from the run's stderr, so the annotation escapes them.
         marker = self.root / "first-run-done"
         binary = self.write_executable(
             "fx-test",
@@ -243,9 +298,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertNotIn("\u202e", stdout)
 
     def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
-        # The deep review of #4661: with no failed test names, the warning
-        # shows the first run's error, which names outside text, such as a
-        # path, and this branch had no test.
+        # With no failed test names, the warning shows the first run's error,
+        # which names outside text, such as a path.
         from unittest import mock
 
         runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
@@ -268,7 +322,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
             self.assertNotIn(raw, stdout.getvalue())
 
     def test_a_test_run_that_fails_twice_keeps_both_runs_notes(self) -> None:
-        # FXC-3525: the error made from both runs' text dropped their notes.
+        # The error made from both runs' text keeps their notes.
         from unittest import mock
 
         runs = []
@@ -288,8 +342,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
 
     def test_a_run_that_passes_on_retry_keeps_the_first_errors_notes(self) -> None:
-        # The deep review of #5012: the summary and the warning kept only
-        # str(error), so the first run's notes were dropped.
+        # The summary and the warning keep the first run's notes, not only
+        # str(error).
         from unittest import mock
 
         first = PgsoError("first run ended")
@@ -310,8 +364,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["::warning title=Unit tests passed only on retry::first run ended\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
 
     def test_a_retry_warning_with_test_names_keeps_the_first_errors_notes(self) -> None:
-        # The ship gate of #5022: when the first run named its failed tests,
-        # the warning showed only the names and lost the first error's notes.
+        # When the first run names its failed tests, the warning shows the
+        # names and the first error's notes.
         from unittest import mock
 
         first = PgsoError("first run ended")
@@ -334,6 +388,24 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["b", "c"], summary["first_attempt"]["failed_tests"])
         warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
         self.assertEqual(["::warning title=Unit tests passed only on retry::b, c\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
+
+    def test_cancelled_unit_test_run_is_never_retried_into_a_pass(self) -> None:
+        from unittest import mock
+
+        from scripts.pgso.runner import PipelineCancelled
+
+        calls = 0
+
+        def run_once(*_args: object) -> dict[str, int]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PipelineCancelled("pipeline cancelled by SIGTERM")
+            return {"passed": 2, "skipped": 0, "failed": 0}
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PipelineCancelled):
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual(1, calls)
 
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
@@ -368,11 +440,41 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertTrue((self.paths.logs / "crashed-retry.json").is_file())
         self.assertIn(f"logs: {self.paths.logs / 'crashed.json'} and {self.paths.logs / 'crashed-retry.json'}", str(raised.exception))
 
-    def test_the_step_refuses_a_target_that_is_not_linux(self) -> None:
-        toolchain = types.SimpleNamespace(target="aarch64-macos", platform=macos)
-        with self.assertRaisesRegex(PgsoError, "only on Linux"):
+    def test_the_step_refuses_an_unsupported_target(self) -> None:
+        toolchain = types.SimpleNamespace(target="x86_64-macos", platform=macos)
+        with self.assertRaisesRegex(PgsoError, "do not support target"):
             unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "output")
         self.assertFalse((self.root / "output").exists())
+
+    def test_differential_unit_tests_pass_on_parity_and_fail_on_divergence(self) -> None:
+        ctrl = self.write_executable(
+            "ctrl-pass",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...OK\\nAll 2 tests passed.\\n')",
+        )
+        cand_ok = self.write_executable(
+            "cand-pass",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...OK\\nAll 2 tests passed.\\n')",
+        )
+        res = unit_tests.run_differential_tests(ctrl, cand_ok, self.root, self.paths.logs, target="aarch64-linux", shard=(1, 3))
+        self.assertEqual(2, res["passed"])
+        self.assertEqual(0, res["mismatches"])
+
+        cand_fail = self.write_executable(
+            "cand-fail",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...FAIL (WrongValue)\\n1 passed; 0 skipped; 1 failed.\\n')\nsys.exit(1)",
+        )
+        with self.assertRaisesRegex(PgsoError, "diverged from ReleaseSafe control"):
+            unit_tests.run_differential_tests(ctrl, cand_fail, self.root, self.paths.logs, target="aarch64-linux", shard=(1, 3))
+        diff_doc = json.loads((self.paths.logs / "unit-tests-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual("failed", diff_doc["status"])
+        self.assertTrue(any(m["test_name"] == "beta" and m["control"] == "OK" and m["candidate"] == "FAIL" for m in diff_doc["mismatches"]))
+
+        cand_skip = self.write_executable(
+            "cand-skip",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...SKIP\\n1 passed; 1 skipped; 0 failed.\\n')",
+        )
+        with self.assertRaisesRegex(PgsoError, "diverged from ReleaseSafe control"):
+            unit_tests.run_differential_tests(ctrl, cand_skip, self.root, self.paths.logs, target="aarch64-macos", shard=(2, 3))
 
     def test_the_outliner_runs_on_four_parts_and_never_on_the_whole_test_module(self) -> None:
         crt = self.root / "rcrt1.o"
@@ -482,12 +584,16 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
 
         passes = unit_tests.build_transformed(toolchain, self.paths)
 
+        self.assertEqual({"pass": "sparse-constants"}, passes["sparse-constants"])
+        self.assertEqual({"pass": "overlay-constants"}, passes["overlay-constants"])
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
         self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        self.assertEqual({"pass": "overlay-pointer-constants"}, passes["overlay-pointer-constants"])
+        self.assertEqual({"pass": "cold-arm64-scheduling"}, passes["cold-arm64-scheduling"])
         self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
         staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
@@ -630,6 +736,51 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"alpha.a.", "beta.b."}, set(first) | set(second))
         self.assertEqual(set(), set(first) & set(second))
 
+    def test_shard_filters_weight_shards_from_unit_test_weights_and_cover_five_shards(self) -> None:
+        from scripts import unit_test_shards
+
+        repo = self.root / "weighted-repo"
+        counts = {"heavy/a": 1, "heavy/b": 1, "light/c": 20, "light/d": 20, "light/e": 20, "light/f": 20}
+        for namespace, count in counts.items():
+            path = repo / "src" / f"{namespace}.zig"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(f'test "case {i}" {{}}\n' for i in range(count)))
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+        (repo / "scripts").mkdir()
+        weights_file = repo / "scripts" / unit_test_shards.WEIGHTS.name
+        weights_file.write_text(json.dumps({"run_seconds": {"heavy/a": 200.0, "heavy/b": 150.0}}))
+
+        shards = [unit_tests.shard_filters(repo, (index, 5)) for index in range(1, 6)]
+        self.assertTrue(all(shards), shards)
+        combined = [item for shard in shards for item in shard]
+        self.assertEqual(6, len(combined))
+        self.assertEqual({"heavy.a.", "heavy.b.", "light.c.", "light.d.", "light.e.", "light.f."}, set(combined))
+        heavy_a_shard = next(shard for shard in shards if "heavy.a." in shard)
+        self.assertNotIn("heavy.b.", heavy_a_shard)
+
+        weights_file.write_text(json.dumps({"run_seconds": {"heavy/a": 200.0, "gone/mod": 10.0}}))
+        with self.assertRaisesRegex(PgsoError, "unit test sharding check failed"):
+            unit_tests.shard_filters(repo, (1, 5))
+
+    def test_real_repo_five_shards_use_weights_without_omitted_or_empty_shards(self) -> None:
+        from scripts import unit_test_shards
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        names = unit_test_shards.test_names(repo_root / "src")
+        files = {namespace: len(found) for namespace, found in names.items()}
+        run_seconds = unit_test_shards.read_weights(repo_root / "scripts" / unit_test_shards.WEIGHTS.name)
+        self.assertEqual([], unit_test_shards.weights_problems(files, run_seconds))
+        self.assertEqual([], unit_test_shards.problems(files, 5, names, run_seconds))
+
+        # Only run shard_filters on the real tree when src/unit_test_files.zig is current
+        # (CI writes `imports` right before unit-tests; local checkouts match when clean).
+        if not unit_test_shards.imports_problems(repo_root / "src", files):
+            shards = [unit_tests.shard_filters(repo_root, (index, 5)) for index in range(1, 6)]
+            self.assertTrue(all(shards))
+            expected = [tuple(unit_test_shards.filters(files, index - 1, 5, run_seconds)) for index in range(1, 6)]
+            self.assertEqual(expected, shards)
+
     def test_zig_build_argv_forwards_test_filters_to_install_test_and_pgso_ir(self) -> None:
         spec = ArtifactSpec(
             repo_root=self.root,
@@ -700,7 +851,11 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             mock.patch.object(unit_tests, "build_control", side_effect=fake_build_control),
             mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_emit_bitcode),
             mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}, "compact-error-names": {}}),
-            mock.patch.object(unit_tests, "run_tests", return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False}),
+            mock.patch.object(
+                unit_tests,
+                "run_differential_tests",
+                return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False, "differential_status": "passed", "mismatches": 0},
+            ),
         ):
             summary = unit_tests.transformed_unit_tests(
                 toolchain,
@@ -710,12 +865,264 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             )
 
         self.assertEqual("1/3", summary["shard"])
+        summary_file = self.root / "sharded-out" / "unit-summary.json"
+        self.assertEqual(summary, json.loads(summary_file.read_text()))
+        manifest_file = self.root / "sharded-out" / "manifest.json"
+        manifest = json.loads(manifest_file.read_text())
+        self.assertEqual("unit_tests", manifest["phase"])
+        self.assertEqual("passed", manifest["status"])
+        self.assertEqual("1/3", manifest["shard"])
+        self.assertEqual(0, manifest["mismatches"])
+        self.assertEqual("aarch64-linux", manifest["identity"]["target"])
+        self.assertEqual("stable", manifest["identity"]["update_channel"])
         self.assertEqual(2, len(seen_build_argvs))
         for argv in seen_build_argvs:
             for item in expected_filters:
                 self.assertIn(f"-Dtest-filter={item}", argv)
         self.assertIn("install-test", seen_build_argvs[0])
         self.assertIn("pgso-ir", seen_build_argvs[1])
+
+    def test_stage_control_product_exe_copies_ir_fx_into_control_bin(self) -> None:
+        paths = PipelinePaths.create(self.root / "stage-out", selector=unit_tests.SELECTOR)
+        paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+        ir_fx = paths.ir_prefix / "bin" / "fx"
+        ir_fx.parent.mkdir(parents=True, exist_ok=True)
+        ir_fx.write_bytes(b"#!/bin/sh\necho fx\n")
+        ir_fx.chmod(0o755)
+        control_fx = paths.control_binary.parent / "fx"
+        self.assertFalse(control_fx.exists())
+        unit_tests._stage_control_product_exe(paths)
+        self.assertTrue(control_fx.is_file())
+        self.assertEqual(ir_fx.read_bytes(), control_fx.read_bytes())
+
+    def test_transformed_unit_tests_runs_control_and_bitcode_in_parallel_when_workers_two(self) -> None:
+        import threading
+        from unittest import mock
+
+        toolchain = types.SimpleNamespace(
+            target=linux.ARM64.TARGET,
+            zig=self.root / "zig",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_control(_tc: object, _spec: object, paths: PipelinePaths) -> pathlib.Path:
+            barrier.wait()
+            paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            paths.control_binary.write_bytes(b"ctrl")
+            return paths.control_binary
+
+        def fake_bitcode(_tc: object, _spec: object, paths: PipelinePaths) -> str:
+            barrier.wait()
+            paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+            paths.bitcode.write_bytes(b"BC\xc0\xde")
+            return "0" * 64
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch.object(unit_tests, "build_control", side_effect=fake_control),
+            mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_bitcode),
+            mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}}),
+            mock.patch.object(
+                unit_tests,
+                "run_differential_tests",
+                return_value={"passed": 5, "skipped": 0, "failed": 0, "retried": False, "differential_status": "passed", "mismatches": 0},
+            ),
+        ):
+            summary = unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "parallel-unit")
+        self.assertEqual(5, summary["tests"]["passed"])
+
+    def test_outline_in_parts_respects_build_workers_and_preserves_link_order(self) -> None:
+        import threading
+        from unittest import mock
+
+        source = self.root / "in.bc"
+        source.write_bytes(b"BC\xc0\xdein")
+        output = self.root / "out.bc"
+        toolchain = types.SimpleNamespace(
+            llvm_split=self.root / "llvm-split",
+            llvm_link=self.root / "llvm-link",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+        linked_parts: list[pathlib.Path] = []
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def fake_run_checked(argv: tuple[str, ...], **_kwargs: object) -> object:
+            cmd = pathlib.Path(argv[0]).name
+            if cmd == "llvm-split":
+                prefix = pathlib.Path(argv[argv.index("-o") + 1])
+                for index in range(unit_tests.OUTLINE_PARTS):
+                    prefix.with_name(f"{prefix.name}{index}").write_bytes(f"BC\xc0\xdepart{index}".encode())
+            elif cmd == "llvm-link":
+                out_path = pathlib.Path(argv[argv.index("-o") + 1])
+                linked_parts.extend(pathlib.Path(item) for item in argv[1 : argv.index("-o")])
+                out_path.write_bytes(b"BC\xc0\xdelinked")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_outline(_tc: object, _paths: PipelinePaths, part: pathlib.Path, out_part: pathlib.Path, _name: str) -> None:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if part.name.endswith((".0", ".1")):
+                    barrier.wait()
+                out_part.write_bytes(part.read_bytes())
+            finally:
+                with lock:
+                    active -= 1
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch.object(unit_tests, "_rewrite_outliner_input", return_value=source),
+            mock.patch.object(unit_tests, "run_checked", side_effect=fake_run_checked),
+            mock.patch.object(unit_tests, "_outline_and_check", side_effect=fake_outline),
+        ):
+            unit_tests.outline_in_parts(toolchain, self.paths, source, output, "unit-tests")
+
+        self.assertEqual(2, peak)
+        self.assertEqual(
+            [f"fx-test.outlined.{index}.bc" for index in range(unit_tests.OUTLINE_PARTS)],
+            [part.name for part in linked_parts],
+        )
+
+    def test_real_repo_six_and_seven_shard_unions_match_every_named_test_exactly_once(self) -> None:
+        from scripts import unit_test_shards
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        names = unit_test_shards.test_names(repo_root / "src")
+        files = {namespace: len(found) for namespace, found in names.items()}
+        run_seconds = unit_test_shards.read_weights(repo_root / "scripts" / unit_test_shards.WEIGHTS.name)
+        all_full_names = {
+            unit_test_shards.test_name_prefix(namespace) + description
+            for namespace, found in names.items()
+            for description in found
+        }
+        self.assertGreater(len(all_full_names), 20_000)
+        for shard_count in (6, 7):
+            with self.subTest(shard_count=shard_count):
+                self.assertEqual([], unit_test_shards.problems(files, shard_count, names, run_seconds))
+                filter_sets = [
+                    tuple(unit_test_shards.filters(files, index, shard_count, run_seconds))
+                    for index in range(shard_count)
+                ]
+                seen: set[str] = set()
+                for filters in filter_sets:
+                    self.assertTrue(filters)
+                    matched = {full for full in all_full_names if any(flt in full for flt in filters)}
+                    self.assertTrue(matched)
+                    self.assertEqual(set(), seen & matched)
+                    seen |= matched
+                self.assertEqual(all_full_names, seen)
+
+    def test_required_passes_include_newly_added_and_target_specific_passes(self) -> None:
+        for pass_name in (
+            "sparse-constants",
+            "overlay-constants",
+            "overlay-pointer-constants",
+        ):
+            self.assertIn(pass_name, unit_tests.REQUIRED_PASSES)
+        self.assertIn("cold-arm64-scheduling", unit_tests.required_passes(linux.ARM64.TARGET))
+        self.assertNotIn("cold-arm64-scheduling", unit_tests.required_passes(linux.X86_64.TARGET))
+        self.assertNotIn("cold-arm64-scheduling", unit_tests.required_passes(macos.TARGET))
+
+    def test_build_transformed_rejects_zeroext_i16_and_outliner_suffix_fallbacks(self) -> None:
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeunit-tests")
+
+        def run_stub(argv: tuple[str, ...], **_kwargs: object) -> types.SimpleNamespace:
+            if "-o" in argv:
+                pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"BC\xc0\xdestub")
+            return types.SimpleNamespace(stdout="", stderr="", stderr_truncated=False)
+
+        def write_required_logs() -> None:
+            for name in unit_tests.required_passes(linux.ARM64.TARGET):
+                (self.paths.logs / f"{name}.json").write_text(
+                    json.dumps({"stdout": json.dumps({"pass": name}) + "\n"}),
+                    encoding="utf-8",
+                )
+
+        def fake_outline(_tc: object, _paths: PipelinePaths, _src: pathlib.Path, out: pathlib.Path, _name: str) -> None:
+            out.write_bytes(b"BC\xc0\xdeoutlined")
+
+        toolchain = types.SimpleNamespace(**vars(self.toolchain()), llvm_mc=self.root / "llvm-mc")
+        base_patches = (
+            mock.patch.object(unit_tests, "run_checked", side_effect=run_stub),
+            mock.patch.object(unit_tests, "outline_in_parts", side_effect=fake_outline),
+            mock.patch.object(
+                unit_tests,
+                "cleanup_outlined_ir_argv",
+                return_value=(str(toolchain.opt), "-o", str(self.paths.profile_use_bitcode)),
+            ),
+            mock.patch.object(unit_tests, "rewrite_sparse_constants", side_effect=lambda *_a, **_k: write_required_logs()),
+            mock.patch.object(unit_tests, "run_with_zeroext_i16", side_effect=lambda _tc, p, fn: fn(p)),
+            mock.patch.object(unit_tests, "run_with_outliner_suffix_fallback", side_effect=lambda _p, fn: fn(True)),
+            mock.patch.object(unit_tests, "_link_transformed"),
+        )
+
+        # zeroext-i16 fallback raises instead of passing silently.
+        with contextlib.ExitStack() as stack:
+            for patcher in base_patches:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                mock.patch.object(
+                    unit_tests,
+                    "zeroext_i16_evidence",
+                    return_value={"fx": {"applied": False, "fallback": True, "fallback_reason": "verify failed"}},
+                )
+            )
+            with self.assertRaisesRegex(PgsoError, "zeroext-i16 fell back on transformed unit tests: verify failed"):
+                unit_tests.build_transformed(toolchain, self.paths)
+
+        # outliner-suffix fallback raises instead of passing silently.
+        (self.paths.logs / "outliner-suffix.json").write_text(
+            json.dumps({"applied": False, "fallback": True, "fallback_reason": "llvm-mc failed"}),
+            encoding="utf-8",
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in base_patches:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                mock.patch.object(
+                    unit_tests,
+                    "zeroext_i16_evidence",
+                    return_value={"fx": {"applied": True, "fallback": False}},
+                )
+            )
+            with self.assertRaisesRegex(PgsoError, "outliner-suffix fell back on transformed unit tests: llvm-mc failed"):
+                unit_tests.build_transformed(toolchain, self.paths)
+
+        # When both apply, both summaries are returned.
+        (self.paths.logs / "outliner-suffix.json").write_text(
+            json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 2}),
+            encoding="utf-8",
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in base_patches:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                mock.patch.object(
+                    unit_tests,
+                    "zeroext_i16_evidence",
+                    return_value={"fx": {"applied": True, "fallback": False, "functions": 1}},
+                )
+            )
+            passes = unit_tests.build_transformed(toolchain, self.paths)
+        self.assertTrue(passes["outliner-suffix"]["applied"])
+        self.assertEqual(2, passes["outliner-suffix"]["rewritten_helpers"])
+
+    def test_readme_lists_every_required_pass(self) -> None:
+        readme = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        line = next(
+            (entry for entry in readme.splitlines() if "skips the module, so none of those passes" in entry),
+            "",
+        )
+        self.assertTrue(line, "expected REQUIRED_PASSES sentence in scripts/pgso/README.md")
+        for pass_name in unit_tests.REQUIRED_PASSES:
+            with self.subTest(pass_name=pass_name):
+                self.assertIn(f"`{pass_name}`", line)
 
 
 if __name__ == "__main__":

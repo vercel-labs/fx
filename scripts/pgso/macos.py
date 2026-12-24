@@ -18,7 +18,9 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    entry_present,
     make_folder,
+    move_file,
     path_error,
     read_sha256,
     read_text,
@@ -37,7 +39,7 @@ from scripts.pgso.pipeline import (
     parse_llvm_function_name,
     validate_archive_unchanged,
 )
-from scripts.pgso.runner import CommandResult, run_checked
+from scripts.pgso.runner import CommandResult, emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable, llvm_profile_runtime
 
 TARGET = "aarch64-macos"
@@ -50,13 +52,13 @@ SIZE_CEILING_MIB = 8.750
 CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
 # Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
-STARTUP_SCENARIOS: tuple[str, ...] = ()
 STARTUP_EXCLUDE_SCENARIOS: tuple[str, ...] = (
     "direct-help",
     "direct-version",
     "direct-status",
     "direct-sessions",
 )
+STARTUP_SCENARIOS: tuple[str, ...] = STARTUP_EXCLUDE_SCENARIOS
 
 
 def external_control_strip_argv(
@@ -256,6 +258,8 @@ def candidate_link_argv(
         "-target",
         toolchain.target,
         "-O2",
+        # Match fx's -fno-unwind-tables so Zig's compiler_rt omits __eh_frame.
+        "-fno-unwind-tables",
         *ZIG_CC_LINK_FLAGS,
         "-s",
         str(paths.profile_use_object),
@@ -299,7 +303,51 @@ def temporal_candidate_link_argv(
     compiler_runtime: pathlib.Path,
     contract: MacosLinkContract,
     system_stub: pathlib.Path,
+    *,
+    deduplicate: bool = True,
 ) -> tuple[str, ...]:
+    return (
+        str(toolchain.tools.apple_ld),
+        "-arch",
+        "arm64",
+        "-platform_version",
+        "macos",
+        contract.min_macos,
+        contract.sdk_version,
+        "-stack_size",
+        format(contract.stack_size, "x"),
+        "-syslibroot",
+        str(toolchain.tools.sdk),
+        "-dead_strip",
+        "-e",
+        "_main",
+        "-deduplicate" if deduplicate else "-no_deduplicate",
+        "-no_function_starts",
+        # fx builds without unwind tables; newer ld otherwise emits ~160 KB.
+        "-no_compact_unwind",
+        # link_candidate_binary signs at 16 KiB pages after strip; skip ld's
+        # 4 KiB-page ad-hoc signature so stale hashes are never left behind.
+        "-no_adhoc_codesign",
+        "-order_file",
+        str(paths.logs / "candidate-order.txt"),
+        "-map",
+        str(paths.logs / "candidate-link.map"),
+        str(paths.profile_use_object),
+        str(compiler_runtime),
+        str(system_stub),
+        "-o",
+        str(paths.candidate_binary),
+    )
+
+
+def unit_tests_link_argv(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    compiler_runtime: pathlib.Path,
+    contract: MacosLinkContract,
+    system_stub: pathlib.Path,
+) -> tuple[str, ...]:
+    """Apple ld link for transformed macOS unit tests (same flags as fx, no order file)."""
     return (
         str(toolchain.tools.apple_ld),
         "-arch",
@@ -317,12 +365,8 @@ def temporal_candidate_link_argv(
         "_main",
         "-deduplicate",
         "-no_function_starts",
-        # fx builds without unwind tables; newer ld otherwise emits ~160 KB.
         "-no_compact_unwind",
-        "-order_file",
-        str(paths.logs / "candidate-order.txt"),
-        "-map",
-        str(paths.logs / "candidate-link.map"),
+        "-no_adhoc_codesign",
         str(paths.profile_use_object),
         str(compiler_runtime),
         str(system_stub),
@@ -354,18 +398,38 @@ def _candidate_text_symbols(symbol_text: str) -> dict[str, int]:
 def map_temporal_symbols(
     order_text: str,
     symbol_text: str,
+    *,
+    startup_order_text: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, object]]:
     count = re.findall(r"(?m)^# Ordered (\d+) functions$", order_text)
-    names = tuple(
+    profile_names = tuple(
         line.strip() for line in order_text.splitlines()
         if line.strip() and not line.startswith("#")
     )
     if (
         len(count) != 1
-        or int(count[0]) != len(names)
-        or len(set(names)) != len(names)
+        or not profile_names
+        or len(set(profile_names)) != len(profile_names)
+        or (
+            int(count[0]) != len(profile_names)
+            if startup_order_text is None
+            else int(count[0]) < len(profile_names)
+        )
     ):
         raise PgsoError("invalid temporal function order")
+    if startup_order_text is not None:
+        startup_names = [
+            line.strip() for line in startup_order_text.splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        if not startup_names or len(set(startup_names)) != len(startup_names):
+            raise PgsoError("invalid temporal function order")
+        seen_names: set[str] = set(startup_names)
+        names = tuple(startup_names) + tuple(
+            name for name in profile_names if name not in seen_names
+        )
+    else:
+        names = profile_names
     symbols = _candidate_text_symbols(symbol_text)
     ordered: list[str] = []
     addresses: set[int] = set()
@@ -496,6 +560,10 @@ def _ordered_locations_match_order(
     return previous >= 0
 
 
+class _TemporalOrderMismatch(PgsoError):
+    """The map accounts for each symbol, but their addresses violate the order."""
+
+
 def validate_temporal_link_map(
     link_map: str,
     object_path: pathlib.Path,
@@ -581,7 +649,7 @@ def validate_temporal_link_map(
         elif name in removed and name in folded and folded[name] in live_locations:
             ranks_by_location.setdefault(folded[name], []).append(rank)
     if not _ordered_locations_match_order(ranks_by_location):
-        raise PgsoError("linker did not apply the temporal function order")
+        raise _TemporalOrderMismatch("linker did not apply the temporal function order")
     ordered_bytes = sum(sizes[location] for location in locations)
     if ordered_bytes <= 0:
         raise PgsoError("temporal linker map contains no ordered code bytes")
@@ -607,8 +675,10 @@ def validate_profile_section_alignment(load_commands: str) -> None:
             )
 
 
-def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
-    _require_nonempty_file(paths.merged_profile, "temporal production profile")
+def _read_control_link_contract(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+) -> MacosLinkContract:
     _require_nonempty_file(paths.control_binary, "ReleaseSafe control")
     contract = read_macos_link_contract(
         toolchain,
@@ -617,6 +687,17 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     if _version_tuple(toolchain.tools.zig_sdk_version) != _version_tuple(contract.sdk_version):
         raise PgsoError("control SDK does not match the pinned Zig SDK")
+    return contract
+
+
+def _probe_and_extract_compiler_runtime(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    contract: MacosLinkContract,
+    *,
+    log_prefix: str,
+    runtime_label: str,
+) -> tuple[pathlib.Path, str, pathlib.Path]:
     probe_source = paths.candidate / "runtime-probe.c"
     probe_object = paths.candidate / "runtime-probe.o"
     try:
@@ -636,37 +717,46 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=120,
-            log_path=paths.logs / "candidate-runtime-probe-stub.json",
+            log_path=paths.logs / f"{log_prefix}-runtime-probe-stub.json",
         )
         probe = run_checked(
             candidate_runtime_probe_argv(toolchain, paths),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=120,
-            log_path=paths.logs / "candidate-runtime-probe.json",
+            log_path=paths.logs / f"{log_prefix}-runtime-probe.json",
         )
     finally:
         remove_file(probe_source, "runtime probe stub source", missing_ok=True)
         remove_file(probe_object, "runtime probe object", missing_ok=True)
-    runtime = parse_compiler_runtime(probe.stdout + "\n" + probe.stderr)
-    platform = re.findall(
+    probe_output = probe.stdout + "\n" + probe.stderr
+    runtime = parse_compiler_runtime(probe_output)
+    platform_versions = re.findall(
         r"-platform_version macos (\d+(?:\.\d+)+) (\d+(?:\.\d+)+)",
-        probe.stdout + "\n" + probe.stderr,
+        probe_output,
     )
-    if len(platform) != 1 or (
-        _version_tuple(platform[0][0]), _version_tuple(platform[0][1])
+    if len(platform_versions) != 1 or (
+        _version_tuple(platform_versions[0][0]), _version_tuple(platform_versions[0][1])
     ) != (_version_tuple(contract.min_macos), _version_tuple(contract.sdk_version)):
         raise PgsoError(
             "optimized Zig runtime probe does not match the control platform and SDK"
         )
-    _require_nonempty_file(runtime, "candidate compiler runtime")
-    runtime_hash = read_sha256(runtime, "candidate compiler runtime")
+    _require_nonempty_file(runtime, runtime_label)
+    runtime_hash = read_sha256(runtime, runtime_label)
     runtime_object = _extract_compiler_runtime(
-        toolchain, runtime, paths,
+        toolchain,
+        runtime,
+        paths,
         destination=paths.candidate_binary.parent / "compiler-runtime",
-        log_stem="candidate-compiler-runtime",
+        log_stem=f"{log_prefix}-compiler-runtime",
     )
-    runtime_object_hash = read_sha256(runtime_object, "candidate compiler runtime object")
+    return runtime, runtime_hash, runtime_object
+
+
+def _stage_apple_ld_system_stub(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+) -> tuple[pathlib.Path, str, pathlib.Path, str]:
     system_stub = toolchain.tools.zig_darwin_sdk / "libSystem.tbd"
     _require_nonempty_file(system_stub, "pinned Zig system library stub")
     stub_hash = read_sha256(system_stub, "pinned Zig system library stub")
@@ -678,6 +768,75 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         "linked system stub",
     )
     linked_stub_hash = read_sha256(linked_stub, "linked system stub")
+    return system_stub, stub_hash, linked_stub, linked_stub_hash
+
+
+def _verify_apple_ld_link_integrity(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    contract: MacosLinkContract,
+    *,
+    contract_log: str,
+    runtime: pathlib.Path,
+    runtime_hash: str,
+    runtime_object: pathlib.Path,
+    runtime_object_hash: str,
+    runtime_object_label: str,
+    system_stub: pathlib.Path,
+    stub_hash: str,
+    linked_stub: pathlib.Path,
+    linked_stub_hash: str,
+    changed_subject: str,
+) -> None:
+    linked_contract = read_macos_link_contract(
+        toolchain, paths.candidate_binary, paths.logs / contract_log,
+    )
+    validate_macos_link_contract(linked_contract, contract)
+    validate_archive_unchanged(runtime, runtime_hash)
+    if (
+        read_sha256(runtime_object, runtime_object_label) != runtime_object_hash
+        or read_sha256(system_stub, "pinned Zig system library stub") != stub_hash
+        or read_sha256(linked_stub, "linked system stub") != linked_stub_hash
+    ):
+        raise PgsoError(f"{changed_subject} runtime object or system stub changed during link")
+
+
+def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
+    _require_nonempty_file(paths.merged_profile, "temporal production profile")
+    contract = _read_control_link_contract(toolchain, paths)
+    runtime, runtime_hash, runtime_object = _probe_and_extract_compiler_runtime(
+        toolchain,
+        paths,
+        contract,
+        log_prefix="candidate",
+        runtime_label="candidate compiler runtime",
+    )
+    try:
+        _link_with_runtime(toolchain, paths, contract, runtime, runtime_hash, runtime_object)
+    finally:
+        # A later code-generation attempt extracts its own object into the same folder.
+        remove_file(runtime_object, "candidate compiler runtime object", missing_ok=True)
+
+
+def _read_optional_startup_order(paths: PipelinePaths) -> str | None:
+    if entry_present(paths.startup_order):
+        _require_nonempty_file(paths.startup_order, "startup function order")
+        return read_text(paths.startup_order, "startup function order")
+    return None
+
+
+def _link_with_runtime(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    contract: MacosLinkContract,
+    runtime: pathlib.Path,
+    runtime_hash: str,
+    runtime_object: pathlib.Path,
+) -> None:
+    runtime_object_hash = read_sha256(runtime_object, "candidate compiler runtime object")
+    system_stub, stub_hash, linked_stub, linked_stub_hash = _stage_apple_ld_system_stub(
+        toolchain, paths,
+    )
     order_path = paths.logs / "candidate-profile.order"
     run_checked(
         (str(toolchain.llvm_profdata), "order", str(paths.merged_profile), "-o", str(order_path)),
@@ -692,8 +851,11 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     if symbols.stdout_truncated:
         raise PgsoError("candidate object symbols exceeded the bounded capture limit")
+    startup_order_text = _read_optional_startup_order(paths)
     ordered, mapping = map_temporal_symbols(
-        read_text(order_path, "candidate profile order"), symbols.stdout,
+        read_text(order_path, "candidate profile order"),
+        symbols.stdout,
+        startup_order_text=startup_order_text,
     )
     ordered, outlined_layout = order_outlined_ir_helpers(
         ordered,
@@ -708,36 +870,60 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         "candidate order",
     )
     write_text(paths.logs / "candidate-order-mapping.json", json.dumps(mapping, indent=2) + "\n", "candidate order mapping")
-    result = run_checked(
-        temporal_candidate_link_argv(toolchain, paths, runtime_object, contract, linked_stub),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "link-candidate.json",
-        require_empty_stderr=True,
-    )
-    if result.stdout:
-        raise PgsoError("unexpected temporal linker stdout")
     link_map = paths.logs / "candidate-link.map"
-    # Apple maps include opaque literal bytes outside the named text symbols.
-    layout = validate_temporal_link_map(
-        read_text(link_map, "candidate link map", errors="surrogateescape"),
-        paths.profile_use_object, ordered,
+    link_log = paths.logs / "link-candidate.json"
+
+    def link(*, deduplicate: bool) -> dict[str, object]:
+        result = run_checked(
+            temporal_candidate_link_argv(
+                toolchain, paths, runtime_object, contract, linked_stub, deduplicate=deduplicate,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=link_log,
+            require_empty_stderr=True,
+        )
+        if result.stdout:
+            raise PgsoError("unexpected temporal linker stdout")
+        # Apple maps include opaque literal bytes outside the named text symbols.
+        return validate_temporal_link_map(
+            read_text(link_map, "candidate link map", errors="surrogateescape"),
+            paths.profile_use_object, ordered,
+        )
+
+    fallback = None
+    try:
+        layout = link(deduplicate=True)
+    except _TemporalOrderMismatch as error:
+        # Apple ld can place a folded function at a rank none of its aliases had.
+        fallback = str(error)
+        emit_progress(f"warning: {fallback}; relinking without deduplication")
+        move_file(link_map, paths.logs / "candidate-link-deduplicated.map", "rejected link map")
+        move_file(link_log, paths.logs / "link-candidate-deduplicated.json", "rejected link log")
+        remove_file(paths.candidate_binary, "misordered candidate")
+        layout = link(deduplicate=False)
+    _verify_apple_ld_link_integrity(
+        toolchain,
+        paths,
+        contract,
+        contract_log="linked-macos-contract.json",
+        runtime=runtime,
+        runtime_hash=runtime_hash,
+        runtime_object=runtime_object,
+        runtime_object_hash=runtime_object_hash,
+        runtime_object_label="candidate compiler runtime object",
+        system_stub=system_stub,
+        stub_hash=stub_hash,
+        linked_stub=linked_stub,
+        linked_stub_hash=linked_stub_hash,
+        changed_subject="candidate",
     )
-    linked_contract = read_macos_link_contract(
-        toolchain, paths.candidate_binary, paths.logs / "linked-macos-contract.json",
-    )
-    validate_macos_link_contract(linked_contract, contract)
-    validate_archive_unchanged(runtime, runtime_hash)
-    if (
-        read_sha256(runtime_object, "candidate compiler runtime object") != runtime_object_hash
-        or read_sha256(system_stub, "pinned Zig system library stub") != stub_hash
-        or read_sha256(linked_stub, "linked system stub") != linked_stub_hash
-    ):
-        raise PgsoError("candidate runtime object or system stub changed during link")
     evidence = {
         "linker": "apple-ld",
         "linker_version": toolchain.tools.apple_ld_version,
+        "deduplicate": fallback is None,
+        "deduplication_fallback": fallback,
         "minimum_macos": contract.min_macos,
         "sdk_version": contract.sdk_version,
         "main_stack_size": contract.stack_size,
@@ -999,7 +1185,7 @@ def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, .
 
 
 def _links_with_apple_ld(paths: PipelinePaths) -> bool:
-    return paths.selector == "fx"
+    return paths.selector in ("fx", "unit_tests")
 
 
 def candidate_link_accepts_branch_addends(paths: PipelinePaths) -> bool:
@@ -1009,10 +1195,57 @@ def candidate_link_accepts_branch_addends(paths: PipelinePaths) -> bool:
     return _links_with_apple_ld(paths)
 
 
+def _link_unit_tests_apple_ld(toolchain: Toolchain, paths: PipelinePaths) -> None:
+    """Link transformed macOS unit tests with Apple ld using the control contract."""
+    contract = _read_control_link_contract(toolchain, paths)
+    runtime, runtime_hash, runtime_object = _probe_and_extract_compiler_runtime(
+        toolchain,
+        paths,
+        contract,
+        log_prefix="unit-tests",
+        runtime_label="unit test compiler runtime",
+    )
+    try:
+        runtime_object_hash = read_sha256(runtime_object, "unit test compiler runtime object")
+        system_stub, stub_hash, linked_stub, linked_stub_hash = _stage_apple_ld_system_stub(
+            toolchain, paths,
+        )
+        result = run_checked(
+            unit_tests_link_argv(toolchain, paths, runtime_object, contract, linked_stub),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "link-unit-tests.json",
+            require_empty_stderr=True,
+        )
+        if result.stdout:
+            raise PgsoError("unexpected unit test linker stdout")
+        _verify_apple_ld_link_integrity(
+            toolchain,
+            paths,
+            contract,
+            contract_log="linked-unit-tests-macos-contract.json",
+            runtime=runtime,
+            runtime_hash=runtime_hash,
+            runtime_object=runtime_object,
+            runtime_object_hash=runtime_object_hash,
+            runtime_object_label="unit test compiler runtime object",
+            system_stub=system_stub,
+            stub_hash=stub_hash,
+            linked_stub=linked_stub,
+            linked_stub_hash=linked_stub_hash,
+            changed_subject="unit test",
+        )
+    finally:
+        remove_file(runtime_object, "unit test compiler runtime object", missing_ok=True)
+
+
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Link, strip, and sign the candidate from `paths.profile_use_object`."""
-    if _links_with_apple_ld(paths):
+    if paths.selector == "fx":
         _link_temporal_candidate(toolchain, paths)
+    elif paths.selector == "unit_tests":
+        _link_unit_tests_apple_ld(toolchain, paths)
     else:
         run_checked(
             candidate_link_argv(toolchain, paths),

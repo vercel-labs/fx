@@ -14,7 +14,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 
-pub const ApplyOutcome = enum {
+const ApplyOutcome = enum {
     not_ready,
     unavailable,
     relaunch_requested,
@@ -29,7 +29,7 @@ const CurrentExecutablePathFn = *const fn (
     []u8,
 ) upgrade_helpers.ExecutablePathError![]const u8;
 
-pub const Deps = struct {
+const Deps = struct {
     ctx: ?*anyopaque = null,
     current_executable_path: CurrentExecutablePathFn = currentExecutablePathDefault,
 };
@@ -50,7 +50,7 @@ const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G c
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
-pub const idle_restart_quiet_ms: i64 = 2000;
+const idle_restart_quiet_ms: i64 = 2000;
 const idle_quiet_env_name = "FX_TEST_UPGRADE_IDLE_QUIET_MS";
 
 fn idleRestartQuietMs() i64 {
@@ -167,6 +167,15 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("upgrade", "event=restart_after_yield", .{});
             if (comptime @hasField(App, "should_exit")) app.should_exit = true;
             requestFooterRender(app);
+        }
+
+        /// True once the restart let the held turns go: fx exits for the
+        /// relaunch as soon as none runs, and a held turn returns only to go
+        /// on after it. A handoff that fails then cancels the restart
+        /// (`handOffForIdleRestart`).
+        pub fn restartReleasing(app: *const App) bool {
+            if (comptime !supportsYield(App)) return false;
+            return app.upgrader.restart == .releasing;
         }
 
         /// A prompt sent while the restart waits goes out at once, so a

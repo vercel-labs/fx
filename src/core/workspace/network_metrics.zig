@@ -7,43 +7,58 @@
 // report however many calls succeed after it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_model_len: usize = 64;
-pub const max_error_len: usize = 48;
-pub const max_stop_reason_len: usize = 48;
-pub const max_gateway_schema_diagnostic_len: usize = 160;
-pub const max_gateway_request_shape_len: usize = 512;
+const max_error_len: usize = 48;
+const max_stop_reason_len: usize = 48;
+const max_gateway_schema_diagnostic_len: usize = 160;
+const max_gateway_request_shape_len: usize = 512;
 /// The gateway's own words for a failed call, so a trace says why it failed.
-pub const max_gateway_error_message_len: usize = 200;
+const max_gateway_error_message_len: usize = 200;
 /// The gateway's generation ID and the provider that served the call, cut to
 /// the same limit a model call record uses.
-pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
-pub const max_served_by_len: usize = types.model_call_text_max_bytes;
+const max_generation_id_len: usize = types.model_call_text_max_bytes;
+const max_served_by_len: usize = types.model_call_text_max_bytes;
 /// The reasoning effort the request sent, cut to the name limit.
-pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
 /// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
 /// where the agent runtime records a call).
 pub const max_provider_len: usize = 64;
-pub const ring_capacity: usize = 32;
+const max_host_len: usize = 255;
+const max_dns_error_len: usize = 24;
+const max_so_error_len: usize = 24;
+const max_x_vercel_id_len: usize = 64;
+pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 128;
 /// Failed calls kept apart from the window, so later successful calls never
 /// push them out.
-pub const failure_ring_capacity: usize = 32;
+pub const failure_ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 8 else 64;
 
 pub const NetworkCallKind = enum {
     gateway,
     web_search,
     web_fetch_target,
+    auto_review,
+};
+
+pub const Delivery = enum(u8) {
+    definitely_unsent,
+    possibly_sent,
 };
 
 pub const NetworkCall = struct {
     kind: NetworkCallKind = .gateway,
     started_at_ms: i64 = 0,
     duration_ms: u32 = 0,
+    /// Elapsed awake milliseconds measured beside wall-clock `duration_ms`;
+    /// null when not measured, so a sub-millisecond call still keeps `0`.
+    awake_ms: ?u32 = null,
     status: u16 = 0,
+    request_bytes: u32 = 0,
     response_bytes: u32 = 0,
     /// The input and output tokens the reply reported; null when it reported
     /// none, so a reply without usage is not read as one that used no tokens.
@@ -71,9 +86,19 @@ pub const NetworkCall = struct {
     /// (`types.classifyProviderCompletion`); null for a call that returned
     /// no reply, which `status` and `error` describe.
     disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error, such as `non_retryable`,
+    /// which decides whether fx sends the request again; null when the reply
+    /// carried no provider error.
+    failure_cause: ?types.ProviderFailureCause = null,
     /// Steering cancelled the call and the turn went on with it
     /// (`markReplacedBySteering`): the call was replaced, not failed.
     replaced_by_steering: bool = false,
+    /// Whether the request may have left this process before the call settled;
+    /// null when the caller did not report delivery certainty.
+    delivery: ?Delivery = null,
+    /// Recovery backoff and offline probe steps on this send; null when unset.
+    backoff_step: ?u8 = null,
+    offline_step: ?u8 = null,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     error_buf: [max_error_len]u8 = @splat(0),
@@ -100,6 +125,15 @@ pub const NetworkCall = struct {
     /// fetch calls have none.
     provider_buf: [max_provider_len]u8 = @splat(0),
     provider_len: u8 = 0,
+    /// Target hostname only (no scheme, credentials, path, or port).
+    host_buf: [max_host_len]u8 = @splat(0),
+    host_len: u8 = 0,
+    dns_error_buf: [max_dns_error_len]u8 = @splat(0),
+    dns_error_len: u8 = 0,
+    so_error_buf: [max_so_error_len]u8 = @splat(0),
+    so_error_len: u8 = 0,
+    x_vercel_id_buf: [max_x_vercel_id_len]u8 = @splat(0),
+    x_vercel_id_len: u8 = 0,
 
     pub fn model(self: *const NetworkCall) []const u8 {
         return self.model_buf[0..self.model_len];
@@ -185,6 +219,46 @@ pub const NetworkCall = struct {
         self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
     }
 
+    pub fn host(self: *const NetworkCall) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    /// Keeps only the hostname portion of `value`, stripping any scheme,
+    /// userinfo credentials, path, query, fragment, or port (R4.8).
+    pub fn setHost(self: *NetworkCall, value: []const u8) void {
+        const clean = hostnameOnly(value);
+        const safe = if (text_utils.textHoldsDelimitedKey(clean)) "[redacted]" else clean;
+        self.host_len = @intCast(keepPrefix(&self.host_buf, safe));
+    }
+
+    pub fn dnsError(self: *const NetworkCall) []const u8 {
+        return self.dns_error_buf[0..self.dns_error_len];
+    }
+
+    pub fn setDnsError(self: *NetworkCall, value: []const u8) void {
+        self.dns_error_len = @intCast(keepPrefix(&self.dns_error_buf, value));
+    }
+
+    pub fn soError(self: *const NetworkCall) []const u8 {
+        return self.so_error_buf[0..self.so_error_len];
+    }
+
+    pub fn setSoError(self: *NetworkCall, value: []const u8) void {
+        self.so_error_len = @intCast(keepPrefix(&self.so_error_buf, value));
+    }
+
+    pub fn xVercelId(self: *const NetworkCall) []const u8 {
+        return self.x_vercel_id_buf[0..self.x_vercel_id_len];
+    }
+
+    /// Validates an `x-vercel-id` header against the strict printable-ASCII
+    /// allowlist (`[A-Za-z0-9:._-]`) and checks the full value for embedded
+    /// secrets *before* truncating to `max_x_vercel_id_len`, failing closed to
+    /// `[redacted]` (`text_utils.sanitizeHeaderForTrace`, R4.8).
+    pub fn setXVercelId(self: *NetworkCall, value: []const u8) void {
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
+    }
+
     /// Keeps `message` as one line the trace can quote: control bytes and
     /// double quotes become spaces and single quotes, and a cut never splits
     /// a UTF-8 sequence. Bytes that are not UTF-8 become `?`. The cut also
@@ -243,6 +317,28 @@ pub const NetworkCall = struct {
     }
 };
 
+/// Extracts the hostname portion of `raw`, omitting any scheme, userinfo,
+/// path, query, fragment, port, or values with spaces or control characters.
+fn hostnameOnly(raw: []const u8) []const u8 {
+    var value = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.find(u8, value, "://")) |scheme_end| value = value[scheme_end + 3 ..];
+    if (std.mem.findAny(u8, value, "/?#")) |path_start| value = value[0..path_start];
+    if (std.mem.findScalarLast(u8, value, '@')) |at| value = value[at + 1 ..];
+    if (value.len == 0) return "";
+    if (value[0] == '[') {
+        const close = std.mem.findScalar(u8, value, ']') orelse return "";
+        value = if (close > 1) value[0 .. close + 1] else return "";
+    } else if (std.mem.findScalar(u8, value, ':')) |first_colon| {
+        if (std.mem.findScalarLast(u8, value, ':') == first_colon) {
+            value = value[0..first_colon];
+        }
+    }
+    for (value) |byte| {
+        if (byte <= 0x20 or byte == 0x7f) return "";
+    }
+    return value;
+}
+
 /// Copies the longest prefix of `value` that fits `buf` and does not end
 /// inside a UTF-8 sequence, and returns its length.
 fn keepPrefix(buf: []u8, value: []const u8) usize {
@@ -252,7 +348,8 @@ fn keepPrefix(buf: []u8, value: []const u8) usize {
 }
 
 var mutex: std.Io.Mutex = .init;
-var ring: [ring_capacity]NetworkCall = @splat(.{});
+// All-zero so it lands in .bss; snapshots read only `stored` slots.
+var ring: [ring_capacity]NetworkCall = std.mem.zeroes([ring_capacity]NetworkCall);
 var head: usize = 0;
 var stored: usize = 0;
 // All-zero so it lands in .bss; snapshots read only `failures_stored` slots.
@@ -375,7 +472,7 @@ pub fn markReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void
 }
 
 /// Removes `call`'s copy from the kept failures, keeping the others in order. It shifts the newer ones back in
-/// place: a copy of the ring would hold 32 calls, more than the WebAssembly core's memory limit leaves room for.
+/// place: a copy of the ring would hold `failure_ring_capacity` calls, more than the WebAssembly core's memory limit leaves room for.
 fn dropKeptFailure(call: *const NetworkCall) void {
     const oldest = (failures_head + failure_ring_capacity - failures_stored) % failure_ring_capacity;
     var offset: usize = 0;
@@ -743,6 +840,8 @@ const text_fields = [_]TextField{
     .{ .set = NetworkCall.setServedBy, .get = NetworkCall.servedBy, .limit = max_served_by_len },
     .{ .set = NetworkCall.setEffort, .get = NetworkCall.effort, .limit = max_effort_len },
     .{ .set = NetworkCall.setProvider, .get = NetworkCall.providerName, .limit = max_provider_len },
+    .{ .set = NetworkCall.setDnsError, .get = NetworkCall.dnsError, .limit = max_dns_error_len },
+    .{ .set = NetworkCall.setSoError, .get = NetworkCall.soError, .limit = max_so_error_len },
 };
 
 test "network call text cuts end on a UTF-8 boundary" {
@@ -833,7 +932,7 @@ test "a failed call stays kept after later calls move it out of the window" {
     var step: u64 = 2;
     while (step <= ring_capacity) : (step += 1) recordTestCall(200, "", 0, step);
     var window: [ring_capacity]NetworkCall = undefined;
-    // 31 later calls: the failure is still the window's oldest call.
+    // `ring_capacity - 1` later calls: the failure is still the window's oldest call.
     try std.testing.expectEqual(ring_capacity, snapshot(&window));
     try std.testing.expectEqual(@as(u64, 1), window[0].step_id);
 
@@ -938,8 +1037,8 @@ test "records from many threads keep both network rings bounded and in order" {
     defer resetForTest();
 
     const thread_count = 8;
-    // 33,336 failed calls fill the failure ring over 1,000 times, and
-    // 100,000 calls fill the window 3,125 times.
+    // 33,336 failed calls fill the failure ring over 500 times on native
+    // (over 1,000 on wasm), and 100,000 calls fill the window over 780 times.
     const per_thread = 12_500;
     const Worker = struct {
         fn run(thread_index: usize, recorded: *std.atomic.Value(u32)) void {
@@ -1172,4 +1271,78 @@ test "a stored gateway error message keeps no part of a secret its cut splits" {
         const masked = try text_utils.maskSecrets(arena, call.gatewayErrorMessage());
         try std.testing.expect(std.mem.find(u8, masked, "AAAAAA") == null);
     }
+}
+
+test "setHost strips schemes, credentials, paths, ports, and control bytes" {
+    var call: NetworkCall = .{};
+    call.setHost("ai-gateway.vercel.sh");
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", call.host());
+    call.setHost("https://user:secret@example.com:8443/v1/chat?k=v#frag");
+    try std.testing.expectEqualStrings("example.com", call.host());
+    call.setHost("http://[::1]:4321/v1");
+    try std.testing.expectEqualStrings("[::1]", call.host());
+    call.setHost("::1");
+    try std.testing.expectEqualStrings("::1", call.host());
+    call.setHost("user:pass@");
+    try std.testing.expectEqualStrings("", call.host());
+    call.setHost("bad\nhost.example");
+    try std.testing.expectEqualStrings("", call.host());
+    const long_host: [max_host_len + 10]u8 = @splat('h');
+    call.setHost(&long_host);
+    try std.testing.expectEqual(max_host_len, call.host().len);
+    call.setHost("https://api.vck_FakeKey0123456789abcdef.example.com:8443/v1");
+    try std.testing.expectEqualStrings("[redacted]", call.host());
+    call.setHost("AKIAIOSFODNN7EXAMPLE.example.com");
+    try std.testing.expectEqualStrings("[redacted]", call.host());
+    call.setHost("sk-docs.example.com");
+    try std.testing.expectEqualStrings("sk-docs.example.com", call.host());
+}
+
+test "setXVercelId allows only clean ASCII IDs, fails closed on unsafe bytes or secrets, and stays bounded" {
+    var call: NetworkCall = .{};
+    call.setXVercelId("\x00sfo1::\x1b[31mabc\r\n-123\x7f");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::\x1b[31mvck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::foo\tv\x01ck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::vcp_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::vcr_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("Basic dXNlcjpwYXNzMTIzNDU2Nzg5MA==");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("Bearer short");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::caf\xc3\xa9");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::\u{009b}2J");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::\u{200b}vck_AAAAAAAAAAAAAAAA");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    var long: [max_x_vercel_id_len + 10]u8 = @splat('v');
+    call.setXVercelId(&long);
+    try std.testing.expectEqual(max_x_vercel_id_len, call.xVercelId().len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(call.xVercelId()));
+    // Keys spanning byte 64, after hyphen/underscore, or split by control bytes redact.
+    call.setXVercelId("cle1::" ++ text_utils.repeat("a", 38) ++ "::AKIAIOSFODNN7EXAMPLE");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::" ++ text_utils.repeat("a", 44) ++ "::vck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::12345-vck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::vck_\x01SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("foo\tvck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("foo\x01vck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("foo\x7fvck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::bearer  SecretBearerToken0123456789");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::BeArEr\tSecretBearerToken0123456789");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("iad1::cle1::abcde-1234567890-abcdef012345");
+    try std.testing.expectEqualStrings("iad1::cle1::abcde-1234567890-abcdef012345", call.xVercelId());
 }

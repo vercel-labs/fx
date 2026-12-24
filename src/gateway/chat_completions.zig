@@ -45,7 +45,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
-        .permission_reviewer = .{ .context = context, .review_fn = review },
+        .permission_reviewer = .{ .context = context, .review_fn = review, .records_network_calls = true },
     };
 }
 
@@ -345,6 +345,26 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     try entries.append(alloc, entry);
 }
 
+test "a custom connection never asks its provider for a compaction block, on every protocol, though its Claude and GPT replies still bind" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "responses":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "messages":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+    for ([_][]const u8{ "chat", "responses", "messages" }) |id| {
+        errdefer std.debug.print("failed connection: {s}\n", .{id});
+        const adapter = bundle(registry.get(id).?).agent_stream.?;
+        try std.testing.expect(adapter.provider_compaction_fn == null);
+        for ([_][]const u8{ "claude-opus-4-6", "anthropic/claude-opus-5.5", "gpt-6.1-sol", "openai/gpt-6.3-astra" }) |model| {
+            try std.testing.expect(adapter.providerCompaction(model) == null);
+            // fx's own summary keeps no turn of these, as on any route.
+            try std.testing.expect(adapter.bindsReasoning(model));
+        }
+    }
+}
+
 test "configured connections never claim an authoritative model catalog" {
     const alloc = std.testing.allocator;
     var registry = try definitions.Registry.parse_json(alloc,
@@ -507,16 +527,23 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         .events = .{ .context = &event_context, .emit_fn = ignore_event },
         .cancel_flag = cancel,
     });
-    return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
+    return reviewSendOutcome(alloc, sent, delivery.load(), cancel.load(.seq_cst));
 }
 
-/// How a review send ends, from what its stream returned and whether the
-/// review was cancelled by then. It takes ownership of `sent`.
-fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
+/// How a review send ends, from what its stream returned, whether the request
+/// may have left, and whether the review was cancelled by then. Takes ownership
+/// of `sent`.
+fn reviewSendOutcome(
+    alloc: Allocator,
+    sent: anyerror!streams.Result,
+    delivery: streams.DeliveryCertainty.State,
+    cancelled: bool,
+) !classifier.TransportOutcome {
     var result = sent catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.RequiredToolMissing and !cancelled) return .{ .completion = .{ .completion = .{} } };
-        return classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+        const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+        return classifier.TransportOutcome.ofSendError(err, cancelled, cause);
     };
     errdefer result.deinit(alloc);
     if (cancelled) {
@@ -553,6 +580,7 @@ test "a custom connection's review send ends like the other reviewers' sends" {
     const cases = [_]struct {
         name: []const u8,
         sent: anyerror!streams.Result,
+        delivery: streams.DeliveryCertainty.State = .definitely_unsent,
         cancelled: bool = false,
         outcome: Tag,
         kind: ?classifier.TransportFailure.Kind = null,
@@ -569,13 +597,15 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         .{ .name = "a reply cut at its limit", .sent = finished(.length), .outcome = .failed, .kind = .rejected },
         .{ .name = "a proxy that refuses the sign-in", .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
         .{ .name = "no connection", .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .name = "timeout after send", .sent = error.ConnectionTimedOut, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
+        .{ .name = "network down after send", .sent = error.NetworkDown, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
         .{ .name = "a rate limit", .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
         .{ .name = "tool calls", .sent = finished(.tool_calls), .outcome = .completion },
         .{ .name = "no finish reason", .sent = finished(null), .outcome = .completion },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
-        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
+        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.delivery, case.cancelled);
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
         if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);

@@ -45,7 +45,7 @@ from scripts.pgso.pipeline import (
     parse_llvm_function_name,
     ir_size_argv,
 )
-from scripts.pgso.runner import CommandResult, run_checked
+from scripts.pgso.runner import CommandResult, LARGE_OUTPUT_CHARS, run_checked
 from scripts.pgso.toolchain import Toolchain, llvm_profile_runtime
 from scripts.zig_imports import display
 
@@ -69,9 +69,6 @@ def external_control_strip_argv(
     # The link's `-s` already removes every symbol.
     return ()
 PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
-# The whole fx object's symbol table and the linker's removed-section list
-# exceed the default capture limit.
-LARGE_OUTPUT_CHARS = 256 * 1024 * 1024
 
 _GC_REMOVED = re.compile(r"removing unused section (.+):\((.+)\)")
 _OUTLINED_IR_HELPER = re.compile(r"outlined_ir_func_[0-9]+(?:\.[0-9]+)?")
@@ -161,11 +158,15 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 
 def _final_link(text: str) -> list[str]:
-    links = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().startswith("ld.lld ") and " -r " not in line
-    ]
+    # A verbose build log can be several MiB. Split only lines that mention
+    # the linker. Zig prefixes the first command with "error: " even on success.
+    links = []
+    for match in re.finditer(r"ld\.lld [^\n]*", text):
+        start = text.rfind("\n", 0, match.start()) + 1
+        for line in text[start:match.end()].splitlines():
+            command = line.strip().removeprefix("error: ")
+            if command.startswith("ld.lld ") and " -r " not in command:
+                links.append(command)
     if len(links) != 1:
         raise PgsoError(f"control build must print one final ld.lld link, found {len(links)}")
     return shlex.split(links[0])
@@ -193,8 +194,9 @@ def record_control_build(toolchain: Toolchain, result: CommandResult, paths: Pip
     write_text(paths.logs / "control-link.json", json.dumps(record, indent=2, sort_keys=True) + "\n", "control link record")
 
 
-def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
-    path = paths.logs / "control-link.json"
+def read_control_link(logs: pathlib.Path) -> tuple[list[str], str]:
+    """Read the recorded link and verify every cached runtime input before reuse."""
+    path = logs / "control-link.json"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
         argv, zig_object, inputs = record["argv"], record["zig_object"], record["inputs"]
@@ -223,7 +225,7 @@ def relink_argv(
     inputs: Sequence[pathlib.Path] = (),
 ) -> list[str]:
     """The control's link with `obj` and `inputs` in place of its Zig object."""
-    argv, zig_object = _control_link(paths)
+    argv, zig_object = read_control_link(paths.logs)
     argv = [str(toolchain.tools.ld_lld), *argv[1:]]
     at = argv.index(zig_object)
     argv[at:at + 1] = [str(obj), *map(str, inputs)]
@@ -567,6 +569,16 @@ def unnamed_function_sections(link_map: str, obj: pathlib.Path) -> list[str]:
 _CRT1_ADDRSIG_WARNING = re.compile(
     r".*warning: .*/crt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
 )
+# With `-z noseparate-code`, lld advances the file offset across `.tbss` to
+# satisfy its alignment (16 bytes for `fx`), while TLS `SHT_NOBITS` does not
+# advance the next non-TLS section's virtual address. When `.got` starts the
+# RELRO `PT_LOAD` with a smaller alignment (8 bytes), its offset modulo
+# `max-page-size` can fall below the post-`.tbss` offset and wrap by a full
+# page (64 KiB on AArch64, 4 KiB on x86_64). Aligning `.got` to at least
+# `.tbss`'s alignment avoids the wrap without altering `.text`, segment flags,
+# RELRO, or `max-page-size`. In lld, `ALIGNOF(.tbss)` evaluates to 0 when
+# `.tbss` is absent.
+_GOT_ALIGN_SCRIPT = "OVERWRITE_SECTIONS { .got : ALIGN(MAX(8, ALIGNOF(.tbss))) { *(.got) } }\n"
 
 
 def check_candidate_link_stderr(stderr: str) -> None:
@@ -646,6 +658,8 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     ordered, helpers = append_outlined_helpers(ordered, functions, paths.profile_use_ir, seen)
     order_file = paths.logs / "candidate-order.txt"
     write_text(order_file, "".join(f"{name}\n" for name in ordered), "candidate order")
+    align_script = paths.logs / "candidate-got-align.ld"
+    write_text(align_script, _GOT_ALIGN_SCRIPT, "candidate GOT alignment script")
 
     link_map = paths.logs / "candidate-link.map"
     argv = relink_argv(
@@ -656,6 +670,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         flags=(
             f"--symbol-ordering-file={order_file}",
             "--icf=safe",
+            f"--script={align_script}",
             f"-Map={link_map}",
             # lld warns about every ordered symbol it removed; the map check
             # below accounts for each one instead.

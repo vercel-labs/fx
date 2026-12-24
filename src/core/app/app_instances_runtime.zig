@@ -159,8 +159,8 @@ pub const State = struct {
     startup_count: usize = 1,
     /// Backs the footer's agent indicator, which can hold a subagent's label.
     label_buf: [192]u8 = undefined,
-    /// Backs the "waiting on N subagents" activity row.
-    subagent_wait_buf: [96]u8 = undefined,
+    /// Backs the "waiting on ..." activity row for subagents and monitors.
+    subagent_wait_buf: [160]u8 = undefined,
     /// Whether the first instance, kept in `App.main_agent`, still runs. It
     /// closes like any other and stays closed.
     first_open: bool = true,
@@ -651,6 +651,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     app.alloc.print("Couldn't use profile '{s}', which this session ran in: {s}.", .{ name, failureText(err) }) catch return;
                 defer app.alloc.free(body);
+                // Best-effort notice on an already-failing profile restore path.
                 app.writeDomainNotice(.{ .topic = "instances", .tone = .@"error", .body = body }, true) catch {};
             };
         }

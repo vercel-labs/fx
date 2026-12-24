@@ -30,7 +30,7 @@ pub const CommandContext = struct {
     /// leaves it out.
     timeout_ms: ?usize = null,
     /// Monitor recurrence bound into the admission fingerprint so single-command
-    /// approvals never authorize recurring scheduled runs (`vercel-labs/fx/92`).
+    /// approvals never authorize recurring scheduled runs.
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     /// Optional `until` pattern disclosed to ask prompts and auto review.
@@ -123,6 +123,9 @@ pub const ShellAuthorizationSource = enum {
     js_host,
     /// A user's PreToolUse hook approved the call.
     hook,
+    /// A saved monitor restarts on reopen or Resume. The approval its start
+    /// got covers the monitor until it ends (R4.2).
+    monitor_start,
 };
 
 pub const CommandExecutionAuthority = union(enum) {
@@ -182,13 +185,16 @@ pub const PermissionOutcome = struct {
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
     /// For an unavailable review: why no decision came, in words for the
-    /// person a prompt asks. Owned by the allocator passed to the permission
-    /// request.
+    /// person a prompt asks. For `review_evidence_incomplete`: optional
+    /// actionable advice returned to the model (never prompts a person).
+    /// Owned by the allocator passed to the permission request.
     review_explanation: ?[]const u8 = null,
     /// The permission name admission judged an MCP tool's call by
     /// (`tool_admission.withMcpPermission`), so a grant the answer keeps
     /// names the same tool. Borrowed from the permission request's allocator.
     mcp_permission: ?types.McpPermission = null,
+    /// Static user-visible warning emitted once when this outcome resolves.
+    warning: ?[]const u8 = null,
 };
 
 pub const PermissionRequirement = enum {
@@ -196,7 +202,7 @@ pub const PermissionRequirement = enum {
     approval_required,
 };
 
-pub const DefaultApproval = union(enum) {
+const DefaultApproval = union(enum) {
     direct_only: AdmissionFingerprint,
     approval_required: command_effect.ApprovalReason,
 };

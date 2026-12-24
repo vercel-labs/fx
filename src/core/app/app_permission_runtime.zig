@@ -27,7 +27,7 @@ pub const yolo_warning_compact_text = "Full access";
 pub const ModeChange = enum { applied, refused, pending };
 
 /// Where a mode change came from. A typed `/permissions` prints its notice when the change applies; Shift+Tab prints none.
-pub const ChangeOrigin = enum { typed, shortcut };
+const ChangeOrigin = enum { typed, shortcut };
 
 const yolo_warning_visible_ms: i64 = 4000;
 

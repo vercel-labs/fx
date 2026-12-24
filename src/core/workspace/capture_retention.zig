@@ -178,7 +178,7 @@ pub const Config = struct {
 
 pub const EvictionReason = enum { orphan, budget };
 
-pub const Eviction = struct {
+const Eviction = struct {
     key: []const u8,
     reason: EvictionReason,
     /// Refs deleted; a ref a capture moved meanwhile stays.
@@ -1382,13 +1382,13 @@ test "capture retention: a FIFO at captures/usage is no cache and does not block
 /// A maintenance task cancelled while one of its helpers reads a folder or
 /// a file: it waits, shielded from the cancel, until `go`, runs the helper,
 /// which meets the cancel, then stands in for the next git run with a 10 s
-/// sleep that only a cancel ends early.
+/// wait that only a cancel ends early.
 const CancelInHelper = struct {
     const Helper = enum { refresh, count_loose, measure, read_usage };
 
     profile: *const TestProfile,
     store: []const u8,
-    go: std.atomic.Value(bool) = .init(false),
+    go: std.Io.Event = .unset,
     saw_cancel: bool = false,
 
     fn run(self: *CancelInHelper, helper: Helper) void {
@@ -1396,7 +1396,7 @@ const CancelInHelper = struct {
         {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
-            while (!self.go.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch {};
+            self.go.waitUncancelable(io);
         }
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
@@ -1408,14 +1408,16 @@ const CancelInHelper = struct {
             .measure => _ = measure(arena, io, self.store, deadline),
             .read_usage => _ = readUsage(arena, io, self.profile.usage, io_mod.milliTimestamp()) catch {},
         }
-        io.sleep(.fromSeconds(10), .awake) catch |err| switch (err) {
+        var never: std.Io.Event = .unset;
+        never.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch |err| switch (err) {
             error.Canceled => self.saw_cancel = true,
+            error.Timeout => {},
         };
     }
 
     fn release(self: *CancelInHelper) void {
         io_mod.sleep(100 * std.time.ns_per_ms);
-        self.go.store(true, .release);
+        self.go.set(std.testing.io);
     }
 };
 
@@ -1438,7 +1440,7 @@ test "capture retention: a cancel that lands in a helper still reaches maintenan
         // nothing running against it. It waits for `go`, so releasing that
         // first is what lets the cancel finish.
         errdefer {
-            task.go.store(true, .release);
+            task.go.set(io);
             future.cancel(io);
         }
         const releaser = try std.Thread.spawn(.{}, CancelInHelper.release, .{&task});

@@ -30,18 +30,20 @@ const wire = @import("owner_wire.zig");
 
 const engine = mcp.engine;
 
-/// One socket, numbered by the shell and never reused.
+/// One socket, numbered by the shell. A number goes to a later socket only once
+/// nothing names it: its leave is applied here, and the shell holds none of its
+/// events (`owner.zig` `stepOrHold`, `reapConnections`).
 pub const ClientId = enum(u32) { _ };
 
 /// One call, numbered once and never reused, so a late answer can never reach
 /// a later call.
-pub const CallId = enum(u32) { _ };
+const CallId = enum(u32) { _ };
 
 pub const max_clients = 256;
 pub const max_keys = 256;
 pub const max_calls = 1024;
 /// Calls one client may hold at once; the engine itself holds 24 per server.
-pub const max_calls_per_client = 24;
+const max_calls_per_client = 24;
 /// Keys one client may register for.
 pub const max_keys_per_client = 32;
 /// 2025 questions the owner holds at once. Each names no call, so the owner
@@ -112,14 +114,14 @@ pub const State = struct {
 pub const QuestionKind = enum { form, url };
 
 pub const Registered = struct { client: ClientId, key: Key, ask_form: bool, ask_url: bool };
-pub const CallRequest = struct { client: ClientId, id: u32, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null };
-pub const AnswerRequest = struct { client: ClientId, key: Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 = null };
-pub const Issued = struct { call: CallId, handle: engine.Handle };
-pub const IssueFailed = struct { call: CallId };
-pub const EngineCalled = struct { handle: engine.Handle, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, oversized: bool, answer: ?[]const u8 = null, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?mcp.server.LostWhy = null };
-pub const EngineProgress = struct { handle: engine.Handle, progress: f64, total: ?f64, message: ?[]const u8 };
-pub const EngineInput = struct { handle: engine.Handle, requests: []const u8 };
-pub const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, version: ?[]const u8, required: bool = false };
+const CallRequest = struct { client: ClientId, id: u32, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null };
+const AnswerRequest = struct { client: ClientId, key: Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 = null };
+const Issued = struct { call: CallId, handle: engine.Handle };
+const IssueFailed = struct { call: CallId };
+const EngineCalled = struct { handle: engine.Handle, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, oversized: bool, answer: ?[]const u8 = null, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?mcp.server.LostWhy = null };
+const EngineProgress = struct { handle: engine.Handle, progress: f64, total: ?f64, message: ?[]const u8 };
+const EngineInput = struct { handle: engine.Handle, requests: []const u8 };
+const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, version: ?[]const u8, required: bool = false };
 
 pub const Event = union(enum) {
     /// The shell numbered a new connection.
@@ -147,6 +149,7 @@ pub const Event = union(enum) {
     issue_failed: IssueFailed,
     engine_phase: struct { key: Key, phase: engine.Phase },
     engine_tools: struct { key: Key, ok: bool, fresh: bool, needs_auth: bool },
+    engine_tools_stale: struct { key: Key },
     engine_called: EngineCalled,
     engine_progress: EngineProgress,
     /// The call's 2026 input requests, as JSON text that lives until the
@@ -167,6 +170,7 @@ pub const Broadcast = union(enum) {
     tools: struct { ok: bool, fresh: bool, needs_auth: bool },
     status,
     stopped_idle,
+    tools_stale,
     elicitation_complete: u8,
     elicit_withdrawn: u8,
 };
@@ -260,6 +264,7 @@ pub fn step(state: *State, event: Event, out: *Output) void {
         .issue_failed => |failed| onIssueFailed(state, failed.call, out),
         .engine_phase => |phase| out.push(.{ .broadcast = .{ .key = phase.key, .what = .{ .phase = phase.phase } } }),
         .engine_tools => |tools| out.push(.{ .broadcast = .{ .key = tools.key, .what = .{ .tools = .{ .ok = tools.ok, .fresh = tools.fresh, .needs_auth = tools.needs_auth } } } }),
+        .engine_tools_stale => |stale| out.push(.{ .broadcast = .{ .key = stale.key, .what = .tools_stale } }),
         .engine_status => |status| out.push(.{ .broadcast = .{ .key = status.key, .what = .status } }),
         .engine_stopped_idle => |stopped| out.push(.{ .broadcast = .{ .key = stopped.key, .what = .stopped_idle } }),
         .engine_called => |called| onEngineCalled(state, called, out),
@@ -600,6 +605,12 @@ fn endCall(state: *State, call: *Call) void {
     }
 }
 
+/// Whether the route table knows `id`: it said hello and its leave has not stepped.
+pub fn hasClient(state: *const State, id: ClientId) bool {
+    const index = @backingInt(id);
+    return index != 0 and index <= max_clients and state.clients[index - 1] != null;
+}
+
 fn clientOrRefuse(state: *State, id: ClientId, out: *Output) ?ClientId {
     const index = @backingInt(id);
     if (index == 0 or index > max_clients or state.clients[index - 1] == null) {
@@ -938,12 +949,16 @@ test "phase, tools, status, and stopped_idle go to every registered client" {
         .{ .engine_tools = .{ .key = key_a, .ok = true, .fresh = false, .needs_auth = false } },
         .{ .engine_status = .{ .key = key_a } },
         .{ .engine_stopped_idle = .{ .key = key_a } },
+        .{ .engine_tools_stale = .{ .key = key_a } },
     }) |event| {
         output = .{};
         step(&s, event, &output);
         try testing.expectEqual(@as(usize, 1), output.len);
         try testing.expectEqual(key_a[0], output.effects()[0].broadcast.key[0]);
     }
+    output = .{};
+    step(&s, .{ .engine_tools_stale = .{ .key = key_a } }, &output);
+    try testing.expect(output.effects()[0].broadcast.what == .tools_stale);
 }
 
 test "a cancel that comes before its call's handle is applied when it arrives" {

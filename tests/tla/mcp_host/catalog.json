@@ -17,6 +17,12 @@
     "module": "SignIn",
     "smoke": "SignIn.cfg",
     "stress": "SignIn.stress.cfg",
+    "stressParts": {
+      "accept": "SignIn.stress-accept.cfg",
+      "refuse": "SignIn.stress-refuse.cfg",
+      "fail": "SignIn.stress-fail.cfg",
+      "refuse-unrenewed": "SignIn.stress-refuse-unrenewed.cfg"
+    },
     "findings": [
       { "config": "SignIn.findings.cfg", "invariant": "SignedInOnlyAfterCheck" },
       { "config": "SignIn.findings-saved.cfg", "invariant": "RefusedNeverSaved" },

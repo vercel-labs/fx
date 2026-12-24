@@ -56,7 +56,7 @@ pub const Child = struct {
 
 /// An input the log accepted that it has neither delivered nor withdrawn:
 /// its id and its `input_accepted` line.
-pub const OpenInput = struct {
+const OpenInput = struct {
     id: u64,
     seq: u64,
     offset: u64,
@@ -64,7 +64,7 @@ pub const OpenInput = struct {
 
 /// The most open inputs the state keeps. Past it the state stops keeping
 /// them, and readers scan the log for them, as before the state kept them.
-pub const max_open_inputs = 256;
+const max_open_inputs = 256;
 
 /// Everything the log implies about a session except its identity, which
 /// is line 1. Owns every slice; free with `deinit`.
@@ -556,7 +556,7 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
 /// `continued` reads 0 until the caller counts them (D111). Without open
 /// inputs, `inputs_unknown` says the fold that wrote it gave up on them, so
 /// counting them from the lines before it gives no more (D114).
-pub const DecodedState = struct {
+const DecodedState = struct {
     state: State,
     counts_continued: bool,
     inputs_unknown: bool = false,
@@ -600,7 +600,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     } else state.inputs_known = false;
     const inputs_unknown = !state.inputs_known and (try f.opt(bool, "open_inputs_unknown") orelse false);
     // Only a cache: a place in any other shape is dropped, and the open
-    // reads the report lines from line 1 (D115, FXC-3593). Every other
+    // reads the report lines from line 1 (D115). Every other
     // field keeps its strict rule.
     var reports_from_unreadable = false;
     if (f.raw("reports_from")) |raw_from| {
@@ -930,7 +930,7 @@ test "snapshot state round trips" {
     try testing.expectEqual(@as(?[]u8, null), decoded.prefs);
 }
 
-test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115, FXC-3593)" {
+test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

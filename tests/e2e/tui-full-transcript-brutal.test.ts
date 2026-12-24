@@ -403,7 +403,13 @@ done
 
   const gateway = startDynamicFakeGateway((body) => {
     const request = JSON.parse(body);
-    if (request.toolChoice?.type === "none" && request.tools?.length === 0) {
+    // A compaction's summary request: the turns written out with no tools,
+    // or the request after the conversation, which keeps them.
+    if (
+      (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      body.includes("Write the compaction notes") ||
+      body.includes("Your notes on the turns above left some out")
+    ) {
       return fakeGatewayFinalText(
         "Continue the prepared mixed-history workload without repeating completed tools, then run the requested live command.",
       );
@@ -466,16 +472,23 @@ async function waitForTraceAfter(
 /// Waits for the resumed fill to write its last owed row after `startByte`:
 /// a stable commit whose history offset reached its viewport offset. Each
 /// frame that writes rows asks for the next, so the fill ends with no key.
-async function waitForResumedFillDone(tracePath: string, startByte: number): Promise<void> {
+async function waitForResumedFillDone(
+  tracePath: string,
+  startByte: number,
+  minVisualOffset = 0,
+  timeoutMs = TIMEOUT * 2,
+): Promise<void> {
   const commit = /transcript_transition_commit state=stable [^\n]* visual_offset=(\d+) history_visual_offset=(\d+)/g;
-  const deadline = Date.now() + TIMEOUT * 2;
+  const deadline = Date.now() + timeoutMs;
   let last = "none";
   while (Date.now() < deadline) {
     const appended = readFileSync(tracePath).subarray(startByte).toString("utf8");
+    let settled = false;
     for (const match of appended.matchAll(commit)) {
-      if (match[1] === match[2]) return;
       last = match[0];
+      settled = Number(match[1]) >= minVisualOffset && match[1] === match[2];
     }
+    if (settled) return;
     await sleep(25);
   }
   throw new Error(`Timed out waiting for the resumed fill to write every owed row; last commit: ${last}`);
@@ -1652,8 +1665,13 @@ test.skipIf(!tmuxAvailable())(
         minimumHistoryLines: 50_000,
       });
       await session.waitForComposer(TIMEOUT);
+      const replyStart = traceSize(paths.tracePath);
       await session.sendText("Return the prepared long response.");
       await session.waitForText("ROW4000", TIMEOUT);
+      // Wait for paced history catch-up slices above the viewport to finish
+      // before typing DRAFT so waitForMode guarantees tmux has ingested every
+      // slice from the PTY before completeHistory captures scrollback.
+      await waitForResumedFillDone(paths.tracePath, replyStart, paragraphs.length, TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
       await session.sendLiteralText(DRAFT);
       await waitForMode(session, "main", DRAFT);

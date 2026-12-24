@@ -34,7 +34,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Hash = [Sha256.digest_length]u8;
 /// A hash as hex text: two characters for each byte.
 const hex_length = 2 * Sha256.digest_length;
-pub const HashHex = [hex_length]u8;
+const HashHex = [hex_length]u8;
 
 /// `~/.fx/hooks-trust.json`, or under `$FX_HOME`. The caller owns the result.
 pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
@@ -1039,7 +1039,7 @@ test "a write lock on a trust file is exclusive until it is released" {
     second.release();
 }
 
-test "FXC-2627: a regular lock file is created, taken, and released for the next writer" {
+test "a regular lock file is created, taken, and released for the next writer" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
@@ -1056,7 +1056,7 @@ test "FXC-2627: a regular lock file is created, taken, and released for the next
     second.release();
 }
 
-test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
+test "a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);

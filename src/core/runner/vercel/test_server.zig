@@ -9,10 +9,10 @@ const io_mod = @import("../../shared/io.zig");
 const cond_wait = @import("../../shared/cond_wait.zig");
 
 pub const max_recorded: usize = 8;
-pub const max_head: usize = 2048;
-pub const max_body: usize = 1024;
+const max_head: usize = 2048;
+const max_body: usize = 1024;
 /// The most body bytes a kept request holds, for a test that reads what was sent.
-pub const max_kept_body: usize = 1024 * 1024;
+const max_kept_body: usize = 1024 * 1024;
 
 const socket_buffer_bytes: usize = 4096;
 const chunk_bytes: usize = 4096;

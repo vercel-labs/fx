@@ -11,11 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
-  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
@@ -167,7 +167,7 @@ async function runTtyPromptPermissionsCase(
 
 describe("generic permission typed errors", () => {
   test(
-    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox (FXC-2496)",
+    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox",
     async () => {
       const root = createIsolatedRoot("fx-permission-tool-name-deny-");
       const direct = join(root.workspace, "direct-marker.txt");
@@ -197,7 +197,7 @@ describe("generic permission typed errors", () => {
         expect(tools.map((tool) => tool.name)).not.toContain("shell");
         const last = gateway.requests[2]!.body;
         for (const id of ["direct_shell", "toolbox_shell"]) {
-          const echo = (JSON.parse(executionDeniedReason(last, id)) as { error: PermissionEcho }).error;
+          const echo = parseToolResultJson<{ error: PermissionEcho }>(executionDeniedReason(last, id)).error;
           expect(echo.reason).toBe("policy_denied");
           expect(echo.denied).toBe(true);
         }
@@ -264,7 +264,7 @@ describe("generic permission typed errors", () => {
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(2);
 
-        const echo = (JSON.parse(executionDeniedReason(gateway.requests[1]!.body, toolCallId)) as { error: PermissionEcho }).error;
+        const echo = parseToolResultJson<{ error: PermissionEcho }>(executionDeniedReason(gateway.requests[1]!.body, toolCallId)).error;
         expect(echo.type).toBe("tool_permission_denied");
         expect(echo.tool_name).toBe("shell");
         expect(echo.reason).toBe("policy_denied");
@@ -333,9 +333,9 @@ describe("generic permission typed errors", () => {
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(2);
 
-        const toolResult = JSON.parse(
+        const toolResult = parseToolResultJson<{ error: PermissionEcho }>(
           executionDeniedReason(gateway.requests[1]!.body, toolCallId),
-        ) as { error: PermissionEcho };
+        );
         const echo = toolResult.error;
         expect(echo.type).toBe("tool_permission_denied");
         expect(echo.tool_name).toBe("shell");
@@ -497,7 +497,7 @@ describe("generic permission typed errors", () => {
     TIMEOUT,
   );
 
-  describe("FXC-2262: subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
+  describe("subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
     function toolResultText(body: string, callId: string): string | null {
       const parsed = JSON.parse(body) as {
         prompt?: Array<{ content?: unknown }>;
@@ -531,9 +531,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c1_run",
-            args: { action: "run", command: "printf fxc2262-ask-ok" },
+            args: { action: "run", command: "printf tst2262-ask-ok" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-ask-ok");
+              expect(t).toContain("tst2262-ask-ok");
               expect(t).not.toContain("Not executed");
             },
           },
@@ -547,9 +547,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c2_run",
-            args: { action: "run", command: "printf fxc2262-auto-ok" },
+            args: { action: "run", command: "printf tst2262-auto-ok" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-auto-ok");
+              expect(t).toContain("tst2262-auto-ok");
               expect(t).not.toContain("Not executed");
             },
           },
@@ -594,9 +594,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c4_run",
-            args: { action: "run", command: "printf fxc2262-reviewed" },
+            args: { action: "run", command: "printf tst2262-reviewed" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-reviewed");
+              expect(t).toContain("tst2262-reviewed");
               expect(t).not.toContain("Not executed");
             },
           },

@@ -51,7 +51,7 @@ pub const default_profile_name = "default";
 pub const max_profile_name_len: usize = 40;
 
 /// Whether a captured command runs once, as a background streaming monitor, or
-/// on a recurring monitor schedule (`vercel-labs/fx/92`).
+/// on a recurring monitor schedule.
 pub const MonitorKind = enum {
     none,
     stream,
@@ -64,8 +64,9 @@ pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
         std.mem.startsWith(u8, value, placement_permission_identity_prefix);
 }
 
-/// Binds shell startup to a retained command grant. Legacy callers keep the
-/// plain-command identity; terminal profile calls bind the selected shell.
+/// Binds shell startup to a retained command grant. `.legacy` and
+/// `.workspace_clean` keep the plain-command identity; `.clean` and `.user`
+/// terminal profiles bind the selected shell.
 pub fn permissionCommandIdentity(
     alloc: std.mem.Allocator,
     environment: Environment,

@@ -279,6 +279,13 @@ const scenarios: Scenario[] = [
       w.script = () => fakeGatewayFinalText("IMAGE_DONE");
       const answer = await w.ask(writer, ["--image", join(w.cwd, "dot.png"), "Describe the image."]);
       expect(answer.output).toBe("IMAGE_DONE");
+      if (writer.name === "new") {
+        // This build saves the image order with the request's estimate,
+        // which the stable release reads past.
+        const calls = (logLines(w.home, answer.session_id) as Array<{ kind: string; type?: string; data?: any }>)
+          .filter((line) => line.kind === "item" && line.type === "model_call");
+        expect(calls.at(-1)?.data?.request_estimate?.image_order?.count).toBe(1);
+      }
       return answer.session_id;
     },
   },
@@ -337,9 +344,11 @@ describe.skipIf(STABLE_BIN === "")("sessions open in the last stable release and
   }
 
   // Development builds wrote format version 2 from the first compaction that
-  // kept a turn in progress in part records, and the stable release refuses
-  // such a session. This build writes version 1, so its next turn makes the
-  // last lines the release checks version 1 again.
+  // kept a turn in progress in part records. Releases before v0.0.21 refuse
+  // such a session when its last lines have version 2; v0.0.21 and later
+  // read version 2, so the stable release no longer refuses it. This build
+  // writes version 1, so its next turn makes the last lines, which an older
+  // release checks, version 1 again.
   test("a session that a development build raised to version 2 opens in the stable release again after one turn of this build", async () => {
     const w = newWorld();
     const long = scenarios.find((scenario) => scenario.name === "a long turn with a compaction inside it")!;
@@ -350,10 +359,12 @@ describe.skipIf(STABLE_BIN === "")("sessions open in the last stable release and
       return compacted ? head.replace(/^\{"v":1,/, '{"v":2,') : head;
     });
     expect(compacted).toBe(true);
-    w.script = () => fakeGatewayFinalText("REFUSED");
-    const refused = await w.run(STABLE, ["ask", "--json", "--full-access", "--resume", id, "Say that you resumed."]);
-    expect({ code: refused.code, unsupported: UNSUPPORTED.test(refused.stdout + refused.stderr) }).toEqual({ code: 1, unsupported: true });
+    const raised = endedLogLines(w.home, id) as Array<{ v?: number }>;
+    expect(raised.at(-1)?.v).toBe(2);
     await w.opens(NEW, id);
+    const written = (endedLogLines(w.home, id) as Array<{ v?: number }>).slice(raised.length);
+    expect(written.length).toBeGreaterThan(1);
+    expect(written.map((line) => line.v)).toEqual(written.map(() => 1));
     await w.opens(STABLE, id);
     await w.opens(NEW, id);
     w.passed = true;

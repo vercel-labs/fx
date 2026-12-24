@@ -13,7 +13,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 
 pub const ChatRole = types.ChatRole;
 pub const ChatMessage = types.ChatMessage;
-pub const GatewayCompletion = types.ModelCompletion;
+const GatewayCompletion = types.ModelCompletion;
 pub const ToolCall = types.ToolCall;
 
 pub const StructuredResponseFormat = struct {
@@ -39,7 +39,7 @@ const openai_cache_breakpoint = ",\"providerOptions\":{\"openai\":{\"promptCache
 /// cache reads. A request takes at most four, and fx adds at most two.
 const bedrock_cache_breakpoint = ",\"providerOptions\":{\"bedrock\":{\"cachePoint\":{\"type\":\"default\"}}}";
 
-pub fn roleName(role: ChatRole) []const u8 {
+fn roleName(role: ChatRole) []const u8 {
     return switch (role) {
         .system => "system",
         .user => "user",
@@ -64,7 +64,7 @@ pub fn buildGatewayRequestBody(
     return buildGatewayRequestBodyWithOptions(alloc, tools_json, messages, .{}, .auto);
 }
 
-pub fn buildGatewayRequestBodyWithOptions(
+fn buildGatewayRequestBodyWithOptions(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
     messages: []const ChatMessage,
@@ -326,7 +326,7 @@ pub const BuildBudget = struct {
             if (flag.load(.seq_cst)) return error.Cancelled;
         }
         if (self.deadline) |deadline| {
-            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
             if (now.raw.nanoseconds >= deadline.raw.nanoseconds) return error.TimedOut;
         }
     }
@@ -357,7 +357,7 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
 /// OpenAI refuses an on-demand compaction request whose output limit is set
 /// below this: "'compaction_trigger' requires 'max_output_tokens' to be at
 /// least 20000 when specified" (AI Gateway, December 2026). A refused
-/// request costs the session its provider block (FXC-1456).
+/// request costs the session its provider block.
 const openai_compaction_min_output_tokens: u32 = 20_000;
 
 fn buildGatewayRequestBodyValidated(
@@ -412,7 +412,10 @@ fn buildGatewayRequestBodyValidated(
         };
         if (message.role == .tool) {
             const results = tool_result_prefix(messages[i..]);
-            try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
+            if (options.tool_history_as_text)
+                try writeToolResultsAsText(alloc, &out.writer, results, budget)
+            else
+                try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
             i += results.len;
             if (budget) |active| try active.check();
             continue;
@@ -421,10 +424,18 @@ fn buildGatewayRequestBodyValidated(
             if (override.message_index == i) override.images else null
         else
             null;
+        const calls_as_text = options.tool_history_as_text and message.role == .assistant and message.tool_calls.len > 0;
+        const calls_text = if (calls_as_text) try toolCallsAsText(alloc, message) else null;
+        defer if (calls_text) |text| alloc.free(text);
+        var sent = message;
+        if (calls_text) |text| {
+            sent.content = text;
+            sent.tool_calls = &.{};
+        }
         try writeChatMessageJsonInner(
             std.heap.c_allocator,
             &out.writer,
-            message,
+            sent,
             budget,
             verified_images,
             &ids,
@@ -535,7 +546,7 @@ fn validatePendingToolReviewMessages(
     if (target_matches != 1) return error.InvalidGatewayHistory;
 }
 
-pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
+fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
     const routing = options.provider_order.len > 0;
     if (options.ultrafast and options.provider_strict and routing) {
         var allows_openai = false;
@@ -702,7 +713,7 @@ test "Ultrafast serializes only the OpenAI tier and strict OpenAI routing" {
     try std.testing.expectError(error.UltrafastProviderRestricted, writeProviderOptions(&out.writer, .{ .ultrafast = true, .provider_strict = true, .provider_order = &.{"azure"} }));
 }
 
-pub fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const ChatMessage) !void {
+fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const ChatMessage) !void {
     var i: usize = 0;
     while (i < messages.len) {
         const msg = messages[i];
@@ -878,6 +889,46 @@ fn write_tool_result_group(
         try write_tool_result_part(alloc, writer, result, ids);
     }
     try writer.writeAll("]}");
+    try write_tool_image_user_message(writer, results, budget);
+}
+
+/// The longest arguments text a call keeps when its history goes as text.
+const max_text_call_arguments_bytes: usize = 2_000;
+
+/// An assistant message's text with each of its tool calls after it, for a
+/// model that takes no tool calls (`ResolvedProviderOptions.tool_history_as_text`).
+/// Caller owns the result.
+fn toolCallsAsText(alloc: std.mem.Allocator, message: ChatMessage) ![]u8 {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    errdefer text.deinit();
+    const writer = &text.writer;
+    if (message.content) |content| if (content.len > 0) try writer.writeAll(content);
+    for (message.tool_calls) |call| {
+        if (text.written().len > 0) try writer.writeByte('\n');
+        var cut = @min(call.arguments_json.len, max_text_call_arguments_bytes);
+        // Back up to a character boundary so the text stays UTF-8.
+        while (cut > 0 and cut < call.arguments_json.len and call.arguments_json[cut] & 0xC0 == 0x80) cut -= 1;
+        const marker = if (cut < call.arguments_json.len) " [arguments cut]" else "";
+        try writer.print("[called {s} {s}{s}]", .{ call.name, call.arguments_json[0..cut], marker });
+    }
+    return text.toOwnedSlice();
+}
+
+/// A run of tool results as one user text message, each named by its tool,
+/// for a model that takes no tool results. Their images follow in the same
+/// user message as for any model (`write_tool_image_user_message`).
+fn writeToolResultsAsText(alloc: std.mem.Allocator, writer: *std.Io.Writer, results: []const ChatMessage, budget: ?BuildBudget) !void {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    for (results, 0..) |result, index| {
+        if (budget) |active| try active.check();
+        if (index > 0) try text.writer.writeAll("\n\n");
+        const output = result.content orelse "";
+        try text.writer.print("[result of {s}]\n{s}", .{ result.tool_name orelse "tool", if (output.len > 0) output else "(no output)" });
+    }
+    try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+    try text_utils.writeJsonCompact(text.written(), writer);
+    try writer.writeAll("}]}");
     try write_tool_image_user_message(writer, results, budget);
 }
 
@@ -1223,7 +1274,7 @@ test "split provider completion retains metadata with each canonical assistant u
 /// which holds more than blanks, or an OpenAI `openai.compaction` item with
 /// its ID and its sealed content. Anything else, such as the other
 /// provider's block or a reply that answered instead of compacting, is not
-/// a block (FXC-4524).
+/// a block.
 pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1340,7 +1391,7 @@ const provider_compaction_block_buffer_bytes = 2048;
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it: never a request without the
 /// block, and never a replay that fx refuses, which would fail every later
-/// request of the session (FXC-4524).
+/// request of the session.
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1781,7 +1832,7 @@ fn jsonKindName(value: std.json.Value) []const u8 {
     };
 }
 
-pub fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !GatewayCompletion {
+fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !GatewayCompletion {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
 
@@ -1863,7 +1914,7 @@ pub fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !Gatew
     return output;
 }
 
-pub fn freeGatewayCompletion(alloc: std.mem.Allocator, completion: GatewayCompletion) void {
+fn freeGatewayCompletion(alloc: std.mem.Allocator, completion: GatewayCompletion) void {
     if (completion.content) |content| alloc.free(content);
     for (completion.tool_calls) |tool_call| {
         alloc.free(tool_call.id);
@@ -2964,6 +3015,65 @@ test "gateway request serialization keeps each tool result group together" {
     try std.testing.expectEqualStrings(body, repeated);
     try std.testing.expectEqualStrings("A\n\"quoted\"", messages[2].content.?);
     try std.testing.expectEqualStrings(denial, messages[4].content.?);
+}
+
+test "a model that refuses tools gets its tool history as text and still sees tool images" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{.{ .data = @constCast("cG5n"), .mime_type = @constCast("image/png") }};
+    const denied_images = [_]types.ToolImage{.{ .data = @constCast("c2VjcmV0"), .mime_type = @constCast("image/png") }};
+    const calls = [_]ToolCall{
+        .{ .id = "call_read", .name = "read_file", .arguments_json = "{\"path\":\"logo.png\"}" },
+        .{ .id = "call_shot", .name = "screenshot", .arguments_json = "{}" },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"policy_denied\"}}";
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Look at the logo" },
+        .{ .role = .assistant, .content = "Opening it.", .tool_calls = &calls },
+        .{ .role = .tool, .tool_call_id = "call_read", .tool_name = "read_file", .content = "Read logo.png", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_shot", .tool_name = "screenshot", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &denied_images } },
+        .{ .role = .assistant, .content = "It is a red square." },
+        .{ .role = .user, .content = "What color?" },
+    };
+    try std.testing.expect(tool_result_errors.toolPermissionDenialReason(denial) != null);
+
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .tool_history_as_text = true }, .none);
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool-call\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool-result\"") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const prompt = parsed.value.object.get("prompt").?.array.items;
+    // user, assistant text, results text, their image, assistant, user.
+    try std.testing.expectEqual(@as(usize, 6), prompt.len);
+    const calls_text = prompt[1].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("Opening it.\n[called read_file {\"path\":\"logo.png\"}]\n[called screenshot {}]", calls_text);
+    try std.testing.expectEqualStrings("user", prompt[2].object.get("role").?.string);
+    const results_text = prompt[2].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("[result of read_file]\nRead logo.png\n\n[result of screenshot]\n" ++ denial, results_text);
+    try std.testing.expectEqualStrings("user", prompt[3].object.get("role").?.string);
+    const image_parts = prompt[3].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), image_parts.len);
+    try std.testing.expectEqualStrings("cG5n", image_parts[1].object.get("data").?.object.get("data").?.string);
+    // The denied result's image never leaves the process.
+    try std.testing.expect(std.mem.find(u8, body, "c2VjcmV0") == null);
+}
+
+test "a long tool call keeps whole characters when its history goes as text" {
+    const alloc = std.testing.allocator;
+    var arguments: [max_text_call_arguments_bytes + 8]u8 = undefined;
+    @memset(&arguments, 'a');
+    // A two-byte character across the cut.
+    arguments[max_text_call_arguments_bytes - 1] = 0xC3;
+    arguments[max_text_call_arguments_bytes] = 0xA9;
+    const calls = [_]ToolCall{.{ .id = "call_write", .name = "write_file", .arguments_json = &arguments }};
+    const text = try toolCallsAsText(alloc, .{ .role = .assistant, .tool_calls = &calls });
+    defer alloc.free(text);
+
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.endsWith(u8, text, " [arguments cut]]"));
+    try std.testing.expect(text.len < max_text_call_arguments_bytes + 48);
 }
 
 test "grouped tool results retain images and individual error status" {

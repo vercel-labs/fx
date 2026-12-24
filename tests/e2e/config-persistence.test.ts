@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readStatusPanel } from "./info-panel";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -48,29 +48,6 @@ function failedDoctorChecks(stdout: string): string[] {
   return JSON.parse(stdout).checks
     .filter((check: { status: string }) => check.status === "fail")
     .map((check: { name: string }) => check.name);
-}
-const SELECTED_COMPLETION_SGR = "\x1b[1m\x1b[38;5;255m";
-
-function selectedModelStageRow(paneEscapes: string, label: string): string | null {
-  return paneEscapes.split("\n").find((line) => {
-    const visible = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trim();
-    return line.includes(SELECTED_COMPLETION_SGR) && visible === label;
-  }) ?? null;
-}
-
-async function waitForSelectedModelStage(
-  active: TmuxSession,
-  label: string,
-  timeoutMs: number,
-): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  let last: string | null = null;
-  while (Date.now() < deadline) {
-    last = selectedModelStageRow(await active.capturePaneEscapes(), label);
-    if (last !== null) return last;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for selected model option ${label}; last=${last}`);
 }
 
 async function disablePromptHistory(
@@ -162,11 +139,15 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         FX_GATEWAY_CHAT_URL: gateway.chatUrl,
         FX_MODEL: FAKE_GATEWAY_MODEL,
       };
-      const launch = async (label: string) => {
+      const launch = async (label: string, waitFor?: string) => {
         const stderrPath = join(root, `${label}-stderr.log`);
         session = await TmuxSession.create({ cwd: workspace, env, stderrPath });
         await session.waitForComposer(TIMEOUT);
-        await Bun.sleep(300);
+        if (waitFor !== undefined) {
+          await session.waitForText(waitFor, TIMEOUT);
+        } else {
+          await Bun.sleep(300);
+        }
         const pane = await session.captureFullScrollback();
         await session.kill();
         session = null;
@@ -174,7 +155,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         return pane;
       };
 
-      const first = await launch("first");
+      const first = await launch("first", "note: Other users could write to ~/.fx");
       expect(first).toContain("note: Other users could write to ~/.fx");
       // The settings loaded, so nothing reports a configuration issue.
       expect(first).not.toContain("configuration issue");
@@ -1416,7 +1397,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   test(
     "model picker selection persists when a matching skill exists",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-model-picker-skill-"));
+      const root = makeSkillFixtureRoot();
       const gateway = startFakeGateway([], {
         models: [{
           id: "xai/grok-build-0.1",
@@ -1733,7 +1714,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "live steering v2 reads its switch and fast_talker from the personal profile only and keeps them on save",
+    "[dev-experiment:live_steering] live steering v2 reads its switch and fast_talker from the personal profile only and keeps them on save",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-live-steering-")));
       try {
@@ -1831,7 +1812,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "live steering v2 sends no Talker request and keeps the main effort, with the switch off and on",
+    "[dev-experiment:live_steering] live steering v2 sends no Talker request and keeps the main effort, with the switch off and on",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-live-steering-requests-"));
       const gateway = startFakeGateway(
@@ -1910,7 +1891,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
+    "[dev-experiment:sandbox_execution] fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-sandbox-config-")));
       try {
@@ -1972,7 +1953,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
+    "[dev-experiment:intercom] fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-intercom-config-")));
       try {

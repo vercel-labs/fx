@@ -80,9 +80,16 @@ Get approval before adding dependencies outside the Zig standard library.
 * Define each rule, default, and limit once in its owning module. Use its API instead of copying values into clients. Widen a shared helper only if the new behavior fits every caller. Otherwise keep the exception local (R1.8, R6.5).
 * Keep one behavior per PR. For a structural change, show the architecture before and after in Mermaid (R8.2, R8.3).
 
+#### Network and retry invariants
+
+* Retries are not free: never assume an offline retry has zero cost. Bound memory, disk writes, and pending connections.
+* Never use the wall clock (`.real`) for timeouts, deadlines, or connection pool TTLs. Use `.boot` so sleep counts, and keep `.real` only for timestamps and X.509 certificate validity.
+* Give every outbound HTTP call a connect deadline and a cancellation or socket watch.
+* Never run a retry `while` loop without a per-attempt arena reset or bounded allocation cleanup.
+
 ## Build and test
 
-Run commands from the repository root unless noted. Use the Zig version pinned in `.github/workflows/ci.yml`. `build.zig.zon` declares the minimum. Use Bun for the TypeScript test suites.
+Run commands from the repository root unless noted. Use the Zig version pinned in `.github/workflows/pr.yml`. `build.zig.zon` declares the minimum. Use Bun for the TypeScript test suites.
 
 | Task | Command |
 | --- | --- |
@@ -122,6 +129,8 @@ Paths in this table are relative to `src/`.
 | Worker settings and waits | `core/agent/worker_runtime.zig` owns `agent_turn_settings` under `worker_mutex`. Use its public accessors. Inside the worker, use the private `waitForChange` variants so single-threaded hosts can pump events. |
 | Sessions and storage | `core/session/` adapts the store in `core/session_manager/`. Use the public `Session` methods. Keep log admission and writes inside `session_adapter.zig` (`admit` and `writeHeld`). ACP accesses storage through `session_sink.zig`, never by switching on the backend or target. |
 | Turn lifecycle | `core/recovery/` decides retries. `core/quiesce/` selects safe stops. `core/continuation/` resolves interrupted tool calls and notices. Keep decisions pure. The host runs effects and saves progress. |
+| Network reachability | `core/network_watch/` uses a lazy, non-blocking poll (zero background threads) to detect OS route changes and sleep/wake jumps for waiting retries, and shuts down cleanly on exit. |
+| Connection open steps | `core/net_steps/` records bounded DNS lookup, TCP connect, and connection open timings for `/trace` (redacting key-bearing hostnames). It imports only `std`, `builtin`, and `core/shared/text_utils.zig`. |
 | Steering | `core/live_steering/` owns `State.step(event)`, `core/task_snapshot/` holds bounded task facts, and `core/talker/` sends consultations. Feed masked observations through `core/agent/runtime/task_snapshot_sources.zig`. Resolve the active provider's route with `core/config/fast_talker.zig`, never reviewer settings. Keep each attempt on the connection it started with. |
 | Compaction and usage | `core/compactor/` receives the model caller, record store, and projected turns. `core/session_usage/` counts each provider request once by provider and ID. |
 | Intercom discovery | `core/intercom/` owns `<fx home>/intercom/`: one `<id>.json` per open chat beside `<id>.lock`, which its process holds with an exclusive `flock`; readers try it shared and remove stale records. It imports only `std`, behind `intercom.zig`. `core/app/app_intercom_runtime.zig` offers chats after the first frame and withdraws them at exit. |
@@ -132,7 +141,7 @@ Paths in this table are relative to `src/`.
 | Team selection | `core/team_readiness/` decides which teams are available and what a selection means. Callers perform I/O. |
 | Providers | `gateway/` owns transport and provider differences. Ask `CapabilityResolver.answered()` in `core/gateway/gateway_provider.zig` about catalog state. Apply `GatewayRouting` in `core/config/model_capabilities.zig` rather than setting request routing by hand. |
 | MCP | `mcp/` is the engine, dependent only on `std` and itself. Inject services through `mcp/host.zig`. `core/mcp_host/` connects it to fx. Shared types, config, schema checks, search, and naming belong in `core/mcp/`. |
-| Hooks and pure helpers | `hooks/` receives services through `host.zig` and uses `core/regex/` for matching. Keep regex matching allocation-free and `core/images/image_fit/` independent of the host. `core/mods/store.zig`, `pins.zig`, and `manifest.zig` build independently of the app. |
+| Hooks and pure helpers | `hooks/` receives services through `host.zig` and uses `core/regex/` for matching. Keep regex matching allocation-free and `core/images/image_fit/` independent of the host. |
 | ACP and SDK | `acp/` owns the JSON-RPC server. `wasm_core_main.zig` and `napi_core_main.zig` must not import `ui/` or `core/app/`, even indirectly. `wasm_term_main.zig` is the terminal app. Put shared engine code under `core/`, outside `core/app/`. |
 
 ### Process and network lifetime
@@ -147,7 +156,7 @@ Register the kind in `src/core/slash_commands/command_specs.zig`, put help and o
 
 ### Architecture moves
 
-Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. Deleting and adding a file elsewhere still counts as a move. Normal edits in place are fine.
+Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. The lane check also fails on such a move when git shows it as a deleted file and an added file with the same name; a file deleted and added again with another name and many changes is new code to it. Normal edits in place are fine.
 
 Check `scripts/check-architecture-lane.sh` and `scripts/check-architecture-ratchet.sh`. Keep engine decisions separate from screen code so each can move independently. Remove conflicting imports in place first. Move files in a separate, behavior-preserving PR using `scripts/arch-move.py`. Don't maintain a parallel copy of the implementation.
 
@@ -204,15 +213,15 @@ Use [tests/tla/README.md](tests/tla/README.md) to find the model and commands. U
 CI can skip a model or omit its planted defects. Check these cases explicitly:
 
 * Before changing the transcript window, subagents, turn cancellation, session lifecycle, or submit gate, run `check.sh` without `--ci` in the corresponding folder under `tests/tla/`: `transcript_window/`, `subagent/`, `turn_cancel/`, `session/`, or `submit_gate/`.
-* Before changing the login store in `src/core/auth/`, run `tests/tla/auth/check.sh` with no arguments, which also checks the other auth models. A pull request runs only `--ci pr`, and only for a change that `scripts/detect-ci-need.sh` finds: `LoginPerTeam.tla`'s store configs and the store's planted bugs, about 14 minutes of TLC on 8 CPUs. Every push to `main` runs all of its configs in three parts.
+* Before changing the login store in `src/core/auth/`, run `tests/tla/auth/check.sh` with no arguments, which also checks the other auth models. A pull request runs only `--ci pr`, and only when `scripts/select_checks.py` chooses the `tla-login-per-team` group (`scripts/ci_checks/tla.json`): `LoginPerTeam.tla`'s store configs and the store's planted bugs, about 14 minutes of TLC on 8 CPUs. Every push to `main` and `.github/workflows/nightly.yml` run all of its configs in three parts.
 * For managed execution, run `tests/tla/managed_execution/check.sh` and the Bun drivers under `tests/tla/drivers/managed_execution/`: `walk.ts --self-check`, `binary.ts --self-check`, and `stress.ts`.
 * For `appendMcpConfigs` in `src/acp/sessions.zig`, run `tests/tla/mcp_host/check.sh --model ConfigEdit` and `bun test ./tests/tla/drivers/mcp_host/config-edit.test.ts`. For ACP model changes, run the corresponding `check-spec.ts`.
-* For the MCP call bridge, custom provider connections, or mod store, check the matching workflow in `.github/workflows/`: `tla-mcp-call.yml`, `tla-configured-provider.yml`, or `tla-mods.yml`. Run the full checks or request the corresponding `ci:tla-*` label. Don't assume a normal PR run includes them.
+* For the MCP call bridge or custom provider connections, check the matching group in `.github/workflows/pr.yml` (`scripts/ci_checks/tla.json`): `tla-mcp-call` or `tla-configured-provider`. Run the full checks or request the corresponding `ci:tla-*` label. Don't assume a normal PR run includes them.
 * For session format changes, run `tests/e2e/session-compat/run.sh` after building. It downloads the stable binary and tests opening and resuming sessions in both directions (R3.5).
 
 ## Reproducing render bugs
 
-Rendering stays inline except for interactive file-approval review and the full transcript. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (R1.6).
+Rendering stays inline except for interactive file-approval review, the full transcript, and the catalog menu. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (R1.6).
 
 * For real resize events, use `tests/e2e/tmux-helpers.ts` and `cd tests/e2e && FX_SOUND=0 bun test tui-resize.test.ts`. Use the helpers' isolated server, never the developer's tmux session.
 * For deterministic replay, set `FX_DEBUG_RECORD=1` to write a private tape under `~/.fx/recordings/`, or set `FX_RECORD` to an exact file path. Replay it with `./zig-out/bin/fx replay recording.fxtape`. Use `--frames`, `--cells`, `--json`, or `--golden out.txt` as needed. Tapes contain terminal output. Recreate the failure with synthetic inputs before sharing any fixture.
@@ -222,17 +231,17 @@ Rendering stays inline except for interactive file-approval review and the full 
 
 Only commit, push, or open a PR when requested. Read the full diff (R8.1). [Sign every commit](CONTRIBUTING.md#open-a-pull-request) before pushing a non-main branch. Open a draft after focused checks pass. Use an imperative title without a type prefix. Choose [one type label](CONTRIBUTING.md#choose-a-label) by primary intent. If you lack access, leave labeling to a maintainer.
 
-Before requesting review or marking ready, verify the [required checks](CONTRIBUTING.md#ci-checks), including `macOS arm64`, and the final ship gate on the exact PR head. A queued, cancelled, skipped, failed, or stale run isn't proof. Investigate a pass on retry as a possible race. Fix failures on the same PR and repeat verification on the new head.
+Before requesting review or marking ready, verify the [required `CI` check](CONTRIBUTING.md#ci-checks) and the final ship gate on the exact PR head. A queued, cancelled, skipped, failed, or stale run isn't proof. Investigate a pass on retry as a possible race. Fix failures on the same PR and repeat verification on the new head.
 
 | Question | Source of truth |
 | --- | --- |
-| Which checks run? | `.github/workflows/ci.yml` and `scripts/ci_check_inventory.json`. For intentional changes, run `python3 -m scripts.ci_check_inventory write` and review the diff. Keep required checks on `merge_group` and use `scripts/ci-diff-base.sh` for the queue base. |
-| Why was a job skipped? | `scripts/detect-ci-need.sh`, `scripts/detect-macos-need.sh`, and `scripts/detect-session-compat-need.sh`. The macOS check can pass without a native run. Request `ci:macos` when needed. Cross-compilation alone doesn't exercise platform behavior. |
-| Which performance test applies? | `.github/workflows/bench.yml`, `benchmarks/check_budgets.py`, and `tests/e2e/tui-performance.test.ts`. For startup, use `./benchmarks/startup.sh --quick` with hyperfine. Report raw timings without subtracting a baseline. Use `benchmarks/first_frame.py` for interleaved terminal comparisons. |
+| Which checks run? | `.github/workflows/pr.yml` and `scripts/ci_check_inventory.json`. For intentional changes, run `python3 -m scripts.ci_check_inventory write` and review the diff. Keep the required `CI` check on `merge_group` and use `scripts/ci-diff-base.sh` for the queue base. |
+| Why was a job skipped? | `scripts/select_checks.py`, `scripts/ci_checks/`, and the `Plan` job summary in `.github/workflows/pr.yml`. The `macos` group skips when the change does not touch macOS code or measured macOS files. Add `ci:macos` (or `macos`) and re-run `PR` (`gh run rerun <run-id>`) when needed. Cross-compilation alone doesn't exercise platform behavior. |
+| Which performance test applies? | `.github/workflows/pr.yml` (`bench-*` jobs), `.github/workflows/nightly.yml`, `benchmarks/check_budgets.py`, and `tests/e2e/tui-performance.test.ts`. For startup, use `./benchmarks/startup.sh --quick` with hyperfine. Report raw timings without subtracting a baseline. Use `benchmarks/first_frame.py` for interleaved terminal comparisons. |
 
 ### Binary size and release checks
 
-Explain any size growth (R6.2). `.github/workflows/binary-size.yml` compares ReleaseSafe builds. Check `scripts/binary_size.py` and `scripts/binary-size-ceilings.json` for thresholds and enforcement. A ceiling change needs its own PR. An estimate or a missing base binary isn't a release qualification.
+Explain any size growth (R6.2). The `binary-size` job in `.github/workflows/pr.yml` (and `binary-size-macos` in `.github/workflows/nightly.yml`) compares ReleaseSafe builds. Check `scripts/binary_size.py` and `scripts/binary-size-ceilings.json` for thresholds and enforcement. A ceiling change needs its own PR. An estimate or a missing base binary isn't a release qualification.
 
 The PGSO release ceilings are 8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and 11.500 MiB for Linux x86_64. See [scripts/pgso/README.md](scripts/pgso/README.md) for headroom, performance checks, and failure diagnosis. For pipeline changes, qualify the affected targets with their `pgso-*.yml` workflows. Stale profiles are diagnostic only. `release-dry-run.yml` checks packaging without publishing or signing. It doesn't replace release validation.
 

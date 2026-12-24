@@ -23,7 +23,7 @@ const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 const Allocator = std.mem.Allocator;
 
 /// The request to keep warm. Borrowed for the call; `arm` copies it.
-pub const ArmInput = struct {
+const ArmInput = struct {
     provider: agent_stream_provider.Provider,
     model: []const u8,
     session_id: ?[]const u8,
@@ -40,6 +40,8 @@ pub const ArmInput = struct {
     /// When the request started; the provider keeps the entry for its
     /// lifetime from then.
     started_ms: i64,
+    /// `SessionRuntime.warmingEpoch` when the turn was snapshotted.
+    epoch: u64 = 0,
 };
 
 /// One armed request, owned by the warmer.
@@ -55,6 +57,9 @@ const Snapshot = struct {
     credential_source: ?types.CredentialSource,
     account_id: ?[]u8,
     gateway_team: ?[]u8,
+    /// Set by `invalidate(..., true)` or `stop()` to abort this snapshot's
+    /// in-flight ping without freeing the warmer or blocking later epochs.
+    cancel: std.atomic.Value(bool) = .init(false),
 
     fn create(alloc: Allocator, input: ArmInput) !*Snapshot {
         const ping_body = try pingBody(alloc, input.body) orelse return error.NoReplyLimit;
@@ -118,7 +123,7 @@ const max_ping_ms: i64 = 60_000;
 
 /// How long the process's end waits for the tasks of warmers that agents'
 /// closes left (`finishLeftForExit`).
-pub const exit_wait_ms: i64 = 2_000;
+const exit_wait_ms: i64 = 2_000;
 
 pub const Warmer = struct {
     mutex: std.Io.Mutex = .init,
@@ -135,18 +140,28 @@ pub const Warmer = struct {
     sending: ?*Snapshot = null,
     /// Ping usage the agent loop has not recorded yet.
     usage: ?types.Usage = null,
-    cancel: std.atomic.Value(bool) = .init(false),
     /// Set by the task as its last step, so its await returns at once.
     finished: std.atomic.Value(bool) = .init(false),
     done: std.Io.Event = .unset,
+    /// Test-only: set under `mutex` just before `taskMain` waits for the next ping.
+    test_waiting: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     /// The next warmer in `left_warmers`, while this one is there.
     left_next: ?*Warmer = null,
 
     /// Uses c_allocator: the warmer and its task outlive any caller scope.
     pub fn create() !*Warmer {
+        return createWithEpoch(0);
+    }
+
+    /// Creates a warmer initialized at `epoch` so invalidations recorded before
+    /// first use are preserved.
+    pub fn createWithEpoch(epoch: u64) !*Warmer {
         freeLeftWarmersDone();
         const warmer = try std.heap.c_allocator.create(Warmer);
-        warmer.* = .{ .timing = timingFromEnvironment() };
+        warmer.* = .{
+            .timing = timingFromEnvironment(),
+            .state = .{ .epoch = epoch },
+        };
         return warmer;
     }
 
@@ -183,8 +198,8 @@ pub const Warmer = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.closing = true;
-        self.cancel.store(true, .release);
-        self.changed.signal(io);
+        if (self.sending) |sending| sending.cancel.store(true, .release);
+        self.changed.broadcast(io);
     }
 
     /// Awaits a task that has ended, which returns at once, and frees the
@@ -214,7 +229,7 @@ pub const Warmer = struct {
         const alloc = std.heap.c_allocator;
         const snapshot = Snapshot.create(alloc, input) catch |err| {
             debug_trace.logf("cache_warming", "event=not_armed model={s} err={s}", .{ input.model, @errorName(err) });
-            self.disarm("not_armed");
+            self.disarmIfEpoch("not_armed", input.epoch);
             return;
         };
         const io = io_mod.getIo();
@@ -224,9 +239,19 @@ pub const Warmer = struct {
             snapshot.destroy(alloc);
             return;
         }
-        self.replaceArmed(snapshot);
         const now_ms = io_mod.milliTimestamp();
-        self.apply(.{ .armed = .{ .now_ms = now_ms, .started_ms = input.started_ms } });
+        const previous_generation = self.state.generation;
+        self.apply(.{ .armed = .{ .now_ms = now_ms, .started_ms = input.started_ms, .epoch = input.epoch } });
+        if (self.state.generation == previous_generation) {
+            debug_trace.logf("cache_warming", "event=not_armed model={s} reason=stale_epoch", .{input.model});
+            snapshot.destroy(alloc);
+            return;
+        }
+        if (self.state.armed) {
+            self.replaceArmed(snapshot);
+        } else {
+            snapshot.destroy(alloc);
+        }
         debug_trace.logf("cache_warming", "event=armed model={s} generation={d} body_bytes={d} started_ms={d} age_ms={d}", .{
             input.model, self.state.generation, input.body.len, input.started_ms, now_ms - input.started_ms,
         });
@@ -250,6 +275,34 @@ pub const Warmer = struct {
         self.apply(.{ .disarmed = .{ .now_ms = io_mod.milliTimestamp() } });
         if (was_armed) debug_trace.logf("cache_warming", "event=disarmed why={s} pings={d}", .{ why, self.state.pings });
         self.changed.signal(io);
+    }
+
+    fn disarmIfEpoch(self: *Warmer, why: []const u8, epoch: u64) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.state.epoch != epoch) return;
+        const was_armed = self.state.armed;
+        self.apply(.{ .disarmed = .{ .now_ms = io_mod.milliTimestamp() } });
+        if (was_armed) debug_trace.logf("cache_warming", "event=disarmed why={s} pings={d}", .{ why, self.state.pings });
+        self.changed.signal(io);
+    }
+
+    /// Advances the epoch and drops any armed request without freeing or
+    /// closing the warmer. When `cancel_in_flight` is true, also cancels the
+    /// ping currently on the wire through its own `Snapshot.cancel`.
+    /// (`tests/tla/cache_warming/CacheWarming.tla` NoStaleArm, NoUncanceledInflight).
+    pub fn invalidate(self: *Warmer, why: []const u8, cancel_in_flight: bool) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const was_armed = self.state.armed;
+        self.apply(.{ .invalidated = .{ .now_ms = io_mod.milliTimestamp() } });
+        if (cancel_in_flight) {
+            if (self.sending) |sending| sending.cancel.store(true, .release);
+        }
+        if (was_armed) debug_trace.logf("cache_warming", "event=disarmed why={s} pings={d}", .{ why, self.state.pings });
+        self.changed.broadcast(io);
     }
 
     /// Ping usage not yet recorded, which the caller now owns.
@@ -293,6 +346,7 @@ pub const Warmer = struct {
                 .wait_until => |at_ms| {
                     const now_ms = io_mod.milliTimestamp();
                     if (now_ms < at_ms) {
+                        if (comptime builtin.is_test) self.test_waiting.set(io);
                         self.changed.waitTimeout(io, &self.mutex, .{ .duration = .{
                             .raw = .fromMilliseconds(at_ms - now_ms),
                             .clock = .awake,
@@ -316,6 +370,7 @@ pub const Warmer = struct {
         const io = io_mod.getIo();
         const snapshot = self.armed orelse {
             self.apply(.{ .answered = .{ .now_ms = io_mod.milliTimestamp(), .generation = generation, .outcome = .failed } });
+            if (comptime builtin.is_test) self.changed.broadcast(io);
             return;
         };
         self.sending = snapshot;
@@ -324,6 +379,7 @@ pub const Warmer = struct {
         self.mutex.unlock(io);
         const answer = self.sendPingWithStoredCredential(snapshot, generation);
         self.mutex.lockUncancelable(io);
+        defer if (comptime builtin.is_test) self.changed.broadcast(io);
         self.sending = null;
         if (snapshot != self.armed) snapshot.destroy(std.heap.c_allocator);
         if (answer.usage) |usage| {
@@ -353,21 +409,22 @@ pub const Warmer = struct {
     /// move on while the store is read, so the check runs again just before
     /// the resend. Only the ping task reads or writes the snapshot on the wire.
     fn sendPingWithStoredCredential(self: *Warmer, snapshot: *Snapshot, generation: u64) Answer {
-        const first = sendPing(snapshot, &self.cancel);
-        if (!first.unauthorized or !self.mayResend(generation, .check)) return first;
+        const first = sendPing(snapshot, &snapshot.cancel);
+        if (!first.unauthorized or !self.mayResend(snapshot, generation, .check)) return first;
         if (!adoptStoredCredential(snapshot)) return first;
-        if (!self.mayResend(generation, .commit)) return first;
-        return sendPing(snapshot, &self.cancel);
+        if (!self.mayResend(snapshot, generation, .commit)) return first;
+        if (comptime builtin.is_test) if (test_after_resend_commit) |hook| hook(self);
+        return sendPing(snapshot, &snapshot.cancel);
     }
 
     /// Whether the refused ping of `generation` may go out again now. A
     /// commit also records the resend's start, the ping's touch from then on.
     /// Takes the mutex.
-    fn mayResend(self: *Warmer, generation: u64, mode: enum { check, commit }) bool {
+    fn mayResend(self: *Warmer, snapshot: *const Snapshot, generation: u64, mode: enum { check, commit }) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.closing or self.cancel.load(.acquire)) return false;
+        if (self.closing or snapshot.cancel.load(.acquire)) return false;
         const now_ms = io_mod.milliTimestamp();
         const skip = switch (mode) {
             .check => cache_warming.resendSkip(&self.state, self.timing, generation, now_ms),
@@ -475,6 +532,9 @@ pub fn leftAwaitsForTest() u32 {
     return left_awaits.load(.acquire);
 }
 
+var test_adopt_credential: if (builtin.is_test) ?*const fn (*Snapshot) bool else void = if (builtin.is_test) null else {};
+var test_after_resend_commit: if (builtin.is_test) ?*const fn (*Warmer) void else void = if (builtin.is_test) null else {};
+
 /// Tests only: a closed agent's warmer whose ping holds on the wire until
 /// `release`, whatever its cancel says, so a teardown's test sees whether the
 /// teardown waits for it. The ping logs `event=held_ping_returned` as it
@@ -578,6 +638,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
 /// the same source, account, and team. False when the store holds none, the
 /// refused token, or another team's sign-in.
 fn adoptStoredCredential(snapshot: *Snapshot) bool {
+    if (comptime builtin.is_test) if (test_adopt_credential) |hook| return hook(snapshot);
     const alloc = std.heap.c_allocator;
     const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason=not_shared", .{});
@@ -684,6 +745,7 @@ fn timingFromEnvironment() cache_warming.Timing {
 }
 
 const testing = std.testing;
+const testing_event = @import("../../shared/testing_event.zig");
 
 test "a ping changes only the top-level reply limit" {
     const body =
@@ -774,6 +836,8 @@ const FakeProvider = struct {
     usage: types.Usage = .{ .cache_read_tokens = 9_530, .cache_write_tokens = 0, .output_tokens = 1 },
     fail: bool = false,
     block: bool = false,
+    warmer: ?*Warmer = null,
+    ping_seen: std.Io.Event = .unset,
     /// The pings that have returned.
     returned: std.atomic.Value(usize) = .init(0),
 
@@ -802,10 +866,19 @@ const FakeProvider = struct {
                 self.deadline_clock = deadline.clock;
             }
         }
+        self.ping_seen.set(io);
         try request.admission.admit();
         request.delivery.markPossiblySent();
         if (self.block) {
-            while (!request.cancel_flag.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            const warmer = self.warmer.?;
+            warmer.mutex.lockUncancelable(io);
+            defer warmer.mutex.unlock(io);
+            while (!request.cancel_flag.load(.acquire)) {
+                warmer.changed.waitTimeout(io, &warmer.mutex, .{ .duration = .{
+                    .clock = .awake,
+                    .raw = .fromSeconds(5),
+                } }) catch return error.TestTimedOut;
+            }
             return error.Cancelled;
         }
         if (self.fail) return agent_stream_provider.failResult(error.TestPingFailed);
@@ -842,6 +915,7 @@ fn armedForTest(fake: *FakeProvider) !*Warmer {
 /// The same, for the agent `agent_trace` names with session `session_id`.
 fn armedForTestAs(fake: *FakeProvider, session_id: []const u8, agent_trace: agent_stream_provider.AgentTrace) !*Warmer {
     const warmer = try Warmer.create();
+    fake.warmer = warmer;
     warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
     warmer.arm(.{
         .provider = fake.provider(),
@@ -858,23 +932,26 @@ fn armedForTestAs(fake: *FakeProvider, session_id: []const u8, agent_trace: agen
     return warmer;
 }
 
-fn waitFor(comptime condition: fn (*FakeProvider) bool, fake: *FakeProvider) !void {
-    for (0..2_000) |_| {
-        if (condition(fake)) return;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    return error.TestTimedOut;
+fn waitForPing(fake: *FakeProvider) !void {
+    if (!testing_event.setInTime(&fake.ping_seen)) return error.TestTimedOut;
 }
 
-fn pinged(fake: *FakeProvider) bool {
-    return fake.pings() >= 1;
-}
-
-fn warmerSettled(warmer: *Warmer) bool {
+fn waitForSettled(warmer: *Warmer) !void {
     const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
     warmer.mutex.lockUncancelable(io);
     defer warmer.mutex.unlock(io);
-    return warmer.state.in_flight == null and warmer.sending == null;
+    while (warmer.state.in_flight != null or warmer.sending != null) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestTimedOut;
+        warmer.changed.waitTimeout(io, &warmer.mutex, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left),
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
+    }
 }
 
 test "a due ping resends the exact request with a one-token reply and keeps its usage" {
@@ -882,11 +959,8 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
     defer warmer.destroy();
-    try waitFor(pinged, &fake);
-    for (0..2_000) |_| {
-        if (warmerSettled(warmer)) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    try waitForPing(&fake);
+    try waitForSettled(warmer);
     try testing.expectEqualStrings(
         \\{"prompt":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"maxOutputTokens":1,"providerOptions":{"gateway":{"caching":"auto"}}}
     , fake.bodies.items[0]);
@@ -921,8 +995,8 @@ test "a ping names the agent whose request it keeps warm" {
     defer warmer.destroy();
     // `arm` keeps its own copy, so the caller's buffer may change before the ping.
     parent_buf = "xxxxxx".*;
-    // The fake records the trace under the lock `pinged` reads.
-    try waitFor(pinged, &fake);
+    // The fake records the trace before setting `ping_seen`.
+    try waitForPing(&fake);
     try testing.expectEqualStrings("child_1", fake.session_ids.items[0].?);
     try testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, fake.trace_kind.?);
     try testing.expectEqualStrings("main_1", fake.parent_session_id.?);
@@ -932,11 +1006,8 @@ test "a failed ping stops warming until the next arm" {
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
     defer warmer.destroy();
-    try waitFor(pinged, &fake);
-    for (0..2_000) |_| {
-        if (warmerSettled(warmer)) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    try waitForPing(&fake);
+    try waitForSettled(warmer);
     try testing.expect(!warmer.state.armed);
     try testing.expectEqual(@as(?cache_warming.Stop, .failed), warmer.state.stopped);
     try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
@@ -947,11 +1018,8 @@ test "a ping that wrote the entry stops warming" {
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
     defer warmer.destroy();
-    try waitFor(pinged, &fake);
-    for (0..2_000) |_| {
-        if (warmerSettled(warmer)) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    try waitForPing(&fake);
+    try waitForSettled(warmer);
     try testing.expectEqual(@as(?cache_warming.Stop, .missed), warmer.state.stopped);
     // The write is still paid for, so it is still recorded.
     try testing.expectEqual(@as(?u64, 9_530), warmer.takeUsage().?.cache_write_tokens);
@@ -961,9 +1029,12 @@ test "closing cancels a ping on the wire and joins at once" {
     var fake: FakeProvider = .{ .block = true };
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
-    try waitFor(pinged, &fake);
+    var destroyed = false;
+    defer if (!destroyed) warmer.destroy();
+    try waitForPing(&fake);
     const started = io_mod.milliTimestamp();
     warmer.destroy();
+    destroyed = true;
     try testing.expect(io_mod.milliTimestamp() - started < 1_000);
 }
 
@@ -971,6 +1042,8 @@ test "closing while waiting for the next ping does not wait for it" {
     var fake: FakeProvider = .{};
     defer fake.deinit();
     const warmer = try Warmer.create();
+    var destroyed = false;
+    defer if (!destroyed) warmer.destroy();
     warmer.arm(.{
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
@@ -984,9 +1057,10 @@ test "closing while waiting for the next ping does not wait for it" {
         .started_ms = io_mod.milliTimestamp(),
     });
     try testing.expect(warmer.state.armed);
-    io_mod.sleep(20 * std.time.ns_per_ms);
+    if (!testing_event.setInTime(&warmer.test_waiting)) return error.TestTimedOut;
     const started = io_mod.milliTimestamp();
     warmer.destroy();
+    destroyed = true;
     try testing.expect(io_mod.milliTimestamp() - started < 1_000);
     try testing.expectEqual(@as(usize, 0), fake.pings());
 }
@@ -1033,7 +1107,7 @@ test "the process's end awaits a left warmer whose ping is on the wire, and leav
     var fake: FakeProvider = .{ .block = true };
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
-    try waitFor(pinged, &fake);
+    try waitForPing(&fake);
     warmer.leave();
     try testing.expect(left_warmers.first == warmer);
     const started = io_mod.milliTimestamp();
@@ -1049,7 +1123,7 @@ test "a full teardown awaits a left warmer whose ping is on the wire before the 
     var fake: FakeProvider = .{ .block = true };
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
-    try waitFor(pinged, &fake);
+    try waitForPing(&fake);
     warmer.leave();
     try testing.expect(left_warmers.first == warmer);
     awaitLeft();
@@ -1066,8 +1140,7 @@ test "the next warmer's start frees a left warmer whose task has ended" {
     const warmer = try waitingForTest(&fake);
     warmer.leave();
     try testing.expect(left_warmers.first == warmer);
-    var spins: u64 = 0;
-    while (!warmer.finished.load(.acquire) and spins < 1 << 34) : (spins += 1) std.atomic.spinLoopHint();
+    if (!testing_event.setInTime(&warmer.done)) return error.TestTimedOut;
     try testing.expect(warmer.finished.load(.acquire));
     const next = try Warmer.create();
     defer next.destroy();
@@ -1093,4 +1166,270 @@ test "a request whose body is not a JSON object is not armed" {
     });
     try testing.expect(!warmer.state.armed);
     try testing.expect(warmer.task == null);
+}
+
+test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reusable for newer epoch" {
+    if (comptime !threads) return error.SkipZigTest;
+    var fake: FakeProvider = .{ .block = true };
+    defer fake.deinit();
+    const warmer = try armedForTest(&fake);
+    defer warmer.destroy();
+    try waitForPing(&fake);
+
+    // Hard invalidate cancels the in-flight snapshot without closing the warmer.
+    warmer.invalidate("logout", true);
+    try waitForSettled(warmer);
+    try testing.expect(!warmer.closing);
+    try testing.expectEqual(@as(u64, 1), warmer.state.epoch);
+    try testing.expectEqual(@as(usize, 1), fake.pings());
+
+    // Stale epoch 0 arm is ignored.
+    warmer.arm(.{
+        .provider = fake.provider(),
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .agent_trace = .{ .kind = .main },
+        .body = test_body,
+        .api_key = "tok-old",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+        .epoch = 0,
+    });
+    try testing.expect(!warmer.state.armed);
+    try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
+
+    // Soft invalidate does not cancel an in-flight snapshot.
+    const Probe = struct {
+        seen: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        canceled_at_release: bool = false,
+        fn stream(ctx: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const io = io_mod.getIo();
+            self.seen.set(io);
+            _ = testing_event.setInTime(&self.release);
+            self.canceled_at_release = request.cancel_flag.load(.acquire);
+            return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 100 } } } };
+        }
+    };
+    var probe: Probe = .{};
+    warmer.arm(.{
+        .provider = .{ .context = &probe, .stream_fn = Probe.stream },
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .agent_trace = .{ .kind = .main },
+        .body = test_body,
+        .api_key = "tok-new",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+        .epoch = 1,
+    });
+    try testing.expect(testing_event.setInTime(&probe.seen));
+    warmer.invalidate("model", false);
+    probe.release.set(io_mod.getIo());
+    try waitForSettled(warmer);
+    try testing.expect(!probe.canceled_at_release);
+    try testing.expectEqual(@as(u64, 2), warmer.state.epoch);
+
+    // Stale arm (valid or invalid body) does not overwrite or disarm a live newer arm.
+    warmer.arm(.{
+        .provider = fake.provider(),
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .agent_trace = .{ .kind = .main },
+        .body = test_body,
+        .api_key = "tok-2",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 2,
+    });
+    try testing.expect(warmer.state.armed);
+    warmer.arm(.{
+        .provider = fake.provider(),
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .agent_trace = .{ .kind = .main },
+        .body = test_body,
+        .api_key = "tok-stale",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 1,
+    });
+    try testing.expect(warmer.state.armed);
+    warmer.arm(.{
+        .provider = fake.provider(),
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .agent_trace = .{ .kind = .main },
+        .body = "[]",
+        .api_key = "tok-stale",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp(),
+        .epoch = 1,
+    });
+    try testing.expect(warmer.state.armed);
+    try testing.expectEqual(@as(u64, 2), warmer.state.epoch);
+
+    // Reuse with fresh epoch 2 actually fires and completes with cancel=false.
+    fake.block = false;
+    fake.ping_seen.reset();
+    warmer.arm(.{
+        .provider = fake.provider(),
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .agent_trace = .{ .kind = .main },
+        .body = test_body,
+        .api_key = "tok-2",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+        .epoch = 2,
+    });
+    try waitForPing(&fake);
+    try waitForSettled(warmer);
+    try testing.expectEqual(@as(usize, 2), fake.pings());
+}
+
+test "cache warming stop: 401 resend stops when invalidated before check, during adopt, before commit, or before second send" {
+    if (comptime !threads) return error.SkipZigTest;
+    const Mode = enum { before_check, during_adopt_cancel, during_adopt_disarm, after_commit };
+    const Harness = struct {
+        var active_warmer: ?*Warmer = null;
+        var mode: Mode = .before_check;
+        var calls: std.atomic.Value(usize) = .init(0);
+        var adopt_calls: std.atomic.Value(usize) = .init(0);
+        var after_commit_calls: std.atomic.Value(usize) = .init(0);
+
+        fn stream(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            const n = calls.fetchAdd(1, .acq_rel);
+            try request.admission.admit();
+            if (n == 0) {
+                if (mode == .before_check) active_warmer.?.invalidate("logout", true);
+                const detail = try alloc.dupe(u8, "unauthorized");
+                return .{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized, .detail = detail, .ownership = .owned } };
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn adopt(snapshot: *Snapshot) bool {
+            _ = adopt_calls.fetchAdd(1, .acq_rel);
+            switch (mode) {
+                .during_adopt_cancel => active_warmer.?.invalidate("logout", true),
+                .during_adopt_disarm => active_warmer.?.invalidate("model", false),
+                else => {},
+            }
+            const next_key = std.heap.c_allocator.dupe(u8, "tok-replaced") catch return false;
+            std.crypto.secureZero(u8, snapshot.api_key);
+            std.heap.c_allocator.free(snapshot.api_key);
+            snapshot.api_key = next_key;
+            return true;
+        }
+
+        fn afterCommit(warmer: *Warmer) void {
+            _ = after_commit_calls.fetchAdd(1, .acq_rel);
+            if (mode == .after_commit) warmer.invalidate("logout", true);
+        }
+    };
+    defer {
+        test_adopt_credential = null;
+        test_after_resend_commit = null;
+        Harness.active_warmer = null;
+    }
+    test_adopt_credential = Harness.adopt;
+    test_after_resend_commit = Harness.afterCommit;
+
+    for (std.enums.values(Mode)) |case| {
+        Harness.mode = case;
+        Harness.calls.store(0, .release);
+        Harness.adopt_calls.store(0, .release);
+        Harness.after_commit_calls.store(0, .release);
+        const warmer = try Warmer.create();
+        defer warmer.destroy();
+        Harness.active_warmer = warmer;
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        warmer.arm(.{
+            .provider = .{ .context = null, .stream_fn = Harness.stream },
+            .model = "anthropic/claude-opus-5.5",
+            .session_id = "s-401",
+            .agent_trace = .{ .kind = .main },
+            .body = test_body,
+            .api_key = "tok-old",
+            .credential_source = .fx_login,
+            .account_id = "acct-1",
+            .gateway_team = "team-1",
+            .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+        });
+        // Wait until first call ran and the ping settled.
+        while (Harness.calls.load(.acquire) == 0) std.atomic.spinLoopHint();
+        try waitForSettled(warmer);
+        switch (case) {
+            .before_check => {
+                try testing.expectEqual(@as(usize, 1), Harness.calls.load(.acquire));
+                try testing.expectEqual(@as(usize, 0), Harness.adopt_calls.load(.acquire));
+            },
+            .during_adopt_cancel, .during_adopt_disarm => {
+                try testing.expectEqual(@as(usize, 1), Harness.calls.load(.acquire));
+                try testing.expectEqual(@as(usize, 1), Harness.adopt_calls.load(.acquire));
+            },
+            .after_commit => {
+                // gateway_step aborts the second sendPing before calling provider.stream when Snapshot.cancel is set.
+                try testing.expectEqual(@as(usize, 1), Harness.calls.load(.acquire));
+                try testing.expectEqual(@as(usize, 1), Harness.adopt_calls.load(.acquire));
+                try testing.expectEqual(@as(usize, 1), Harness.after_commit_calls.load(.acquire));
+            },
+        }
+    }
+}
+
+test "cache warming stop: concurrent arm and invalidate stress loop stays race-free" {
+    if (comptime !threads) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    const warmer = try Warmer.create();
+    defer warmer.destroy();
+    const FastProvider = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            if (request.cancel_flag.load(.acquire)) return error.Cancelled;
+            return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 10 } } } };
+        }
+    };
+    const Runner = struct {
+        fn armer(w: *Warmer) void {
+            for (0..64) |i| {
+                w.arm(.{
+                    .provider = .{ .context = null, .stream_fn = FastProvider.stream },
+                    .model = "anthropic/claude-opus-5.5",
+                    .session_id = "stress",
+                    .agent_trace = .{ .kind = .main },
+                    .body = test_body,
+                    .api_key = "tok",
+                    .credential_source = .ai_gateway_api_key,
+                    .account_id = null,
+                    .gateway_team = null,
+                    .started_ms = io_mod.milliTimestamp(),
+                    .epoch = i,
+                });
+            }
+        }
+        fn invalidator(w: *Warmer) void {
+            for (0..64) |i| w.invalidate("stress", i % 2 == 0);
+        }
+    };
+    var f1 = try std.Io.concurrent(io, Runner.armer, .{warmer});
+    var f2 = try std.Io.concurrent(io, Runner.invalidator, .{warmer});
+    f1.await(io);
+    f2.await(io);
+    warmer.invalidate("done", true);
+    try testing.expectEqual(@as(u64, 65), warmer.state.epoch);
+    try testing.expect(!warmer.state.armed);
 }

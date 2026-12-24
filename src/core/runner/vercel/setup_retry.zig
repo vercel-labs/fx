@@ -9,14 +9,14 @@
 const std = @import("std");
 
 /// The first send and one more.
-pub const max_sends: u8 = 2;
+const max_sends: u8 = 2;
 /// The pause before the second send.
 pub const retry_wait_ms: i64 = 500;
 /// The time from the start of the first send to the end of the last one.
 pub const budget_ms: i64 = 20_000;
 /// A second send that would get less time than this, or than one full deadline when that is
 /// shorter, is not sent.
-pub const min_retry_deadline_ms: i64 = 1_000;
+const min_retry_deadline_ms: i64 = 1_000;
 
 /// What one send of a request ended with.
 pub const Result = union(enum) {

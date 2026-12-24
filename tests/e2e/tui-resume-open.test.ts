@@ -17,6 +17,7 @@ import { waitForCondition, waitForPath, withoutEscapes as stripAnsi } from "./fi
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { largeSessionQuestion, saveLargeSession } from "./large-session";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -46,8 +47,6 @@ function rowOf(pane: string, title: string): string {
   return stripAnsi(pane).split("\n").find((line) => line.includes(title)) ?? "";
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("rowOf leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(rowOf(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04 ${NEWER}\n${OLDER}`, NEWER)).toBe(`pa01pa02pa03pa04 ${NEWER}`);
 });
@@ -218,10 +217,10 @@ function hexBytes(text: string): string[] {
   return [...Buffer.from(text, "latin1")].map((byte) => byte.toString(16).padStart(2, "0"));
 }
 
-// The deep review of #6851 (0a, 5c): the picker installs the session it
-// opened from the loop's tick, with no wait for a paste that is open, and the
-// switch reset the paste. The rest of it then arrived as keys, and its
-// carriage return sent the prompt in the resumed session.
+// The picker installs the session it opened from the loop's tick, with no
+// wait for a paste that is open. A switch that reset the paste would let the
+// rest of it arrive as keys, and its carriage return would send the prompt in
+// the resumed session.
 test.skipIf(!tmuxAvailable())(
   "a bracketed paste open when the picker installs the session it opened is dropped up to its end marker, so none of it is typed or sent",
   async () => {
@@ -1338,7 +1337,7 @@ function pwdFolder(fixture: TwoFolders): string {
   for (const message of JSON.parse(request.body).prompt as Array<{ content: unknown }>) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type?: string; toolCallId?: string; output?: { value: string } }>) {
-      if (part.type === "tool-result" && part.toolCallId === "pwd_1") return JSON.parse(part.output!.value).output_delta.trim();
+      if (part.type === "tool-result" && part.toolCallId === "pwd_1") return parseToolResultJson(part.output).output_delta.trim();
     }
   }
   throw new Error("the request holds no pwd result");
@@ -1853,8 +1852,8 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
 
 /// A plain launch whose session picker opens before its first frame, from a
 /// Super+R typed early. A terminal sends that key's sequence only once fx set
-/// it up, and fx reads keys queued in a cooked tty as pasted text
-/// (vercel-labs/fx/153), so the key goes in as `rawEnter` keys do.
+/// it up, and fx reads keys queued in a cooked tty as pasted text,
+/// so the key goes in as `rawEnter` keys do.
 async function launchWithEarlyPicker(fixture: TwoFolders): Promise<TmuxSession> {
   const active = await launchWithEarlyKeys(fixture, "\x1b[114;9u", { rawEnter: true });
   await active.waitForPane((pane) => {
@@ -1986,8 +1985,8 @@ function lastUserText(fixture: TwoFolders): string {
 // A default tty is cooked: before fx sets raw mode it turns every typed or
 // pasted carriage return into a line feed, so fx cannot tell an Enter from a
 // line break in pasted text. The queued bytes reach the composer as one paste
-// and nothing is sent until a fresh Enter (vercel-labs/fx/153,
-// `src/ui/terminal/cooked_typeahead.zig`).
+// and nothing is sent until a fresh Enter
+// (`src/ui/terminal/cooked_typeahead.zig`).
 test.skipIf(!tmuxAvailable())(
   "a /new and Enter typed in the cooked tty before fx sets raw mode wait unsent in the composer, and a fresh Enter runs /new (D112)",
   async () => {
@@ -2029,7 +2028,7 @@ for (const [keys, composerLines, sent] of [
   ["x\r", ["x"], "x"],
 ] as const) {
   test.skipIf(!tmuxAvailable())(
-    `lines typed or pasted in the cooked tty before fx sets raw mode wait unsent in the composer as text, and a fresh Enter sends them: ${JSON.stringify(keys)} (vercel-labs/fx/153)`,
+    `lines typed or pasted in the cooked tty before fx sets raw mode wait unsent in the composer as text, and a fresh Enter sends them: ${JSON.stringify(keys)}`,
     async () => {
       const fixture = await setupTwoFolders();
       const requestsBefore = fixture.gateway.requests.length;
@@ -2081,7 +2080,7 @@ const EARLY_REPLIES = [
 ].join("");
 
 test.skipIf(!tmuxAvailable())(
-  "terminal replies typed in the cooked tty before fx sets raw mode never reach the composer, and only the typed text waits there (vercel-labs/fx/153)",
+  "terminal replies typed in the cooked tty before fx sets raw mode never reach the composer, and only the typed text waits there",
   async () => {
     const fixture = await setupTwoFolders();
     const tracePath = join(fixture.root, "trace.log");
@@ -2441,7 +2440,10 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(LARGE_OPEN_TIMEOUT_MS);
       await session.sendText("/resume");
-      await session.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), LARGE_OPEN_TIMEOUT_MS);
+      await session.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("Sessions 1") && text.includes("enter resume");
+      }, LARGE_OPEN_TIMEOUT_MS);
       await session.sendKeys("Enter");
 
       // The screen shows the newest turns first; fx then writes the loaded
@@ -2497,9 +2499,8 @@ async function closeInstanceWhileFinalizing(fixture: ReturnType<typeof setup>, f
   return active;
 }
 
-// From #6064's deep review: the theme hold read only the agents' opens, so a
-// theme change landed while a closed instance's handed-off open still
-// finalized, which reads the theme.
+// The theme hold covers a closed instance's handed-off open as well as the
+// agents' opens, since its finalize reads the theme.
 test.skipIf(!tmuxAvailable())(
   "a theme change waits while a closed instance's handed-off open still finalizes",
   async () => {
@@ -2541,8 +2542,8 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// From #6545's deep review: `/theme` rewrote the theme at once while a closed
-// instance's handed-off finalize still read it on its worker.
+// A closed instance's handed-off finalize still reads the theme on its
+// worker.
 test.skipIf(!tmuxAvailable())(
   "/theme waits while a closed instance's handed-off open still finalizes, and applies once it ends",
   async () => {
@@ -2593,10 +2594,10 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// From #6627's deep review: the held `/theme` choice applied without the
-// check `/theme` makes, so a theme file that broke while the choice waited
-// took the place of the current theme and showed as a theme of the other
-// mode, and the held note stayed in the footer.
+// The held `/theme` choice gets the check `/theme` makes, so a theme file
+// that broke while the choice waited never takes the place of the current
+// theme or shows as a theme of the other mode, and the held note leaves the
+// footer.
 test.skipIf(!tmuxAvailable())(
   "a held /theme choice whose file broke while it waited keeps the current theme and says why once",
   async () => {
@@ -2647,8 +2648,8 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// From #6064's deep review: past the exit's handover a closed instance's
-// finalize still ran, and the exit freed the named theme it read.
+// Past the exit's handover a closed instance's finalize can still run and
+// read the named theme.
 test.skipIf(!tmuxAvailable())(
   "the exit keeps the named theme while a finalize it left past the handover still reads it",
   async () => {

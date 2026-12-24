@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -667,7 +668,7 @@ async function withFx(
   let bodyFailed = false;
   try {
     home = createIsolatedTestHome();
-    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    workspace = makeSkillFixtureRoot();
     const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
@@ -3011,7 +3012,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "an Enter that comes with the Enter closing the agent list over an approval waits for the frame that shows it",
     async () => {
-      // From #6337's deep review (FXC-4655): the agent list covers main's
+      // The agent list covers main's
       // approval, so the frame before it opened no longer shows it. The first
       // Enter keeps main and closes the list; the second, in the same read,
       // comes before any frame shows the approval again and grants nothing.
@@ -4084,7 +4085,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     "/compact on a subagent's screen saves to its own session, and its next turns use it, after a restart too",
     async () => {
       const summary = "Facts:\nF1: SWITCH_COMPACT_SUMMARY: the subagent read notes.txt for main.";
-      const history = "history alpha beta gamma delta sample line\n".repeat(1600);
+      // About 117,000 tokens: past the room a compaction leaves the kept
+      // turns on this 256,000-token model (about 90,000), so the subagent's
+      // one turn, a read and a reply, is compacted rather than kept whole.
+      const history = "history alpha beta gamma delta sample line\n".repeat(9000);
       let mainCalls = 0;
       const bodies = await withFx((body) => {
         // The compactor asks for its summary with no tools.
@@ -6271,7 +6275,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(screen).not.toContain("lane4 finished");
         // Main's model hears that lane4 failed and why, so it can recover
         // or tell the user.
-        const fields = JSON.parse(report.slice(report.indexOf("{")));
+        const fields = parseToolResultJson(report.slice(report.indexOf("{")));
         expect(fields.outcome).toBe("failed");
         expect(fields.output).toContain("Repeated shell validation failures stopped the tool loop.");
         // lane4's own screen still says why it stopped.
@@ -6757,8 +6761,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
   // A paste that stalled over /fork's question can end with an Esc byte in
   // its end marker's delivery. The paste's hold covers that Esc after the
-  // escape timeout too, so it closes the question and forks nothing
-  // (vercel-labs/fx/181).
+  // escape timeout too, so it closes the question and forks nothing.
   test(
     "an Esc right after the late end marker of a paste that stalled over a /fork subagent question closes the question and forks nothing",
     async () => {
@@ -6927,7 +6930,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForText("MAIN_DONE", 120_000);
           console.log(`FULL_RESULT: ${fullResult}`);
           console.log(`OTHER_RESULT: ${otherResult}`);
-          const full = JSON.parse(fullResult.slice(fullResult.indexOf("{")));
+          const full = parseToolResultJson(fullResult.slice(fullResult.indexOf("{")));
           expect(full.ok).toBe(false);
           expect(full.result).toContain("lane-a already has 64 unread messages");
           expect(otherResult).toContain("Sent into the subagent's running turn");
@@ -7157,7 +7160,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // The child's first request waits until the list has shown its turn's time.
           childAsked = true;
           await firstChildRequest.promise;
-          return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 300 } });
+          return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 0 } });
         }
         if (body.includes('"main_wait"')) {
           const relayed = userTexts(body).some((text) =>
@@ -7196,12 +7199,109 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The child's wait ends past the quiet limit while main waits, and
         // fx's note wakes main's wait before the child ends.
         const pane = await session.waitForPane((pane) =>
-          pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 30_000);
+          pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 45_000);
         expect(pane).toContain("TUI_MAIN_SAW_RELAY");
         await until("the child's first wait to finish", () => childWait1Ms >= 0, 15_000);
-        expect(childWait1Ms).toBeGreaterThanOrEqual(5_000);
-        expect(childWait1Ms).toBeLessThanOrEqual(10_000);
+        expect(childWait1Ms).toBeGreaterThanOrEqual(30_000);
+        expect(childWait1Ms).toBeLessThanOrEqual(40_000);
       }, () => {}, false, { FX_TEST_SHELL_QUIET_NOTICE_MS: "3000" });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a user-started turn on a subagent screen skips the quiet relay and logs quiet_note_dropped",
+    async () => {
+      const command = "sh -c 'printf QUIET-USER-READY; exec sleep 60'";
+      const quietLimitMs = 400;
+      const toolResultFor = (body: string, callId: string): Record<string, unknown> | null => {
+        const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+        for (const message of parsed.prompt ?? []) {
+          if (!Array.isArray(message.content)) continue;
+          for (const part of message.content as Array<Record<string, unknown>>) {
+            if (part.type !== "tool-result" || part.toolCallId !== callId) continue;
+            const output = part.output as { value?: string } | string | undefined;
+            const raw = typeof output === "string" ? output : (output?.value ?? "");
+            return parseToolResultJson<Record<string, unknown>>(raw);
+          }
+        }
+        return null;
+      };
+      let childRunQuietMs = -1;
+      let childRunNotice = "";
+      let sawQuietRelay = false;
+      let sawUserReport = false;
+      let trace = "";
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          if (body.includes('"child_stop"')) return text("child_done", "QUIET_USER_CHILD_DONE");
+          if (body.includes('"child_run"')) {
+            const result = toolResultFor(body, "child_run");
+            childRunQuietMs = typeof result?.quiet_ms === "number" ? result.quiet_ms : -1;
+            childRunNotice = typeof result?.quiet_notice === "string" ? result.quiet_notice : "";
+            const sessionId = typeof result?.session_id === "string" ? result.session_id : "";
+            return toolCall("child_stop", "shell", { request: { action: "stop", session_id: sessionId } });
+          }
+          if (latestUserText(body).includes("QUIET_USER_START_CMD")) {
+            return fakeGatewaySse([
+              {
+                type: "tool-call",
+                toolCallId: "child_run",
+                toolName: "shell",
+                input: { request: { action: "run", command, profile: "clean", yield_time_ms: 1_200 } },
+              },
+              // Pair with a trailing run so the 10 s solo-run yield floor keeps the 1.2 s wait.
+              {
+                type: "tool-call",
+                toolCallId: "child_trail",
+                toolName: "shell",
+                input: { request: { action: "run", command: "true", profile: "clean" } },
+              },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          return text("child_init", "QUIET_USER_INIT_DONE");
+        }
+        const relays = userTexts(body).filter((entry) =>
+          entry.includes("Subagent message (untrusted agent output") && entry.includes("no output for")
+        );
+        if (relays.length > 0) sawQuietRelay = true;
+        if (body.includes("QUIET_USER_CHILD_DONE")) {
+          sawUserReport = body.includes('\\"started_by\\":\\"user\\"') || body.includes('"started_by":"user"');
+          return text("main_done", "QUIET_USER_MAIN_DONE");
+        }
+        if (relays.length > 0) return text("main_relay", "QUIET_USER_MAIN_SAW_RELAY");
+        if (body.includes("QUIET_USER_INIT_DONE")) return text("main_init", "QUIET_USER_MAIN_INIT");
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "worker", message: "QUIET_USER_INIT", report: "every_turn" },
+          });
+        }
+        return text("main_wait", "QUIET_USER_MAIN_WAIT");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("QUIET_USER_MAIN_INIT") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await showAgent(session, "worker");
+        await session.waitForPane((pane) => pane.includes("QUIET_USER_INIT_DONE"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("QUIET_USER_START_CMD please");
+        await session.waitForText("QUIET_USER_CHILD_DONE", 30_000);
+        await showAgent(session, "main");
+        await session.waitForText("QUIET_USER_MAIN_DONE", 30_000);
+        trace = traceText();
+      }, () => {}, false, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_SHELL_QUIET_NOTICE_MS: String(quietLimitMs),
+        FX_TRACE_SCOPES: "input,mailbox,shell",
+      });
+      const quietTrace = trace.split("\n").filter((line) => /quiet/.test(line)).join("\n");
+      expect(childRunQuietMs, quietTrace).toBeGreaterThanOrEqual(quietLimitMs);
+      expect(childRunNotice, quietTrace).toContain("still working or has hung");
+      expect(sawUserReport, quietTrace).toBe(true);
+      expect(sawQuietRelay, quietTrace).toBe(false);
+      expect(trace, quietTrace).toContain("event=quiet_crossing");
+      expect(trace, quietTrace).not.toContain("event=quiet_note_posted");
+      expect(trace, quietTrace).toContain("event=quiet_note_dropped");
     },
     TIMEOUT,
   );
@@ -7861,7 +7961,7 @@ function cardDigit(pane: string, label: string): string {
   return digit[1]!;
 }
 
-describe("a subagent's wait shows in the view the person is on", () => {
+describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the person is on", () => {
   test(
     "S1: a refused request shows a card named for the subagent, and its cancel ends only that wait",
     async () => {
@@ -10363,7 +10463,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
-    "FXC-2429: Down then Enter on a subagent's card over a hidden /statusline runs its choice 2, not 1, and leaves the setting",
+    "Down then Enter on a subagent's card over a hidden /statusline runs its choice 2, not 1, and leaves the setting",
     async () => {
       const childWaits = held();
       let childCalls = 0;
@@ -10375,16 +10475,16 @@ describe("a subagent's wait shows in the view the person is on", () => {
               await childWaits.promise;
               return refused();
             }
-            return text("child_2429_retried", "FXC2429_CHILD_RETRIED");
+            return text("child_2429_retried", "TST2429_CHILD_RETRIED");
           }
           if (!body.includes('"main_2429"')) {
-            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "FXC2429_CHILD" } });
+            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "TST2429_CHILD" } });
           }
-          return text("main_2429_done", "FXC2429_MAIN_DONE");
+          return text("main_2429_done", "TST2429_MAIN_DONE");
         },
         async (session, context) => {
-          await session.sendText("SWITCH_USER FXC2429_TASK");
-          await session.waitForText("FXC2429_MAIN_DONE", 30_000);
+          await session.sendText("SWITCH_USER TST2429_TASK");
+          await session.waitForText("TST2429_MAIN_DONE", 30_000);
           await session.sendText("/statusline");
           const before = await session.waitForPane(
             (pane) => pane.includes("Context") && pane.includes("Workspace") && pane.includes("←→ change"),
@@ -10895,7 +10995,7 @@ test(
         // Either the prompt shows in the subagent's composer (the leak), or
         // fx keeps it with main.
         const pane = await session.waitForPane(
-          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("restore_failed_prompt_kept_with_hidden_agent"),
+          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("given_back_prompt_kept_with_hidden_agent"),
           30_000,
         );
         expect(failAttempts).toBe(2);
@@ -10953,7 +11053,7 @@ test(
         await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), 10_000);
         await showAgent(session, "viewer");
         mainHeld.release();
-        await until("main's prompt kept with main", () => traceText().includes("restore_failed_prompt_kept_with_hidden_agent"), 30_000);
+        await until("main's prompt kept with main", () => traceText().includes("given_back_prompt_kept_with_hidden_agent"), 30_000);
         expect(failAttempts).toBe(2);
         await showAgent(session, "main");
         await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER HIDDEN_UNDO_PROMPT"), 10_000);
@@ -11028,7 +11128,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
       const parentTurn = held();
       let parentTurnAsked = false;
       let probeAsked = false;
-      const traceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-handoff-trace-")));
+      const traceDir = makeSkillFixtureRoot();
       const tracePath = join(traceDir, "trace.log");
       try {
         await withFx(

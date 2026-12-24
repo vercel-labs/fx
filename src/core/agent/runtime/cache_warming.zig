@@ -58,8 +58,11 @@ pub const Outcome = enum { read, missed, failed };
 
 pub const State = struct {
     armed: bool = false,
-    /// Bumped by every arm and disarm, so an answer to a ping sent for an
-    /// earlier request is recognized as stale.
+    /// Bumped by every invalidation (auth, route, or setting change) so an
+    /// in-flight turn that started before the change cannot re-arm the planner.
+    epoch: u64 = 0,
+    /// Bumped by every arm, disarm, and invalidation, so an answer to a ping
+    /// sent for an earlier request is recognized as stale.
     generation: u64 = 0,
     request_started_ms: i64 = 0,
     /// Start of the newest request known to have touched the entry: the
@@ -76,10 +79,14 @@ pub const State = struct {
 
 pub const Event = union(enum) {
     /// A real request completed. It started at `started_ms`; the provider
-    /// keeps the entry for the lifetime from then.
-    armed: struct { now_ms: i64, started_ms: i64 },
-    /// The armed request no longer matches the next one.
+    /// keeps the entry for the lifetime from then. Ignored when `epoch` no
+    /// longer matches `State.epoch`.
+    armed: struct { now_ms: i64, started_ms: i64, epoch: u64 = 0 },
+    /// The armed request no longer matches the next one (same epoch).
     disarmed: struct { now_ms: i64 },
+    /// Authority, route, or turn settings changed: disarm and advance `epoch`
+    /// so in-flight turns stamped earlier cannot arm.
+    invalidated: struct { now_ms: i64 },
     /// The timer fired.
     woke: struct { now_ms: i64 },
     /// A ping answered.
@@ -102,6 +109,7 @@ pub const Plan = union(enum) {
 pub fn step(state: *State, timing: Timing, event: Event) Plan {
     switch (event) {
         .armed => |armed| {
+            if (armed.epoch != state.epoch) return next(state, timing);
             state.generation +%= 1;
             state.armed = true;
             state.request_started_ms = armed.started_ms;
@@ -114,6 +122,12 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
             return afterTouch(state, timing);
         },
         .disarmed => {
+            state.generation +%= 1;
+            if (!state.armed) return next(state, timing);
+            return stop(state, .disarmed);
+        },
+        .invalidated => {
+            state.epoch +%= 1;
             state.generation +%= 1;
             if (!state.armed) return next(state, timing);
             return stop(state, .disarmed);
@@ -147,7 +161,7 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
 }
 
 /// Why a ping the gateway refused is not sent again.
-pub const ResendSkip = enum {
+const ResendSkip = enum {
     /// The session moved on while the ping was out: it was disarmed or
     /// armed with another request.
     stale,
@@ -379,4 +393,45 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     try testing.expectEqual(@as(?Skip, .budget_thinking), skipReason(other));
     other.reasoning = false;
     try testing.expectEqual(@as(?Skip, null), skipReason(other));
+}
+
+test "cache warming stop: invalidated advances epoch, disarmed preserves epoch, and stale arm is ignored" {
+    var state: State = .{};
+    // Disarming when idle keeps epoch at 0 and bumps generation.
+    const gen0 = state.generation;
+    try testing.expectEqual(Plan.idle, step(&state, claude, .{ .disarmed = .{ .now_ms = 1_000 } }));
+    try testing.expectEqual(@as(u64, 0), state.epoch);
+    try testing.expect(state.generation != gen0);
+    try testing.expectEqual(@as(?Stop, null), state.stopped);
+
+    // Invalidating while idle bumps epoch and generation and leaves stopped null.
+    try testing.expectEqual(Plan.idle, step(&state, claude, .{ .invalidated = .{ .now_ms = 1_100 } }));
+    try testing.expectEqual(@as(u64, 1), state.epoch);
+    try testing.expectEqual(@as(?Stop, null), state.stopped);
+
+    // Arming with stale epoch 0 is ignored and does not bump generation.
+    const gen1 = state.generation;
+    try testing.expectEqual(Plan.idle, step(&state, claude, .{ .armed = .{ .now_ms = 1_200, .started_ms = 1_000, .epoch = 0 } }));
+    try testing.expect(!state.armed);
+    try testing.expectEqual(gen1, state.generation);
+
+    // Arming with current epoch 1 succeeds; a later stale arm does not overwrite it.
+    try testing.expectEqual(Plan{ .wait_until = 271_000 }, step(&state, claude, .{ .armed = .{ .now_ms = 1_200, .started_ms = 1_000, .epoch = 1 } }));
+    try testing.expect(state.armed);
+    const gen2 = state.generation;
+    try testing.expectEqual(Plan{ .wait_until = 271_000 }, step(&state, claude, .{ .armed = .{ .now_ms = 5_000, .started_ms = 4_000, .epoch = 0 } }));
+    try testing.expectEqual(gen2, state.generation);
+    try testing.expectEqual(@as(i64, 1_000), state.request_started_ms);
+
+    // Disarming while armed preserves epoch 1 so a compaction's next step can arm.
+    try testing.expectEqual(Plan{ .stopped = .disarmed }, step(&state, claude, .{ .disarmed = .{ .now_ms = 6_000 } }));
+    try testing.expectEqual(@as(u64, 1), state.epoch);
+    try testing.expect(!state.armed);
+    try testing.expectEqual(Plan{ .wait_until = 277_000 }, step(&state, claude, .{ .armed = .{ .now_ms = 7_500, .started_ms = 7_000, .epoch = 1 } }));
+
+    // Invalidating while armed stops with .disarmed and bumps epoch to 2.
+    try testing.expectEqual(Plan{ .stopped = .disarmed }, step(&state, claude, .{ .invalidated = .{ .now_ms = 8_000 } }));
+    try testing.expectEqual(@as(u64, 2), state.epoch);
+    try testing.expect(!state.armed);
+    try testing.expectEqual(@as(?Stop, .disarmed), state.stopped);
 }

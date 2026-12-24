@@ -34,6 +34,9 @@ const discarded_sgr_mouse_stage: u8 = 13;
 const discarded_x10_mouse_stage: u8 = 14;
 const control_sequence_discard_stage: u8 = 15;
 const kitty_escape_event_type_stage: u8 = 16;
+const osc_string_stage: u8 = 17;
+const control_string_escape_stage: u8 = 18;
+const st_string_stage: u8 = 19;
 const sgr_mouse_max_bytes: u8 = 18;
 const control_sequence_discard_max_bytes: u16 = 32;
 const kitty_up_key: u16 = 57352;
@@ -173,6 +176,13 @@ fn pageKeyAction(keycode: u16, modifiers: u16) InputEscapeAction {
     return if (keycode == kp_page_up) .page_up else .page_down;
 }
 
+// Strip Caps Lock (bit 6) and Num Lock (bit 7): lock states, not modifiers.
+const modifier_mask_without_locks: u16 = 0x3F;
+
+fn stripLockModifiers(modifiers: u16) u16 {
+    return modifiers & modifier_mask_without_locks;
+}
+
 // Keypad Delete mirrors the main-row `ESC[3~` family.
 fn forwardDeleteKeyAction(modifiers: u16) InputEscapeAction {
     if ((modifiers & super_modifier) != 0) return .delete_to_line_end;
@@ -180,12 +190,46 @@ fn forwardDeleteKeyAction(modifiers: u16) InputEscapeAction {
     return if (modifiers == 0) .delete_next else .ignore;
 }
 
+fn tildeKeyAction(keycode: u16, modifiers: u16) InputEscapeAction {
+    const mods = stripLockModifiers(modifiers);
+    if (keycode == 3) return forwardDeleteKeyAction(mods);
+    if (mods != 0) return switch (keycode) {
+        1, 7 => composerMove(
+            if ((mods & ctrl_modifier) != 0) .draft_start else .line_start,
+            mods,
+        ),
+        4, 8 => composerMove(
+            if ((mods & ctrl_modifier) != 0) .draft_end else .line_end,
+            mods,
+        ),
+        5 => composerMove(.page_up, mods),
+        6 => composerMove(.page_down, mods),
+        else => .ignore,
+    };
+    return switch (keycode) {
+        1, 7 => .home,
+        4, 8 => .end,
+        5 => .page_up,
+        6 => .page_down,
+        else => .ignore,
+    };
+}
+
+fn navigationFinalKeyAction(byte: u8, modifiers: u16, meta_prefixed: bool) ?InputEscapeAction {
+    const mods = stripLockModifiers(modifiers);
+    if (byte == 'Z' and mods != 0) return .toggle_permission_mode;
+    if (modifiedArrowAction(byte, mods, meta_prefixed)) |action| return action;
+    return switch (byte) {
+        'A', 'B', 'C', 'D', 'H', 'F' => plainNavigationAction(byte),
+        else => null,
+    };
+}
+
 // Resolve a Kitty CSI u report (`ESC[<keycode>;<mod>u`). Shared by the
 // single-parameter and modifier stages, and never returns null so the leading
 // ESC's pending-cancel is always cleared.
 fn kittyUnicodeKeyAction(keycode: u16, modifiers: u16, meta_prefixed: bool) InputEscapeAction {
-    // Strip Caps Lock (bit 6) and Num Lock (bit 7) — lock states, not modifiers.
-    const mods = modifiers & 0x3F;
+    const mods = stripLockModifiers(modifiers);
     if (keycode == 27 and mods == 0) return .escape;
     // Hyper and Meta survive the lock-state mask, so a keypad key held with one
     // of them keeps today's behavior instead of typing text or moving the caret.
@@ -341,8 +385,61 @@ pub fn isBareEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == 1;
 }
 
+/// Bytes that introduce a multi-byte escape sequence after a bare Escape
+/// (`CSI`, `SS3`, `OSC`, `DCS`, `APC`, `PM`, `SOS`). Any other byte after
+/// `0x1b` is a legacy Alt/Meta chord or a second Escape, never a split
+/// terminal reply, arrow key, or bracketed-paste start marker.
+pub fn isEscapeSequenceIntroducerByte(byte: u8) bool {
+    return switch (byte) {
+        '[', 'O', ']', 'P', '_', '^', 'X' => true,
+        else => false,
+    };
+}
+
+/// True when two raw Escape bytes arrived back-to-back (`\x1b\x1b`), which may
+/// either prefix an Option+arrow sequence (`\x1b\x1b[D`) or represent a rapid
+/// double-Esc press if nothing follows before timeout.
+pub fn isDoubleBareEscapeStage(stage: u8) bool {
+    return isBareEscapeStage(stage) and hasMetaPrefix(stage);
+}
+
 pub fn isControlSequenceDiscardStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_sequence_discard_stage;
+}
+
+/// Whether the unfinished sequence is inside a CSI sequence (`ESC [` and its
+/// parameter, intermediate, or discard stages, excluding bare `ESC`, SS3,
+/// mouse reports, and control strings).
+pub fn isCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
+    };
+}
+
+pub fn isControlStringStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        osc_string_stage,
+        control_string_escape_stage,
+        st_string_stage,
+        => true,
+        else => false,
+    };
+}
+
+pub fn isOscStringStage(stage: u8) bool {
+    return baseEscapeStage(stage) == osc_string_stage;
+}
+
+pub fn isControlStringEscapeStage(stage: u8) bool {
+    return baseEscapeStage(stage) == control_string_escape_stage;
+}
+
+/// Returns the legacy Alt chord for a control-string introducer (`ESC ]`,
+/// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) when it was not meta-prefixed.
+pub fn controlStringAltChord(stage: u8, introducer: u8) ?shortcut_rules.Chord {
+    if (hasMetaPrefix(stage)) return null;
+    return shortcut_rules.fromLegacyAlt(introducer);
 }
 
 /// Whether an unfinished sequence, as `stage` and its parameters hold it, is
@@ -356,19 +453,37 @@ pub fn holdsPasteStartMarkerDigits(stage: u8, param: u16, digit_count: u16) bool
     return baseEscapeStage(stage) == 3 and startsPasteStartMarker(stage, param, digit_count);
 }
 
-/// Whether the unfinished sequence is `ESC [` with nothing after it.
-pub fn isControlSequenceIntroducerStage(stage: u8) bool {
-    return baseEscapeStage(stage) == 2;
+/// Index in `"[200~"` of the next byte needed to finish a partial bracketed
+/// paste start marker, or null when the unfinished sequence cannot start one:
+/// `ESC` -> 0 (`"[200~"`), `ESC [` -> 1 (`"200~"`), `ESC [ 2` -> 2 (`"00~"`),
+/// `ESC [ 20` -> 3 (`"0~"`), `ESC [ 200` -> 4 (`"~"`).
+pub fn pasteStartMarkerNextIndex(stage: u8, param: u16, digit_count: u16) ?u8 {
+    return switch (baseEscapeStage(stage)) {
+        1 => 0,
+        2 => 1,
+        3 => if (digit_count == 1 and param == 2)
+            2
+        else if (digit_count == 2 and param == 20)
+            3
+        else if (digit_count == 3 and param == 200)
+            4
+        else
+            null,
+        else => null,
+    };
+}
+
+/// Whether the unfinished sequence is any incomplete CSI (`ESC [` with zero or
+/// more parameter/intermediate bytes and no final byte yet).
+pub fn isIncompleteCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
+    };
 }
 
 pub fn startsPasteStartMarker(stage: u8, param: u16, digit_count: u16) bool {
-    return switch (baseEscapeStage(stage)) {
-        1, 2 => true,
-        3 => (digit_count == 1 and param == 2) or
-            (digit_count == 2 and param == 20) or
-            (digit_count == 3 and param == 200),
-        else => false,
-    };
+    return pasteStartMarkerNextIndex(stage, param, digit_count) != null;
 }
 
 fn resetMouseEscapeDecode(stage: *u8, param: *u16, param2: *u16, mouse: *MouseInput) void {
@@ -541,7 +656,7 @@ pub fn consumeKeyReport(
     chord.* = null;
     const base_stage = baseEscapeStage(stage.*);
     if (base_stage == 0) return null;
-    if (byte == 0x1b and base_stage != 1 and !isLegacyX10PayloadStage(stage.*)) {
+    if (byte == 0x1b and base_stage != 1 and !isLegacyX10PayloadStage(stage.*) and !isControlStringStage(stage.*)) {
         stage.* = 1;
         param.* = 0;
         param2.* = 0;
@@ -563,6 +678,22 @@ pub fn consumeKeyReport(
                 setBaseEscapeStage(stage, 4);
                 param.* = 0;
                 param2.* = 0;
+                return null;
+            }
+            if (byte == ']') {
+                chord.* = null;
+                setBaseEscapeStage(stage, osc_string_stage);
+                param.* = byte;
+                param2.* = 0;
+                mouse.reset();
+                return null;
+            }
+            if (byte == 'P' or byte == '_' or byte == '^' or byte == 'X') {
+                chord.* = null;
+                setBaseEscapeStage(stage, st_string_stage);
+                param.* = byte;
+                param2.* = 0;
+                mouse.reset();
                 return null;
             }
             if (byte == '\r' or byte == '\n') {
@@ -722,7 +853,12 @@ pub fn consumeKeyReport(
             }
 
             if (byte == ';') {
-                // Reuse the two accumulators for `ESC[27;modifier;keycode~`.
+                // Only `ESC[27;modifier;keycode~` is xterm modifyOtherKeys;
+                // other three-parameter CSI sequences (such as `ESC[99;5;117~`)
+                // must be discarded rather than decoded as a shortcut.
+                if (param2.* != 27) {
+                    return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                }
                 param2.* = param.*;
                 param.* = 0;
                 setBaseEscapeStage(stage, 6);
@@ -734,6 +870,9 @@ pub fn consumeKeyReport(
             // param2 and the modifiers move into param with the event type.
             if (byte == ':') {
                 const raw_modifiers = if (param.* > 0) param.* - 1 else 0;
+                if (raw_modifiers > 0xFF) {
+                    return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                }
                 param.* = raw_modifiers << 4;
                 setBaseEscapeStage(stage, kitty_escape_event_type_stage);
                 return null;
@@ -753,45 +892,14 @@ pub fn consumeKeyReport(
                 const modifiers = if (param.* > 0) param.* - 1 else 0;
                 chord.* = shortcut_rules.fromTildeCode(keycode, modifiers, hasMetaPrefix(stage.*));
                 resetMouseEscapeDecode(stage, param, param2, mouse);
-                if (keycode == 3) return forwardDeleteKeyAction(modifiers);
-                if (modifiers != 0) return switch (keycode) {
-                    1, 7 => composerMove(
-                        if ((modifiers & ctrl_modifier) != 0) .draft_start else .line_start,
-                        modifiers,
-                    ),
-                    4, 8 => composerMove(
-                        if ((modifiers & ctrl_modifier) != 0) .draft_end else .line_end,
-                        modifiers,
-                    ),
-                    5 => composerMove(.page_up, modifiers),
-                    6 => composerMove(.page_down, modifiers),
-                    else => .ignore,
-                };
-                return switch (keycode) {
-                    1, 7 => .home,
-                    4, 8 => .end,
-                    5 => .page_up,
-                    6 => .page_down,
-                    else => .ignore,
-                };
+                return tildeKeyAction(keycode, modifiers);
             }
 
             const meta_prefixed = hasMetaPrefix(stage.*);
             const modifiers = if (param.* > 0) param.* - 1 else 0;
             chord.* = shortcut_rules.fromNavigationFinal(byte, modifiers, meta_prefixed);
-            if (byte == 'Z' and modifiers != 0) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .toggle_permission_mode;
-            }
-            if (modifiedArrowAction(byte, modifiers, meta_prefixed)) |action| {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return action;
-            }
-
-            const action: InputEscapeAction = switch (byte) {
-                'A', 'B', 'C', 'D', 'H', 'F' => plainNavigationAction(byte),
-                else => return beginControlSequenceDiscard(stage, param, param2, mouse, byte),
-            };
+            const action = navigationFinalKeyAction(byte, modifiers, meta_prefixed) orelse
+                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
             resetMouseEscapeDecode(stage, param, param2, mouse);
             return action;
         },
@@ -813,7 +921,7 @@ pub fn consumeKeyReport(
 
             return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
-        // Kitty key reports with an event type: `ESC[<keycode>;modifier:event-type u`.
+        // Kitty key reports with an event type: `ESC[<keycode>;modifier:event-type (u|~|nav)`.
         // Only press (1) and repeat (2) are actionable; release (3) must not
         // close a panel or move the caret.
         kitty_escape_event_type_stage => {
@@ -825,25 +933,35 @@ pub fn consumeKeyReport(
                 param.* = (param.* & 0xFFF0) | @min(event_digits, 0x0F);
                 return null;
             }
+            const meta_prefixed = hasMetaPrefix(stage.*);
+            const keycode = param2.*;
+            const modifiers = param.* >> 4;
+            const event_type = param.* & 0x0F;
+            const actionable = event_type == 1 or event_type == 2;
             if (byte == 'u') {
-                const meta_prefixed = hasMetaPrefix(stage.*);
-                const keycode = param2.*;
-                const modifiers = param.* >> 4;
-                const event_type = param.* & 0x0F;
                 resetMouseEscapeDecode(stage, param, param2, mouse);
-                if (event_type == 1 or event_type == 2) {
-                    chord.* = shortcut_rules.fromKitty(keycode, modifiers, meta_prefixed);
-                    return kittyUnicodeKeyAction(keycode, modifiers, meta_prefixed);
-                }
-                return .ignore;
+                if (!actionable) return .ignore;
+                chord.* = shortcut_rules.fromKitty(keycode, modifiers, meta_prefixed);
+                return kittyUnicodeKeyAction(keycode, modifiers, meta_prefixed);
+            }
+            if (byte == '~') {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                if (!actionable) return .ignore;
+                chord.* = shortcut_rules.fromTildeCode(keycode, modifiers, meta_prefixed);
+                return tildeKeyAction(keycode, modifiers);
+            }
+            if (navigationFinalKeyAction(byte, modifiers, meta_prefixed)) |action| {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                if (!actionable) return .ignore;
+                chord.* = shortcut_rules.fromNavigationFinal(byte, modifiers, meta_prefixed);
+                return action;
             }
             return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
         // SGR mouse: ESC [ < button ; column ; row M/m.
         sgr_mouse_stage => {
             if (!noteSgrMouseByte(mouse) or mouse.sgr_bytes == sgr_mouse_max_bytes) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .ignore;
+                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
             }
             if (byte >= '0' and byte <= '9') {
                 appendCsiDigitSaturating(&mouse.button, byte);
@@ -853,13 +971,11 @@ pub fn consumeKeyReport(
                 setBaseEscapeStage(stage, sgr_mouse_column_stage);
                 return null;
             }
-            resetMouseEscapeDecode(stage, param, param2, mouse);
-            return .ignore;
+            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
         sgr_mouse_column_stage => {
             if (!noteSgrMouseByte(mouse) or mouse.sgr_bytes == sgr_mouse_max_bytes) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .ignore;
+                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
             }
             if (byte >= '0' and byte <= '9') {
                 appendCsiDigitSaturating(&mouse.column, byte);
@@ -869,28 +985,61 @@ pub fn consumeKeyReport(
                 setBaseEscapeStage(stage, sgr_mouse_row_stage);
                 return null;
             }
-            resetMouseEscapeDecode(stage, param, param2, mouse);
-            return .ignore;
+            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
         sgr_mouse_row_stage => {
             if (!noteSgrMouseByte(mouse)) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .ignore;
+                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
             }
             if (byte >= '0' and byte <= '9') {
                 if (mouse.sgr_bytes == sgr_mouse_max_bytes) {
-                    resetMouseEscapeDecode(stage, param, param2, mouse);
-                    return .ignore;
+                    return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
                 }
                 appendCsiDigitSaturating(&mouse.row, byte);
                 return null;
             }
-
-            const button = mouse.button;
-            const column = mouse.column;
-            const row = mouse.row;
+            if (byte == 'M' or byte == 'm') {
+                const button = mouse.button;
+                const column = mouse.column;
+                const row = mouse.row;
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                return sgrMouseAction(button, column, row, byte);
+            }
+            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+        },
+        // OSC string: `ESC ] ... (BEL | ESC \)`.
+        osc_string_stage => {
+            if (byte == 0x07) {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                return .ignore;
+            }
+            if (byte == 0x1b) {
+                setBaseEscapeStage(stage, control_string_escape_stage);
+                return null;
+            }
+            if (param2.* < std.math.maxInt(u16)) param2.* += 1;
+            return null;
+        },
+        // DCS / APC / PM / SOS string: `ESC (P|_|^|X) ... ESC \`.
+        st_string_stage => {
+            if (byte == 0x1b) {
+                setBaseEscapeStage(stage, control_string_escape_stage);
+                return null;
+            }
+            if (param2.* < std.math.maxInt(u16)) param2.* += 1;
+            return null;
+        },
+        // ESC inside a control string: `\` finishes ST; anything else aborts
+        // the string and starts a fresh `ESC` sequence with `byte`.
+        control_string_escape_stage => {
+            if (byte == '\\') {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                return .ignore;
+            }
             resetMouseEscapeDecode(stage, param, param2, mouse);
-            return sgrMouseAction(button, column, row, byte);
+            stage.* = 1;
+            if (byte == 0x1b) return null;
+            return consumeKeyReport(stage, param, param2, mouse, byte, chord);
         },
         legacy_x10_button_stage => {
             mouse.button = byte;

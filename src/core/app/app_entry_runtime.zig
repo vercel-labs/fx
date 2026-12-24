@@ -26,6 +26,7 @@ const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -95,7 +96,7 @@ pub const RunOutcome = union(enum) {
     exit: u8,
 };
 
-pub const BeforeInteractiveResult = union(enum) {
+const BeforeInteractiveResult = union(enum) {
     interactive: cli_surface.InteractiveLaunch,
     returned,
     exit: u8,
@@ -227,10 +228,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement\n");
             return .{ .exit = 1 };
         },
-        error.TerminalTooSmall => {
-            writeStderr(deps, "fx needs at least 5 terminal rows.\n");
-            return .returned;
-        },
         error.TerminalTooLarge => {
             writeStderr(deps, ui_terminal.too_large_message);
             return .returned;
@@ -325,6 +322,15 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
     }
 }
 
+fn firstFrameCommitted(comptime App: type, app: *const App) bool {
+    if (comptime @hasField(App, "shell")) {
+        if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+            return app.shell.has_committed_frame;
+        }
+    }
+    return true;
+}
+
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
     var resume_requested = launch.requested_resume != null;
     // NO_COLOR keeps the session and removes its colors. Set before
@@ -369,13 +375,17 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // first work (`app_process_runtime.startWorkerForWork`).
         if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
     // A cooperative host paints the resumed session's first frame during the
     // resume (`commitStartupResumeReplayAnchor`), so the resend queued here
     // waits for it, as the native branch's call does.
     if (comptime cooperative) {
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
 
     app.run() catch |err| {
@@ -413,6 +423,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
+    if (comptime !cooperative and @hasDecl(App, "hasPendingCloseSignal") and @hasDecl(App, "presentCloseSignalExit")) {
+        if (app.hasPendingCloseSignal()) {
+            app_needs_deinit = false;
+            app.presentCloseSignalExit();
+            return .returned;
+        }
+    }
     var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
@@ -453,10 +470,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (folder_relaunch == null) app.clearProgramResume();
         }
     }
-    var upgrade_env = if (relaunch_request != null and @hasDecl(App, "putProgramResumeToken"))
-        relaunchEnvironWithResumeToken(App, alloc)
-    else
-        null;
+    var upgrade_env = if (relaunch_request != null) upgradeRelaunchEnviron(App, app, alloc) else null;
     defer if (upgrade_env) |*env| env.deinit();
     const upgrade: ?Upgrade = if (relaunch_request) |*request| .{
         .request = request,
@@ -468,6 +482,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit(upgrade);
+    // The next fx takes over the status record an update restart kept only once the exec below starts it, so every
+    // return from here quits. The terminal is given back by now, so a failed write leaves no one to tell.
+    defer if (app_lifecycle.takeKeptStatusRecord()) deps.write_stdout(deps.stdout_ctx, program_status.clear_sequence) catch {};
     // The exit's last words appear once: a close signal from here on ends fx
     // at once, and its handler writes them when this did not take them first
     // (`app_lifecycle.claimExitLines`).
@@ -836,6 +853,26 @@ fn relaunchEnvironWithResumeToken(comptime App: type, alloc: Allocator) ?std.pro
         return null;
     }
     return environ;
+}
+
+/// The environment of the update restart: the process environment with what the next fx takes over, the terminal's
+/// resume token and the status record this exit leaves in the terminal. Null when there is nothing to hand over, or
+/// when the copy fails, so the restart then starts with the process environment alone.
+fn upgradeRelaunchEnviron(comptime App: type, app: *const App, alloc: Allocator) ?std.process.Environ.Map {
+    const held: ?program_status.Held = if (comptime @hasDecl(App, "programStatusForRelaunch")) app.programStatusForRelaunch() else null;
+    const with_token: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken")) relaunchEnvironWithResumeToken(App, alloc) else null;
+    const record = held orelse return with_token;
+    var environ = with_token orelse (io_mod.cloneEnvironMap(alloc) catch |err| {
+        traceRelaunchStatusDropped(err);
+        return null;
+    });
+    program_status.putRelaunchRecord(&environ, record) catch |err| traceRelaunchStatusDropped(err);
+    return environ;
+}
+
+/// The next fx then writes its first status report again, as a new start does.
+fn traceRelaunchStatusDropped(err: anyerror) void {
+    debug_trace.logf("upgrade", "event=relaunch_status_dropped err={s}", .{@errorName(err)});
 }
 
 fn traceResumeTokenDropped(err: anyerror) void {
@@ -1253,6 +1290,10 @@ const TestCapture = struct {
     replace_token_buf: [128]u8 = undefined,
     /// Null when the replace options carried no OSC7577_TOKEN.
     replace_token_len: ?usize = null,
+    /// The status record `TestApp` holds for the next fx of an update restart.
+    relaunch_status: ?program_status.Held = null,
+    /// The status record the replace options handed over; null for none.
+    replace_status: ?program_status.Held = null,
     fail_unexpected_format: bool = false,
 
     fn init(run_result: cli_surface.RunResult) TestCapture {
@@ -1358,6 +1399,7 @@ fn replaceProcessForTest(
             @memcpy(capture.replace_token_buf[0..value.len], value);
             capture.replace_token_len = value.len;
         }
+        if (environ.get(program_status.relaunch_env_name)) |value| capture.replace_status = std.meta.stringToEnum(program_status.Held, value);
     }
     return capture.replace_error;
 }
@@ -1430,6 +1472,10 @@ const TestApp = struct {
 
     pub fn hasProgramResumeToken() bool {
         return active_capture.?.resume_token_kept;
+    }
+
+    pub fn programStatusForRelaunch(_: *const TestApp) ?program_status.Held {
+        return active_capture.?.relaunch_status;
     }
 
     pub fn takeControlHandoff(_: *TestApp) app_control_runtime.HandoffResult {
@@ -2002,6 +2048,43 @@ test "app entry relaunch keeps the process environment without a program resume 
     try std.testing.expect(!capture.replace_has_environ);
 }
 
+test "app entry upgrade relaunch hands the status record to the next fx, with or without a program resume token" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |token_kept| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = "session-123";
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.resume_token_kept = token_kept;
+        capture.relaunch_status = .done;
+
+        _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+        try std.testing.expect(capture.replace_has_environ);
+        try std.testing.expectEqual(@as(?program_status.Held, .done), capture.replace_status);
+        try std.testing.expectEqual(token_kept, capture.replaceToken() != null);
+    }
+}
+
+test "an update restart that starts no next fx clears the status record it kept" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    // The exit gave the terminal back with the record kept, as the real app's does for an update restart.
+    app_lifecycle.keepStatusRecordForTest();
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    // The test's exec fails, so fx quits.
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.stdout.written(), program_status.clear_sequence));
+    try std.testing.expect(!app_lifecycle.takeKeptStatusRecord());
+}
+
 test "app entry clears the program resume record on a normal interactive exit" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -2250,13 +2333,12 @@ test "app entry reports an error that ends startup in plain words, not its name"
     capture.init_error = error.UnknownHostName;
 
     try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("fx: cannot resolve host (check network)\n", capture.stderr.written());
 }
 
-test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+test "a launch in a terminal fx cannot draw says what fits and ends cleanly, with no crash report" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
-        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
             .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",

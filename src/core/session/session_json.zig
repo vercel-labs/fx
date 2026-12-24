@@ -38,7 +38,7 @@ const TestStoredSession = struct {
 };
 
 /// Renders one session record as JSON; caller owns the returned slice and frees with allocator.free.
-pub const SessionTokenUsage = struct {
+const SessionTokenUsage = struct {
     input: u64 = 0,
     output: u64 = 0,
     web_search_requests: u64 = 0,
@@ -220,7 +220,7 @@ fn writeStringArrayJson(writer: *std.Io.Writer, items: anytype) !void {
 }
 
 /// Parses a session summary; caller owns returned fields and frees with SessionSummary.deinit.
-pub fn parseSessionSummary(comptime SessionSummary: type, alloc: Allocator, json_text: []const u8) !SessionSummary {
+fn parseSessionSummary(comptime SessionSummary: type, alloc: Allocator, json_text: []const u8) !SessionSummary {
     var source = std.Io.Reader.fixed(json_text);
     return parseLegacySummaryStreaming(SessionSummary, alloc, &source) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -495,8 +495,10 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         );
         errdefer types.freePermissionFeedback(alloc, permission_feedback);
         const removed_turn_count = try requireUsize(object, "removed_turn_count");
+        const summary = try alloc.dupe(u8, try requireString(object, "summary"));
+        errdefer mem_utils.free(alloc, summary);
         return .{ .compacted_summary = .{
-            .summary = try alloc.dupe(u8, try requireString(object, "summary")),
+            .summary = summary,
             .removed_turn_count = removed_turn_count,
             .compaction_count = try requireUsize(object, "compaction_count"),
             .root_user_messages = root_user_messages,
@@ -1060,7 +1062,7 @@ fn parseConversationLanguage(raw: []const u8) !session.ConversationLanguage {
 }
 
 /// Parses only the workspace_root field; caller owns a returned string and frees with allocator.free.
-pub fn parseWorkspaceRoot(alloc: Allocator, json_text: []const u8) !?[]u8 {
+fn parseWorkspaceRoot(alloc: Allocator, json_text: []const u8) !?[]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSessionFormat,
@@ -2143,7 +2145,7 @@ test "legacy exact and summary readers preserve resource exhaustion" {
     );
 }
 
-test "FXC-2254: parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
+test "parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
