@@ -17415,4 +17415,401 @@ describe("steering during read-only provider search", () => {
     },
     TIMEOUT * 2,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "seeded outside fuzz across randomized SSE tool starts and 1..32-byte chunks matches steering contract",
+    async () => {
+      const FUZZ_SEED = 0x5eed7515;
+      const CASE_COUNT = 12;
+      const encoder = new TextEncoder();
+      const keepAliveBytes = encoder.encode(": hold-fuzz-turn\n\n");
+
+      function mulberry32(seed: number): () => number {
+        let state = seed >>> 0;
+        return () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      const rng = mulberry32(FUZZ_SEED);
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+
+      type StartSpec = {
+        name: string;
+        callId: string;
+        startProviderExecuted: unknown;
+        providerExecutedCall: boolean;
+        callProviderExecuted?: boolean;
+        query?: string;
+        fileName?: string;
+        fileContent?: string;
+        resultSentinel?: string;
+      };
+
+      const HOSTED_SEARCH_KINDS = ["exa_search", "perplexity_search", "parallel_search", "web_search_hosted"] as const;
+      const ALL_KINDS = [
+        ...HOSTED_SEARCH_KINDS,
+        "web_search_false",
+        "web_search_omitted",
+        "code_execution",
+        "write_file",
+        "read_file",
+        "malformed_exa",
+        "malformed_web",
+      ] as const;
+      const MALFORMED_FLAGS: readonly unknown[] = ["yes", 1, null];
+
+      const isProviderSearchAlias = (name: string): boolean =>
+        name === "exa_search" || name === "perplexity_search" || name === "parallel_search";
+      const isInterruptibleStart = (name: string, providerExecuted: unknown): boolean =>
+        name.length > 0 &&
+        (providerExecuted === undefined || providerExecuted === true) &&
+        (isProviderSearchAlias(name) || (name === "web_search" && providerExecuted === true));
+
+      let sawOneByteChunk = false;
+      let sawSplitEventBoundary = false;
+
+      function planChunks(payload: Uint8Array): number[] {
+        const text = new TextDecoder().decode(payload);
+        const forcedBreaks = new Set<number>();
+        const firstSep = text.indexOf("\n\n");
+        if (firstSep >= 0) forcedBreaks.add(firstSep + 1);
+        const peIdx = text.indexOf("providerExecuted");
+        if (peIdx >= 0) forcedBreaks.add(peIdx + 8);
+        const sizes: number[] = [];
+        let offset = 0;
+        while (offset < payload.length) {
+          let size = offset < 8 || rng() < 0.15 ? 1 : 1 + Math.floor(rng() * 32);
+          for (const brk of forcedBreaks) {
+            if (brk > offset && brk < offset + size) {
+              size = brk - offset;
+              if (firstSep >= 0 && brk === firstSep + 1) sawSplitEventBoundary = true;
+            }
+          }
+          size = Math.min(size, payload.length - offset);
+          if (size === 1) sawOneByteChunk = true;
+          sizes.push(size);
+          offset += size;
+        }
+        return sizes;
+      }
+
+      function heldChunkedResponse(
+        state: HoldState,
+        initialEvents: Record<string, unknown>[],
+        releaseEvents: Record<string, unknown>[],
+      ): Response {
+        const initialBytes = encoder.encode(initialEvents.map((ev) => `data: ${JSON.stringify(ev)}\n\n`).join(""));
+        const chunkSizes = planChunks(initialBytes);
+        let chunkIndex = 0;
+        let offset = 0;
+        let timer: ReturnType<typeof setInterval> | undefined;
+        let closed = false;
+
+        const enqueueNext = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+          if (closed) return;
+          if (chunkIndex < chunkSizes.length) {
+            const size = chunkSizes[chunkIndex++]!;
+            controller.enqueue(initialBytes.subarray(offset, offset + size));
+            offset += size;
+          }
+          if (chunkIndex >= chunkSizes.length && !timer) {
+            controller.enqueue(keepAliveBytes);
+            timer = setInterval(() => {
+              if (!closed) controller.enqueue(keepAliveBytes);
+            }, 50);
+          }
+        };
+
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              state.started = true;
+              state.release = () => {
+                if (closed) return;
+                closed = true;
+                if (timer) clearInterval(timer);
+                if (offset < initialBytes.length) controller.enqueue(initialBytes.subarray(offset));
+                for (const ev of releaseEvents) {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                }
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              };
+              enqueueNext(controller);
+            },
+            pull(controller) {
+              enqueueNext(controller);
+            },
+            cancel() {
+              closed = true;
+              state.cancelled = true;
+              if (timer) clearInterval(timer);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+
+      type ActiveTurn = {
+        prompt: string;
+        finalText: string;
+        held: boolean;
+        hold: HoldState;
+        initialEvents: Record<string, unknown>[];
+        releaseEvents: Record<string, unknown>[];
+      };
+
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-steer-fuzz-")));
+      const home = join(dir, "home");
+      const fxHome = join(home, ".fx");
+      const workspace = join(dir, "workspace");
+      const stderrPath = join(dir, "stderr.log");
+      const tracePath = join(dir, "trace.log");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}");
+
+      let activeTurn: ActiveTurn | null = null;
+      const host = startDynamicFakeGateway((raw) => {
+        if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Fuzz title");
+        if (activeTurn && raw.includes(activeTurn.prompt) && !activeTurn.held) {
+          activeTurn.held = true;
+          return heldChunkedResponse(activeTurn.hold, activeTurn.initialEvents, activeTurn.releaseEvents);
+        }
+        if (activeTurn && !raw.includes("<user_steering>") && raw.includes("local_ws_query_")) {
+          return fakeGatewayFinalText("LOCAL_WS_SUBRESULT");
+        }
+        return fakeGatewayFinalText(activeTurn?.finalText ?? "FUZZ_IDLE");
+      });
+
+      const countIn = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+      let tui: TmuxSession | null = null;
+      let abortCount = 0;
+      let holdCount = 0;
+
+      try {
+        tui = await TmuxSession.create({
+          cwd: workspace,
+          width: 120,
+          height: 34,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_HOME: fxHome,
+            AI_GATEWAY_API_KEY: "fake-steering-fuzz-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: host.baseUrl,
+            FX_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+            FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+            FX_MODEL: MODEL,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,gateway,sse,stream,tool,worker,input,interrupt",
+          },
+        });
+        await tui.waitForStableComposer(TIMEOUT);
+
+        for (let i = 0; i < CASE_COUNT; i += 1) {
+          const count = 1 + Math.floor(rng() * 3);
+          const abortPoolOnly = i === 0 || (i !== 1 && rng() < 0.4);
+          const includeTrailingText = rng() < 0.5;
+          const starts: StartSpec[] = [];
+          for (let j = 0; j < count; j += 1) {
+            const callId = `fuzz_${i}_${j}`;
+            const kind = abortPoolOnly ? pick(HOSTED_SEARCH_KINDS) : pick(ALL_KINDS);
+            if (kind === "exa_search" || kind === "perplexity_search" || kind === "parallel_search") {
+              starts.push({ name: kind, callId, startProviderExecuted: true, providerExecutedCall: true, callProviderExecuted: true, query: `q_${i}_${j}` });
+            } else if (kind === "web_search_hosted") {
+              starts.push({ name: "web_search", callId, startProviderExecuted: true, providerExecutedCall: true, callProviderExecuted: true, query: `q_${i}_${j}` });
+            } else if (kind === "web_search_false") {
+              starts.push({ name: "web_search", callId, startProviderExecuted: false, providerExecutedCall: false, callProviderExecuted: false, query: `local_ws_query_${i}_${j}` });
+            } else if (kind === "web_search_omitted") {
+              starts.push({ name: "web_search", callId, startProviderExecuted: undefined, providerExecutedCall: false, query: `local_ws_query_${i}_${j}` });
+            } else if (kind === "code_execution") {
+              starts.push({ name: "code_execution", callId, startProviderExecuted: true, providerExecutedCall: true, callProviderExecuted: true, resultSentinel: `CODE_OUT_${i}_${j}` });
+            } else if (kind === "write_file") {
+              starts.push({ name: "write_file", callId, startProviderExecuted: undefined, providerExecutedCall: false, fileName: `fuzz_w_${i}_${j}.txt`, fileContent: `WRITTEN_${i}_${j}` });
+            } else if (kind === "read_file") {
+              const fileName = `fuzz_r_${i}_${j}.txt`;
+              const fileContent = `READ_VAL_${i}_${j}`;
+              writeFileSync(join(workspace, fileName), fileContent);
+              starts.push({ name: "read_file", callId, startProviderExecuted: undefined, providerExecutedCall: false, fileName, fileContent });
+            } else if (kind === "malformed_exa") {
+              starts.push({ name: "exa_search", callId, startProviderExecuted: pick(MALFORMED_FLAGS), providerExecutedCall: true, callProviderExecuted: true, query: `mq_${i}_${j}` });
+            } else {
+              starts.push({ name: "web_search", callId, startProviderExecuted: pick(MALFORMED_FLAGS), providerExecutedCall: true, callProviderExecuted: true, query: `mq_${i}_${j}` });
+            }
+          }
+
+          const shouldAbort = starts.every((s) => isInterruptibleStart(s.name, s.startProviderExecuted));
+          const initialEvents: Record<string, unknown>[] = [];
+          const releaseEvents: Record<string, unknown>[] = [];
+          let expectedInitialStarts = 0;
+          let expectedInitialDeltas = 0;
+          let expectedInitialCalls = 0;
+          const endMarker = `FUZZ_RELEASE_END_${i}`;
+          const trailingMarker = `FUZZ_TRAIL_${i}`;
+
+          for (const s of starts) {
+            const startEv: Record<string, unknown> = { type: "tool-input-start", id: s.callId, toolName: s.name };
+            if (s.startProviderExecuted !== undefined) startEv.providerExecuted = s.startProviderExecuted;
+            initialEvents.push(startEv);
+            expectedInitialStarts += 1;
+
+            const inputObj = s.fileName && s.fileContent !== undefined && s.name === "write_file"
+              ? { path: s.fileName, content: s.fileContent }
+              : s.fileName
+                ? { path: s.fileName }
+                : s.name === "code_execution"
+                  ? { code: `print("${s.resultSentinel}")` }
+                  : { query: s.query ?? "q" };
+            const serialized = JSON.stringify(inputObj);
+
+            if (s.providerExecutedCall) {
+              initialEvents.push({ type: "tool-input-delta", id: s.callId, delta: serialized });
+              expectedInitialDeltas += 1;
+              initialEvents.push({ type: "tool-input-end", id: s.callId });
+              initialEvents.push({ type: "tool-call", toolCallId: s.callId, toolName: s.name, input: inputObj, providerExecuted: true });
+              expectedInitialCalls += 1;
+              releaseEvents.push({
+                type: "tool-result",
+                toolCallId: s.callId,
+                toolName: s.name,
+                providerExecuted: true,
+                result: s.name === "code_execution" ? { stdout: s.resultSentinel } : { results: [] },
+              });
+            } else {
+              const splitAt = Math.max(1, Math.floor(serialized.length / 2));
+              initialEvents.push({ type: "tool-input-delta", id: s.callId, delta: serialized.slice(0, splitAt) });
+              expectedInitialDeltas += 1;
+              releaseEvents.push({ type: "tool-input-delta", id: s.callId, delta: serialized.slice(splitAt) });
+              releaseEvents.push({ type: "tool-input-end", id: s.callId });
+              const callEv: Record<string, unknown> = { type: "tool-call", toolCallId: s.callId, toolName: s.name, input: inputObj };
+              if (s.callProviderExecuted !== undefined) callEv.providerExecuted = s.callProviderExecuted;
+              releaseEvents.push(callEv);
+            }
+          }
+
+          if (includeTrailingText) {
+            initialEvents.push({ type: "text-start", id: `fuzz_txt_${i}` });
+            initialEvents.push({ type: "text-delta", id: `fuzz_txt_${i}`, delta: `${trailingMarker} ` });
+            releaseEvents.push({ type: "text-delta", id: `fuzz_txt_${i}`, delta: endMarker });
+            releaseEvents.push({ type: "text-end", id: `fuzz_txt_${i}` });
+          } else {
+            releaseEvents.push({ type: "text-start", id: `fuzz_end_${i}` });
+            releaseEvents.push({ type: "text-delta", id: `fuzz_end_${i}`, delta: endMarker });
+            releaseEvents.push({ type: "text-end", id: `fuzz_end_${i}` });
+          }
+
+          const hasLocalCall = starts.some((s) => !s.providerExecutedCall);
+          releaseEvents.push({
+            type: "finish",
+            finishReason: hasLocalCall ? { unified: "tool-calls", raw: "tool-calls" } : { unified: "stop", raw: "stop" },
+          });
+
+          const tag = String(i).padStart(2, "0");
+          const prompt = `FUZZ_PROMPT_${tag}`;
+          const steering = `FUZZ_STEER_${tag}`;
+          const finalText = `FUZZ_DONE_${tag}`;
+          const hold: HoldState = { started: false, cancelled: false };
+          const reqStart = host.requests.length;
+          const traceOffset = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+          activeTurn = { prompt, finalText, held: false, hold, initialEvents, releaseEvents };
+
+          const hasSteeringLine = (body: string, line: string): boolean => {
+            const text = contentText(parseGatewayRequest(body).prompt);
+            for (const match of text.matchAll(/<user_steering>([\s\S]*?)<\/user_steering>/g)) {
+              if ((match[1] ?? "").split("\n").map((entry) => entry.trim()).includes(line)) return true;
+            }
+            return false;
+          };
+
+          const desc = starts.map((s) => `${s.name}(${JSON.stringify(s.startProviderExecuted)})`).join("+");
+          await tui.sendText(prompt);
+          await waitForCondition(() => host.requests.length > reqStart && hold.started, `case ${i} (${desc}) start`);
+          await waitForCondition(() => {
+            if (!existsSync(tracePath)) return false;
+            const slice = readFileSync(tracePath, "utf8").slice(traceOffset);
+            return (
+              countIn(slice, "event type=tool-input-start") >= expectedInitialStarts &&
+              countIn(slice, "event type=tool-input-delta") >= expectedInitialDeltas &&
+              countIn(slice, "event type=tool-call") >= expectedInitialCalls &&
+              (!includeTrailingText || countIn(slice, "event type=text-delta") >= 1)
+            );
+          }, `case ${i} (${desc}) SSE ingestion`, TIMEOUT);
+
+          if (includeTrailingText) {
+            await tui.waitForText(trailingMarker, TIMEOUT);
+          } else {
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+          }
+
+          await tui.sendText(steering);
+
+          if (shouldAbort) {
+            abortCount += 1;
+            let aborted = false;
+            try {
+              await waitForCondition(() => hold.cancelled, `case ${i} (${desc}) abort`, ABORT_WAIT_MS);
+              aborted = true;
+            } catch {
+              // Release the held stream so the assertion fails cleanly instead of leaving the request open.
+              hold.release?.();
+            }
+            expect(aborted, `case ${i} (${desc}) expected immediate abort`).toBe(true);
+            await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+            const followUps = host.requests.slice(reqStart + 1);
+            const steeredReq = followUps.find((r) => hasSteeringLine(r.body, steering));
+            expect(steeredReq, `case ${i} (${desc}) expected steered follow-up`).toBeDefined();
+          } else {
+            holdCount += 1;
+            await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT, 100);
+            expect(hold.cancelled, `case ${i} (${desc}) expected stream to stay held`).toBe(false);
+            expect(host.requests.slice(reqStart), `case ${i} (${desc}) expected single request while held`).toHaveLength(1);
+
+            hold.release?.();
+            await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+            const followUps = host.requests.slice(reqStart + 1);
+            const steeredReq = followUps.find((r) => hasSteeringLine(r.body, steering));
+            expect(steeredReq, `case ${i} (${desc}) expected post-release steering delivery`).toBeDefined();
+            const joinedBodies = followUps.map((r) => r.body).join("\n");
+            for (const s of starts) {
+              if (s.name === "write_file" && s.fileName && s.fileContent !== undefined) {
+                expect(readFileSync(join(workspace, s.fileName), "utf8"), `case ${i} (${desc}) write_file preserved`).toBe(s.fileContent);
+              } else if (s.name === "read_file" && s.fileContent !== undefined) {
+                expect(joinedBodies, `case ${i} (${desc}) read_file result preserved`).toContain(s.fileContent);
+              } else if (s.name === "code_execution") {
+                expect(joinedBodies, `case ${i} (${desc}) code_execution preserved`).toContain(s.resultSentinel ?? s.callId);
+              } else {
+                expect(joinedBodies, `case ${i} (${desc}) tool call preserved`).toContain(s.callId);
+              }
+            }
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        }
+
+        expect(abortCount).toBeGreaterThanOrEqual(3);
+        expect(holdCount).toBeGreaterThanOrEqual(6);
+        expect(sawOneByteChunk).toBe(true);
+        expect(sawSplitEventBoundary).toBe(true);
+      } finally {
+        activeTurn?.hold.release?.();
+        if (tui) await tui.kill();
+        host.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
 });
