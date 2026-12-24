@@ -117,5 +117,8 @@
   { "file": "pty-hangup.test.ts", "weight": 2 },
   { "file": "process-alive.test.ts", "weight": 2 },
   { "file": "real-path-corpus.test.ts", "weight": 1 },
-  { "file": "tui-intercom.test.ts", "weight": 30 }
+  { "file": "tui-intercom.test.ts", "weight": 30 },
+  { "file": "imitated-turn.test.ts", "weight": 5 },
+  { "file": "imitated-turn-providers.test.ts", "weight": 2 },
+  { "file": "tui-imitated-turn.test.ts", "weight": 14 }
 ]
