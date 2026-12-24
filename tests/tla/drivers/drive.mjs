@@ -89,7 +89,7 @@ const leaseLagMs = Number(option("lease-lag", 0));
 if (!Number.isFinite(leaseLagMs) || leaseLagMs < 0) throw new Error("--lease-lag is a number of milliseconds");
 const releaseLagMs = Number(option("release-lag", 0));
 if (!Number.isFinite(releaseLagMs) || releaseLagMs < 0) throw new Error("--release-lag is a number of milliseconds");
-const rawRecordLag = option("record-lag", "0");
+const rawRecordLag = option("record-lag", "0") ?? "";
 const recordLagMs = rawRecordLag.trim() === "" ? Number.NaN : Number(rawRecordLag);
 if (!Number.isFinite(recordLagMs) || recordLagMs < 0) throw new Error("--record-lag is a number of milliseconds");
 if (recordLagMs > 0 && !runsAhead) throw new Error("--record-lag applies only to runs-ahead graphs (lookup, cutoff, handoff)");
