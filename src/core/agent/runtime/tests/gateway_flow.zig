@@ -21563,6 +21563,29 @@ test "interrupted provider search parity across cancel, retry, steering, handoff
         defer alloc.free(id);
         saved.close();
         saved_open = false;
+        {
+            var page = try store.manager.read(alloc, id, .start, .forward, 1000);
+            defer page.deinit();
+            var tool_calls: usize = 0;
+            var tool_results: usize = 0;
+            var superseded: usize = 0;
+            for (page.entries) |entry| {
+                const body = entry.body orelse continue;
+                if (body != .item) continue;
+                if (std.mem.eql(u8, body.item.type, "tool_call")) {
+                    try std.testing.expect(std.mem.find(u8, body.item.data, "search_1") != null);
+                    tool_calls += 1;
+                } else if (std.mem.eql(u8, body.item.type, "tool_result")) {
+                    try std.testing.expect(std.mem.find(u8, body.item.data, "search_1") != null);
+                    tool_results += 1;
+                } else if (std.mem.eql(u8, body.item.type, "superseded")) {
+                    superseded += 1;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), tool_calls);
+            try std.testing.expectEqual(@as(usize, 1), tool_results);
+            try std.testing.expectEqual(@as(usize, 0), superseded);
+        }
         const resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = id }, fixture.workspace_root, .ask);
         defer resumed.close();
         var restored = try resumed.restore(alloc);
@@ -21745,5 +21768,34 @@ test "interrupted provider search parity across cancel, retry, steering, handoff
         const turn = hooks.history_turns.items[0].interrupted;
         try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
         try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+    // Mixed batch [e1, shell, e2]: cancelling shell clears stale "Working." prefix so e2 gets assistant == null.
+    {
+        const mixed = [_]ToolCall{ e1, sh, e2 };
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Working."},
+            .streamed_tool_starts = &mixed,
+            .streamed_provider_results = &.{ e1, e2 },
+            .content = "Working.",
+            .tool_calls = &mixed,
+            .finish_reason = .tool_calls,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.permission_decisions = &.{.once};
+        var fixture = PromptFixture{};
+        var exec_ctx: CancelExec = .{ .cancel_flag = &fixture.cancel_flag };
+        hooks.execute_delegate = .{ .ctx = &exec_ctx, .run = CancelExec.run };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Working.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expect(turn.execution.tool_steps[1].assistant == null);
+        try std.testing.expectEqualStrings("search_2", turn.execution.tool_steps[1].tool_calls[0].id);
+        try std.testing.expect(turn.assistant == null);
     }
 }

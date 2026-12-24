@@ -17567,7 +17567,7 @@ describe("interrupted provider search history parity", () => {
   function hasTurnLogKind(targetHome: string, id: string, kind: string): boolean {
     const path = join(sessionDir(targetHome, id), "log.jsonl");
     if (!existsSync(path)) return false;
-    return logLines(targetHome, id).some((line) => line.kind === kind && Number(line.turn) === 1);
+    return logLines(targetHome, id).some((line) => line.kind === kind && Number((line as { turn?: unknown }).turn) === 1);
   }
 
   async function runParityCase(spec: ParityCase): Promise<{ steerPrompt: unknown; livePrompt: unknown; resumePrompt: unknown }> {

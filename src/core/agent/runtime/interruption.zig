@@ -269,6 +269,7 @@ fn persistInterruptedTurnWithPresentation(
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
     if (finalization.hasRecordedSearches()) {
+        finalization.noteEmittedAssistants(full_execution);
         const pa = projection_arena.allocator();
         var represented: std.ArrayList([]const u8) = .empty;
         for (full_execution.tool_steps) |step| {
@@ -939,6 +940,61 @@ test "recorded provider searches fold once across cancel, compaction, retained c
             const turn = fake.history_turns.items[2].interrupted;
             try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
             try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[0].tool_calls[0].id);
+        }
+
+        // Mixed-batch cancels [read_file, shell, e1] and [e1, shell, e2] clear stale prefixes
+        // already persisted on step 0 instead of duplicating prose onto step 1.
+        {
+            const rf: ToolCall = .{ .id = "rf1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+            var guard = TurnFinalizationGuard.init(&deps, 6, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, "Run")).?;
+            guard.commitRecordedSearch(&p1);
+            const calls = [_]ToolCall{ rf, sh, e1 };
+            const messages = [_]types.ChatMessage{
+                .{ .role = .assistant, .content = "Run", .tool_calls = &calls },
+                .{ .role = .tool, .tool_call_id = "rf1", .tool_name = "read_file", .content = "ok", .tool_result_status = .success },
+            };
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
+            const turn = fake.history_turns.items[3].interrupted;
+            try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("Run", turn.execution.tool_steps[0].assistant.?);
+            try std.testing.expect(turn.execution.tool_steps[1].assistant == null);
+            try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[1].tool_calls[0].id);
+            try std.testing.expect(turn.assistant == null);
+        }
+        {
+            const e2: ToolCall = .{
+                .id = "s2",
+                .name = "exa_search",
+                .arguments_json = "{\"q\":\"cmd2\"}",
+                .provider_result = "{\"results\":[\"hit2\"]}",
+                .provenance = .provider_executed,
+            };
+            var guard = TurnFinalizationGuard.init(&deps, 7, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, "Run")).?;
+            guard.commitRecordedSearch(&p1);
+            var p2 = (try guard.prepareRecordedSearch(e2, "Run more")).?;
+            guard.commitRecordedSearch(&p2);
+            const calls = [_]ToolCall{ e1, sh, e2 };
+            const messages = [_]types.ChatMessage{
+                .{ .role = .assistant, .content = "Run more", .tool_calls = &calls },
+                .{ .role = .tool, .tool_call_id = "s1", .tool_name = "exa_search", .content = "{\"results\":[\"hit\"]}", .tool_result_status = .success },
+            };
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run more", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e2});
+            const turn = fake.history_turns.items[4].interrupted;
+            try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("Run more", turn.execution.tool_steps[0].assistant.?);
+            try std.testing.expect(turn.execution.tool_steps[1].assistant == null);
+            try std.testing.expectEqualStrings("s2", turn.execution.tool_steps[1].tool_calls[0].id);
+            try std.testing.expect(turn.assistant == null);
         }
     }
 }

@@ -855,14 +855,20 @@ fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: [
 fn materializeRecordedSearches(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
-    finalization: *const TurnFinalizationGuard,
+    finalization: *TurnFinalizationGuard,
     partial_assistant: []const u8,
 ) ![]const u8 {
     if (comptime build_options.libfx) return partial_assistant;
     if (!finalization.hasRecordedSearches()) return partial_assistant;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer mem_utils.deinit_arena(scratch);
+    const sa = scratch.allocator();
+    const existing = try runtime_execution_memory.buildExecutionMemory(sa, within_turn_suffix.items);
+    finalization.noteEmittedAssistants(existing);
     var represented: std.ArrayList([]const u8) = .empty;
-    for (within_turn_suffix.items) |msg| {
-        if (msg.role == .tool) if (msg.tool_call_id) |id| try represented.append(arena, id);
+    for (existing.tool_steps) |step| {
+        for (step.tool_calls) |call| try represented.append(sa, call.id);
+        for (step.tool_results) |result| try represented.append(sa, result.tool_call_id);
     }
     var added: types.ExecutionMemory = .{};
     const folded = try finalization.foldRecordedSearches(arena, &added, represented.items);
