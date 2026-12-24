@@ -506,6 +506,21 @@ describe("Google provider (Gemini API key)", () => {
       }
     }, TIMEOUT);
 
+    test("and answers with only an image leaves no part of the image in the saved chat or the next request", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? onlyImage(3_000_000) : textTurnResponse("NEXT_OK"));
+      const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+      const drawn = await runFx(["ask", "--json", "--provider", "google", "--model", IMAGE_MODEL, "Draw a cat"], opts);
+      const session = JSON.parse(drawn.stdout).session_id;
+      const next = await runFx(["ask", "--provider", "google", "--model", MODEL, "--resume", session, "And now?"], opts);
+      expect(next.stdout).toContain("NEXT_OK");
+      // The image is one repeated byte, so any piece of it holds this text.
+      const piece = Buffer.alloc(24, 7).toString("base64");
+      expect(f.requests[1]!.rawBody).not.toContain(piece);
+      const saved = collectFilesRecursively(f.fxHome);
+      expect(saved.length).toBeGreaterThan(1);
+      for (const path of saved) expect(readFileSync(path, "latin1")).not.toContain(piece);
+    }, TIMEOUT);
+
     test("keeps the text of an answer that also has an image", async () => {
       const f = createGeminiFixture(() => onlyImage(64, "Here is a cat."));
       const result = await ask(f);
