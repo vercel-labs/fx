@@ -3620,7 +3620,8 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       "while [ ! -e .git/go ]; do sleep 0.05; done; echo a > a.txt; while [ ! -e .git/stop ]; do sleep 0.05; done; echo a2 > a.txt",
     );
     await waitFor(() => execsSince(before) >= 1);
-    const second = spawnRemote(repo, ": > .git/started2; while [ ! -e a.txt ]; do sleep 0.05; done; echo b > b.txt");
+    // `>` makes a.txt before echo writes it, so run 2 waits for its line.
+    const second = spawnRemote(repo, ": > .git/started2; while ! grep -qx a a.txt 2>/dev/null; do sleep 0.05; done; echo b > b.txt");
     await waitFor(() => execsSince(before) >= 2);
     // V9: a run's stamp is taken when its command starts. Run 2's command writes .git/started2 first, so its stamp is
     // in place before run 1 writes a.txt, and that file belongs to run 2.

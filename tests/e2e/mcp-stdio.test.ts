@@ -8948,7 +8948,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       writeFileSync(escSentPath, "");
       // The turn ended, and the call still runs: the command has not gone on.
       expect(fileText(afterPath)).toBe("");
-      expect(await waitForFileText(afterPath, "after code=", 30_000)).toBe(true);
+      // The whole line, so a code still being written is not read cut.
+      expect(await waitForFileText(afterPath, "\n", 30_000)).toBe(true);
       // The call ended on its server's silence, not on the Esc.
       expect(fileText(afterPath)).toMatch(/after code=[1-9]\d*/);
       expect(fileText(join(root.workspace, "err.txt"))).not.toContain("cancelled");
