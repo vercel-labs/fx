@@ -12,8 +12,10 @@
 #   cross-unarmed      an unarmed wait reports a crossing      CrossingNeedsUnder
 #   never-cross        a wait never reports a crossing         CrossingReported
 #   steer-never-cross  a steering yield reports no crossing    CrossingReported
-#   no-rearm           output during a wait does not arm it    CrossingReported
-#   ceiling-late       a wait runs one tick past its ceiling   WaitBounded
+#   no-rearm            output during a wait does not arm it    CrossingReported
+#   ceiling-late        a wait runs one tick past its ceiling   WaitBounded
+#   cross-while-active  an active command reports a crossing    NoCrossWhileActive
+#   lose-deferred       a deferred active crossing is forgotten DeferredKept
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -37,4 +39,6 @@ QuietWait quiet-wait-mutation-never-cross CrossingReported
 QuietWait quiet-wait-mutation-steer-never-cross CrossingReported
 QuietWait quiet-wait-mutation-no-rearm CrossingReported
 QuietWait quiet-wait-mutation-ceiling-late WaitBounded
+QuietWait quiet-wait-mutation-cross-while-active NoCrossWhileActive
+QuietWait quiet-wait-mutation-lose-deferred DeferredKept
 VERDICTS

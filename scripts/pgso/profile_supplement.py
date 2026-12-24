@@ -26,6 +26,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.pipeline import (
     LLVM_FUNCTION_NAME,
+    TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
     find_llvm_function_at,
     parse_llvm_function_name,
 )
@@ -35,7 +36,12 @@ from scripts.zig_imports import display, show_error
 
 
 BENCHMARK_PROFILE_SUMMARY_CUTOFF_COLD = 990_000
-SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER = 2
+SUPPLEMENT_COLD_THRESHOLD_NUMERATOR = 3
+SUPPLEMENT_COLD_THRESHOLD_DENOMINATOR = 2
+SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER = (
+    SUPPLEMENT_COLD_THRESHOLD_NUMERATOR / SUPPLEMENT_COLD_THRESHOLD_DENOMINATOR
+)
+SUPPLEMENT_PAD_PREFIX = "__fx_profile_summary.supplement_pad."
 
 
 @dataclasses.dataclass(frozen=True)
@@ -235,29 +241,106 @@ def _cold_counter_threshold(
     raise PgsoError("could not derive the production profile cold cutoff")
 
 
+def _supplement_target_peak(cold_threshold: int) -> int:
+    """Return a peak strictly above `cold_threshold` with margin for post-merge
+    startup-exemption shifts (LLVM treats `count <= ColdCountThreshold` as cold)."""
+    scaled = (
+        cold_threshold * SUPPLEMENT_COLD_THRESHOLD_NUMERATOR
+        + SUPPLEMENT_COLD_THRESHOLD_DENOMINATOR
+        - 1
+    ) // SUPPLEMENT_COLD_THRESHOLD_DENOMINATOR
+    return max(cold_threshold + 1, scaled)
+
+
+def _peak_aligned_deficit(
+    source_counters: Sequence[int],
+    destination_counters: Sequence[int],
+    target_peak: int,
+) -> int:
+    """Return the minimum scaled peak to add so `max(dest + added) >= target_peak`
+    even when `source` and `destination` peak on different basic blocks."""
+    if max(destination_counters) >= target_peak:
+        return 0
+    source_maximum = max(source_counters)
+    best_existing_at_peak = max(
+        dest
+        for src, dest in zip(source_counters, destination_counters, strict=True)
+        if src == source_maximum
+    )
+    return max(0, target_peak - best_existing_at_peak)
+
+
+def _normalized_counters(
+    source_counters: tuple[int, ...],
+    maximum_counter: int,
+) -> tuple[int, ...]:
+    source_maximum = max(source_counters)
+    if maximum_counter <= 0 or source_maximum == 0:
+        return (0,) * len(source_counters)
+    if source_maximum == maximum_counter:
+        return source_counters
+    return tuple(
+        0
+        if value == 0
+        else max(1, value * maximum_counter // source_maximum)
+        for value in source_counters
+    )
+
+
 def _normalized_record_lines(
     record: ProfileRecord,
     destination_name: str,
     maximum_counter: int,
+    *,
+    counters: tuple[int, ...] | None = None,
 ) -> tuple[tuple[str, ...], int]:
-    source_maximum = max(record.counters)
-    if source_maximum == maximum_counter:
-        counters = record.counters
-    else:
-        counters = tuple(
-            0
-            if value == 0
-            else max(1, value * maximum_counter // source_maximum)
-            for value in record.counters
-        )
+    resolved_counters = (
+        counters
+        if counters is not None
+        else _normalized_counters(record.counters, maximum_counter)
+    )
     counter_count = len(record.counters)
     lines = (
         destination_name,
         *record.lines[1:6],
-        *(str(value) for value in counters),
+        *(str(value) for value in resolved_counters),
         *record.lines[6 + counter_count :],
     )
-    return lines, sum(counters)
+    return lines, sum(resolved_counters)
+
+
+def _cutoff_balance_pad_counters(
+    selected: Sequence[tuple[ProfileRecord, str, str, ProfileRecord, tuple[int, ...]]],
+    cold_threshold: int,
+    *,
+    cutoff: int = PROFILE_SUMMARY_CUTOFF_COLD,
+) -> tuple[int, ...]:
+    """Return counters strictly below `cold_threshold` offsetting any net mass
+    added strictly above `cold_threshold`, so `cutoff` stays `<= cold_threshold`
+    even when several supplements are generated in parallel and summed."""
+    if cold_threshold <= 1 or cutoff <= 0 or cutoff >= 1_000_000:
+        return ()
+    delta_total = 0
+    delta_above = 0
+    for _record, _dest_name, _src_name, destination, added in selected:
+        for existing, delta in zip(destination.counters, added, strict=True):
+            if delta == 0:
+                continue
+            merged = existing + delta
+            delta_total += delta
+            if merged > cold_threshold:
+                delta_above += merged
+            if existing > cold_threshold:
+                delta_above -= existing
+    surplus = 1_000_000 * delta_above - cutoff * delta_total
+    if surplus <= 0:
+        return ()
+    pad_mass = (surplus + cutoff - 1) // cutoff
+    pad_value = cold_threshold - 1
+    full_count, remainder = divmod(pad_mass, pad_value)
+    if remainder:
+        return (pad_value,) * full_count + (remainder,)
+    return (pad_value,) * full_count
 
 
 _IR_STRIP_ATTRS_RE = re.compile(
@@ -710,10 +793,8 @@ def extract_compatible_profile(
         if _benchmark_records is not None
         else _parse_profile(benchmark_text)
     )
-    maximum_counter = (
-        _cold_counter_threshold(production_records)
-        * SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER
-    )
+    cold_threshold = _cold_counter_threshold(production_records)
+    target_peak = _supplement_target_peak(cold_threshold)
     source_prefix = f"{source_module};"
     destination_prefix = f"{destination_module};"
     src_len = len(source_prefix)
@@ -793,38 +874,77 @@ def extract_compatible_profile(
             destination_signatures=dst_sigs,
         )
 
-    selected: list[tuple[ProfileRecord, str, str]] = []
+    selected: list[tuple[ProfileRecord, str, str, ProfileRecord, tuple[int, ...]]] = []
     total_counter_value = 0
     for record, _function_name, exact_destination in candidates:
         destination_name = exact_destination or fallback_map.get(record.name)
-        if destination_name is None:
+        if destination_name is None or max(record.counters) == 0:
             continue
-        normalized_lines, counter_value = _normalized_record_lines(
-            record,
-            destination_name,
-            maximum_counter,
+        destination_record = production_by_name[destination_name]
+        deficit = _peak_aligned_deficit(
+            record.counters,
+            destination_record.counters,
+            target_peak,
         )
-        if counter_value == 0:
-            continue
+        counters = _normalized_counters(record.counters, deficit)
         selected.append(
-            (
-                dataclasses.replace(record, lines=normalized_lines),
-                destination_name,
-                record.name,
-            )
+            (record, destination_name, record.name, destination_record, counters)
         )
-        total_counter_value += counter_value
+        total_counter_value += sum(counters)
 
     if not selected:
         raise PgsoError("workload profile has no compatible nonzero functions")
 
+    if total_counter_value == 0:
+        # Every compatible function is already at or above `target_peak`; keep a
+        # minimal count of 1 on the first function's peak block so the emitted
+        # supplement preserves `normalized_counter_total > 0` without distorting
+        # existing production counts or branch ratios.
+        first_record, first_dest, first_src, first_prod, first_counters = selected[0]
+        peak_index = first_record.counters.index(max(first_record.counters))
+        bumped = list(first_counters)
+        bumped[peak_index] = 1
+        selected[0] = (first_record, first_dest, first_src, first_prod, tuple(bumped))
+        total_counter_value = 1
+
     blocks: list[str] = []
     names: list[str] = []
     source_names: list[str] = []
-    for record, destination_name, source_name in selected:
+    for record, destination_name, source_name, _destination, counters in selected:
+        normalized_lines, _ = _normalized_record_lines(
+            record,
+            destination_name,
+            0,
+            counters=counters,
+        )
         names.append(destination_name)
         source_names.append(source_name)
-        blocks.append("\n".join((destination_name, *record.lines[1:])))
+        blocks.append("\n".join(normalized_lines))
+
+    pad_counters = _cutoff_balance_pad_counters(selected, cold_threshold)
+    if pad_counters:
+        pad_name = f"{destination_prefix}{SUPPLEMENT_PAD_PREFIX}{source_module}"
+        suffix = 2
+        while pad_name in production_by_name:
+            pad_name = (
+                f"{destination_prefix}{SUPPLEMENT_PAD_PREFIX}{source_module}.{suffix}"
+            )
+            suffix += 1
+        blocks.append(
+            "\n".join(
+                (
+                    pad_name,
+                    "# Func Hash:",
+                    "1",
+                    "# Num Counters:",
+                    str(len(pad_counters)),
+                    "# Counter Values:",
+                    *(str(value) for value in pad_counters),
+                )
+            )
+        )
+        total_counter_value += sum(pad_counters)
+
     return ProfileSupplement(
         text=(
             "# IR level Instrumentation Flag\n:ir\n"
@@ -1031,6 +1151,7 @@ def _dump_profile_text(
             str(toolchain.llvm_profdata),
             "merge",
             "-text",
+            TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
             str(profile),
             "-o",
             str(destination),
@@ -1308,6 +1429,7 @@ def create_mapped_benchmark_profile(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 str(output_text),
                 "-o",
                 str(temporary),
@@ -1347,6 +1469,7 @@ def merge_profile_supplement(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 str(production_profile),
                 str(supplement_text),
                 "-o",
