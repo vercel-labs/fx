@@ -119,5 +119,5 @@
   { "file": "real-path-corpus.test.ts", "weight": 1 },
   { "file": "tui-intercom.test.ts", "weight": 30 },
   { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
-  { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 30 }
+  { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 45 }
 ]

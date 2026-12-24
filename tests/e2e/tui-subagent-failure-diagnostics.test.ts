@@ -121,14 +121,18 @@ function userTexts(req: GatewayRequest): string[] {
     .map((msg) => stripContextUpdates(contentText(msg.content)));
 }
 
-function hasToolResult(req: GatewayRequest, callId: string): boolean {
+function toolResultOutput(req: GatewayRequest, callId: string): unknown {
   for (const msg of req.prompt ?? []) {
     if (msg.role !== "tool" || !Array.isArray(msg.content)) continue;
     for (const part of msg.content as Array<Record<string, unknown>>) {
-      if (part?.type === "tool-result" && part.toolCallId === callId) return true;
+      if (part?.type === "tool-result" && part.toolCallId === callId) return part.output;
     }
   }
-  return false;
+  return undefined;
+}
+
+function hasToolResult(req: GatewayRequest, callId: string): boolean {
+  return toolResultOutput(req, callId) !== undefined;
 }
 
 function subagentCall(id: string, request: Record<string, unknown>): Response {
@@ -256,6 +260,7 @@ const activeHarnesses: TuiHarness[] = [];
 async function createTuiHarness(
   label: string,
   handler: (req: GatewayRequest) => Response | Promise<Response>,
+  options?: { traceHost?: boolean },
 ): Promise<TuiHarness> {
   const home = realpathSync(createIsolatedTestHome());
   const workspace = join(home, "workspace");
@@ -316,6 +321,9 @@ async function createTuiHarness(
       all_proxy: undefined,
       NO_PROXY: undefined,
       no_proxy: undefined,
+      ...(options?.traceHost
+        ? { FX_TRACE: "1", FX_TRACE_SCOPES: "host", FX_TRACE_LOG: join(home, "trace.log") }
+        : {}),
     },
   });
   await session.waitForComposer(TIMEOUT);
@@ -631,6 +639,318 @@ describe.skipIf(!tmuxAvailable())("subagent failure diagnostics (TUI)", () => {
       expect(report).not.toBeNull();
       expect(report!.outcome).toBe("failed");
       expect(String(report!.output ?? "")).toContain(expected);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "B9d: terminal user turn 1 401 followed by queued turn 2 reusing child_run settles 401 without leaking it",
+    async () => {
+      const gcStarted = deferred();
+      const gcGate = deferred();
+      const turn1Started = deferred();
+      const turn1Gate = deferred();
+      let turn1Returned401 = false;
+      let statusText = "";
+      const reports: SubagentReport[] = [];
+
+      const h = await createTuiHarness(
+        "b9d-user-401-then-ok-reuse",
+        async (req) => {
+          if (isSubagent(req, "grandchild")) {
+            gcStarted.resolve();
+            await gcGate.promise;
+            return fakeGatewayFinalText("B9D_GC_DONE");
+          }
+          if (isSubagent(req, "worker")) {
+            const latest = userTexts(req).at(-1) ?? "";
+            if (latest.includes("B9D_GC_DONE")) {
+              return fakeGatewayFinalText("B9D_TURN2_OK_REPLY");
+            }
+            if (latest.includes("B9D_USER_FAIL_1")) {
+              turn1Started.resolve();
+              await turn1Gate.promise;
+              turn1Returned401 = true;
+              return unauthorized401("B9D turn 1 unauthorized fixture");
+            }
+            if (!hasToolResult(req, "start_gc")) {
+              return subagentCall("start_gc", {
+                action: "message",
+                agent: "grandchild",
+                message: "B9D_GC_TASK",
+                report: "final",
+              });
+            }
+            return fakeGatewayFinalText("B9D_INIT_OK");
+          }
+          if (hasToolResult(req, "b9d_status")) {
+            statusText = JSON.stringify(toolResultOutput(req, "b9d_status") ?? "");
+            return fakeGatewayFinalText("B9D_MAIN_DONE");
+          }
+          for (const rep of userTexts(req).flatMap((text) => parseReportsInText(text))) {
+            if (rep.agent === "worker" && !reports.some((seen) => seen.work_id === rep.work_id)) {
+              reports.push(rep);
+            }
+          }
+          const rep = latestReport(req);
+          if (rep?.agent === "worker") {
+            if (rep.outcome === "failed") return fakeGatewayFinalText("B9D_MAIN_SAW_FAIL");
+            if (String(rep.output ?? "").includes("B9D_TURN2_OK_REPLY")) {
+              return subagentCall("b9d_status", { action: "status", agent: "worker" });
+            }
+            return fakeGatewayFinalText("B9D_MAIN_READY");
+          }
+          if (hasToolResult(req, "start_worker")) return fakeGatewayFinalText("B9D_MAIN_SENT");
+          return subagentCall("start_worker", {
+            action: "message",
+            agent: "worker",
+            message: "B9D_INIT_TASK",
+            report: "every_turn",
+          });
+        },
+        { traceHost: true },
+      );
+      const tracePath = join(h.home, "trace.log");
+      h.releases.push(gcStarted.resolve, gcGate.resolve, turn1Started.resolve, turn1Gate.resolve);
+
+      await h.session.sendText("B9D_MAIN_START");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B9D_MAIN_READY") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+      await gcStarted.promise;
+
+      await showAgent(h.session, "worker", "B9D_INIT_OK");
+      await h.session.waitForComposer(TIMEOUT);
+      await h.session.sendText("B9D_USER_FAIL_1");
+      await turn1Started.promise;
+
+      // Deliver grandchild's report while user turn 1 is in flight: unlike plain
+      // Enter (which interrupts the in-flight model request via steering before
+      // HTTP 401 arrives), postMail queues turn 2 without cancelling turn 1, so
+      // turn 1 fails with 401 and noteChildTurnBegun runs on the same ChildRun
+      // (own_turn_admitted === 1) to settle turn 1 before opening turn 2.
+      gcGate.resolve();
+      const mailQueued = await waitForCondition(() => {
+        if (!existsSync(tracePath)) return false;
+        return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("child_delivery_posted")).length >= 2;
+      }, TIMEOUT);
+      turn1Gate.resolve();
+      assertNoLeaksOrCallbackErrors(h);
+      expect(mailQueued).toBe(true);
+
+      await h.session.waitForPane(
+        (pane) => pane.includes("B9D_TURN2_OK_REPLY") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+
+      await showAgent(h.session, "main", "B9D_MAIN_READY");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B9D_MAIN_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+      const stderr = readFileSync(h.stderrPath, "utf8");
+      const trace = readFileSync(tracePath, "utf8");
+      await quitCleanly(h.session);
+
+      assertNoLeaksOrCallbackErrors(h);
+      expect(stderr).toBe("");
+      expect(turn1Returned401).toBe(true);
+      const admittedCount = trace.split("\n").filter((line) => line.includes("own_turn_admitted")).length;
+      expect(admittedCount).toBe(1);
+
+      // Turn 1's 401 is settled before turn 2 opens on the same child_run (no
+      // second own_turn_admitted), and turn 2's finish has no stale 401 failure.
+      const finishes = finishesForAgent(h.home, "worker");
+      expect(finishes).toHaveLength(3);
+      expect(finishes[1]?.data?.by).toBe("user");
+      expect(finishes[1]?.outcome).toBe("failed");
+      expect(String(finishes[1]?.data?.failure ?? "")).toContain("HTTP 401");
+      expect(finishes[2]?.data?.by).toBe("child");
+      expect(finishes[2]?.outcome).toBe("ok");
+      expect(finishes[2]?.data?.failure).toBeUndefined();
+
+      const failedReport = reports.find((r) => r.outcome === "failed");
+      expect(failedReport).toBeDefined();
+      expect(String(failedReport!.output ?? "")).toContain("HTTP 401");
+      const okReport = reports.find((r) => String(r.output ?? "").includes("B9D_TURN2_OK_REPLY"));
+      expect(okReport).toBeDefined();
+      expect(okReport!.outcome).toBe("completed");
+      expect(String(okReport!.output ?? "")).not.toContain("401");
+      expect(String(okReport!.output ?? "")).not.toContain("turn 1 unauthorized");
+      expect(statusText).toContain("last work completed");
+      expect(statusText).not.toContain("401");
+      expect(statusText).not.toContain("turn 1 unauthorized");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "B9d-seq: sequential user turn 1 401 followed by user turn 2 ok records failed then clean ok",
+    async () => {
+      let statusText = "";
+      const reports: SubagentReport[] = [];
+
+      const h = await createTuiHarness("b9d-user-401-then-ok-seq", (req) => {
+        if (isSubagent(req, "worker")) {
+          const latest = userTexts(req).at(-1) ?? "";
+          if (latest.includes("B9DS_USER_OK_2")) {
+            return fakeGatewayFinalText("B9DS_USER_OK_2_REPLY");
+          }
+          if (latest.includes("B9DS_USER_FAIL_1")) {
+            return unauthorized401("B9DS turn 1 unauthorized fixture");
+          }
+          return fakeGatewayFinalText("B9DS_INIT_OK");
+        }
+        if (hasToolResult(req, "b9ds_status")) {
+          statusText = JSON.stringify(toolResultOutput(req, "b9ds_status") ?? "");
+          return fakeGatewayFinalText("B9DS_MAIN_DONE");
+        }
+        const latest = userTexts(req).at(-1) ?? "";
+        for (const rep of parseReportsInText(latest)) {
+          if (rep.agent === "worker") reports.push(rep);
+        }
+        const rep = latestReport(req);
+        if (rep?.agent === "worker") {
+          if (rep.outcome === "failed") return fakeGatewayFinalText("B9DS_MAIN_SAW_FAIL");
+          if (String(rep.output ?? "").includes("B9DS_USER_OK_2_REPLY")) {
+            return subagentCall("b9ds_status", { action: "status", agent: "worker" });
+          }
+          return fakeGatewayFinalText("B9DS_MAIN_READY");
+        }
+        if (hasToolResult(req, "start_worker")) return fakeGatewayFinalText("B9DS_MAIN_SENT");
+        return subagentCall("start_worker", {
+          action: "message",
+          agent: "worker",
+          message: "B9DS_INIT_TASK",
+          report: "every_turn",
+        });
+      });
+
+      await h.session.sendText("B9DS_MAIN_START");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B9DS_MAIN_READY") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+
+      await showAgent(h.session, "worker", "B9DS_INIT_OK");
+      await h.session.waitForComposer(TIMEOUT);
+      await h.session.sendText("B9DS_USER_FAIL_1");
+      const failedRecorded = await waitForCondition(
+        () => finishesForAgent(h.home, "worker").length >= 2,
+        TIMEOUT,
+      );
+      assertNoLeaksOrCallbackErrors(h);
+      expect(failedRecorded).toBe(true);
+
+      await h.session.waitForComposer(TIMEOUT);
+      await h.session.sendText("B9DS_USER_OK_2");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B9DS_USER_OK_2_REPLY") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+
+      await showAgent(h.session, "main", "B9DS_MAIN_READY");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B9DS_MAIN_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+      const stderr = readFileSync(h.stderrPath, "utf8");
+      await quitCleanly(h.session);
+
+      assertNoLeaksOrCallbackErrors(h);
+      expect(stderr).toBe("");
+      const finishes = finishesForAgent(h.home, "worker");
+      expect(finishes).toHaveLength(3);
+      expect(finishes[1]?.data?.by).toBe("user");
+      expect(finishes[1]?.outcome).toBe("failed");
+      expect(String(finishes[1]?.data?.failure ?? "")).toContain("HTTP 401");
+      expect(finishes[2]?.data?.by).toBe("user");
+      expect(finishes[2]?.outcome).toBe("ok");
+      expect(finishes[2]?.data?.failure).toBeUndefined();
+
+      const okReport = reports.find((r) => String(r.output ?? "").includes("B9DS_USER_OK_2_REPLY"));
+      expect(okReport).toBeDefined();
+      expect(okReport!.outcome).toBe("completed");
+      expect(String(okReport!.output ?? "")).not.toContain("401");
+      expect(statusText).toContain("last work completed");
+      expect(statusText).not.toContain("401");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "B11d: TUI user-started helper turn fails with Tool state needs review on malformed reconciliation",
+    async () => {
+      let reconTries = 0;
+      let mainReportCount = 0;
+      let failedReport: SubagentReport | null = null;
+
+      const h = await createTuiHarness("b11d-tui-user-reconciliation", (req) => {
+        if (isSubagent(req, "worker")) {
+          if (userTexts(req).some((t) => t.includes("B11D_USER_RECON"))) {
+            reconTries += 1;
+            return reconTries === 1 ? providerExecutedToolError() : malformedReconciliationFinish();
+          }
+          return fakeGatewayFinalText("B11D_INIT_OK");
+        }
+        const rep = latestReport(req);
+        if (rep?.agent === "worker") {
+          mainReportCount += 1;
+          if (rep.outcome === "failed") {
+            failedReport = rep;
+            return fakeGatewayFinalText("B11D_MAIN_SAW_FAIL");
+          }
+          return fakeGatewayFinalText("B11D_MAIN_READY");
+        }
+        if (hasToolResult(req, "start_worker")) return fakeGatewayFinalText("B11D_MAIN_SENT");
+        return subagentCall("start_worker", {
+          action: "message",
+          agent: "worker",
+          message: "B11D_INIT_TASK",
+        });
+      });
+
+      await h.session.sendText("B11D_MAIN_START");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B11D_MAIN_READY") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+
+      await showAgent(h.session, "worker", "B11D_INIT_OK");
+      await h.session.waitForComposer(TIMEOUT);
+      await h.session.sendText("B11D_USER_RECON");
+
+      const finishedRecorded = await waitForCondition(
+        () => finishesForAgent(h.home, "worker").some((f) => f.work_id?.startsWith("fxuser:")),
+        TIMEOUT,
+      );
+      await waitForCondition(() => mainReportCount >= 2, TIMEOUT);
+
+      await showAgent(h.session, "main", "B11D_MAIN_READY");
+      await h.session.waitForPane(
+        (pane) => pane.includes("B11D_MAIN_SAW_FAIL") && hasEmptyComposer(pane) && turnSettled(pane),
+        TIMEOUT,
+      );
+      const stderr = readFileSync(h.stderrPath, "utf8");
+      await quitCleanly(h.session);
+
+      assertNoLeaksOrCallbackErrors(h);
+      expect(stderr).toBe("");
+      expect(finishedRecorded).toBe(true);
+      expect(reconTries).toBe(2);
+
+      const expected = "Tool state needs review: MalformedToolCallDuringReconciliation";
+      const finishes = finishesForAgent(h.home, "worker");
+      expect(finishes).toHaveLength(2);
+      const userFinish = finishes[1];
+      expect(userFinish?.work_id?.startsWith("fxuser:")).toBe(true);
+      expect(userFinish?.data?.by).toBe("user");
+      expect(userFinish?.outcome).toBe("failed");
+      expect(String(userFinish?.data?.failure ?? "")).toContain(expected);
+      expect(failedReport).not.toBeNull();
+      expect(failedReport!.outcome).toBe("failed");
+      expect(String(failedReport!.output ?? "")).toContain(expected);
     },
     TIMEOUT * 3,
   );

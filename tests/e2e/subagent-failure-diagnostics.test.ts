@@ -258,10 +258,10 @@ function unauthorized401(message: string): Response {
 function expectSummaryNext(next: unknown, agent: string): void {
   expect(typeof next).toBe("string");
   const text = String(next);
+  expect(text).toContain(agent);
   expect(text).not.toContain("Keep it if related work may follow");
-  expect(text).toMatch(/summar/i);
-  expect(text).toMatch(/subagent/i);
-  expect(text.length).toBeGreaterThan(agent.length);
+  expect(text).not.toMatch(/\b(do not|don't|never|not)\s+summarize\b/i);
+  expect(text).toContain("Summarize the overall state of all your subagents for the user");
 }
 
 class AcpClient {
@@ -862,6 +862,89 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       expect(observedReports.some((r) => r.agent === "cancelme")).toBe(false);
     },
     TIMEOUT,
+  );
+
+  test("B10e: expectSummaryNext rejects negated phrasing", () => {
+    expect(() => expectSummaryNext("Do not summarize the subagents", "worker")).toThrow();
+    expect(() => expectSummaryNext("worker: never summarize all subagents", "worker")).toThrow();
+    expect(() => expectSummaryNext("worker: don't summarize the subagents", "worker")).toThrow();
+    expect(() => expectSummaryNext("worker: summarize the subagents", "worker")).toThrow();
+    expect(() =>
+      expectSummaryNext("worker: Do not Summarize the overall state of all your subagents for the user", "worker"),
+    ).toThrow();
+  });
+
+  test(
+    "B10f: crash-repaired interrupted subagent report next instructs parent to summarize all subagents",
+    async () => {
+      const childHold = deferred();
+      const childStarted = deferred();
+      const reports: SubagentReport[] = [];
+
+      const h = await createHarness("b10f-interrupted-summary", async (req) => {
+        if (isSubagent(req, "worker")) {
+          childStarted.resolve();
+          await childHold.promise;
+          return fakeGatewayFinalText("B10F_LATE");
+        }
+        const rep = latestReport(req);
+        if (rep?.agent === "worker") {
+          reports.push(rep);
+          return fakeGatewayFinalText("B10F_RESUMED_DONE");
+        }
+        if ((userTexts(req).at(-1) ?? "").includes("B10F_RESUME")) {
+          return fakeGatewayFinalText("B10F_RESUMED");
+        }
+        if (hasToolResult(req, "start_worker")) {
+          return fakeGatewayFinalText("B10F_WAITING");
+        }
+        return subagentCall("start_worker", {
+          action: "message",
+          agent: "worker",
+          message: "B10F_TASK",
+        });
+      });
+      h.releases.push(childHold.resolve, childStarted.resolve);
+
+      const first = bunSpawnFx(["ask", "--json", "--full-access", "Start worker and wait."], {
+        cwd: h.workspace,
+        env: toSpawnEnv(h.env),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      let parentId = "";
+      try {
+        await childStarted.promise;
+        const spawned = await waitForCondition(() => {
+          if (!existsSync(join(h.home, ".fx", "sessions", "v2"))) return false;
+          parentId = rootSessionIds(h.home)[0] ?? "";
+          if (!parentId) return false;
+          return readChildRecords(h.home, parentId).some((l) => l.kind === "child_spawned");
+        }, 20_000);
+        first.kill("SIGKILL");
+        await first.exited;
+        assertNoLeaksOrCallbackErrors(h);
+        expect(spawned).toBe(true);
+      } finally {
+        if (first.exitCode === null) {
+          first.kill("SIGKILL");
+          await first.exited;
+        }
+      }
+
+      const resumed = await runFx(["ask", "--json", "--full-access", "--resume", parentId, "B10F_RESUME"], {
+        cwd: h.workspace,
+        env: h.env,
+        timeoutMs: TIMEOUT,
+      });
+      assertNoLeaksOrCallbackErrors(h);
+      expect(resumed.code, resumed.stderr).toBe(0);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]!.outcome).toBe("interrupted");
+      expectSummaryNext(reports[0]!.next, "worker");
+    },
+    TIMEOUT * 2,
   );
 
   for (const variant of [

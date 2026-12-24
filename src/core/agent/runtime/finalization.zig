@@ -48,6 +48,8 @@ pub const TurnFinalizationGuard = struct {
     /// The provider's words for the error that ends the turn, kept by
     /// `noteFailure`, which the turn's end reports when the turn failed.
     failure: ?types.ModelFailureDiagnostic = null,
+    /// True once any step of this turn succeeded after an automatic retry.
+    recovered_from_retry: bool = false,
     /// Every message the turn answers is a monitor's event: the prompt that
     /// opened it (`noteOpeningPrompt`) and each message that joined it
     /// (`noteJoined`). One message from the person or another agent makes
@@ -295,6 +297,11 @@ pub const TurnFinalizationGuard = struct {
         if (self.failure == null) self.failure = diagnostic;
     }
 
+    /// Marks that a step in this turn succeeded after an automatic retry.
+    pub fn noteRecoveredFromRetry(self: *TurnFinalizationGuard) void {
+        self.recovered_from_retry = true;
+    }
+
     /// Leaves a turn that yielded open: its host resumes the same turn, and
     /// that run reports how it ends (`tests/tla/recovery/Resume.tla`
     /// Relaunch). The terminal leases this run took are still released.
@@ -353,6 +360,7 @@ pub const TurnFinalizationGuard = struct {
             .outcome = outcome,
             .disposition = settled,
             .failure = if (outcome == .failed) self.failure else null,
+            .recovered_from_retry = outcome == .completed and self.recovered_from_retry,
         }) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();
@@ -729,4 +737,37 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     try std.testing.expectEqual(@as(?u64, 88), fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(usize, 1), fake.finish_event_count);
     try std.testing.expectEqual(@as(?u64, 88), fake.finish_user_input_id);
+}
+
+test "TurnFinalizationGuard emits recovered_from_retry only on completed outcome" {
+    const Capture = struct {
+        last: ?types.TurnFinished = null,
+        fn finalize(ctx: *anyopaque, finished: types.TurnFinished) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last = finished;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var capture: Capture = .{};
+    var runtime_deps = fake.deps();
+    runtime_deps.ctx = &capture;
+    runtime_deps.finalize_turn = Capture.finalize;
+    runtime_deps.push_text = struct {
+        fn push(_: *anyopaque, _: deps_mod.TextEmission) !void {}
+    }.push;
+    runtime_deps.turn_ends_by_explicit_cancel = null;
+    runtime_deps.stop_steering_detached_commands = null;
+    var ok_guard = TurnFinalizationGuard.init(&runtime_deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    defer ok_guard.deinit();
+    ok_guard.noteRecoveredFromRetry();
+    try ok_guard.finish(.completed, null, null);
+    try std.testing.expect(capture.last.?.recovered_from_retry);
+    var fail_guard = TurnFinalizationGuard.init(&runtime_deps, 2, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    defer fail_guard.deinit();
+    fail_guard.noteRecoveredFromRetry();
+    try fail_guard.finish(.failed, null, null);
+    try std.testing.expect(!capture.last.?.recovered_from_retry);
 }

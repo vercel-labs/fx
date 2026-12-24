@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../../evals/eval-helpers";
-import { childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
+import { childLines, childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("../tmux-helpers");
@@ -307,6 +307,12 @@ const scenarios: Scenario[] = [
       expect(sawReport).toBe(true);
       expect(answer.output).toContain("PARENT_RECOVERED_DONE");
       expect(childWork(w.home, answer.session_id)).toMatchObject({ spawns: 1, outcome: "ok" });
+      const finished = childLines(w.home, answer.session_id).find((line) => line.kind === "child_finished");
+      if (writer.name === "new") {
+        expect(finished?.data?.recovered).toBe(true);
+      } else {
+        expect(finished?.data?.recovered).toBeUndefined();
+      }
       return answer.session_id;
     },
     agents: ["worker"],

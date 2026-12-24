@@ -37,6 +37,7 @@ const permission_request = @import("../permissions/permission_request.zig");
 const session = @import("../session/session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const session_store = @import("../session/session_store.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const toolbox_core = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
@@ -1877,8 +1878,8 @@ pub const Runtime = struct {
         // lock released. The next pass settles the child again, and then the
         // slot takes the parent's next message.
         defer ended.deinit(self.alloc);
-        const reply = ended.ended.?.reply;
-        if (self.finishTurnWork(ended, ended.ended.?.outcome, reply)) posted.* = true;
+        const info = ended.ended.?;
+        if (self.finishTurnWork(ended, info.outcome, info.reply, info.failure, info.recovered_from_retry)) posted.* = true;
         if (end_test_controls.inSettleArmed()) end_test_controls.holdInSettle(end.child_id);
         return .again;
     }
@@ -2716,7 +2717,12 @@ pub const Runtime = struct {
         stopped_by: enum { none, parent, user } = .none,
         /// Set when the turn ended before its work could open, so it
         /// finishes as it opens. Owned reply.
-        ended: ?struct { outcome: child_state.Outcome, reply: []u8 } = null,
+        ended: ?struct {
+            outcome: child_state.Outcome,
+            reply: []u8,
+            failure: ?types.ModelFailureDiagnostic = null,
+            recovered_from_retry: bool = false,
+        } = null,
 
         /// Frees the work; a stop of its turn that no take read stops no
         /// later turn.
@@ -2852,6 +2858,22 @@ pub const Runtime = struct {
     /// turn's `reply`, and starts the parent's next message waiting for the
     /// child. A work still waiting to open finishes as it opens.
     pub fn endUserWork(self: *Runtime, child_id: []const u8, work_id: []const u8, outcome: child_state.Outcome, reply: []const u8) void {
+        self.endUserWorkWithDetails(child_id, work_id, outcome, reply, null, false);
+    }
+
+    /// Like `endUserWork`, carrying the failure diagnostic (for `.failed`) and
+    /// retry-recovery flag (for `.completed`).
+    pub fn endUserWorkWithDetails(
+        self: *Runtime,
+        child_id: []const u8,
+        work_id: []const u8,
+        outcome: child_state.Outcome,
+        reply: []const u8,
+        failure: ?types.ModelFailureDiagnostic,
+        recovered_from_retry: bool,
+    ) void {
+        const recorded_failure = if (outcome == .failed) failure else null;
+        const recorded_recovered = outcome == .completed and recovered_from_retry;
         var work = blk: {
             self.admission_mutex.lockUncancelable(io_mod.getIo());
             defer self.admission_mutex.unlock(io_mod.getIo());
@@ -2860,14 +2882,19 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, item.work_id, work_id)) return;
             if (!item.opened) {
                 const owned = self.alloc.dupe(u8, reply) catch "";
-                item.ended = .{ .outcome = outcome, .reply = @constCast(owned) };
+                item.ended = .{
+                    .outcome = outcome,
+                    .reply = @constCast(owned),
+                    .failure = recorded_failure,
+                    .recovered_from_retry = recorded_recovered,
+                };
                 debug_trace.eventf("mailbox", "turn_work_ended_early", .{}, "child={s} work_id={s} outcome={s}", .{ child_id, work_id, @tagName(outcome) });
                 return;
             }
             break :blk self.turn_works.swapRemove(index);
         };
         defer work.deinit(self.alloc);
-        var posted = self.finishTurnWork(work, outcome, reply);
+        var posted = self.finishTurnWork(work, outcome, reply, recorded_failure, recorded_recovered);
         if (end_test_controls.settleArmed()) end_test_controls.holdBeforeSettle(child_id);
         // Runs after the lock below is released: a closing child's close is
         // written, then the owner's `wait` is nudged, so the child's busy
@@ -3014,16 +3041,33 @@ pub const Runtime = struct {
 
     /// Finishes `work` in the log and posts its report, if it owes one. True
     /// when the sink took a post (`deliverEnd`).
-    fn finishTurnWork(self: *Runtime, work: TurnWork, outcome: child_state.Outcome, reply: []const u8) bool {
-        const finished = self.managed.finishTurnWork(work.child_id, work.work_id, outcome, work.started_by, switch (work.stopped_by) {
-            .none => .none,
-            .parent => .parent,
-            .user => .user,
-        });
+    fn finishTurnWork(
+        self: *Runtime,
+        work: TurnWork,
+        outcome: child_state.Outcome,
+        reply: []const u8,
+        failure: ?types.ModelFailureDiagnostic,
+        recovered_from_retry: bool,
+    ) bool {
+        const recorded_failure = if (outcome == .failed) failure else null;
+        const finished = self.managed.finishTurnWork(
+            work.child_id,
+            work.work_id,
+            outcome,
+            work.started_by,
+            switch (work.stopped_by) {
+                .none => .none,
+                .parent => .parent,
+                .user => .user,
+            },
+            recorded_failure,
+            outcome == .completed and recovered_from_retry,
+        );
         return self.deliverEnd(.{
             .child_id = work.child_id,
             .work_id = work.work_id,
             .outcome = outcome,
+            .failure = recorded_failure,
             .report_owed = finished.report_owed,
             .reply = reply,
             .end = finished.end,
@@ -3349,10 +3393,12 @@ pub const Runtime = struct {
         for (registry.children) |child| {
             const name = child.agentName() orelse continue;
             if (self.closingIndexLocked(child.id) != null) continue;
+            const failure = if (child.last_outcome == .failed) try safeFailureText(alloc, child.last_failure) else null;
             try rows.append(alloc, .{
                 .name = name,
                 .state = self.childStateLocked(child, waits).noteLabel(kind),
                 .outcome = if (child.last_outcome) |outcome| @tagName(outcome) else null,
+                .failure = failure,
                 .purpose = child.purpose,
             });
         }
@@ -3404,7 +3450,12 @@ pub const Runtime = struct {
             };
             if (state == .working) try writeChildActivity(&out.writer, calls, child.id, showed_call, now_ms);
             if (waiting > 0) out.writer.print(", {d} waiting message{s}", .{ waiting, if (waiting == 1) "" else "s" }) catch return error.OutOfMemory;
-            if (child.last_outcome) |outcome| out.writer.print(", last work {s}", .{@tagName(outcome)}) catch return error.OutOfMemory;
+            if (child.last_outcome) |outcome| {
+                out.writer.print(", last work {s}", .{@tagName(outcome)}) catch return error.OutOfMemory;
+                if (outcome == .failed) if (try safeFailureText(a, child.last_failure)) |reason| {
+                    out.writer.print(" ({s})", .{reason}) catch return error.OutOfMemory;
+                };
+            }
             out.writer.print(", reports {s}", .{@tagName(child.report_rule)}) catch return error.OutOfMemory;
             if (child.purpose) |purpose| out.writer.print(". For: {s}", .{purpose}) catch return error.OutOfMemory;
             listed += 1;
@@ -10324,7 +10375,6 @@ test "a new subagent saves what its profile set, unless that would not fit in a 
     defer second.deinit(alloc);
     try registry.appendPersistent(alloc, "kid-big", "big", "", second);
     try registry.setProfile(alloc, "kid-big", "wide");
-    const text_utils = @import("../shared/text_utils.zig");
     var names: [40][]const u8 = undefined;
     for (&names, 0..) |*slot, index| slot.* = try alloc.print("{s}{d}", .{ text_utils.repeat("t", 90), index });
     defer for (names) |name| alloc.free(name);
@@ -13276,11 +13326,24 @@ test "a new subagent's answer names the idle ones with what each is for, up to a
     try std.testing.expect(std.mem.find(u8, eight, "more") == null);
 }
 
+/// Masks secrets and flattens `failure` into a bounded terminal-safe inline
+/// string for `status` and `teamNote`. Allocates in `arena`.
+fn safeFailureText(arena: Allocator, failure: ?types.ModelFailureDiagnostic) error{OutOfMemory}!?[]const u8 {
+    const diagnostic = failure orelse return null;
+    const raw = diagnostic.view();
+    if (raw.len == 0) return null;
+    const masked = try text_utils.maskSecretsCutShort(arena, raw);
+    const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, types.ModelFailureDiagnostic.max_bytes);
+    if (encoded.bytes.len == 0) return null;
+    return encoded.bytes;
+}
+
 /// One subagent in its owner's list (`Runtime.teamNote`).
 const TeamRow = struct {
     name: []const u8,
     state: []const u8,
     outcome: ?[]const u8 = null,
+    failure: ?[]const u8 = null,
     purpose: ?[]const u8 = null,
 };
 
@@ -13302,7 +13365,10 @@ fn writeTeam(writer: *std.Io.Writer, rows: []const TeamRow, max_listed: usize) s
     const listed = @min(rows.len, max_listed);
     for (rows[0..listed]) |row| {
         try writer.print("\n- {s}: {s}", .{ row.name, row.state });
-        if (row.outcome) |outcome| try writer.print(", last work {s}", .{outcome});
+        if (row.outcome) |outcome| {
+            try writer.print(", last work {s}", .{outcome});
+            if (row.failure) |reason| if (reason.len > 0) try writer.print(" ({s})", .{reason});
+        }
         try writer.writeByte('.');
         if (row.purpose) |purpose| try writer.print(" For: {s}", .{purpose});
     }
@@ -13325,6 +13391,22 @@ test "the owner's list says what each subagent does and is for, up to a limit" {
     defer alloc.free(capped);
     try std.testing.expect(std.mem.find(u8, capped, "\n- c: idle.\n- and 2 more; status lists every one.\n") != null);
     try std.testing.expect(std.mem.find(u8, capped, "- d:") == null);
+}
+
+test "teamNoteText and safeFailureText render masked inline failure without leaking secrets" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const raw = types.ModelFailureDiagnostic.init("HTTP 401 Bearer sk-proj-SyntheticFixtureSecret9876543210abcdef \x1b[31mbad\x1b[0m\n- forged");
+    const safe = (try safeFailureText(arena_state.allocator(), raw)).?;
+    try std.testing.expect(std.mem.find(u8, safe, "SyntheticFixture") == null);
+    try std.testing.expect(std.mem.find(u8, safe, "\x1b") == null);
+    try std.testing.expect(std.mem.find(u8, safe, "\n- forged") == null);
+    const note = try teamNoteText(alloc, &.{
+        .{ .name = "worker", .state = "idle", .outcome = "failed", .failure = safe },
+    }, 10);
+    defer alloc.free(note);
+    try std.testing.expect(std.mem.find(u8, note, "- worker: idle, last work failed (HTTP 401") != null);
 }
 
 /// `message`'s refusal when the child's running turn already holds as many
