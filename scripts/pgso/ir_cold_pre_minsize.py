@@ -159,7 +159,7 @@ def rename_profile_text(proftext: str, drop_functions: Iterable[str]) -> tuple[s
             and idx + 1 < total
             and lines[idx + 1].startswith("# Func Hash:")
         ):
-            fn_name = stripped.split(";", 1)[-1] if ";" in stripped else stripped
+            fn_name = _profile_record_function_name(stripped)
             end = idx + 1
             while end < total and lines[end].strip() != "":
                 end += 1

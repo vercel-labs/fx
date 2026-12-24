@@ -18,6 +18,7 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
+  nonRepeatingText,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -2623,7 +2624,8 @@ test.skipIf(!tmuxAvailable())(
 // summarizes. The compaction activity test's failure seed uses the same shape.
 const COMPACT_SEED_TURNS = 3;
 const COMPACT_SEED_LINES = 400;
-const compactSeedReply = (turn: number) => `COMPACT_SEED_${turn}\n${"history alpha beta gamma delta sample line\n".repeat(COMPACT_SEED_LINES)}SEED_DONE_${turn}`;
+const COMPACT_SEED_LINE = "history alpha beta gamma delta sample line\n";
+const compactSeedReply = (turn: number) => `COMPACT_SEED_${turn}\n${nonRepeatingText(COMPACT_SEED_LINE.length * COMPACT_SEED_LINES, turn * 1000, COMPACT_SEED_LINE)}SEED_DONE_${turn}`;
 const COMPACT_SUMMARY = "Facts:\nF1: COMPACT_HANDOFF_5a1f: preserve COMPACT_SEED_1 and SEED_DONE_3; follow the latest user request.";
 // How long fx may take to write the hook marks once /compact has finished. A missing mark fails here, not at the test timeout.
 const COMPACT_HOOK_MARKS_MS = 10_000;
@@ -2945,7 +2947,8 @@ async function seedLongReplySession(fixture: Fixture): Promise<string> {
   writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
     experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
   }));
-  const seedReply = "a b c d e f g h i j k l m n o p q r s t\n".repeat(1200);
+  const seedLine = "a b c d e f g h i j k l m n o p q r s t\n";
+  const seedReply = nonRepeatingText(seedLine.length * 1200, 0, seedLine);
   const seedGateway = startDynamicFakeGateway(() => fakeGatewaySse([
     { type: "text-delta", id: "seed_reply", delta: seedReply },
     { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
@@ -3642,11 +3645,11 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// A `$skill` prompt typed while a reply streams after a provider-run search cannot join the turn, so it runs next. The
-// finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the search's tools
-// phase asked the turn to stop for the prompt, and that cancel must not stop the hook.
+// A `$skill` prompt typed while a reply streams after provider code execution cannot join the turn, so it runs next.
+// The finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the tool's
+// tools phase asked the turn to stop for the prompt, and that cancel must not stop the hook.
 test.skipIf(!tmuxAvailable())(
-  "a `$skill` prompt typed while a reply streams after a provider-run search runs next, and the reply's Stop hook still runs",
+  "a `$skill` prompt typed while a reply streams after provider code execution runs next, and the reply's Stop hook still runs",
   async () => {
     const fixture = makeFixture();
     const skillDir = join(fixture.home, ".fx", "skills", STEER_SKILL);
@@ -3669,12 +3672,12 @@ test.skipIf(!tmuxAvailable())(
       if (turnBodies.length > 1) return fakeGatewayFinalText("SKILL_AFTER_SEARCH_DONE");
       return new Response(new ReadableStream({
         async start(controller) {
-          const id = "provider_search", input = { query: "SKILL_SEARCH_QUERY" };
-          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+          const id = "provider_code", input = { code: "print(1)" };
+          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "code_execution", providerExecuted: true }));
           controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
           controller.enqueue(frame({ type: "tool-input-end", id }));
-          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
-          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } }));
+          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "code_execution", input, providerExecuted: true }));
+          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "code_execution", result: { stdout: "1" } }));
           controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH " }));
           await released;
           controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "SEARCH_REPLY_DONE" }));

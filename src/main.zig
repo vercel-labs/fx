@@ -289,6 +289,7 @@ const ignored_list_entries = [_][]const u8{
     "dist",
     "build",
     "coverage",
+    "target",
 };
 
 fn dupeUniqueSkillBindingsFromTokens(
@@ -2062,7 +2063,10 @@ const App = struct {
     fn resumeNativeClearProbeAfterJobControl(self: *App) void {
         const now_ms = io_mod.milliTimestamp();
         if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
-            self.terminal_input_runtime.terminal_cursor_probe.refreshLateWindow(now_ms);
+            self.terminal_input_runtime.terminal_cursor_probe.refreshLateWindow(
+                now_ms,
+                self.terminal_input_runtime.native_clear_probe.lastRttMs(),
+            );
             if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
                 self.terminal_input_runtime.native_clear_probe.finishLateResponse();
             }
@@ -4717,6 +4721,10 @@ const App = struct {
         const probe = &self.terminal_input_runtime.terminal_cursor_probe;
         if (probe.takeConsumedDeferredPrefix()) {
             self.terminal_input_runtime.terminal_action_decoder.discardPendingPastePrefixForConsumedCpr();
+            if (probe.protocol == .private) {
+                self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                self.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+            }
         }
         if (probe.takeCompletedAcrossGap()) {
             InputAppRuntime.latchDecisionGuardForHeldCpr(self);
@@ -5659,6 +5667,10 @@ const App = struct {
         // Every byte deferred by `terminal_cursor_probe` was previously held
         // as a partial CPR candidate; mark replay provenance so raw bytes can
         // never authorize a decision or auth surface (`RULES.md` R4.1).
+        const decoder = &self.terminal_input_runtime.terminal_action_decoder;
+        const prev = decoder.receiving_private_cursor_probe_deferred;
+        decoder.receiving_private_cursor_probe_deferred = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
+        defer decoder.receiving_private_cursor_probe_deferred = prev;
         try self.handleTerminalInputByteWithReplay(byte, true);
     }
 
@@ -5671,6 +5683,13 @@ const App = struct {
         );
     }
 
+    fn handleAfterThemeMonitorByteWithReplay(self: *App, byte: u8, from_reply_hold: bool, arrival_ms: ?i64) !void {
+        const previous = self.terminal_input_runtime.reply_hold_replay_active;
+        if (from_reply_hold) self.terminal_input_runtime.reply_hold_replay_active = true;
+        defer self.terminal_input_runtime.reply_hold_replay_active = previous;
+        try self.handleAfterThemeMonitorByteAt(byte, arrival_ms);
+    }
+
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
         try self.handleAfterThemeMonitorByteAt(byte, null);
     }
@@ -5679,13 +5698,26 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
-                switch (launch.feedEventLoop(byte, io_mod.milliTimestamp())) {
-                    .pending => return,
+                const now_ms = io_mod.milliTimestamp();
+                const was_held_across_gap = launch.probe.candidate_held_across_gap;
+                switch (launch.feedEventLoop(byte, now_ms)) {
+                    .pending => {
+                        if (byte != 0x1b and launch.probe.candidate_held_across_gap) {
+                            InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                        }
+                        self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
+                        return;
+                    },
                     .position => |position| {
+                        if (was_held_across_gap) {
+                            InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                        }
+                        self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
                         try app_lifecycle.applyLateLaunchCursorPosition(&self.shell, &self.metrics, position, false);
                         return;
                     },
                     .forward => |forwarded| {
+                        InputAppRuntime.noteReplyHoldPrefixReleased(self, forwarded.held_prefix_len);
                         const batch = forwarded.slice();
                         for (batch, 0..) |forwarded_byte, index| {
                             if (forwarded.held_across_gap and
@@ -5740,11 +5772,23 @@ const App = struct {
                 return;
             }
             self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(io_mod.milliTimestamp());
+            const native_was_held_across_gap = self.terminal_input_runtime.terminal_cursor_probe.candidate_held_across_gap;
             const feed_result = self.feedCursorProbeByte(byte);
             switch (feed_result) {
-                .pending => {},
-                .position => {},
+                .pending => {
+                    if (byte != 0x1b and self.terminal_input_runtime.terminal_cursor_probe.candidate_held_across_gap) {
+                        InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                    }
+                },
+                .position => {
+                    if (native_was_held_across_gap) {
+                        InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                    }
+                },
                 .late_response => {
+                    if (native_was_held_across_gap) {
+                        InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                    }
                     if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
                         self.terminal_input_runtime.native_clear_probe.finishLateResponse();
                     }
@@ -5768,14 +5812,35 @@ const App = struct {
             return;
         }
 
-        self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(io_mod.milliTimestamp());
+        const probe_now_ms = io_mod.milliTimestamp();
+        self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(probe_now_ms);
+        const probe_was_held_across_gap = self.terminal_input_runtime.terminal_cursor_probe.candidate_held_across_gap;
+        const probe_was_private = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
         const feed_result = self.feedCursorProbeByte(byte);
         switch (feed_result) {
-            .pending => {},
+            .pending => {
+                if (byte != 0x1b and self.terminal_input_runtime.terminal_cursor_probe.candidate_held_across_gap) {
+                    InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                }
+                self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(probe_now_ms);
+            },
             .position => |position| {
+                if (probe_was_held_across_gap) {
+                    InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                }
+                if (probe_was_private) {
+                    self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                }
+                self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(probe_now_ms);
                 shell_runtime.completeResizeCursorProbe(&self.shell, position);
             },
             .late_response => {
+                if (probe_was_held_across_gap) {
+                    InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                }
+                if (probe_was_private) {
+                    self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                }
                 if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
                     if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
                         self.terminal_input_runtime.native_clear_probe.finishLateResponse();
@@ -5792,6 +5857,7 @@ const App = struct {
     /// Handles the bytes a cursor probe forwards, preserving replay provenance
     /// on held prefix bytes and tracing any remaining bytes once one ends fx.
     fn handleForwardedProbeBatch(self: *App, forwarded: cursor_probe.ForwardBytes) !void {
+        InputAppRuntime.noteReplyHoldPrefixReleased(self, forwarded.held_prefix_len);
         const batch = forwarded.slice();
         for (batch, 0..) |byte, index| {
             if (forwarded.held_across_gap and
@@ -5839,9 +5905,16 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
+        monitor.expectPrivateCursorReply(self.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
         self.noteOwnBackground();
-        switch (monitor.feed(byte, now_ms)) {
+        // If an abandoned control string persisted from composer focus, adopt
+        // it into fail-closed orphan discard before handling this byte on a
+        // decision or auth surface (`RULES.md` R4.1).
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+        const decision_focused = InputAppRuntime.decisionSurfaceFocusedForThemeMonitor(self);
+        switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
             .pending, .consumed => {
+                InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
                 if (monitor.takeResponseFence()) {
                     try self.noteLaunchCursorFence();
                     self.terminal_input_runtime.syncAfterResponseFence();
@@ -5860,6 +5933,8 @@ const App = struct {
                 if (self.tool_image_display) |*display| display.noteTerminalDraws(draws);
             },
             .forward => |forwarded| {
+                InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
+                InputAppRuntime.noteReplyHoldPrefixReleased(self, forwarded.replay_prefix_len);
                 const batch = forwarded.slice();
                 if (batch.len > 0 and batch[0] != 0x1b) {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
@@ -5873,8 +5948,9 @@ const App = struct {
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
                     }
-                    try self.handleAfterThemeMonitorByteAt(
+                    try self.handleAfterThemeMonitorByteWithReplay(
                         forwarded_byte,
+                        index < forwarded.replay_prefix_len,
                         forwarded.arrivalMsAt(index, now_ms),
                     );
                     if (self.should_exit) {
@@ -5889,12 +5965,14 @@ const App = struct {
                 }
             },
         }
+        InputAppRuntime.noteThemeMonitorHeldDecisionInput(self);
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
+        const theme_deferred_from_hold = self.terminal_input_runtime.terminal_theme_monitor.deferredInputFromReplyHold();
         const deferred_source = self.terminal_input_runtime.consumeDeferredTerminalInputDispatch();
 
         if (deferred_source) |source| {
@@ -5918,7 +5996,11 @@ const App = struct {
                 },
                 .theme_monitor => {
                     const deferred_arrival_ms = self.terminal_input_runtime.terminal_theme_monitor.deferredArrivalMs();
-                    try self.handleAfterThemeMonitorByteAt(byte, deferred_arrival_ms);
+                    try self.handleAfterThemeMonitorByteWithReplay(
+                        byte,
+                        theme_deferred_from_hold,
+                        deferred_arrival_ms,
+                    );
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
                         self.terminal_input_runtime.terminal_launch_cursor.noteDeliveryEnd();
                         self.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
@@ -5938,11 +6020,15 @@ const App = struct {
         // it reaches the composer. A byte it declines is ordinary input.
         const clipboard_reader = &self.terminal_input_runtime.terminal_clipboard_reader;
         if (comptime !host_target.is_wasm) {
+            const was_resync = clipboard_reader.owner == .resync or clipboard_reader.owner == .sequence_resync;
             if (clipboard_reader.ownsInput() and clipboard_reader.feedOwnedByte(
                 self.alloc,
                 byte,
                 io_mod.milliTimestamp(),
             )) {
+                if (was_resync) {
+                    InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                }
                 InputAppRuntime.adoptAbandonedControlString(self, io_mod.milliTimestamp());
                 return;
             }
@@ -9318,6 +9404,67 @@ test "native clear probe timeout backs off instead of disabling forever after st
     try std.testing.expect(app.shell.terminal_reset_pending);
 }
 
+test "native clear probe waits for an open reply after a stop only as long as the terminal needs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-stop-open-reply", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const Case = struct { rtt_ms: ?i64, read: []const u8 = "", waits_ms: i64 };
+    for ([_]Case{
+        .{ .rtt_ms = 2, .waits_ms = 50 },
+        .{ .rtt_ms = 60, .waits_ms = 120 },
+        .{ .rtt_ms = 5_000, .waits_ms = cursor_probe.native_clear_idle_timeout_ms },
+        .{ .rtt_ms = null, .waits_ms = cursor_probe.native_clear_idle_timeout_ms },
+        // The held half of a reply must not take the next typed key.
+        .{ .rtt_ms = 2, .read = "\x1b[19;", .waits_ms = 2_500 },
+    }) |case| {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+        app.maybeProbeNativeClearBeforeFrame(false, false, true);
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+        app.terminal_input_runtime.native_clear_probe.last_rtt_ms = case.rtt_ms;
+        for (case.read) |byte| try app.handleAfterLaunchCursorByte(byte);
+        app.suspendNativeClearProbeForJobControl();
+        const resumed_ms = io_mod.milliTimestamp();
+        app.resumeNativeClearProbeAfterJobControl();
+        const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+        try std.testing.expect(probe.deadline_ms >= resumed_ms + case.waits_ms);
+        try std.testing.expect(probe.deadline_ms <= io_mod.milliTimestamp() + case.waits_ms);
+
+        if (case.read.len > 0) {
+            try app.handleAfterLaunchCursorByte('z');
+            try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+            continue;
+        }
+
+        // The shell took the reply during the stop, so the wait just ends.
+        probe.deadline_ms = io_mod.milliTimestamp() - 1;
+        try app.collectNativeClearProbeFacts();
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+        try app.handleAfterLaunchCursorByte('z');
+        try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+        for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+        try std.testing.expect(app.shell.terminal_reset_pending);
+    }
+}
+
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -11509,7 +11656,7 @@ test "active paste reply: bounded stripping consumes only outstanding unexpired 
     app.input_runtime.edit_state.input.clearRetainingCapacity();
     app.input_runtime.edit_state.cursor = 0;
     app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, now_ms - 10_000);
-    app.terminal_input_runtime.terminal_theme_monitor.da1_outstanding_deadline_ms = now_ms - 1;
+    app.terminal_input_runtime.terminal_theme_monitor.da1_wall_deadline_ms = now_ms - 1;
     app.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
     for ("\x1b[200~X\x1b]11;rgb:0000/0000/0000\x1b\\Y\x1b[?62;22cZ\x1b[201~") |byte| {
         try App.loopHandleByte(&app, byte);
@@ -12175,11 +12322,13 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
 
         const whole_replies = [_][]const u8{
             "\x1b[?2026;2$y",
+            "\x1b[?5522;2$y",
             "\x1b[>0;10;1c",
             "\x1b[?1u",
             "\x1b[I",
             "\x1b[O",
-            "\x1b[?99n",
+            "\x1b[?996n",
+            "\x1b[?997;2n",
             "\x1b[12;1R",
         };
         for (whole_replies) |seq| {
@@ -12189,17 +12338,33 @@ test "held incomplete CSI completed by non-reply letter latches sticky guard whi
             try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
         }
 
-        // Split recognized replies (`$y` DECRPM, `c` DA2) across read boundaries also never latch.
+        // Unrecognized private CSI (`\x1b[?99n`) latches sticky guard even in a single read,
+        // and trusted arrow navigation clears it cleanly.
+        for ("\x1b[?99n") |byte| try app.handleTerminalInputByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+
+        // Private CSI split across a read boundary (`\x1b[?5522;` | `2$y`) could have
+        // absorbed a user digit (e.g. Deny '3' -> `\x1b[?5522;3$y`), so it latches
+        // the sticky guard on completion and clears cleanly on a trusted arrow.
         for ("\x1b[?5522;") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
         for ("2$y") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
         try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
 
+        // Split non-private CSI (`\x1b[>0;10;` | `1c`) across a read boundary
+        // could have absorbed a user key, so it also latches and clears on arrow.
         for ("\x1b[>0;10;") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
         for ("1c") |byte| try app.handleTerminalInputByte(byte);
         try App.loopSettleInputDeliveryEpoch(&app);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        for ("\x1b[B") |byte| try app.handleTerminalInputByte(byte);
         try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
         try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
     }
@@ -12498,6 +12663,9 @@ test "decision fence clearing mid-CSI before CPR fence clears latches sticky gua
         app.shell.footer_viewport.has_frame = true;
         app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
         app.terminal_input_runtime.terminal_theme_monitor.start();
+        // Record session launch DA1 baseline on composer before opening the approval.
+        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+        try App.loopSettleInputDeliveryEpoch(&app);
         try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
         app.shell.render_requests.request(.modal);
         try flushFrameForTest(&app);
