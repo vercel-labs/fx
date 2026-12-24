@@ -1556,6 +1556,7 @@ print('{{}}')""",
                 "-target",
                 "aarch64-macos",
                 "-O2",
+                "-fno-unwind-tables",
                 "-Wl,-dead_strip",
                 "-s",
                 str(self.paths.profile_use_object),
@@ -1681,7 +1682,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 "probe-stub cc -c -target aarch64-macos -O2 "
                 f"{self.paths.candidate / 'runtime-probe.c'} -o "
                 f"{self.paths.candidate / 'runtime-probe.o'}",
-                "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
+                "probe cc -### -target aarch64-macos -O2 -fno-unwind-tables -Wl,-dead_strip -s "
                 f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",
                 f"ar t {runtime}",
