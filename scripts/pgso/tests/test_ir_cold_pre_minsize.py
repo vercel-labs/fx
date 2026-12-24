@@ -670,10 +670,27 @@ attributes #0 = { optsize }
         self.assertLess(cand_info["insns"]["cold_caller"], base_info["insns"]["cold_caller"])
 
 
+def _patch_insert_lifetime_pass(case: unittest.TestCase, root: pathlib.Path) -> None:
+    """Stub `insert-lifetime` for fake-bitcode pipeline tests."""
+    script = root / "fake-ir-lifetime"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())\n"
+        "print(json.dumps({'pass': 'insert-lifetime'}))\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    patcher = mock.patch.object(pipeline, "IR_LIFETIME_SCRIPT", script)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class PipelineColdPreMinsizeFailClosedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name)
+        _patch_insert_lifetime_pass(self, self.root)
         self.paths = PipelinePaths.create(self.root / "run")
         self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
         self.paths.merged_profile.write_bytes(b"prof")
@@ -2942,6 +2959,7 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
+        _patch_insert_lifetime_pass(self, self.root)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -3560,6 +3578,7 @@ class ColdPreMinsizeFastWarningProbeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
+        _patch_insert_lifetime_pass(self, self.root)
 
     def _write_exec(self, name: str, body: str) -> pathlib.Path:
         path = self.root / name
@@ -3946,6 +3965,7 @@ class ColdPreMinsizeKRootsProtectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-kroots-")
         self.root = pathlib.Path(self.tmp.name)
+        _patch_insert_lifetime_pass(self, self.root)
         self.paths = PipelinePaths.create(self.root / "run")
         self.paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
         self.paths.merged_profile.write_bytes(b"prof")

@@ -565,6 +565,15 @@ with pathlib.Path({str(actions)!r}).open("a") as stream:
 pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdemerged")
 print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         )
+        ir_lifetime = self.write_executable(
+            "ir_lifetime.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("insert-lifetime " + " ".join(args) + "\\n")
+pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdelifetime")
+print(json.dumps({{"pass": "insert-lifetime"}}))""",
+        )
         libllvm = self.root / "libLLVM.so"
         libllvm.write_bytes(b"libllvm")
         toolchain = types.SimpleNamespace(
@@ -575,6 +584,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             llvm_nm=llvm_nm,
             ir_size=ir_size,
             ir_merge_similar=ir_merge_similar,
+            ir_lifetime=ir_lifetime,
             libllvm=libllvm,
             tools=linux.Tools(ld_lld=ld_lld, readelf=self.root / "llvm-readelf"),
             platform=linux.ARM64,
@@ -590,6 +600,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        self.assertEqual({"pass": "insert-lifetime"}, passes["insert-lifetime"])
         self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
         staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
@@ -599,6 +610,10 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
+        self.assertTrue(
+            any(line.startswith("insert-lifetime ") and "--min-bytes 32" in line for line in lines),
+            lines,
+        )
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,
@@ -1024,6 +1039,9 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         for pass_name in unit_tests.REQUIRED_PASSES:
             with self.subTest(pass_name=pass_name):
                 self.assertIn(f"`{pass_name}`", line)
+
+    def test_required_passes_include_insert_lifetime(self) -> None:
+        self.assertIn("insert-lifetime", unit_tests.REQUIRED_PASSES)
 
 
 if __name__ == "__main__":

@@ -84,6 +84,7 @@ REQUIRED_PASSES = (
     "cold-memops",
     "merge-similar-cold",
     "compress-cold-rodata",
+    "insert-lifetime",
 )
 
 # This bounds only the run of the prebuilt test binary, which takes about

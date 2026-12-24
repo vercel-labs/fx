@@ -590,6 +590,30 @@ def merge_similar_cold_argv(
     )
 
 
+IR_LIFETIME_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_lifetime.py")
+INSERT_LIFETIME_MIN_BYTES = 32
+
+
+def insert_lifetime_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    min_bytes: int = INSERT_LIFETIME_MIN_BYTES,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_lifetime", IR_LIFETIME_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        "--min-bytes",
+        str(min_bytes),
+        str(source),
+        str(output),
+    )
+
+
 def cold_pre_minsize_argv(
     toolchain: Toolchain,
     command: str,
@@ -1203,6 +1227,21 @@ def rewrite_sparse_constants(
         _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = cold_sched
+    if paths.selector in ("fx", "unit_tests"):
+        lifetime = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".lifetime"
+        )
+        run_checked(
+            insert_lifetime_argv(toolchain, cleanup_input, lifetime),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "insert-lifetime.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(lifetime, "insert-lifetime bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = lifetime
     run_checked(
         (
             str(toolchain.opt),
