@@ -1477,6 +1477,59 @@ print('{{}}')""",
             str(self.paths.global_cache),
             zig_build_env(self.paths)["ZIG_GLOBAL_CACHE_DIR"],
         )
+
+    def test_build_instrumented_splits_bitcode_and_compiles_shards_in_parallel(self) -> None:
+        from scripts.pgso.pipeline import build_instrumented
+
+        opt = self.write_executable(
+            "split-inst-opt",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'BC\\xc0\\xdeinst')""",
+        )
+        llvm_split = self.write_executable(
+            "split-inst-split",
+            """import pathlib, sys
+n = int([a for a in sys.argv if a.startswith('-j=')][0].split('=', 1)[1])
+prefix = sys.argv[sys.argv.index('-o') + 1]
+for i in range(n):
+    pathlib.Path(f'{prefix}{i}').write_bytes(f'shard-{i}'.encode())""",
+        )
+        llc = self.write_executable(
+            "split-inst-llc",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'obj:' + pathlib.Path(sys.argv[-3]).read_bytes())""",
+        )
+        linked_objects: list[tuple[pathlib.Path, ...]] = []
+
+        def fake_link(_tc, paths, _control, *, objects=None):
+            linked_objects.append(tuple(objects or ()))
+            paths.instrumented_binary.write_bytes(b"inst-bin")
+
+        platform = types.SimpleNamespace(link_instrumented=fake_link)
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            opt=opt,
+            llc=llc,
+            llvm_split=llvm_split,
+            platform=platform,
+        )
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
+        raw = self.paths.raw_profiles / "help-1.profraw"
+        raw.write_bytes(b"raw")
+
+        with mock.patch("scripts.pgso.pipeline.collect_instrumented_profile", return_value=(raw,)):
+            generated = build_instrumented(toolchain, self.paths, {}, llc_shards=4)
+
+        self.assertEqual((raw,), generated)
+        self.assertEqual(1, len(linked_objects))
+        self.assertEqual(4, len(linked_objects[0]))
+        self.assertEqual(
+            [f"fx.{i}.o" for i in range(4)],
+            [obj.name for obj in linked_objects[0]],
+        )
+        self.assertTrue(all(obj.read_bytes() == f"obj:shard-{i}".encode() for i, obj in enumerate(linked_objects[0])))
         # NO_COLOR wins over CLICOLOR_FORCE, so the commands `emit_bitcode`
         # reads come without color.
         with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
