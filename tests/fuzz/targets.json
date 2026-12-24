@@ -169,6 +169,7 @@
     {"name": "subagent_parallel_groups", "module": "fx", "test": "fuzzed subagent calls never run two calls to one subagent at once", "iterations": 2000},
     {"name": "capture_retention_parse", "module": "fx", "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes", "iterations": 3000000},
     {"name": "safe_git_output", "module": "fx", "test": "safe git parses fuzzed index listings and version lines without inventing entries", "iterations": 1500000},
+    {"name": "git_config_parse", "module": "fx", "test": "git config parser rejects null bytes and never panics on fuzzed bytes", "iterations": 400000},
     {"name": "mcp_call_error_text", "module": "fx", "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends", "iterations": 150000},
     {"name": "unsupported_tool_name", "module": "fx", "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends", "iterations": 300000},
     {"name": "mcp_tool_alias", "module": "fx", "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes", "iterations": 400000},
@@ -269,6 +270,6 @@
     {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000},
     {"name": "recovery_retry_budget", "module": "fx", "test": "recovery_retry_budget: retryBudgetFromValue and budgeted step keep their invariants on fuzzed input", "iterations": 500000},
     {"name": "read_file_clip_format", "module": "fx", "test": "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes", "iterations": 200000},
-    {"name": "git_config_parse", "module": "fx", "test": "git config parser rejects null bytes and never panics on fuzzed bytes", "iterations": 400000}
+    {"name": "encode_terminal_safe_whitespace", "module": "fx", "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes", "iterations": 200000}
   ]
 }
