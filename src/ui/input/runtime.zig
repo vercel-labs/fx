@@ -833,6 +833,12 @@ pub const Runtime = struct {
     /// explicit trusted arrow navigation or decision-surface closure, never on
     /// DA1 response-fence completion or orphan exit.
     decision_dropped_input_guard: bool = false,
+    /// Transient affirmative guard while an expected OSC 11 reply is actively
+    /// holding bytes on a focused decision/auth surface. Clears cleanly if a
+    /// complete, uncorrupted equal-channel OSC 11 reply finishes with zero
+    /// blocked user actions; promotes permanently to `decision_dropped_input_guard`
+    /// if any affirmative submit is blocked or the reply stalls/corrupts.
+    osc11_active_decision_guard: bool = false,
     /// Bounded exact-grammar (`[row;colR`) composer drain armed after an
     /// untrusted `Esc` cancels a decision surface while a probe/fence reply is
     /// outstanding (`RULES.md` R3.8, R4.1).
@@ -1203,10 +1209,13 @@ pub const Runtime = struct {
     /// any dropped byte on a decision surface (CPR fence, orphan CSI, abrupt
     /// orphan control string, bare C1, or replay give-back) latches
     /// `decision_dropped_input_guard`, which clears ONLY on explicit trusted
-    /// arrow navigation or decision-surface closure.
+    /// arrow navigation or decision-surface closure. Also blocks affirmative
+    /// submission while an expected OSC 11 reply is actively holding bytes
+    /// (`osc11_active_decision_guard`).
     pub fn decisionAffirmativeInputBlocked(self: *const Runtime) bool {
         return self.terminal_action_decoder.orphanDiscardHintActive() or
-            self.decision_dropped_input_guard;
+            self.decision_dropped_input_guard or
+            self.osc11_active_decision_guard;
     }
 
     pub fn flushPendingControlString(

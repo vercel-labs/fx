@@ -90,11 +90,13 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
 /// Astra drops the reasoning of every reply sent after its block: measured
 /// live in December 2026, its next request reported `inputTransformations`
 /// `removed` with `prefix_mismatch` and counted none of that reasoning, where
-/// GPT-6.1 Sol and Claude kept it. So Astra's block takes everything and only
-/// the running turn's first message follows it
+/// GPT-6.1 Sol and Claude kept it. Strip at most one trailing `-fast` suffix
+/// so Astra's fast variant shares the same rule: its block takes everything
+/// and only the running turn's first message follows it
 /// (`tests/tla/compaction/ProviderCompaction.tla` WholeCompaction).
 pub fn keepsTurnsAfterBlock(model: []const u8) bool {
-    return !std.mem.eql(u8, model, "openai/gpt-6.3-astra");
+    const base = std.mem.cutSuffix(u8, model, "-fast") orelse model;
+    return !std.mem.eql(u8, base, "openai/gpt-6.3-astra");
 }
 
 /// A reply `model` wrote keeps its reasoning only after the exact messages it
@@ -282,9 +284,28 @@ fn leadingVersion(rest: []const u8) ?ModelVersion {
 const test_later_gpt = "openai/gpt-4000000000";
 const test_long_minor_gpt = "openai/gpt-5.4000000000";
 
-test "only GPT-6.3 Astra keeps no turn after its own compaction block" {
-    try std.testing.expect(!keepsTurnsAfterBlock("openai/gpt-6.3-astra"));
-    for ([_][]const u8{ "openai/gpt-6.1-sol", "openai/gpt-6-luna", "openai/gpt-6.2-astra", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5.5" }) |model| {
+test "only GPT-6.3 Astra and its fast variant keep no turn after their own compaction block" {
+    for ([_][]const u8{ "openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!keepsTurnsAfterBlock(model));
+    }
+    for ([_][]const u8{
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6-luna",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-astra-fast",
+        "openai/gpt-6.3-astra-fast-fast",
+        "openai/gpt-6.3-astra-mini",
+        "openai/gpt-6.3-astra-pro",
+        "openai/gpt-6.3-astra-20270101",
+        "openai/gpt-6.3-astra-ultrafast",
+        "openai/gpt-6.3-astra-FAST",
+        "gpt-6.3-astra-fast",
+        "-fast",
+        "",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-5.5",
+    }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(keepsTurnsAfterBlock(model));
     }
@@ -328,7 +349,7 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
 /// its examples use gpt-6.3-astra). GPT-6 and later write a block in fx's
 /// recorded fixtures (`tests/e2e/fixtures/provider-compaction/`). Whether
 /// GPT-5.x does is unverified, so it keeps fx's summary.
-const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction };
+const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction, keeps_turns_after_block: bool = true };
 const published_paths = [_]PublishedPath{
     .{ .id = "anthropic/claude-fable-5.2", .compaction = .anthropic },
     .{ .id = "anthropic/claude-fable-5.2-fast", .compaction = .anthropic },
@@ -349,8 +370,8 @@ const published_paths = [_]PublishedPath{
     .{ .id = "anthropic/claude-haiku-4.5", .compaction = null },
     .{ .id = "anthropic/claude-opus-4.5", .compaction = null },
     .{ .id = "anthropic/claude-sonnet-4.5", .compaction = null },
-    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai },
-    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai, .keeps_turns_after_block = false },
+    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai, .keeps_turns_after_block = false },
     .{ .id = "openai/gpt-6.2-astra", .compaction = .openai },
     .{ .id = "openai/gpt-6.2-astra-fast", .compaction = .openai },
     .{ .id = "openai/gpt-6.2-sol", .compaction = .openai },
@@ -418,6 +439,18 @@ test "every Claude and GPT model in the AI Gateway catalog compacts through its 
         // fx's own summary keeps no turn of a model whose provider compacts,
         // and keeps the newest turns of any other.
         try std.testing.expectEqual(entry.compaction != null, bindsReasoningAnyForm(entry.id));
+        try std.testing.expectEqual(entry.keeps_turns_after_block, keepsTurnsAfterBlock(entry.id));
+        if (std.mem.cutSuffix(u8, entry.id, "-fast")) |base_id| {
+            var found_base = false;
+            for (published_paths) |base_entry| {
+                if (std.mem.eql(u8, base_entry.id, base_id)) {
+                    try std.testing.expectEqual(keepsTurnsAfterBlock(base_entry.id), keepsTurnsAfterBlock(entry.id));
+                    found_base = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found_base);
+        }
     }
     // A published model whose id names no version reads as none, so it keeps
     // fx's summary until the policy names it: Anthropic lists Claude Mythos

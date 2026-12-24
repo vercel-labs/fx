@@ -56,3 +56,77 @@ test "only the gateway and Codex catalogs are authoritative for subagent overrid
     try std.testing.expect(native.codex.capabilities.authoritative_model_catalog);
     try std.testing.expect(!native.grok.capabilities.authoritative_model_catalog);
 }
+
+test "every production stream provider with provider compaction wires keeps_turns_after_block_fn" {
+    const std = @import("std");
+    const stream_provider = @import("../core/agent/stream_provider.zig");
+    const host_stream_provider = @import("../gateway/host_stream_provider.zig");
+    const host_openai_codex = @import("../gateway/host_openai_codex.zig");
+    const host_xai_grok = @import("../gateway/host_xai_grok.zig");
+    const host_google_gemini = @import("../gateway/host_google_gemini.zig");
+    const host_chat_completions = @import("../gateway/host_chat_completions.zig");
+
+    const Noop = struct {
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+            return error.UnexpectedRequest;
+        }
+        fn status(_: ?*anyopaque, _: i32, _: *u16) i32 {
+            return -1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return -1;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    const transport: host_stream_provider.Transport = .{
+        .context = null,
+        .open_fn = Noop.open,
+        .status_fn = Noop.status,
+        .next_fn = Noop.next,
+        .close_fn = Noop.close,
+    };
+
+    const alloc = std.testing.allocator;
+    var registry = try configured_provider.Registry.parse_json(alloc,
+        \\{"chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "responses":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "messages":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+
+    var host_gateway_ctx: host_stream_provider.ProviderContext = undefined;
+    var host_codex_ctx: host_openai_codex.Context = .{ .transport = transport };
+    var host_grok_ctx: host_xai_grok.Context = .{ .transport = transport };
+    var host_google_ctx: host_google_gemini.Context = .{ .transport = transport };
+    var host_chat_ctx = try host_chat_completions.Context.init(alloc, transport,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer host_chat_ctx.deinit(alloc);
+
+    const NamedProvider = struct { name: []const u8, provider: stream_provider.Provider };
+    // js_host_stream_provider forwards to host_stream_provider.provider and declares extern "fx" imports.
+    const providers = [_]NamedProvider{
+        .{ .name = "gateway", .provider = native.gateway.agent_stream.? },
+        .{ .name = "codex", .provider = native.codex.agent_stream.? },
+        .{ .name = "grok", .provider = native.grok.agent_stream.? },
+        .{ .name = "google", .provider = native.google.agent_stream.? },
+        .{ .name = "configured-chat", .provider = chat_completions.bundle(registry.get("chat").?).agent_stream.? },
+        .{ .name = "configured-responses", .provider = chat_completions.bundle(registry.get("responses").?).agent_stream.? },
+        .{ .name = "configured-messages", .provider = chat_completions.bundle(registry.get("messages").?).agent_stream.? },
+        .{ .name = "host-gateway", .provider = host_stream_provider.provider(&host_gateway_ctx) },
+        .{ .name = "host-codex", .provider = host_openai_codex.provider(&host_codex_ctx) },
+        .{ .name = "host-grok", .provider = host_xai_grok.provider(&host_grok_ctx) },
+        .{ .name = "host-google", .provider = host_google_gemini.provider(&host_google_ctx) },
+        .{ .name = "host-chat", .provider = host_chat_completions.bundle(&host_chat_ctx, host_chat_ctx.definition()).agent_stream.? },
+    };
+
+    var compacting_count: usize = 0;
+    for (providers) |entry| {
+        errdefer std.debug.print("failed provider: {s}\n", .{entry.name});
+        if (entry.provider.provider_compaction_fn != null) {
+            compacting_count += 1;
+            try std.testing.expect(entry.provider.keeps_turns_after_block_fn != null);
+        }
+    }
+    try std.testing.expect(compacting_count >= 1);
+}
