@@ -1,0 +1,9 @@
+{
+  "baseline_release": "v0.0.21",
+  "archives": {
+    "fx-linux-aarch64.tar.gz": 8199929,
+    "fx-linux-x86_64.tar.gz": 8296614,
+    "fx-macos-aarch64.tar.gz": 5541599,
+    "fx-macos-x86_64.tar.gz": 8655873
+  }
+}

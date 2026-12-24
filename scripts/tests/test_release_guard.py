@@ -867,14 +867,25 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
         self.assertIn("python3 -m scripts.release_guard check-candidate", pkg)
         self.assertLess(pkg.index("scripts.release_guard check-candidate"), pkg.index("tar -czf"))
 
-        sign = workflow_job(text, "sign-macos")
-        self.assertIn("python3 -m scripts.release_guard check-candidate", sign)
-        self.assertLess(
-            sign.index("scripts.release_guard check-candidate"),
-            sign.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
-        )
-        self.assertIn("release-proof-macos-x86_64", sign)
-        self.assertIn("release-proof-macos-aarch64", sign)
+        if "sign-macos-arm64:" in text and "sign-macos-x86_64:" in text:
+            sign_arm64 = workflow_job(text, "sign-macos-arm64")
+            sign_x64 = workflow_job(text, "sign-macos-x86_64")
+            self.assertIn("python3 -m scripts.release_guard check-candidate", sign_arm64)
+            self.assertLess(
+                sign_arm64.index("scripts.release_guard check-candidate"),
+                sign_arm64.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
+            )
+            self.assertIn("release-proof-macos-x86_64", sign_x64)
+            self.assertIn("release-proof-macos-aarch64", sign_arm64)
+        else:
+            sign = workflow_job(text, "sign-macos")
+            self.assertIn("python3 -m scripts.release_guard check-candidate", sign)
+            self.assertLess(
+                sign.index("scripts.release_guard check-candidate"),
+                sign.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
+            )
+            self.assertIn("release-proof-macos-x86_64", sign)
+            self.assertIn("release-proof-macos-aarch64", sign)
 
         verify_text = workflow_job(text, "verify-release")
         self.assertIn("needs.check-version.outputs.needed == 'true'", verify_text)
@@ -984,17 +995,49 @@ class FastReleaseGuardTests(unittest.TestCase):
             for plan in qualify.BENCHMARK_PLANS
         }
 
+    def _make_interactive_results(self, *, passed: bool = True) -> list[dict[str, object]]:
+        return [
+            {
+                "name": name,
+                "passed": passed,
+                "comparison": {
+                    "control_p50": 0.01,
+                    "candidate_p50": 0.01 if passed else 0.02,
+                    "p50_change": 0.0 if passed else 1.0,
+                    "p95_change": 0.0 if passed else 1.0,
+                    "passed": passed,
+                },
+                "aa_noise": {
+                    "control_p50": 0.01,
+                    "candidate_p50": 0.01,
+                    "p50_change": 0.0,
+                    "p95_change": 0.0,
+                    "passed": True,
+                },
+            }
+            for name in rg.FAST_INTERACTIVE_WORKLOADS
+        ]
+
+    def _make_differential_evidence(self, *, passed_count: int = 18, failed: int = 0, mismatches: int = 0) -> dict[str, object]:
+        return {
+            "status": "passed" if (failed == 0 and mismatches == 0) else "failed",
+            "passed": passed_count,
+            "failed": failed,
+            "mismatches": mismatches,
+            "results": [{"name": f"s{i}", "status": "passed", "mismatches": []} for i in range(passed_count)],
+        }
+
     def _make_fast_manifest(self, *, target: str, binary: bytes) -> dict[str, object]:
         m = make_manifest(target=target, binary=binary, corpus_sha=self.corpus_sha, eligible=False)
         m["command"] = "fast-train"
         m["fast_release"] = True
         ev = m["evidence"]
         assert isinstance(ev, dict)
-        ev.pop("startup", None)
-        ev.pop("heavy_workloads", None)
         profile = ev["profile"]
         assert isinstance(profile, dict)
         profile["supplements"] = self._make_supplements()
+        ev["interactive_workloads"] = self._make_interactive_results(passed=True)
+        ev["differential"] = self._make_differential_evidence(passed_count=2, failed=0, mismatches=0)
         return m
 
     def test_fast_manifest_passes_fast_mode_and_fails_full_mode(self) -> None:
@@ -1084,6 +1127,146 @@ class FastReleaseGuardTests(unittest.TestCase):
                 mode="fast",
             )
 
+        # Fast manifests must enforce startup, heavy_workloads, interactive_workloads, and differential.
+        for missing_section in ("startup", "heavy_workloads", "interactive_workloads", "differential"):
+            with self.subTest(missing_section=missing_section):
+                m_miss = self._make_fast_manifest(target="aarch64-macos", binary=binary)
+                m_miss["evidence"].pop(missing_section, None)  # type: ignore[index]
+                mpath.write_text(json.dumps(m_miss), encoding="utf-8")
+                with self.assertRaisesRegex(rg.ReleaseGuardError, missing_section):
+                    rg.check_candidate(
+                        manifest_path=mpath,
+                        binary_path=bpath,
+                        target="aarch64-macos",
+                        commit_sha=COMMIT,
+                        version=VERSION,
+                        corpus_path=self.corpus,
+                        mode="fast",
+                    )
+
+        m_diff_fail = self._make_fast_manifest(target="aarch64-macos", binary=binary)
+        m_diff_fail["evidence"]["differential"]["mismatches"] = 1  # type: ignore[index]
+        mpath.write_text(json.dumps(m_diff_fail), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "differential"):
+            rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-macos",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode="fast",
+            )
+
+    def test_archive_tar_gz_ratchet_enforces_previous_release_ceiling(self) -> None:
+        ratchet_data = json.loads(rg.DEFAULT_ARCHIVE_RATCHET.read_text(encoding="utf-8"))
+        self.assertEqual("v0.0.21", ratchet_data["baseline_release"])
+        self.assertEqual(5_541_599, ratchet_data["archives"]["fx-macos-aarch64.tar.gz"])
+
+        # Real archive under the ratchet passes; +1 byte over fails with clear message.
+        custom_ratchet = self.root / "ratchet.json"
+        small_archive = self.root / "fx-macos-aarch64.tar.gz"
+        small_archive.write_bytes(b"x" * 1000)
+        custom_ratchet.write_text(
+            json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 1000}}),
+            encoding="utf-8",
+        )
+        ok = rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
+        self.assertEqual(1000, ok["size_bytes"])
+        self.assertEqual(1000, ok["max_bytes"])
+
+        custom_ratchet.write_text(
+            json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 999}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz.*1,000 B.*v0\.0\.21.*999 B"):
+            rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
+
+        # check_release enforces the ratchet across release archives.
+        rel_ratchet_root = self.root / "rel-ratchet"
+        rel_ratchet_root.mkdir()
+        archives, manifests, proofs, intel_sha = stage_good_release(rel_ratchet_root, corpus_path=self.corpus)
+        macos_tar = archives / "fx-macos-aarch64.tar.gz"
+        tight_ratchet = self.root / "tight-ratchet.json"
+        tight_ratchet.write_text(
+            json.dumps({
+                "baseline_release": "v0.0.21",
+                "archives": {
+                    "fx-macos-aarch64.tar.gz": macos_tar.stat().st_size - 1,
+                    "fx-linux-aarch64.tar.gz": 99_999_999,
+                    "fx-linux-x86_64.tar.gz": 99_999_999,
+                    "fx-macos-x86_64.tar.gz": 99_999_999,
+                },
+            }),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"fx-macos-aarch64\.tar\.gz.*v0\.0\.21"):
+            rg.check_release(
+                archives_dir=archives,
+                manifests_dir=manifests,
+                proofs_dir=proofs,
+                intel_sha256=intel_sha,
+                commit_sha=COMMIT,
+                version=f"v{VERSION}",
+                corpus_path=self.corpus,
+                archive_ratchet_path=tight_ratchet,
+            )
+
+    def test_planted_slow_candidate_fails_fast_speed_gate_after_retry(self) -> None:
+        # Plant a real slow candidate (+40ms sleep) against a fast control on an
+        # interleaved workload evaluated via qualify.compare_samples + _measure_with_one_retry.
+        fast_bin = self.root / "fast_control.sh"
+        slow_bin = self.root / "slow_candidate.sh"
+        fast_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        slow_bin.write_text("#!/bin/sh\nsleep 0.04\necho ok\n", encoding="utf-8")
+        fast_bin.chmod(0o755)
+        slow_bin.chmod(0o755)
+
+        attempts = 0
+        def run_attempt(attempt_logs: pathlib.Path) -> qualify.MeasurementResult:
+            nonlocal attempts
+            attempts += 1
+            return rg._measure_interleaved_pair(
+                name="planted-startup-slow",
+                control_binary=fast_bin,
+                candidate_binary=slow_bin,
+                rounds=5,
+                warmup=1,
+                runner=lambda b: rg._time_command([b], cwd=self.root, env=None, timeout_s=5.0),
+                maximum_regression=qualify.MAXIMUM_REGRESSION,
+            )
+
+        res = qualify._measure_with_one_retry(run_attempt, self.root / "planted-slow-logs")
+        self.assertEqual(2, attempts, "speed failure must retry exactly once like full Measure")
+        self.assertFalse(res.passed)
+        self.assertIsNotNone(res.comparison)
+        self.assertGreater(res.comparison.p50_change, qualify.MAXIMUM_REGRESSION)
+        with self.assertRaisesRegex(qualify.PgsoError, "planted-startup-slow"):
+            qualify.require_measurements_passed("fast-speed", (res,))
+
+    def test_planted_behavior_divergence_fails_fast_differential_gate(self) -> None:
+        ctrl_bin = self.root / "diff_ctrl.sh"
+        cand_bin = self.root / "diff_cand.sh"
+        ctrl_bin.write_text("#!/bin/sh\necho 'Usage: fx control'\n", encoding="utf-8")
+        cand_bin.write_text("#!/bin/sh\necho 'Usage: fx DIVERGED'\n", encoding="utf-8")
+        ctrl_bin.chmod(0o755)
+        cand_bin.chmod(0o755)
+
+        real_corpus = rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        one_scenario = dataclasses.replace(
+            real_corpus,
+            scenarios=tuple(s for s in real_corpus.scenarios if s.name == "direct-help"),
+            verification_scenarios=(),
+        )
+        with self.assertRaisesRegex(qualify.PgsoError, "differential check failed.*direct-help"):
+            rg.pgso_differential.run_differential_corpus(
+                one_scenario,
+                ctrl_bin,
+                cand_bin,
+                self.root / "planted-diff",
+                include_verification=False,
+            )
+
     def test_check_release_supports_fast_mode_with_macos_signing_proofs(self) -> None:
         archives, manifests, proofs, intel_sha = stage_good_release(self.root, corpus_path=self.corpus)
         for target in rg.PGSO_TARGETS:
@@ -1092,9 +1275,9 @@ class FastReleaseGuardTests(unittest.TestCase):
             full["command"] = "fast-train"
             full["eligible"] = False
             full["fast_release"] = True
-            full["evidence"].pop("startup", None)
-            full["evidence"].pop("heavy_workloads", None)
             full["evidence"]["profile"]["supplements"] = self._make_supplements()
+            full["evidence"]["interactive_workloads"] = self._make_interactive_results(passed=True)
+            full["evidence"]["differential"] = self._make_differential_evidence(passed_count=2, failed=0, mismatches=0)
             mpath.write_text(json.dumps(full), encoding="utf-8")
 
         res = rg.check_release(
@@ -1134,6 +1317,21 @@ class FastReleaseGuardTests(unittest.TestCase):
         control_bin = train_dir / "control" / "bin" / "fx"
         control_bin.write_bytes(binary)
         control_bin.chmod(0o755)
+        supplements = self._make_supplements()
+        for plan in qualify.BENCHMARK_PLANS:
+            h_ctrl = train_dir / "heavy" / plan.selector / "external-control" / plan.profile_module
+            h_cand = train_dir / "heavy" / plan.selector / "candidate" / plan.profile_module
+            h_ctrl.parent.mkdir(parents=True, exist_ok=True)
+            h_cand.parent.mkdir(parents=True, exist_ok=True)
+            h_ctrl.write_bytes(b"bench-ctrl-" + plan.selector.encode())
+            h_cand.write_bytes(b"bench-cand-" + plan.selector.encode())
+            h_ctrl.chmod(0o755)
+            h_cand.chmod(0o755)
+            supplements[plan.selector]["control_sha256"] = rg.model.sha256_file(h_ctrl)  # type: ignore[index]
+            supplements[plan.selector]["candidate_sha256"] = rg.model.sha256_file(h_cand)  # type: ignore[index]
+        fake_hyperfine = self.root / "fake-hyperfine"
+        fake_hyperfine.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_hyperfine.chmod(0o755)
         real_corpus = rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT)
         train_manifest = make_manifest(
             target="x86_64-linux",
@@ -1148,7 +1346,7 @@ class FastReleaseGuardTests(unittest.TestCase):
         ev.pop("startup", None)
         ev.pop("heavy_workloads", None)
         ev.pop("corpus", None)
-        ev["profile"]["supplements"] = self._make_supplements()  # type: ignore[index]
+        ev["profile"]["supplements"] = supplements  # type: ignore[index]
         ev["training_corpus"] = {
             "passed": len(real_corpus.scenarios),
             "failed": 0,
@@ -1166,30 +1364,64 @@ class FastReleaseGuardTests(unittest.TestCase):
                 return _subprocess.CompletedProcess(argv, 0, f"{VERSION}\n", "")
             return _subprocess.CompletedProcess(argv, 0, "Usage: fx\n", "")
 
-        fake_rerun = rg.pgso_corpus.CorpusResult(
+        fake_diff = rg.pgso_differential.DifferentialResult(
+            status="passed",
             passed=len(real_corpus.scenarios),
             failed=0,
-            skipped=0,
-            merged_raw_profiles=0,
             results=tuple(
-                rg.pgso_corpus.ScenarioResult(name=s.name, status="passed", raw_profiles=0, elapsed_seconds=0.1)
+                rg.pgso_differential.ScenarioDiffResult(
+                    name=s.name,
+                    status="passed",
+                    control_elapsed_seconds=0.1,
+                    candidate_elapsed_seconds=0.1,
+                    mismatches=(),
+                    error=None,
+                )
                 for s in real_corpus.scenarios
             ),
         )
 
-        def fake_behavior(corpus_arg, *_args, **kwargs):
+        def fake_diff_run(corpus_arg, ctrl_arg, _cand_arg, _out_dir, **kwargs):
             seen_secret.append(_os.environ.get("FX_GOOGLE_OAUTH_CLIENT_SECRET"))
-            seen_control.append(kwargs.get("control_binary"))
+            seen_control.append(ctrl_arg)
+            self.assertFalse(kwargs.get("include_verification"))
             self.assertEqual((), corpus_arg.verification_scenarios)
-            self.assertEqual(len(real_corpus.scenarios), len(corpus_arg.candidate_scenarios))
-            return fake_rerun
+            self.assertEqual(len(real_corpus.scenarios), len(corpus_arg.scenarios))
+            return fake_diff
+
+        def make_passed_mr(name: str) -> qualify.MeasurementResult:
+            comp = qualify.compare_samples(
+                [0.01, 0.01],
+                [0.01, 0.01],
+                minimum_samples=2,
+                maximum_regression=qualify.MAXIMUM_REGRESSION,
+            )
+            return qualify.MeasurementResult(
+                name=name,
+                argv=(),
+                requested_samples=2,
+                control_samples=(0.01, 0.01),
+                candidate_samples=(0.01, 0.01),
+                control_failures=0,
+                candidate_failures=0,
+                errors=(),
+                comparison=comp,
+                passed=True,
+            )
+
+        fake_startup = tuple(make_passed_mr(f"startup-{name}") for name, _ in qualify.STARTUP_COMMANDS)
+        fake_heavy = tuple(make_passed_mr(w.name) for p in qualify.BENCHMARK_PLANS for w in p.workloads)
+        fake_interactive = self._make_interactive_results(passed=True)
 
         out_dir = self.root / "fast-evidence"
         with (
             mock.patch.dict(_os.environ, {"FX_GOOGLE_OAUTH_CLIENT_SECRET": "top-secret"}, clear=False),
             mock.patch.object(rg.child_process, "run", side_effect=fake_child_run),
             mock.patch.object(rg.check_stable, "check_commands"),
-            mock.patch.object(rg.pgso_corpus, "run_behavior_corpus", side_effect=fake_behavior),
+            mock.patch.object(rg.pgso_differential, "run_differential_corpus", side_effect=fake_diff_run),
+            mock.patch.object(rg.qualify, "measure_startup", return_value=fake_startup),
+            mock.patch.object(rg.qualify, "measure_heavy_workloads", return_value=fake_heavy),
+            mock.patch.object(rg, "_measure_fast_interactive", return_value=(fake_interactive, {})),
         ):
             res = rg.fast_verify(
                 train_dir=train_dir,
@@ -1198,6 +1430,7 @@ class FastReleaseGuardTests(unittest.TestCase):
                 commit_sha=COMMIT,
                 version=VERSION,
                 corpus_path=rg.DEFAULT_CORPUS,
+                hyperfine=fake_hyperfine,
             )
             self.assertEqual("top-secret", _os.environ.get("FX_GOOGLE_OAUTH_CLIENT_SECRET"))
         self.assertEqual("fast", res["mode"])
@@ -1208,6 +1441,10 @@ class FastReleaseGuardTests(unittest.TestCase):
         self.assertEqual("fast-train", staged_manifest["command"])
         self.assertFalse(staged_manifest["eligible"])
         self.assertTrue(staged_manifest["fast_release"])
+        self.assertEqual("passed", staged_manifest["evidence"]["differential"]["status"])
+        self.assertEqual(len(qualify.STARTUP_COMMANDS), len(staged_manifest["evidence"]["startup"]))
+        self.assertEqual(len(fake_heavy), len(staged_manifest["evidence"]["heavy_workloads"]))
+        self.assertEqual(len(rg.FAST_INTERACTIVE_WORKLOADS), len(staged_manifest["evidence"]["interactive_workloads"]))
 
         # Substring/dev --version output must be rejected (exact match required).
         for bad_ver in (f"{VERSION}-abcdef1 (dev)\n", f"fx {VERSION}\n", f"{VERSION}0\n"):
@@ -1228,6 +1465,7 @@ class FastReleaseGuardTests(unittest.TestCase):
                         commit_sha=COMMIT,
                         version=VERSION,
                         corpus_path=rg.DEFAULT_CORPUS,
+                        hyperfine=fake_hyperfine,
                     )
 
 

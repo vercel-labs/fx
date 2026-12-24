@@ -20,21 +20,44 @@ import struct
 import sys
 import tarfile
 import tempfile
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 
 from scripts import check_stable, child_process, zig_text
 from scripts.pgso import corpus as pgso_corpus
+from scripts.pgso import differential as pgso_differential
 from scripts.pgso import distributed, model, platforms, qualify, toolchain
 from scripts.pgso.runner import entry_text, json_result, show
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS = distributed.DEFAULT_CORPUS
 DEFAULT_VERSION_FILE = REPO_ROOT / "src" / "version.zig"
+DEFAULT_ARCHIVE_RATCHET = REPO_ROOT / "scripts" / "release-archive-ratchet.json"
 
 PGSO_TARGETS = ("aarch64-linux", "x86_64-linux", "aarch64-macos")
 ALL_RELEASE_TARGETS = (*PGSO_TARGETS, "x86_64-macos")
 RELEASE_MODES = ("full", "fast")
-FAST_REQUIRED_EVIDENCE = ("identity", "runtime", "artifacts", "profile", "corpus")
+FAST_INTERACTIVE_WORKLOADS = (
+    "ff-bare",
+    "ff-pop",
+    "ask-streaming-tools",
+    "ask-file-search-edits",
+)
+FAST_REQUIRED_EVIDENCE = (
+    "identity",
+    "runtime",
+    "artifacts",
+    "profile",
+    "corpus",
+    "differential",
+    "startup",
+    "heavy_workloads",
+    "interactive_workloads",
+)
+FAST_FIRST_FRAME_RUNS = 20
+FAST_FIRST_FRAME_WARMUP = 2
+FAST_ASK_ROUNDS = 10
+FAST_ASK_WARMUP = 1
 
 ARCHIVE_TO_TARGET = {
     "fx-linux-aarch64.tar.gz": "aarch64-linux",
@@ -479,7 +502,60 @@ def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -
         failed = section.get("failed", 0)
         if not _is_exact_int(failed, 0):
             errors.append(f"{label}: evidence.{key}.failed is {failed!r}, expected 0")
+        if "mismatches" in section and not _is_exact_int(section.get("mismatches"), 0):
+            errors.append(
+                f"{label}: evidence.{key}.mismatches is {section.get('mismatches')!r}, expected 0"
+            )
     return errors
+
+
+def load_archive_ratchet(ratchet_path: pathlib.Path = DEFAULT_ARCHIVE_RATCHET) -> tuple[str, dict[str, int]]:
+    doc = _load_json(ratchet_path, "release archive ratchet")
+    baseline = doc.get("baseline_release")
+    if not isinstance(baseline, str) or not baseline.strip():
+        raise ReleaseGuardError(f"release archive ratchet missing baseline_release: {ratchet_path}")
+    raw_archives = doc.get("archives")
+    if not isinstance(raw_archives, dict) or not raw_archives:
+        raise ReleaseGuardError(f"release archive ratchet missing archives mapping: {ratchet_path}")
+    archives: dict[str, int] = {}
+    for name, limit in raw_archives.items():
+        if not isinstance(name, str) or not name or type(limit) is not int or limit <= 0:
+            raise ReleaseGuardError(
+                f"release archive ratchet has invalid entry {name!r}: {limit!r}"
+            )
+        archives[name] = limit
+    return baseline.strip(), archives
+
+
+def check_archive_ratchet(
+    archive_path: pathlib.Path,
+    archive_name: str | None = None,
+    *,
+    ratchet_path: pathlib.Path = DEFAULT_ARCHIVE_RATCHET,
+) -> dict[str, object]:
+    name = archive_name or archive_path.name
+    if not model.checked_is_file(archive_path):
+        raise ReleaseGuardError(f"{name}: archive does not exist: {archive_path}")
+    baseline, limits = load_archive_ratchet(ratchet_path)
+    if name not in limits:
+        raise ReleaseGuardError(
+            f"{name}: not listed in release archive ratchet {ratchet_path} ({sorted(limits)})"
+        )
+    max_bytes = limits[name]
+    actual_bytes = archive_path.stat().st_size
+    if actual_bytes > max_bytes:
+        raise ReleaseGuardError(
+            f"{name}: archive size {actual_bytes:,} B exceeds previous release {baseline} "
+            f"ratchet {max_bytes:,} B (+{actual_bytes - max_bytes:,} B)"
+        )
+    return {
+        "status": "passed",
+        "archive": name,
+        "baseline_release": baseline,
+        "size_bytes": actual_bytes,
+        "max_bytes": max_bytes,
+        "headroom_bytes": max_bytes - actual_bytes,
+    }
 
 
 _SUPPLEMENT_SHA_FIELDS = (
@@ -692,13 +768,31 @@ def verify_manifest(
         errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label))
         errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label))
 
-    if mode == "full":
-        startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
-        heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
-        errors.extend(_check_measurements_section(evidence.get("startup"), "startup", startup_names, label))
-        errors.extend(_check_measurements_section(evidence.get("heavy_workloads"), "heavy_workloads", heavy_names, label))
-    else:
+    startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
+    heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
+    errors.extend(_check_measurements_section(evidence.get("startup"), "startup", startup_names, label))
+    errors.extend(_check_measurements_section(evidence.get("heavy_workloads"), "heavy_workloads", heavy_names, label))
+    if mode == "fast":
         errors.extend(_check_profile_supplements(evidence.get("profile"), label))
+        errors.extend(
+            _check_measurements_section(
+                evidence.get("interactive_workloads"),
+                "interactive_workloads",
+                FAST_INTERACTIVE_WORKLOADS,
+                label,
+            )
+        )
+        diff_sec = evidence.get("differential")
+        if not isinstance(diff_sec, dict):
+            errors.append(f"{label}: evidence.differential is missing")
+        else:
+            passed = diff_sec.get("passed")
+            if type(passed) is not int or passed <= 0:
+                errors.append(f"{label}: evidence.differential.passed must be a positive int, got {passed!r}")
+            if not _is_exact_int(diff_sec.get("mismatches"), 0):
+                errors.append(
+                    f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
+                )
 
     errors.extend(_check_optional_guard_sections(evidence, label))
     return cand_sha, cand_size, errors
@@ -767,6 +861,349 @@ def _sanitized_fast_env(home: pathlib.Path) -> dict[str, str]:
     return env
 
 
+def _time_command(
+    argv: Sequence[str | pathlib.Path],
+    *,
+    cwd: pathlib.Path,
+    env: Mapping[str, str] | None,
+    timeout_s: float,
+) -> float:
+    start = time.perf_counter()
+    proc = child_process.run(list(argv), cwd=cwd, env=dict(env) if env is not None else None, text=True, timeout_s=timeout_s)
+    elapsed = time.perf_counter() - start
+    if proc.returncode != 0:
+        raise ReleaseGuardError(f"timed command failed (exit {proc.returncode}): {argv[0]}: {proc.stderr[:300]}")
+    return elapsed
+
+
+def _measure_interleaved_pair(
+    *,
+    name: str,
+    control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    rounds: int,
+    warmup: int,
+    runner: Callable[[pathlib.Path], float],
+    aa_control_binary: pathlib.Path | None = None,
+    maximum_regression: float = qualify.MAXIMUM_REGRESSION,
+) -> qualify.MeasurementResult:
+    arms: list[tuple[str, pathlib.Path]] = [("control", control_binary)]
+    if aa_control_binary is not None:
+        arms.append(("aa", aa_control_binary))
+    arms.append(("candidate", candidate_binary))
+    for _ in range(warmup):
+        for _label, binary in arms:
+            runner(binary)
+    samples: dict[str, list[float]] = {label: [] for label, _ in arms}
+    for round_index in range(rounds):
+        shift = round_index % len(arms)
+        rotated = arms[shift:] + arms[:shift]
+        for label, binary in rotated:
+            samples[label].append(runner(binary))
+    comparison = qualify.compare_samples(
+        samples["control"],
+        samples["candidate"],
+        minimum_samples=rounds,
+        maximum_regression=maximum_regression,
+    )
+    return qualify.MeasurementResult(
+        name=name,
+        argv=(),
+        requested_samples=rounds,
+        control_samples=tuple(samples["control"]),
+        candidate_samples=tuple(samples["candidate"]),
+        control_failures=0,
+        candidate_failures=0,
+        errors=(),
+        comparison=comparison,
+        passed=comparison.passed,
+    )
+
+
+def _discover_train_heavy_pairs(
+    train_dir: pathlib.Path,
+    profile_evidence: object,
+    target: str,
+) -> dict[str, qualify.BenchmarkPair]:
+    if not isinstance(profile_evidence, dict):
+        raise ReleaseGuardError(f"{target}: train manifest missing evidence.profile")
+    supplements = profile_evidence.get("supplements")
+    if not isinstance(supplements, dict):
+        raise ReleaseGuardError(f"{target}: train manifest missing evidence.profile.supplements")
+    pairs: dict[str, qualify.BenchmarkPair] = {}
+    for plan in qualify.BENCHMARK_PLANS:
+        entry = supplements.get(plan.selector)
+        if not isinstance(entry, dict):
+            raise ReleaseGuardError(f"{target}: missing supplement evidence for {plan.selector}")
+        root = train_dir / "heavy" / plan.selector
+        control_bin = root / "external-control" / plan.profile_module
+        candidate_bin = root / "candidate" / plan.profile_module
+        for label, path, sha_key in (
+            ("control", control_bin, "control_sha256"),
+            ("candidate", candidate_bin, "candidate_sha256"),
+        ):
+            if not model.checked_is_file(path):
+                raise ReleaseGuardError(f"{target}: missing trained heavy benchmark {plan.selector} {label}: {path}")
+            actual_sha = model.sha256_file(path)
+            expected_sha = entry.get(sha_key)
+            if actual_sha != expected_sha:
+                raise ReleaseGuardError(
+                    f"{target}: heavy benchmark {plan.selector} {label} SHA-256 {actual_sha} != manifest {expected_sha!r}"
+                )
+        pairs[plan.selector] = qualify.BenchmarkPair(
+            selector=plan.selector,
+            control_binary=control_bin.resolve(),
+            candidate_binary=candidate_bin.resolve(),
+            bitcode_sha256=str(entry["bitcode_sha256"]),
+            merged_raw_profiles=int(entry["merged_raw_profiles"]),
+        )
+    return pairs
+
+
+def _measure_first_frame_case(
+    *,
+    name: str,
+    control_binary: pathlib.Path,
+    aa_control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    work_dir: pathlib.Path,
+    is_bare: bool,
+    runs: int = FAST_FIRST_FRAME_RUNS,
+    warmup: int = FAST_FIRST_FRAME_WARMUP,
+) -> tuple[qualify.MeasurementResult, dict[str, object]]:
+    home = work_dir / f"{name}-home"
+    ws = work_dir / f"{name}-ws"
+    home.mkdir(parents=True, exist_ok=True)
+    ws.mkdir(parents=True, exist_ok=True)
+    env = _sanitized_fast_env(home)
+    env["FX_TEST_SKIP_ONBOARDING"] = "1"
+    if is_bare:
+        env.pop("FX_HOME", None)
+    if not is_bare:
+        fixture = child_process.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "benchmarks" / "session_list_fixture.py"),
+                "--home",
+                str(home),
+                "--workspace",
+                str(ws),
+                "--sessions",
+                "40",
+                "--log-size",
+                "4096",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            text=True,
+            timeout_s=60.0,
+        )
+        if fixture.returncode != 0:
+            raise ReleaseGuardError(f"{name}: session fixture failed: {fixture.stderr[:300]}")
+        fx_dir = home / ".fx"
+        fx_dir.mkdir(parents=True, exist_ok=True)
+        (fx_dir / "settings.json").write_text(
+            json.dumps({
+                "auto_upgrade": False,
+                "effort": "high",
+                "model": "anthropic/claude-opus-4.7",
+                "permission_mode": "auto",
+                "workspaces": {str(ws): {"effort": "medium", "model": "openai/gpt-5.4"}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (fx_dir / "mcp.json").write_text(
+            json.dumps({
+                "mcpServers": {
+                    "local_tool": {"command": "echo", "args": ["ok"]},
+                    "remote_docs": {"url": "http://127.0.0.1:9/mcp"},
+                }
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (ws / ".fx.json").write_text(
+            json.dumps({"mcpServers": {"workspace_tool": {"command": "echo", "args": ["ws"]}}}) + "\n",
+            encoding="utf-8",
+        )
+        skill_dir = fx_dir / "skills" / "startup-probe-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: startup-probe-skill\ndescription: Synthetic skill.\n---\nBody.\n",
+            encoding="utf-8",
+        )
+
+    aa_record: dict[str, object] = {}
+
+    def attempt(attempt_logs: pathlib.Path) -> qualify.MeasurementResult:
+        attempt_logs.mkdir(parents=True, exist_ok=True)
+        jout = attempt_logs / f"{name}.json"
+        ff_argv: list[str] = [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks" / "first_frame.py"),
+            "--cwd",
+            str(home if is_bare else ws),
+            "--runs",
+            str(runs),
+            "--warmup",
+            str(warmup),
+            "--window",
+            "0.25",
+            "--json",
+            str(jout),
+            "--binary",
+            str(control_binary),
+            "--binary",
+            str(aa_control_binary),
+            "--binary",
+            str(candidate_binary),
+        ]
+        if is_bare:
+            ff_argv.append("--isolated-home")
+            ff_argv.extend(["--env", "FX_TEST_SKIP_ONBOARDING=1"])
+        else:
+            for key in ("HOME", "FX_HOME", "FX_AUTO_UPGRADE", "FX_DISABLE_KEYCHAIN", "FX_SOUND", "FX_TEST_SKIP_ONBOARDING"):
+                if key in env:
+                    ff_argv.extend(["--env", f"{key}={env[key]}"])
+        proc = child_process.run(ff_argv, cwd=REPO_ROOT, env=env, text=True, timeout_s=300.0)
+        if proc.returncode != 0 or not model.checked_is_file(jout):
+            raise ReleaseGuardError(f"{name}: first_frame.py failed (exit {proc.returncode}): {proc.stderr[:300]}")
+        doc = _load_json(jout, f"{name} first_frame output")
+        raw_samples = doc.get("samples")
+        if not isinstance(raw_samples, dict):
+            raise ReleaseGuardError(f"{name}: first_frame.py missing samples")
+
+        def extract(path: pathlib.Path) -> list[float]:
+            rows = raw_samples.get(os.path.abspath(str(path))) or raw_samples.get(str(path))
+            if not isinstance(rows, list):
+                raise ReleaseGuardError(f"{name}: missing first_frame samples for {path}")
+            vals = [float(r["first_frame_ms"]) / 1000.0 for r in rows if isinstance(r, dict) and r.get("first_frame_ms") is not None]
+            if len(vals) < runs:
+                raise ReleaseGuardError(f"{name}: incomplete first_frame samples for {path}: {len(vals)}/{runs}")
+            return vals
+
+        ctrl_s = extract(control_binary)
+        aa_s = extract(aa_control_binary)
+        cand_s = extract(candidate_binary)
+        comp = qualify.compare_samples(
+            ctrl_s,
+            cand_s,
+            minimum_samples=runs,
+            maximum_regression=qualify.MAXIMUM_REGRESSION,
+        )
+        aa_comp = qualify.compare_samples(
+            ctrl_s,
+            aa_s,
+            minimum_samples=runs,
+            maximum_regression=qualify.MAXIMUM_REGRESSION,
+        )
+        aa_record.clear()
+        aa_record.update(dataclasses.asdict(aa_comp))
+        return qualify.MeasurementResult(
+            name=name,
+            argv=(),
+            requested_samples=runs,
+            control_samples=tuple(ctrl_s),
+            candidate_samples=tuple(cand_s),
+            control_failures=0,
+            candidate_failures=0,
+            errors=(),
+            comparison=comp,
+            passed=comp.passed,
+        )
+
+    result = qualify._measure_with_one_retry(attempt, work_dir / "logs" / name)
+    return result, aa_record
+
+
+def _measure_fast_interactive(
+    *,
+    control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    bun: pathlib.Path | str,
+) -> tuple[list[dict[str, object]], dict[str, dict[str, object]]]:
+    model.make_folder(output_dir, "fast interactive speed folder")
+    aa_copy = output_dir / "binaries" / "control_aa"
+    model.make_folder(aa_copy.parent, "fast A/A control folder")
+    model.copy_executable(control_binary, aa_copy, "control binary", "A/A control copy")
+
+    results: list[qualify.MeasurementResult] = []
+    aa_noise: dict[str, dict[str, object]] = {}
+
+    for name, is_bare in (("ff-bare", True), ("ff-pop", False)):
+        res, aa_rec = _measure_first_frame_case(
+            name=name,
+            control_binary=control_binary,
+            aa_control_binary=aa_copy,
+            candidate_binary=candidate_binary,
+            work_dir=output_dir / name,
+            is_bare=is_bare,
+        )
+        results.append(res)
+        aa_noise[name] = aa_rec
+
+    workloads_dir = REPO_ROOT / "scripts" / "pgso" / "workloads"
+    wl_env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "AI_GATEWAY_", "TMUX"))}
+    wl_env["FX_SOUND"] = "0"
+    for name, script in (
+        ("ask-streaming-tools", "./streaming-tools.ts"),
+        ("ask-file-search-edits", "./file-search-edits.ts"),
+    ):
+        aa_rec: dict[str, object] = {}
+
+        def run_ask(attempt_logs: pathlib.Path, _name: str = name, _script: str = script, _aa: dict[str, object] = aa_rec) -> qualify.MeasurementResult:
+            attempt_logs.mkdir(parents=True, exist_ok=True)
+            arms = (("control", control_binary), ("aa", aa_copy), ("candidate", candidate_binary))
+            for _ in range(FAST_ASK_WARMUP):
+                for _lbl, b in arms:
+                    _time_command([str(bun), "run", _script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
+            bucket: dict[str, list[float]] = {lbl: [] for lbl, _ in arms}
+            for r in range(FAST_ASK_ROUNDS):
+                shift = r % len(arms)
+                for lbl, b in arms[shift:] + arms[:shift]:
+                    bucket[lbl].append(
+                        _time_command([str(bun), "run", _script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
+                    )
+            comp = qualify.compare_samples(
+                bucket["control"],
+                bucket["candidate"],
+                minimum_samples=FAST_ASK_ROUNDS,
+                maximum_regression=qualify.MAXIMUM_REGRESSION,
+            )
+            aa_comp = qualify.compare_samples(
+                bucket["control"],
+                bucket["aa"],
+                minimum_samples=FAST_ASK_ROUNDS,
+                maximum_regression=qualify.MAXIMUM_REGRESSION,
+            )
+            _aa.clear()
+            _aa.update(dataclasses.asdict(aa_comp))
+            return qualify.MeasurementResult(
+                name=_name,
+                argv=(),
+                requested_samples=FAST_ASK_ROUNDS,
+                control_samples=tuple(bucket["control"]),
+                candidate_samples=tuple(bucket["candidate"]),
+                control_failures=0,
+                candidate_failures=0,
+                errors=(),
+                comparison=comp,
+                passed=comp.passed,
+            )
+
+        res = qualify._measure_with_one_retry(run_ask, output_dir / "logs" / name)
+        results.append(res)
+        aa_noise[name] = aa_rec
+
+    qualify.require_measurements_passed("interactive", results)
+    payload = qualify.measurement_payload(results)
+    for item in payload:
+        item_name = str(item.get("name"))
+        if item_name in aa_noise:
+            item["aa_noise"] = aa_noise[item_name]
+    return payload, aa_noise
+
+
 def fast_verify(
     *,
     train_dir: pathlib.Path,
@@ -776,9 +1213,12 @@ def fast_verify(
     version: str,
     corpus_path: pathlib.Path = DEFAULT_CORPUS,
     bun: pathlib.Path | str = "bun",
+    hyperfine: pathlib.Path | str = "hyperfine",
 ) -> dict[str, object]:
-    """Verify a `scripts.pgso train` candidate for fast release and stage its
-    immutable evidence directory (`candidate/fx` + `manifest.json`)."""
+    """Verify a `scripts.pgso train` candidate for fast release (differential
+    corpus parity + interleaved startup/heavy/interactive speed gate with A/A
+    control) and stage its immutable evidence directory (`candidate/fx` +
+    `manifest.json`)."""
     if target not in PGSO_TARGETS:
         raise ReleaseGuardError(f"unsupported PGSO target {target!r}")
     commit = require_commit_sha(commit_sha)
@@ -790,6 +1230,9 @@ def fast_verify(
     candidate_src = train_dir / "candidate" / "fx"
     if not model.checked_is_file(candidate_src):
         raise ReleaseGuardError(f"{target}: trained candidate binary does not exist: {candidate_src}")
+    control_src = train_dir / "control" / "bin" / "fx"
+    if not model.checked_is_file(control_src):
+        raise ReleaseGuardError(f"{target}: trained control binary does not exist: {control_src}")
 
     errors: list[str] = []
     if not _is_exact_int(train_manifest.get("schema_version"), 1):
@@ -836,6 +1279,9 @@ def fast_verify(
     if errors:
         raise ReleaseGuardError("; ".join(errors))
 
+    heavy_pairs = _discover_train_heavy_pairs(train_dir, evidence.get("profile"), target)
+    hyperfine_bin = model.resolve_executable(str(hyperfine), "hyperfine", "hyperfine")
+
     if model.present(output_dir):
         if not output_dir.is_dir() or any(output_dir.iterdir()):
             raise ReleaseGuardError(f"{target}: fast-verify output directory must be fresh/empty: {output_dir}")
@@ -845,7 +1291,8 @@ def fast_verify(
     saved_secret = os.environ.pop("FX_GOOGLE_OAUTH_CLIENT_SECRET", None)
     try:
         with tempfile.TemporaryDirectory(prefix="fx-fast-verify-") as tmp:
-            home = pathlib.Path(tmp) / "home"
+            tmp_path = pathlib.Path(tmp)
+            home = tmp_path / "home"
             home.mkdir(mode=0o700)
             env = _sanitized_fast_env(home)
 
@@ -861,30 +1308,81 @@ def fast_verify(
             if help_run.returncode != 0 or help_run.stderr or not help_run.stdout.strip():
                 raise ReleaseGuardError(f"{target}: help failed (exit {help_run.returncode}): {help_run.stderr}")
 
-            stable_home = pathlib.Path(tmp) / "stable-home"
+            stable_home = tmp_path / "stable-home"
             stable_home.mkdir(mode=0o700)
             try:
                 check_stable.check_commands(candidate_src.resolve(), stable_home)
             except ValueError as error:
                 raise ReleaseGuardError(f"{target}: check_stable failed: {error}") from error
 
-            rerun_dir = pathlib.Path(tmp) / "corpus-rerun"
+            # 1. Differential check (control vs candidate) on the 18 training scenarios.
             training_only = dataclasses.replace(corpus, verification_scenarios=())
-            control_src = train_dir / "control" / "bin" / "fx"
-            control_bin = control_src if model.checked_is_file(control_src) else None
-            rerun_result = pgso_corpus.run_behavior_corpus(
+            diff_res = pgso_differential.run_differential_corpus(
                 training_only,
+                control_src.resolve(),
                 candidate_src.resolve(),
-                rerun_dir,
+                tmp_path / "differential",
                 bun=bun,
-                control_binary=control_bin.resolve() if control_bin is not None else None,
+                include_verification=False,
             )
-            if rerun_result.passed != len(corpus.scenarios) or rerun_result.failed != 0 or rerun_result.skipped != 0:
+            diff_mismatches = sum(len(r.mismatches) for r in diff_res.results)
+            if (
+                diff_res.status != "passed"
+                or diff_res.passed != len(corpus.scenarios)
+                or diff_res.failed != 0
+                or diff_mismatches != 0
+            ):
+                bad = next((r for r in diff_res.results if r.status != "passed"), None)
+                detail = f": {bad.error}" if bad and bad.error else ""
                 raise ReleaseGuardError(
-                    f"{target}: fast corpus rerun failed "
-                    f"(passed={rerun_result.passed}, failed={rerun_result.failed}, skipped={rerun_result.skipped}, "
-                    f"expected={len(corpus.scenarios)})"
+                    f"{target}: fast differential check failed "
+                    f"(passed={diff_res.passed}, failed={diff_res.failed}, "
+                    f"mismatches={diff_mismatches}, expected={len(corpus.scenarios)}){detail}"
                 )
+
+            # 2. Inline speed gate (full Measure thresholds + 1 retry + A/A noise):
+            #    startup (help/version/status/sessions), 3 heavy benchmarks,
+            #    first-frame bare/pop, and 2 fx ask workloads.
+            startup_results = qualify.measure_startup(
+                repo_root=REPO_ROOT,
+                control_binary=control_src.resolve(),
+                candidate_binary=candidate_src.resolve(),
+                hyperfine_binary=hyperfine_bin,
+                output_dir=tmp_path / "measure-startup",
+                samples=qualify.TAIL_SAMPLES,
+                timeout_s=60.0,
+                retry_speed_failures=True,
+            )
+            qualify.require_measurements_passed("startup", startup_results)
+
+            startup_aa_results = qualify.measure_startup(
+                repo_root=REPO_ROOT,
+                control_binary=control_src.resolve(),
+                candidate_binary=control_src.resolve(),
+                hyperfine_binary=hyperfine_bin,
+                output_dir=tmp_path / "measure-startup-aa",
+                samples=qualify.MINIMUM_SAMPLES,
+                timeout_s=60.0,
+                retry_speed_failures=False,
+            )
+
+            heavy_results = qualify.measure_heavy_workloads(
+                toolchain=None,
+                repo_root=REPO_ROOT,
+                output_dir=tmp_path / "measure-heavy",
+                samples=qualify.MINIMUM_SAMPLES,
+                timeout_s=600.0,
+                prebuilt_pairs=heavy_pairs,
+                hyperfine_binary=hyperfine_bin,
+            )
+            qualify.require_measurements_passed("heavy", heavy_results)
+
+            interactive_payload, interactive_aa = _measure_fast_interactive(
+                control_binary=control_src.resolve(),
+                candidate_binary=candidate_src.resolve(),
+                output_dir=tmp_path / "measure-interactive",
+                bun=bun,
+            )
     finally:
         if saved_secret is not None:
             os.environ["FX_GOOGLE_OAUTH_CLIENT_SECRET"] = saved_secret
@@ -901,7 +1399,29 @@ def fast_verify(
         "manifest_sha256": corpus.manifest_sha256,
         "intentional_exclusions": corpus.intentional_exclusions,
         "training": training_corpus,
-        "candidate": dataclasses.asdict(rerun_result),
+        "candidate": {
+            "passed": diff_res.passed,
+            "failed": diff_res.failed,
+            "skipped": 0,
+            "results": [
+                {"name": r.name, "status": r.status, "elapsed_seconds": r.candidate_elapsed_seconds}
+                for r in diff_res.results
+            ],
+        },
+    }
+    fast_evidence["differential"] = {
+        "status": diff_res.status,
+        "passed": diff_res.passed,
+        "failed": diff_res.failed,
+        "mismatches": diff_mismatches,
+        "results": [dataclasses.asdict(r) for r in diff_res.results],
+    }
+    fast_evidence["startup"] = qualify.measurement_payload(startup_results)
+    fast_evidence["heavy_workloads"] = qualify.measurement_payload(heavy_results)
+    fast_evidence["interactive_workloads"] = interactive_payload
+    fast_evidence["aa_noise"] = {
+        "startup": qualify.measurement_payload(startup_aa_results),
+        "interactive": interactive_aa,
     }
     fast_manifest = {
         "schema_version": 1,
@@ -1131,6 +1651,7 @@ def check_release(
     proofs_dir: pathlib.Path | None = None,
     intel_sha256: str | None = None,
     mode: str = "full",
+    archive_ratchet_path: pathlib.Path | None = DEFAULT_ARCHIVE_RATCHET,
 ) -> dict[str, object]:
     if mode not in RELEASE_MODES:
         raise ReleaseGuardError(f"unsupported release mode {mode!r}")
@@ -1171,6 +1692,11 @@ def check_release(
             continue
         archive_sha, sha_errors = _verify_sha256_file(archive_path, archives_dir / f"{archive_name}.sha256")
         errors.extend(sha_errors)
+        if archive_ratchet_path is not None:
+            try:
+                check_archive_ratchet(archive_path, archive_name, ratchet_path=archive_ratchet_path)
+            except ReleaseGuardError as error:
+                errors.append(str(error))
 
         fx_bytes, tar_errors = _extract_archive_fx(archive_path)
         errors.extend(tar_errors)
@@ -1311,7 +1837,14 @@ def _parser() -> argparse.ArgumentParser:
     fast.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
     fast.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     fast.add_argument("--bun", default="bun")
+    fast.add_argument("--hyperfine", default="hyperfine")
     fast.add_argument("--json", action="store_true")
+
+    archive = sub.add_parser("check-archive", help="verify a .tar.gz archive does not exceed the previous release ratchet")
+    archive.add_argument("--archive", required=True, type=pathlib.Path)
+    archive.add_argument("--name", default=None)
+    archive.add_argument("--ratchet", type=pathlib.Path, default=DEFAULT_ARCHIVE_RATCHET)
+    archive.add_argument("--json", action="store_true")
 
     binary = sub.add_parser("check-binary", help="verify binary format, markers, and PGSO ceiling without executing it")
     binary.add_argument("--binary", required=True, type=pathlib.Path)
@@ -1372,6 +1905,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 version=_resolve_version(arguments),
                 corpus_path=arguments.corpus,
                 bun=arguments.bun,
+                hyperfine=arguments.hyperfine,
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
@@ -1380,6 +1914,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sys.stdout,
                     f"release_guard: {result['target']} fast-release candidate verified "
                     f"({result['size_bytes']:,} B, sha256={str(result['sha256'])[:12]})\n",
+                )
+        elif arguments.command == "check-archive":
+            result = check_archive_ratchet(
+                arguments.archive,
+                arguments.name,
+                ratchet_path=arguments.ratchet,
+            )
+            if arguments.json:
+                show(sys.stdout, json_result(result, indent=2, sort_keys=True))
+            else:
+                show(
+                    sys.stdout,
+                    f"release_guard: {result['archive']} within {result['baseline_release']} ratchet "
+                    f"({result['size_bytes']:,} B <= {result['max_bytes']:,} B, "
+                    f"headroom {result['headroom_bytes']:,} B)\n",
                 )
         elif arguments.command == "check-binary":
             result = check_binary_only(
