@@ -464,8 +464,7 @@ pub const Parser = struct {
         // `;2`) can still be our CPR reply; other columns like `\x1b[3;9` must
         // fall through to normal invalidation so non-CPR sequences stay verbatim.
         if (semi_opt) |semi| {
-            const col_part = params[semi + 1 ..];
-            if (!(col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2"))) {
+            if (!isTaggedColumnPrefix(params[semi + 1 ..])) {
                 return false;
             }
         }
@@ -1011,6 +1010,10 @@ pub fn isTaggedPrivateResponse(bytes: []const u8) bool {
     };
 }
 
+fn isTaggedColumnPrefix(col_part: []const u8) bool {
+    return col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2");
+}
+
 /// Whether `bytes` is an incomplete prefix of a tagged private DECXCPR reply
 /// (`ESC [ ? <digits> [; [1|2]]`), restricting post-`;` digits to tag columns 1
 /// and 2 (`RULES.md` R1.8, R4.1).
@@ -1019,8 +1022,7 @@ pub fn isTaggedPrivateResponsePrefix(bytes: []const u8) bool {
     if (classifyPrivateCandidate(bytes) != .prefix) return false;
     const params = bytes[3..];
     if (std.mem.findScalar(u8, params, ';')) |semi| {
-        const col_part = params[semi + 1 ..];
-        return col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2");
+        return isTaggedColumnPrefix(params[semi + 1 ..]);
     }
     return true;
 }

@@ -1048,4 +1048,89 @@ describe.skipIf(typeof Bun.Terminal !== "function")("expected DECXCPR after resi
     },
     TIMEOUT,
   );
+
+  test(
+    "outside fuzz (fixed seed): random and split unsolicited private CSI replies never approve or crash real fx",
+    async () => {
+      // Deterministic PRNG (mulberry32) so failures replay identically across runs.
+      const SEED = 75282026;
+      const CASES = 24;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+      const waitMs = async (ms: number, exited: Promise<number>) => {
+        const target = Date.now() + ms;
+        await waitFor(() => Date.now() >= target, `fuzz pause ${ms}ms`, exited, ms + 2_000);
+      };
+
+      const privateTokens = [
+        "\x1b[?3;1R", "\x1b[?3;2R", "\x1b[?3;3R", "\x1b[?55;1R", "\x1b[?55;21R",
+        "\x1b[?55;1;1R", "\x1b[?0;1R", "\x1b[?99999;2R", "\x1b[?3;",
+        "\x1b[?", "\x1b[?62;322c", "\x1b[?997;31n", "\x1b[?997;", "\x1b[?62;",
+        "\x1b[?5522;3$y",
+      ] as const;
+
+      for (let i = 0; i < CASES; i += 1) {
+        const forbidden = `fuzz_forbidden_${i}.txt`;
+        const ctx = await startDirectPty({
+          args: ["--ask"],
+          replies: [
+            () => fakeShellRun(`fuzz_cmd_${i}`, `touch ${forbidden}`),
+            () => fakeGatewayFinalText("done"),
+          ],
+        });
+        try {
+          await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+          const askMark = ptyOutput.length;
+          write("go\r");
+          await waitFor(
+            () => ctx.hasFrame(ptyOutput.slice(askMark), "Allow once") || ctx.hasFrame(ptyOutput.slice(askMark), "Yes"),
+            "approval prompt",
+            ptyFx!.exited,
+            SHORT_WAIT_MS,
+          );
+          const nToks = randInt(1, 3);
+          let payload = "";
+          for (let k = 0; k < nToks; k += 1) payload += pick(privateTokens);
+          payload += "\r";
+          const splitAt = randInt(1, payload.length - 1);
+          const gapMs = pick([0, 10, 30, 60]);
+          const probesBefore = ctx.privateQueries();
+          const diag = `seed=${SEED} case=${i} payload=${JSON.stringify(payload)} splitAt=${splitAt} gapMs=${gapMs}`;
+
+          if (gapMs === 0) {
+            write(payload);
+          } else {
+            write(payload.slice(0, splitAt));
+            await waitMs(gapMs, ptyFx!.exited);
+            write(payload.slice(splitAt));
+          }
+          await waitMs(80, ptyFx!.exited);
+          expect(ctx.privateQueries(), diag).toBe(probesBefore);
+          expect(existsSync(join(ctx.workspace, forbidden)), diag).toBe(false);
+          expect(ptyFx!.exitCode, diag).toBeNull();
+          expect(existsSync(join(root!, "home", ".fx", "diagnostics", "last-crash.jsonl")), diag).toBe(false);
+        } finally {
+          ptyFx?.kill();
+          await ptyFx?.exited;
+          ptyFx = null;
+          traceWatcher?.close();
+          traceWatcher = null;
+          ptyOutput = "";
+          tracePath = "";
+          gateway?.stop();
+          gateway = null;
+          if (root) rmSync(root, { recursive: true, force: true });
+          root = null;
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
 });
