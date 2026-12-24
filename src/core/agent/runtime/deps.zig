@@ -11,6 +11,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const language_script = @import("../../shared/language_script.zig");
 const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
@@ -379,6 +380,12 @@ pub const AgentRuntimeDeps = struct {
     /// Told when a response byte of one of the turn's model requests comes back
     /// (`WorkerRuntime.confirmModelRequest`).
     confirm_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
+    /// Mirrors raw assistant bytes while held by the response-language gate so
+    /// the single exit-flush owner can decide and print eligible text on exit.
+    note_held_language_chunk: ?*const fn (ctx: *anyopaque, expected: ?language_script.Script, chunk: []const u8) void = null,
+    /// Clears the mirrored response-language-held buffer once accepted, dropped,
+    /// retried, or finalized.
+    clear_held_language_text: ?*const fn (ctx: *anyopaque) void = null,
     /// Set only by a host whose subagents' reports and messages reach this
     /// agent's worker through a hand-off that the worker cannot see, as the
     /// TUI's main loop is. Called as an empty reply's step ends, with no lock
@@ -486,6 +493,9 @@ pub const AgentRuntimeDeps = struct {
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.
     cache_warmer: ?*cache_warmer.Warmer = null,
+    /// `SessionRuntime.warmingEpoch` captured when the turn was queued; a
+    /// completion whose epoch no longer matches is ignored by `Warmer.arm`.
+    cache_warmer_epoch: u64 = 0,
     /// Saves the turn's prompt images in the session before its first
     /// request is built, so the note naming each saved file is true when
     /// that request is sent (D89). It sets `blob_path`, allocated with

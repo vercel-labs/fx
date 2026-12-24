@@ -264,7 +264,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         return err;
     };
     signalConsumed(transport, opened.handle, request, completed.completed.completion);
-    return completed;
+    return completed.removedBlockAsRefusal(alloc);
 }
 
 pub const OpenedPost = struct {
@@ -879,7 +879,7 @@ fn pulse(value: ?stream_provider.CooperativePulse) !void {
 
 pub fn deadlineExpired(deadline: ?std.Io.Clock.Timestamp) bool {
     const value = deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), value.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, value);
 }
 

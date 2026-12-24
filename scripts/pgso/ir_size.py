@@ -219,6 +219,7 @@ COLD_RODATA_MIN_CONST_BYTES = 16
 COLD_RODATA_MAX_ALIGN = 16
 COLD_RODATA_PAGE_ALIGN_DARWIN = 16384
 COLD_RODATA_PAGE_ALIGN_ELF = 65536
+COLD_RODATA_PAGE_ALIGN_ELF_X86_64 = 4096
 COLD_RODATA_SECTION_DARWIN = b"__DATA,__pgso_rodata,zerofill"
 COLD_RODATA_SECTION_ELF = b".bss.pgso_rodata"
 _I32_MIN = -(1 << 31)
@@ -4896,7 +4897,12 @@ def compress_cold_rodata(
     raw_target = llvm.GetTarget(mod)
     target_str = raw_target.decode("utf-8", errors="replace").lower() if raw_target else ""
     is_darwin = ("apple" in target_str) or ("darwin" in target_str) or ("macho" in target_str)
-    page_align = COLD_RODATA_PAGE_ALIGN_DARWIN if is_darwin else COLD_RODATA_PAGE_ALIGN_ELF
+    if is_darwin:
+        page_align = COLD_RODATA_PAGE_ALIGN_DARWIN
+    elif target_str.startswith("x86_64"):
+        page_align = COLD_RODATA_PAGE_ALIGN_ELF_X86_64
+    else:
+        page_align = COLD_RODATA_PAGE_ALIGN_ELF
     bss_section = COLD_RODATA_SECTION_DARWIN if is_darwin else COLD_RODATA_SECTION_ELF
 
     has_any_relocs = any(c["relocs"] for c in candidates)

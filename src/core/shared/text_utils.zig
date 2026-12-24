@@ -3877,6 +3877,72 @@ pub fn hostHoldsKey(host: []const u8) bool {
     return hostLabelHoldsKey(host[start..]);
 }
 
+/// Whether `value` holds a credential token on its own, a cut-short secret, a
+/// case-insensitive `bearer` scheme followed by whitespace and a token, or a
+/// key-bearing segment starting at byte 0 or immediately after a common
+/// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
+/// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
+/// one place (R1.8, R4.8).
+pub fn textHoldsDelimitedKey(value: []const u8) bool {
+    if (value.len == 0) return false;
+    if (hasSecretTokenCutShort(value)) return true;
+    if (hostHoldsKey(value)) return true;
+    for (value, 0..) |byte, at| {
+        if (at == 0 or !std.ascii.isAlphanumeric(value[at - 1])) {
+            const scheme_len: ?usize = if (std.ascii.startsWithIgnoreCase(value[at..], "bearer"))
+                "bearer".len
+            else if (std.ascii.startsWithIgnoreCase(value[at..], "basic"))
+                "basic".len
+            else
+                null;
+            if (scheme_len) |slen| {
+                var pos = at + slen;
+                const ws_start = pos;
+                while (pos < value.len and (value[pos] == ' ' or value[pos] == '\t' or value[pos] < 0x20 or value[pos] == 0x7f)) : (pos += 1) {}
+                if (pos > ws_start and pos < value.len) {
+                    var tok_len: usize = 0;
+                    while (pos + tok_len < value.len and !std.ascii.isWhitespace(value[pos + tok_len]) and value[pos + tok_len] >= 0x20 and value[pos + tok_len] != 0x7f) : (tok_len += 1) {}
+                    if (tok_len >= 1) return true;
+                }
+            }
+        }
+        if (at + 1 >= value.len) break;
+        const is_delim = switch (byte) {
+            '-', '_', ':', '/', '=', '?', '&', ',', ' ', '\t', '\r', '\n' => true,
+            else => false,
+        };
+        if (!is_delim) continue;
+        const slice = value[at + 1 .. @min(at + 1 + 256, value.len)];
+        if (hostHoldsKey(slice)) return true;
+    }
+    return false;
+}
+
+fn copyRedacted(out: []u8) []const u8 {
+    const kept = utf8PrefixByBytes("[redacted]", out.len);
+    @memcpy(out[0..kept.len], kept);
+    return out[0..kept.len];
+}
+
+/// Sanitizes an edge/request ID header (such as `x-vercel-id`) for `/trace`
+/// using a strict printable-ASCII token allowlist (`[A-Za-z0-9:._-]`, at most
+/// 4096 bytes) and checking the full value for embedded secrets *before*
+/// truncating to `out.len` (R1.8, R4.8). Any whitespace, ASCII/C1 control
+/// byte, ANSI escape, non-ASCII byte (including `U+00A0` and `U+200B`),
+/// punctuation outside `:._-`, or secret-shaped value fails closed to
+/// `[redacted]`.
+pub fn sanitizeHeaderForTrace(out: []u8, value: []const u8) []const u8 {
+    if (value.len > 4096) return copyRedacted(out);
+    for (value) |byte| {
+        const allowed = std.ascii.isAlphanumeric(byte) or byte == ':' or byte == '.' or byte == '_' or byte == '-';
+        if (!allowed) return copyRedacted(out);
+    }
+    if (textHoldsDelimitedKey(value)) return copyRedacted(out);
+    const len = @min(value.len, out.len);
+    @memcpy(out[0..len], value[0..len]);
+    return out[0..len];
+}
+
 /// The host of the authority that starts at `start`, right after a `//`, when
 /// it holds a key (`hostHoldsKey`): a URL's own, one nested in a URL, or a
 /// path's `//` authority. The rules for keys read none right after a `.`,
@@ -4034,6 +4100,10 @@ const inline_token_shapes = [_]TokenShape{
     // `vca_` and `ya29.` start the access tokens of fx's sign-ins with Vercel
     // and Google.
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
+    // Vercel personal access, refresh, and integration tokens (`vcp_`, `vcr_`, `vci_`).
+    .{ .prefix = "vcp_", .body = .random, .min_bytes = 16 },
+    .{ .prefix = "vcr_", .body = .random, .min_bytes = 16 },
+    .{ .prefix = "vci_", .body = .random, .min_bytes = 16 },
     // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
     // part of one. A longer run is masked whole, since a key that more token
     // bytes follow is still a key.
@@ -6394,6 +6464,46 @@ test "hostHoldsKey finds a key in any label of a host, in any case, and leaves n
     var many: std.ArrayList(u8) = .empty;
     for (0..20_000) |_| try many.appendSlice(arena_state.allocator(), "ya29.docs.");
     try std.testing.expect(!hostHoldsKey(many.items));
+}
+
+test "textHoldsDelimitedKey catches secrets after hyphens, underscores, and colons while preserving clean IDs" {
+    for ([_][]const u8{
+        "prefix-AKIAIOSFODNN7EXAMPLE.invalid",
+        "cle1::12345-vck_SecretToken0123456789abcdef",
+        "cle1::12345_vck_SecretToken0123456789abcdef",
+        "cle1::12345.vck_SecretToken0123456789abcdef",
+        "cle1::" ++ repeat("a", 38) ++ "::AKIAIOSFODNN7EXAMPLE",
+        "cle1::" ++ repeat("a", 44) ++ "::vck_SecretToken0123456789abcdef",
+        "cle1::" ++ repeat("a", 38) ++ "::ghp_" ++ repeat("A", 36),
+        "cle1::Bearer " ++ repeat("t", 32),
+        "cle1::bearer " ++ repeat("t", 32),
+        "cle1::BEARER  " ++ repeat("t", 32),
+        "cle1::BeArEr\t" ++ repeat("t", 32),
+        "cle1::Bearer short",
+        "cle1::Basic dXNlcjpwYXNzMTIzNDU2Nzg5MA==",
+        "cle1::vcp_SecretToken0123456789abcdef",
+        "cle1::vcr_SecretToken0123456789abcdef",
+        "cle1::vci_SecretToken0123456789abcdef",
+        "prefix-sk-proj-abcdefghijklmnopqrstuvwxyz0123456789.invalid",
+    }) |sample| {
+        if (!textHoldsDelimitedKey(sample)) {
+            std.debug.print("expected secret: {s}\n", .{sample});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{
+        "",
+        "127.0.0.1",
+        "ai-gateway.vercel.sh",
+        "sk-docs.example.com",
+        "iad1::cle1::abcde-1234567890-abcdef012345",
+        "cle1::badid",
+    }) |clean| {
+        if (textHoldsDelimitedKey(clean)) {
+            std.debug.print("expected clean: {s}\n", .{clean});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "maskSecretsCutShortInto writes a start and maskSecretsCutShortTailInto an end of what maskSecretsCutShort returns" {

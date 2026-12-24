@@ -571,6 +571,14 @@ fn signalLauncherProcessGroup(pid: std.c.pid_t, signal: std.c.SIG) !void {
     };
 }
 
+fn isLauncherContinuedStatus(raw_status: u32) bool {
+    return switch (builtin.target.os.tag) {
+        .macos => (raw_status & 0o177) == 0o177 and (raw_status >> 8) == @as(u32, @backingInt(std.c.SIG.CONT)),
+        .linux => raw_status == 0xffff,
+        else => false,
+    };
+}
+
 fn launcherStatusToTerm(raw_status: u32) std.process.Child.Term {
     return if (std.c.W.IFEXITED(raw_status))
         .{ .exited = std.c.W.EXITSTATUS(raw_status) }
@@ -601,13 +609,39 @@ test "launcher wait status classifies terminal results before stops" {
     );
 }
 
-fn waitLauncherChild(child: *std.process.Child) !std.process.Child.Term {
-    const pid = child.id orelse return error.ChildIdentityMissing;
+test "launcher wait status recognizes continued child notifications" {
+    const continued: u32 = switch (builtin.target.os.tag) {
+        .macos => (@as(u32, @backingInt(std.c.SIG.CONT)) << 8) | 0o177,
+        .linux => 0xffff,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(isLauncherContinuedStatus(continued));
+    try std.testing.expect(!isLauncherContinuedStatus((@as(u32, @backingInt(std.c.SIG.STOP)) << 8) | 0x7f));
+    try std.testing.expect(!isLauncherContinuedStatus(@backingInt(std.c.SIG.KILL)));
+    try std.testing.expect(!isLauncherContinuedStatus(0));
+}
+
+const SystemLauncherWaiter = struct {
+    fn waitpid(pid: std.c.pid_t, status: *c_int, flags: c_int) std.c.pid_t {
+        return std.c.waitpid(pid, status, flags);
+    }
+
+    fn resumeForeground(pid: std.c.pid_t) !void {
+        try signalLauncherProcessGroup(pid, std.c.SIG.CONT);
+        debug_trace.logf(
+            "terminal_host",
+            "resumed terminal child after foreground race pid={d}",
+            .{pid},
+        );
+    }
+};
+
+fn waitLauncherChildWith(pid: std.c.pid_t, waiter: anytype) !std.process.Child.Term {
     var observe_stops = true;
     while (true) {
         var status: c_int = undefined;
         const flags: c_int = if (observe_stops) std.c.W.UNTRACED else 0;
-        const waited = std.c.waitpid(pid, &status, flags);
+        const waited = waiter.waitpid(pid, &status, flags);
         switch (std.c.errno(waited)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -616,30 +650,71 @@ fn waitLauncherChild(child: *std.process.Child) !std.process.Child.Term {
         if (waited != pid) return error.ChildWaitFailed;
 
         const raw_status: u32 = @bitCast(status);
+        // On macOS, a SIGCONT that races a SIGSTOP while waitpid(WUNTRACED) is
+        // collecting the stop status can deliver WIFCONTINUED (`0x137f`), which
+        // `std.c.W.IFSTOPPED` excludes (`STOPSIG != 0x13`). The child is still
+        // running, so stop observing stops and keep waiting for its real exit.
+        if (isLauncherContinuedStatus(raw_status)) {
+            observe_stops = false;
+            continue;
+        }
         const term = launcherStatusToTerm(raw_status);
         switch (term) {
             .stopped => |signal| {
                 if (signal == std.c.SIG.TTIN or signal == std.c.SIG.TTOU) {
-                    try signalLauncherProcessGroup(pid, std.c.SIG.CONT);
-                    debug_trace.logf(
-                        "terminal_host",
-                        "resumed terminal child after foreground race pid={d}",
-                        .{pid},
-                    );
+                    try waiter.resumeForeground(pid);
                 } else {
                     observe_stops = false;
                 }
                 continue;
             },
-            .exited, .signal, .unknown => {},
+            .exited, .signal, .unknown => return term,
+        }
+    }
+}
+
+test "waitLauncherChild keeps waiting after a continued notification and drops WUNTRACED" {
+    const continued: u32 = switch (builtin.target.os.tag) {
+        .macos => (@as(u32, @backingInt(std.c.SIG.CONT)) << 8) | 0o177,
+        .linux => 0xffff,
+        else => return error.SkipZigTest,
+    };
+    const FakeWaiter = struct {
+        statuses: [2]u32,
+        flags_seen: [2]c_int = .{ -1, -1 },
+        calls: usize = 0,
+        resumed: usize = 0,
+
+        fn waitpid(self: *@This(), pid: std.c.pid_t, status: *c_int, flags: c_int) std.c.pid_t {
+            const idx = self.calls;
+            self.calls += 1;
+            self.flags_seen[idx] = flags;
+            status.* = @bitCast(self.statuses[idx]);
+            return pid;
         }
 
-        std.debug.assert(child.stdin == null);
-        std.debug.assert(child.stdout == null);
-        std.debug.assert(child.stderr == null);
-        child.id = null;
-        return term;
-    }
+        fn resumeForeground(self: *@This(), _: std.c.pid_t) !void {
+            self.resumed += 1;
+        }
+    };
+
+    var waiter: FakeWaiter = .{ .statuses = .{ continued, @backingInt(std.c.SIG.KILL) } };
+    const term = try waitLauncherChildWith(4242, &waiter);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, term);
+    try std.testing.expectEqual(@as(usize, 2), waiter.calls);
+    try std.testing.expectEqual(std.c.W.UNTRACED, waiter.flags_seen[0]);
+    try std.testing.expectEqual(@as(c_int, 0), waiter.flags_seen[1]);
+    try std.testing.expectEqual(@as(usize, 0), waiter.resumed);
+}
+
+fn waitLauncherChild(child: *std.process.Child) !std.process.Child.Term {
+    const pid = child.id orelse return error.ChildIdentityMissing;
+    const term = try waitLauncherChildWith(pid, SystemLauncherWaiter);
+    std.debug.assert(child.stdin == null);
+    std.debug.assert(child.stdout == null);
+    std.debug.assert(child.stderr == null);
+    child.id = null;
+    return term;
 }
 
 pub const Registry = if (isSupported()) SupportedRegistry else UnsupportedRegistry;

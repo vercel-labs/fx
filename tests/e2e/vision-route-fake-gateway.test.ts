@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseToolResultJson } from "./tool-result-json";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -2001,7 +2002,7 @@ describe("Vision route fake Gateway", () => {
         expect(rejectionResult?.toolName).toBe("vision");
         const rejectionOutput = (rejectionResult?.output as { value?: unknown } | undefined)?.value;
         expect(typeof rejectionOutput).toBe("string");
-        expect(JSON.parse(rejectionOutput as string)).toMatchObject({
+        expect(parseToolResultJson(rejectionOutput as string)).toMatchObject({
           error: {
             type: "tool_execution_failed",
             tool_name: "vision",
@@ -3265,7 +3266,7 @@ describe("Vision route fake Gateway", () => {
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(2);
         expectVisionResponseFormat(gateway.chatRequests[1].body, 2);
-        const visionResult = JSON.parse(
+        const visionResult = parseToolResultJson(
           toolResultText(gateway.chatRequests[2].body, "vision_provider_omission"),
         ) as {
           images: Array<{
@@ -3339,7 +3340,7 @@ describe("Vision route fake Gateway", () => {
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(1);
         expect(gateway.chatRequests[1].body).toContain("image_id=2");
         expect(gateway.chatRequests[1].body).not.toContain("image_id=1");
-        const visionResult = JSON.parse(
+        const visionResult = parseToolResultJson(
           toolResultText(gateway.chatRequests[2].body, "vision_partial"),
         ) as {
           images: Array<{
@@ -3412,7 +3413,7 @@ describe("Vision route fake Gateway", () => {
         expect(gateway.chatRequests[1].body).toContain("image_id=8");
         expect(gateway.chatRequests[2].body).toContain("image_id=9");
         expect(gateway.chatRequests[3].body).toContain("image_id=17");
-        const visionResult = JSON.parse(
+        const visionResult = parseToolResultJson(
           toolResultText(gateway.chatRequests[4].body, "vision_partial_twenty"),
         ) as {
           images: Array<{
