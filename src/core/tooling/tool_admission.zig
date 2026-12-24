@@ -18383,7 +18383,7 @@ test "oversized write_file overwrite diff returns actionable advice without prom
     try std.testing.expect(!unavailableReviewAsks(parent_inp, parent_held));
     try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
 
-    // 3. read_file deny suppresses advice entirely (no byte-length/diff oracle, R4.2).
+    // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, R4.2).
     var deny_read = [_]types.PermissionRule{.{
         .permission = @constCast("read"),
         .pattern = @constCast("*"),
@@ -18392,7 +18392,9 @@ test "oversized write_file overwrite diff returns actionable advice without prom
     var denied_inp = inp;
     denied_inp.permission_rules = .{ .rules = &deny_read };
     const denied_held = try requestPermissionOutcome(denied_inp, arena, big_write, .auto, &.{});
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, denied_held.denial_reason.?);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, denied_held.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.permission_required, denied_held.denial_reason.?);
+    try std.testing.expect(denied_held.execution_authority == null);
     try std.testing.expect(denied_held.review_explanation == null);
     try std.testing.expectEqual(@as(usize, 0), no_send.sends);
 
