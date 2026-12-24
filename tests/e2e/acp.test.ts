@@ -19670,6 +19670,115 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP auto holds an oversized write_file diff without requesting permission and feeds back edit_file guidance to self-heal",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-oversized-write-diff-");
+      const target = join(root.external, "oversized-acp.txt");
+      const makeLines = (prefix: string, count: number) =>
+        Array.from(
+          { length: count },
+          (_, index) => `${prefix}_${String(index).padStart(5, "0")}_${"x".repeat(70)}\n`,
+        ).join("");
+      const oldContent = makeLines("OLD", 512);
+      const newContent = makeLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startFakeGateway(
+        [
+          fileToolCall("acp_wf_oversized", target, newContent),
+          (body: string) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("acp_ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body: string) => {
+            step3Body = body;
+            return finalText("ACP oversized diff recovered.");
+          },
+        ],
+        {
+          classifierResponses: [
+            fakeGatewayPermissionDecision("clear", "acp_edit_recover_clear"),
+          ],
+        },
+      );
+
+      const findToolResult = (body: string, callId: string) =>
+        ((JSON.parse(body).prompt ?? []) as Array<{ content?: Array<Record<string, unknown>> }>)
+          .flatMap((message) => message.content ?? [])
+          .find((part) => part.type === "tool-result" && part.toolCallId === callId)
+          ?.output as Record<string, unknown> | undefined;
+
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        const result = await runPrompt(
+          client,
+          `Update the external file at ${target}.`,
+          TIMEOUT,
+        );
+
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(
+          result.messages.filter((message: any) => message.method === "session/request_permission"),
+        ).toHaveLength(0);
+        expect(
+          client.rawLines.some((line) => JSON.parse(line).method === "session/request_permission"),
+        ).toBe(false);
+        expect(JSON.stringify(result.messages)).toContain("ACP oversized diff recovered.");
+        expect(fileBeforeRecovery).toBe(oldContent);
+        expect(classifiersBeforeRecovery).toBe(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(gateway.requests).toHaveLength(3);
+        expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+        expect(client.stderr).toBe("");
+
+        const wfOutput = findToolResult(step2Body, "acp_wf_oversized");
+        expect(wfOutput).toBeDefined();
+        expect(["execution-denied", "error-text"]).toContain(wfOutput!.type);
+        const feedback = (wfOutput!.type === "execution-denied" ? wfOutput!.reason : wfOutput!.value) as string;
+        expect(feedback, `expected 64 KiB / 65536 cap in: ${feedback}`).toMatch(/64\s*KiB|65,?536/i);
+        expect(feedback, `expected diff wording in: ${feedback}`).toMatch(/\bdiff\b/i);
+        expect(feedback, `expected edit_file guidance in: ${feedback}`).toContain("edit_file");
+        const observedBytes = [
+          ...feedback.replaceAll(target, "").matchAll(/(?<!\d)(?:\d{1,3}(?:,\d{3})+|\d{5,})(?!\d)/g),
+        ]
+          .map((match) => Number(match[0].replaceAll(",", "")))
+          .filter((count) => count > 65_536 && count < 1_000_000);
+        expect(
+          observedBytes.length,
+          `expected observed diff byte count > 65536 in: ${feedback}`,
+        ).toBeGreaterThan(0);
+
+        const efOutput = findToolResult(step3Body, "acp_ef_recover");
+        expect(efOutput).toMatchObject({ type: "text" });
+        expect(String(efOutput!.value)).toContain("edited ");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "terminal prompt response admits immediate session/list before worker exit",
     async () => {
       const root = createIsolatedRoot("fx-acp-terminal-list-");
