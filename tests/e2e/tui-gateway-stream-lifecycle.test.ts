@@ -15431,7 +15431,10 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
 
     const issuer = startFakeIssuer(options.issuer);
-    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN, options.expiredLogin ? { expiresAtMs: Date.now() - 60_000 } : {});
+    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN, {
+      ...(options.expiredLogin ? { expiresAtMs: Date.now() - 60_000 } : {}),
+      fxAccount: null,
+    });
     const sent: Array<{ model: string; team: string; login: string; status: number; body: string }> = [];
     let catalogResponsesWithoutAlpha = 0;
 
