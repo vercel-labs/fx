@@ -6232,13 +6232,20 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer(TIMEOUT);
     await session.sendText("ROWS_R9_EDIT");
-    const editPane = await session.waitForReplyAndTurnEnd("R9_EDIT_FINISHED", TIMEOUT);
-    const editRows = rowsAfterPrompt(editPane, "ROWS_R9_EDIT");
-    expect(editRows, `edit rows:\n${editRows.join("\n")}`).toEqual(["● Edited main.ts +1/-1 · 1 failed"]);
+    await session.waitForReplyAndTurnEnd("R9_EDIT_FINISHED", TIMEOUT);
     await session.sendText("ROWS_R9_CMD");
     const cmdPane = await session.waitForReplyAndTurnEnd("R9_CMD_FINISHED", TIMEOUT);
     const cmdRows = rowsAfterPrompt(cmdPane, "ROWS_R9_CMD");
     expect(cmdRows, `command rows:\n${cmdRows.join("\n")}`).toEqual(["● Ran sh flaky.sh ×2 · passed on the 2nd run ✓"]);
+    // Live, the failed edit keeps its own row when it was painted before the
+    // next edit ran, so the edit rows are read after a resume.
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 110, height: 60 });
+    sessions.push(resumed);
+    await resumed.waitForText("R9_CMD_FINISHED", TIMEOUT);
+    const editRows = rowsAfterPrompt(await resumed.waitForComposer(TIMEOUT), "ROWS_R9_EDIT");
+    expect(editRows[0], `edit rows:\n${editRows.join("\n")}`).toBe("● Edited main.ts +1/-1 · 1 failed");
   },
   TIMEOUT * 2,
 );

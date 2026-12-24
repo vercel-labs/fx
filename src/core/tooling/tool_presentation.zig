@@ -1459,6 +1459,116 @@ pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error!
     return if (std.mem.eql(u8, code, "child_cancelled") or std.mem.eql(u8, code, "child_interrupted") or std.mem.eql(u8, code, "child_lost")) "Interrupted" else "Failed";
 }
 
+pub const SubagentSettingNames = struct {
+    profile: bool = false,
+    model: bool = false,
+    effort: bool = false,
+};
+
+/// The short cause a refused subagent message names on its row.
+/// One owner for the list: the code and which settings the call named.
+pub fn subagentRefusalCause(code: []const u8, named: SubagentSettingNames) []const u8 {
+    if (std.mem.eql(u8, code, "override_after_create")) {
+        return if (named.profile and !named.model and !named.effort) "different profile" else "different settings";
+    }
+    const causes = [_]struct { code: []const u8, cause: []const u8 }{
+        .{ .code = "invalid_json", .cause = "invalid request" },
+        .{ .code = "invalid_agent", .cause = "invalid agent" },
+        .{ .code = "invalid_message", .cause = "invalid message" },
+        .{ .code = "invalid_instructions", .cause = "invalid instructions" },
+        .{ .code = "invalid_report", .cause = "invalid report" },
+        .{ .code = "invalid_model", .cause = "invalid model" },
+        .{ .code = "invalid_effort", .cause = "invalid effort" },
+        .{ .code = "invalid_profile", .cause = "invalid profile" },
+        .{ .code = "invalid_parent_message", .cause = "invalid parent message" },
+        .{ .code = "host_unavailable", .cause = "subagents unavailable" },
+        .{ .code = "caller_unavailable", .cause = "not allowed" },
+        .{ .code = "child_busy", .cause = "instructions refused" },
+        .{ .code = "child_closing", .cause = "subagent closing" },
+        .{ .code = "child_unavailable", .cause = "subagent unavailable" },
+        .{ .code = "child_not_persistent", .cause = "not persistent" },
+        .{ .code = "child_cancelled", .cause = "cancelled" },
+        .{ .code = "child_restarting", .cause = "fx restarting" },
+        .{ .code = "state_unavailable", .cause = "unavailable" },
+        .{ .code = "operation_conflict", .cause = "conflicting retry" },
+        .{ .code = "queue_full", .cause = "queue full" },
+        .{ .code = "no_parent", .cause = "parent unavailable" },
+        .{ .code = "host_failure", .cause = "host failure" },
+        .{ .code = "feedback_capacity", .cause = "unread messages" },
+        .{ .code = "start_failed", .cause = "start failed" },
+        .{ .code = "profile_unavailable", .cause = "unknown profile" },
+        .{ .code = "ambiguous_model", .cause = "ambiguous model" },
+        .{ .code = "unknown_model", .cause = "unknown model" },
+        .{ .code = "feedback_not_applied", .cause = "not applied" },
+        .{ .code = "child_result_unavailable", .cause = "no result" },
+        .{ .code = "child_failed", .cause = "subagent failed" },
+        .{ .code = "child_interrupted", .cause = "interrupted" },
+        .{ .code = "child_lost", .cause = "subagent lost" },
+        .{ .code = "invalid_field_type", .cause = "invalid field" },
+        .{ .code = "missing_field", .cause = "missing field" },
+        .{ .code = "unknown_field", .cause = "unknown field" },
+        .{ .code = "conflicting_fields", .cause = "conflicting fields" },
+        .{ .code = "invalid_enum", .cause = "invalid action" },
+    };
+    for (causes) |entry| if (std.mem.eql(u8, code, entry.code)) return entry.cause;
+    return "request refused";
+}
+
+test "subagent refusal causes map each message code to a short cause" {
+    const Named = SubagentSettingNames;
+    const cases = [_]struct { code: []const u8, named: Named = .{}, cause: []const u8 }{
+        .{ .code = "invalid_json", .cause = "invalid request" },
+        .{ .code = "invalid_agent", .cause = "invalid agent" },
+        .{ .code = "invalid_message", .cause = "invalid message" },
+        .{ .code = "invalid_instructions", .cause = "invalid instructions" },
+        .{ .code = "invalid_report", .cause = "invalid report" },
+        .{ .code = "invalid_model", .cause = "invalid model" },
+        .{ .code = "invalid_effort", .cause = "invalid effort" },
+        .{ .code = "invalid_profile", .cause = "invalid profile" },
+        .{ .code = "invalid_parent_message", .cause = "invalid parent message" },
+        .{ .code = "host_unavailable", .cause = "subagents unavailable" },
+        .{ .code = "caller_unavailable", .cause = "not allowed" },
+        .{ .code = "child_busy", .cause = "instructions refused" },
+        .{ .code = "override_after_create", .named = .{ .profile = true }, .cause = "different profile" },
+        .{ .code = "override_after_create", .named = .{ .model = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .effort = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .profile = true, .model = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .profile = true, .effort = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{}, .cause = "different settings" },
+        .{ .code = "child_closing", .cause = "subagent closing" },
+        .{ .code = "child_unavailable", .cause = "subagent unavailable" },
+        .{ .code = "child_not_persistent", .cause = "not persistent" },
+        .{ .code = "child_cancelled", .cause = "cancelled" },
+        .{ .code = "child_restarting", .cause = "fx restarting" },
+        .{ .code = "state_unavailable", .cause = "unavailable" },
+        .{ .code = "operation_conflict", .cause = "conflicting retry" },
+        .{ .code = "queue_full", .cause = "queue full" },
+        .{ .code = "no_parent", .cause = "parent unavailable" },
+        .{ .code = "host_failure", .cause = "host failure" },
+        .{ .code = "feedback_capacity", .cause = "unread messages" },
+        .{ .code = "start_failed", .cause = "start failed" },
+        .{ .code = "profile_unavailable", .cause = "unknown profile" },
+        .{ .code = "ambiguous_model", .cause = "ambiguous model" },
+        .{ .code = "unknown_model", .cause = "unknown model" },
+        .{ .code = "feedback_not_applied", .cause = "not applied" },
+        .{ .code = "child_result_unavailable", .cause = "no result" },
+        .{ .code = "child_failed", .cause = "subagent failed" },
+        .{ .code = "child_interrupted", .cause = "interrupted" },
+        .{ .code = "child_lost", .cause = "subagent lost" },
+        .{ .code = "invalid_field_type", .cause = "invalid field" },
+        .{ .code = "missing_field", .cause = "missing field" },
+        .{ .code = "unknown_field", .cause = "unknown field" },
+        .{ .code = "conflicting_fields", .cause = "conflicting fields" },
+        .{ .code = "invalid_enum", .cause = "invalid action" },
+        .{ .code = "not_a_code", .cause = "request refused" },
+    };
+    for (cases) |case| {
+        const got = subagentRefusalCause(case.code, case.named);
+        try std.testing.expectEqualStrings(case.cause, got);
+        try std.testing.expect(std.mem.countScalar(u8, got, ' ') + 1 <= 4);
+    }
+}
+
 test "subagent pending result does not claim completion" {
     const alloc = std.testing.allocator;
     const call = ToolCall{ .id = "call", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"worker\",\"message\":\"work\"}" };

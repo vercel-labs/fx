@@ -2264,7 +2264,7 @@ const SubagentRowTally = struct {
     }
 
     fn noteWaitNames(self: *SubagentRowTally, scratch: std.mem.Allocator, row: *const StoryRow) !void {
-        if (row.identity.kind == .subagent) return StoryTally.addDistinct(&self.waited_names, scratch, row.identity.key);
+        if (row.identity.kind == .subagent or row.identity.kind == .subagent_follow_up) return StoryTally.addDistinct(&self.waited_names, scratch, row.identity.key);
         const roster = waitRoster(try entryStatus(scratch, row.entry) orelse "") orelse {
             self.waited_unnamed = true;
             return;
@@ -3372,6 +3372,9 @@ const StoryRowKind = enum {
     fetch,
     /// The same subagent: its messages, status, and close.
     subagent,
+    /// A later close, stop, status, or named wait after a failed message to
+    /// the same subagent in the group.
+    subagent_follow_up,
     /// A subagent wait or status that names no agent, keyed by its action.
     subagent_wait,
     /// Every search with the same tool in the group, wherever it is: one row
@@ -3421,6 +3424,10 @@ const StoryRow = struct {
     covered_command_key: ?[]const u8 = null,
     /// How many of the calls that share the row failed.
     failures: usize = 0,
+    /// Subagent messages whose call completed.
+    arrived_messages: usize = 0,
+    /// Whether a subagent message on the row failed and none has arrived since.
+    message_refused: bool = false,
     /// The folders a search row looked in, each once, in the order of its
     /// calls; "" for a search that named none.
     search_paths: std.ArrayList([]const u8) = .empty,
@@ -6965,8 +6972,9 @@ fn collectStoryRetries(
         };
         // A hold for project instructions is not a retry.
         if (record.outcome == .deferred) continue;
-        // A retry must not remove a failure that already has its own child row.
-        if (record.compact_row_shown and storyCallFailed(record)) {
+        // A retry must not remove a failure that already has its own child row,
+        // but a failed subagent message keeps its row and still counts its tries.
+        if (record.compact_row_shown and storyCallFailed(record) and !isSubagentMessage(scratch, record)) {
             failed_run.clearRetainingCapacity();
             continue;
         }
@@ -7039,11 +7047,14 @@ fn collectStoryRetries(
 fn retryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
     if (isShellCommandCall(scratch, record)) return null;
     if (std.mem.eql(u8, record.tool_name, "subagent")) {
+        const action = storyArgString(scratch, record, "action") orelse "";
         switch (subagentTarget(scratch, record)) {
-            .named => |agent| return try std.mem.concat(scratch, u8, &.{ record.tool_name, "\x00", agent }),
+            .named => |agent| return try std.mem.concat(scratch, u8, &.{ record.tool_name, "\x00", action, "\x00", agent }),
             .many => |agents| {
                 var out: std.Io.Writer.Allocating = .init(scratch);
                 try out.writer.writeAll(record.tool_name);
+                try out.writer.writeByte('\x00');
+                try out.writer.writeAll(action);
                 for (agents) |name| {
                     try out.writer.writeByte('\x00');
                     try out.writer.writeAll(name);
@@ -7077,15 +7088,31 @@ fn collectStoryRows(
 ) !std.ArrayList(StoryRow) {
     var rows: std.ArrayList(StoryRow) = .empty;
     var deferred_rows: usize = 0;
+    var failed_message_agents: std.StringHashMapUnmanaged(void) = .empty;
     calls: for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const subagent: ?*const ToolDetailRecord = blk: {
+            const record = detail orelse break :blk null;
+            if (record.activity_kind != .subagent or record.subagent_report) break :blk null;
+            break :blk record;
+        };
+        const action: ?[]const u8 = if (subagent) |record| knownSubagentAction(scratch, record) else null;
+        const agent: ?[]const u8 = if (subagent) |record| storyArgString(scratch, record, "agent") else null;
+        const is_message = std.mem.eql(u8, action orelse "", "message");
+        const failed_message = if (subagent) |record| record.outcome == .failed and is_message else false;
+        if (failed_message) {
+            if (agent) |name| try failed_message_agents.put(scratch, name, {});
+        }
         if (statusNamesAsk(entry, detail) or focused_entry_id == entry_id) continue;
         // A failure the model fixed at once shows as the try that worked,
         // and a failed change of a file that a later change changed counts
-        // on that file's row.
-        if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id)) continue;
+        // on that file's row. A failed subagent message keeps its row so a
+        // later arrived message does not move that row below its second row.
+        if (retries.folded_changes.contains(entry_id) or
+            (retries.fixed.contains(entry_id) and !failed_message))
+            continue;
         const shown = if (detail) |record| record.compact_row_shown else false;
         if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
@@ -7096,7 +7123,12 @@ fn collectStoryRows(
             continue :calls;
         };
         const preparing = if (detail) |record| try showsPreparingStatus(scratch, entry, record) else false;
-        const identity = try liveIdentity(scratch, entry, detail, details, output_sources);
+        var identity = try liveIdentity(scratch, entry, detail, details, output_sources);
+        if (identity.kind == .subagent and failed_message_agents.contains(identity.key)) {
+            if (action) |known| {
+                if (!std.mem.eql(u8, known, "message")) identity.kind = .subagent_follow_up;
+            }
+        }
         if (detail) |record| {
             // A call starts, joins, or waits on a row only once its facts say
             // what it does and which row it ends on, and until then the group
@@ -7208,6 +7240,15 @@ fn collectStoryRows(
         target.count += 1;
         if (shown) target.shown = true;
         if (preparing) target.preparing += 1;
+        if (is_message and target.identity.kind == .subagent) {
+            const record = subagent.?;
+            if (record.outcome == .failed) {
+                target.message_refused = true;
+            } else if (record.outcome == .completed) {
+                target.arrived_messages += 1;
+                target.message_refused = false;
+            }
+        }
         if (subagentCallCanStart(scratch, detail)) target.starts_capable = true;
         try addCallNotices(scratch, target, detail);
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
@@ -7328,7 +7369,10 @@ fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*co
 /// the one it ends on as soon as it has one. Any other call keeps `identity`.
 fn liveTargetIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
     const record = detail orelse return identity;
-    if (record.outcome != null or storyHasArgs(record)) return identity;
+    if (record.outcome != null) return identity;
+    // A streaming `subagent` call keeps the agent core named with it while
+    // its arguments arrive in any order, so its row does not move later.
+    if (storyHasArgs(record) and !(record.streaming and std.mem.eql(u8, record.tool_name, "subagent"))) return identity;
     const target = record.live_target orelse return identity;
     switch (identity.kind) {
         .single => {
@@ -7390,9 +7434,34 @@ fn joinedNote(scratch: std.mem.Allocator, row: *const StoryRow) ![]const u8 {
 
 /// Whether a call is main's message to a subagent, not a report, wait, or
 /// status.
-fn isSubagentMessage(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+noinline fn isSubagentMessage(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (record.activity_kind != .subagent or record.subagent_report) return false;
     return std.mem.eql(u8, storyArgString(scratch, record, "action") orelse "", "message");
+}
+
+fn knownSubagentAction(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    return storyArgString(scratch, record, "action") orelse if (record.outcome == null)
+        tooling_presentation.subagentStreamedAction(record.arguments_json orelse "")
+    else
+        null;
+}
+
+fn subagentSettingNames(scratch: std.mem.Allocator, record: *const ToolDetailRecord) tooling_presentation.SubagentSettingNames {
+    return .{
+        .profile = storyArgString(scratch, record, "profile") != null,
+        .model = storyArgString(scratch, record, "model") != null,
+        .effort = storyArgString(scratch, record, "effort") != null,
+    };
+}
+
+fn subagentWordsFailedMessageStatus(
+    scratch: std.mem.Allocator,
+    status_phrase: []const u8,
+    record: *const ToolDetailRecord,
+    started: bool,
+) !bool {
+    const parts = try subagentRowPhraseParts(scratch, status_phrase, record, started) orelse return false;
+    return parts.names.len > 0 or parts.after.len > 0 or !std.mem.eql(u8, parts.before, status_phrase);
 }
 
 /// The command the run that started a session sent, for a later call to that
@@ -7564,7 +7633,10 @@ fn preparingRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     current.search_paths = .empty;
     current.group_open = false;
     const text = try singleActionText(scratch, &current, style);
-    const completed = rowCalls(row) -| row.preparing;
+    const completed = if (row.identity.kind == .subagent or row.identity.kind == .subagent_follow_up)
+        row.arrived_messages
+    else
+        rowCalls(row) -| row.preparing;
     var body = text.body;
     if (row.identity.kind == .edit and completed > 0 and row.named_paths.items.len > 0 and
         (std.mem.eql(u8, body, tooling_presentation.pending_edit_bare_label) or std.mem.eql(u8, body, tooling_presentation.pending_write_bare_label)))
@@ -7617,7 +7689,10 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     };
     if (row.detail) |record| if (try heldCommandRowText(scratch, status_phrase, record, row.launch_command, style)) |held| return held;
     if (try unrunMcpRowText(scratch, status_phrase, row)) |unrun| return unrun;
-    const split_failure = splitFailedPhrase(status_phrase, row.detail);
+    const failed_message = if (row.detail) |record| record.outcome == .failed and isSubagentMessage(scratch, record) else false;
+    const skip_status_reason = failed_message and
+        try subagentWordsFailedMessageStatus(scratch, status_phrase, row.detail.?, row.starts);
+    const split_failure = if (skip_status_reason) null else splitFailedPhrase(status_phrase, row.detail);
     const raw_phrase = if (split_failure) |split| split.row else status_phrase;
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
     const full_phrase = try openRowPhrase(scratch, row, try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase);
@@ -7674,6 +7749,8 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         false;
     const reason = if (!says_why)
         ""
+    else if (skip_status_reason)
+        try storyFailureReason(scratch, row.detail) orelse ""
     else if (failed_change)
         try changeFailureReason(scratch, row.detail, split_failure)
     else if (split_failure) |split|
@@ -7695,7 +7772,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     const passed_after_failing = row.failures > 0 and row.detail != null and
         row.detail.?.outcome != null and !storyCallFailed(row.detail);
     // A call that completed after the model repeated it says which try it was.
-    const suffix: []const u8 = if (row.joined_calls > 0) try joinedNote(scratch, row) else if (row.count < 2) (if (row.tries > 1) try countNote(scratch, " · ", row.tries, ordinalEnding(row.tries, " try")) else "") else switch (row.identity.kind) {
+    const suffix: []const u8 = if (row.joined_calls > 0) try joinedNote(scratch, row) else if (row.count < 2 or row.identity.kind == .subagent) (if (row.tries > 1) try countNote(scratch, " · ", row.tries, ordinalEnding(row.tries, " try")) else "") else switch (row.identity.kind) {
         .command => if (passed_after_failing)
             // " ×3 · passed on the 3rd run".
             try countNote(scratch, try countNote(scratch, " ×", row.count, " · passed on the "), row.count, ordinalEnding(row.count, " run"))
@@ -7710,7 +7787,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         .fetch => try countNote(scratch, " · ", row.count, " calls"),
         .edit => try countNote(scratch, " · ", row.count, if (row.writes == 0) " edits" else if (row.writes == row.count) " writes" else " changes"),
         // A row of reopened records says how many it holds in its phrase.
-        .single, .skill, .subagent, .subagent_wait, .commands, .reopened => "",
+        .single, .skill, .subagent, .subagent_follow_up, .subagent_wait, .commands, .reopened => "",
     };
     const failed_note = if (row.failed_changes > 0) try countNote(scratch, " · ", row.failed_changes, " failed") else "";
     const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else try std.mem.concat(scratch, u8, &.{ suffix, failed_note });
@@ -8164,6 +8241,17 @@ fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailReco
     const record = detail orelse return null;
     if (!storyCallFailed(detail)) return null;
     if (record.failure_reason) |reason| return try scratch.dupe(u8, reason);
+    const subagent_message = isSubagentMessage(scratch, record);
+    if (subagent_message and record.outcome == .failed) {
+        if (record.result) |result| {
+            if (jsonField(scratch, result, "error_code")) |field| switch (field) {
+                .string => |code| if (code.len > 0) {
+                    return try scratch.dupe(u8, tooling_presentation.subagentRefusalCause(code, subagentSettingNames(scratch, record)));
+                },
+                else => {},
+            };
+        }
+    }
 
     const is_command = record.activity_kind == .command;
     const line: ?[]const u8 = if (record.result) |result| blk: {
@@ -8176,6 +8264,12 @@ fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailReco
             const field = jsonObjectField(scratch, result, field_name) catch break :blk plain_line;
             if (field) |value| switch (value) {
                 .string => |text| break :blk if (std.mem.eql(u8, field_name, "output_delta")) verdictLine(text, programs) else firstNonEmptyLine(text),
+                else => {},
+            };
+        }
+        if (subagent_message) {
+            if (jsonObjectField(scratch, result, "result") catch null) |value| switch (value) {
+                .string => |text| if (firstNonEmptyLine(text)) |line_text| break :blk line_text,
                 else => {},
             };
         }
@@ -8523,10 +8617,12 @@ fn writeGroupBlock(
     for (rows.items) |*row| {
         if (callTimedOut(row.detail)) {
             tally.timed_out_rows += 1;
-        } else if (callFailed(row.detail)) {
+        } else if (row.message_refused or callFailed(row.detail)) {
             tally.failed_rows += 1;
-            row.ends_turn = status_indices.len > 0 and row.status_index == status_indices[status_indices.len - 1] and
-                callEndsTurn(entries, std.mem.max(usize, status_indices));
+            if (callFailed(row.detail)) {
+                row.ends_turn = status_indices.len > 0 and row.status_index == status_indices[status_indices.len - 1] and
+                    callEndsTurn(entries, std.mem.max(usize, status_indices));
+            }
         }
         tally.failed_rows += row.failed_changes;
     }
@@ -8601,7 +8697,7 @@ fn writeGroupBlock(
             false;
         // A failure the phrase does not name, such as a status line `fx ask`
         // never rewrites, still shows on the header.
-        const unnamed_failure = storyCallFailed(row.detail) and !phraseNamesFailure(text.display);
+        const unnamed_failure = (row.message_refused or storyCallFailed(row.detail)) and !phraseNamesFailure(text.display);
         const runner_note = try tally.mixedRunnerNote(scratch);
         var single_text_value = text;
         if (tally.isMixedRunner() and row.identity.kind == .command) {
@@ -11473,7 +11569,7 @@ fn waitRowFor(scratch: std.mem.Allocator, rows: []StoryRow, sender: []const u8) 
 fn rowWaitsFor(scratch: std.mem.Allocator, row: *const StoryRow, sender: []const u8) !bool {
     const record = row.detail orelse return false;
     if (!isWaitCall(scratch, record) and !(record.outcome == .cancelled and isWaitAction(scratch, record))) return false;
-    if (row.identity.kind == .subagent) return std.mem.eql(u8, row.identity.key, sender);
+    if (row.identity.kind == .subagent or row.identity.kind == .subagent_follow_up) return std.mem.eql(u8, row.identity.key, sender);
     const roster = waitRoster(try entryStatus(scratch, row.entry) orelse "") orelse return true;
     return listsName(roster, sender);
 }
@@ -21858,5 +21954,688 @@ test "UI-4.5: compact view hides diff_block and command_output across trailing w
         defer projection.deinit(alloc);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[0]);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[1]);
+    }
+}
+
+fn rowsEntryForTest(id: u32, text: []const u8) TranscriptEntry {
+    return .{ .raw_bytes = .{ .id = id, .bytes = text, .class = .tool_status } };
+}
+
+fn subagentMessageDetailForTest(
+    id: u32,
+    arguments_json: []const u8,
+    outcome: ?types.ToolOutcomeKind,
+    result: ?[]const u8,
+    failure_reason: ?[]const u8,
+) ToolDetailRecord {
+    return .{
+        .entry_id = id,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = @constCast(arguments_json),
+        .outcome = outcome,
+        .result = if (result) |value| @constCast(value) else null,
+        .failure_reason = if (failure_reason) |value| @constCast(value) else null,
+    };
+}
+
+const rows_unknown_model_result = "{\"ok\":false,\"result\":\"No such model.\",\"error_code\":\"unknown_model\"}";
+const rows_override_result = "{\"ok\":false,\"result\":\"Fixed at creation.\",\"error_code\":\"override_after_create\"}";
+const rows_unknown_code_result = "{\"ok\":false,\"result\":\"Something new.\",\"error_code\":\"new_code\"}";
+const rows_ok_result = "{\"ok\":true,\"result\":\"Sent.\",\"error_code\":null}";
+
+test "a refused subagent message names the cause and never shows message text as its reason" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused task: 1. https://example.com/x\"}";
+    const previews = [_][]const u8{
+        "Refused task: 1. https://example.com/x",
+        "Do this: 1. item",
+        "Open https://example.com/secret",
+        "Refused work",
+    };
+    for (previews) |preview| {
+        const status = try alloc.print("● reviewer failed · {s}\n", .{preview});
+        defer alloc.free(status);
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, status)};
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_unknown_model_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("preview {s}:\n{s}\n", .{ preview, text });
+        try std.testing.expect(std.mem.find(u8, text, "unknown model") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't message reviewer") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Refused task") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+        try std.testing.expect(std.mem.find(u8, text, "example.com") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Refused work") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+    }
+}
+
+test "a refused subagent message cause distinguishes a profile from other settings" {
+    const alloc = std.testing.allocator;
+    const status = "● Message not sent to reviewer · Do this\n";
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, status)};
+    {
+        const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"profile\":\"beta\"}";
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_override_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("profile:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "different profile") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+    }
+    for ([_][]const u8{
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"model\":\"openai/gpt-5\"}",
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"effort\":\"high\"}",
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"profile\":\"beta\",\"model\":\"openai/gpt-5\"}",
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\"}",
+    }) |args| {
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_override_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("settings {s}:\n{s}\n", .{ args, text });
+        try std.testing.expect(std.mem.find(u8, text, "different settings") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+    }
+    {
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\"}", .failed, rows_unknown_code_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "request refused") != null);
+    }
+    {
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}", .failed, "{\"ok\":false,\"result\":\"No code here.\"}", null)};
+        const refused_entry = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Do this: 1. item\n")};
+        const text = try groupTextForTest(alloc, &refused_entry, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("no code:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't message reviewer") != null);
+    }
+}
+
+test "a refused subagent message row reads the same live with a freed result and after resume" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused task: 1. https://example.com/x\"}";
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Refused task: 1. https://example.com/x\n")};
+    const live = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, null, "unknown model")};
+    const resumed = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_unknown_model_result, null)};
+    const live_text = try groupTextForTest(alloc, &entries, &live);
+    defer alloc.free(live_text);
+    const resumed_text = try groupTextForTest(alloc, &entries, &resumed);
+    defer alloc.free(resumed_text);
+    errdefer std.debug.print("live:\n{s}\nresumed:\n{s}\n", .{ live_text, resumed_text });
+    try std.testing.expectEqualStrings(resumed_text, live_text);
+    try std.testing.expect(std.mem.find(u8, live_text, "unknown model") != null);
+    try std.testing.expect(std.mem.find(u8, live_text, "Refused task") == null);
+}
+
+test "a refused subagent message is not completed while prepared and an arrived one is" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused task\"}";
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused task\n"),
+            rowsEntryForTest(2, "● Preparing a request for reviewer\n"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, args, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Next\"}", null, null, null),
+        };
+        details[1].streaming = true;
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("refused+preparing:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Preparing a request for reviewer") != null);
+        try std.testing.expect(std.mem.find(u8, text, "completed") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● sent to reviewer · First\n"),
+            rowsEntryForTest(2, "● Preparing a request for reviewer\n"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, args, .completed, rows_ok_result, null),
+            subagentMessageDetailForTest(2, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Next\"}", null, null, null),
+        };
+        details[1].streaming = true;
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("arrived+preparing:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "1 completed") != null);
+    }
+}
+
+test "refused then close then prepared then arrived then prepared counts each step" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const close = "{\"action\":\"close\",\"agent\":\"reviewer\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    var entries = [_]TranscriptEntry{
+        rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+        rowsEntryForTest(2, "● closed reviewer\n"),
+        rowsEntryForTest(3, "● Preparing a request for reviewer\n"),
+        rowsEntryForTest(4, "● Preparing a request for reviewer\n"),
+    };
+    var details = [_]ToolDetailRecord{
+        subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+        subagentDetailForTest(2, close, .completed),
+        subagentMessageDetailForTest(3, next, null, null, null),
+        subagentMessageDetailForTest(4, next, null, null, null),
+    };
+    details[2].streaming = true;
+    details[3].streaming = true;
+
+    const after_close = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(after_close);
+    errdefer std.debug.print("after close:\n{s}\n", .{after_close});
+    try std.testing.expectEqualStrings(
+        "├ Couldn't message reviewer · unknown model\n└ Closed reviewer",
+        childLinesForTest(after_close),
+    );
+    try std.testing.expect(std.mem.find(u8, after_close, "1 failed") != null);
+    try std.testing.expect(std.mem.find(u8, after_close, "2nd try") == null);
+
+    const after_prepare = try groupTextForTest(alloc, entries[0..3], details[0..3]);
+    defer alloc.free(after_prepare);
+    errdefer std.debug.print("after prepare:\n{s}\n", .{after_prepare});
+    try std.testing.expect(std.mem.find(u8, after_prepare, "Preparing a request for reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, after_prepare, "completed") == null);
+    try std.testing.expect(std.mem.find(u8, after_prepare, "1 failed") != null);
+
+    entries[2] = rowsEntryForTest(3, "● sent to reviewer · Second try\n");
+    details[2] = subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null);
+    const after_arrive = try groupTextForTest(alloc, entries[0..3], details[0..3]);
+    defer alloc.free(after_arrive);
+    errdefer std.debug.print("after arrive:\n{s}\n", .{after_arrive});
+    try std.testing.expectEqualStrings(
+        "├ Messaged reviewer\n└ Closed reviewer",
+        childLinesForTest(after_arrive),
+    );
+    try std.testing.expect(std.mem.find(u8, after_arrive, "failed") == null);
+
+    const after_second_prepare = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(after_second_prepare);
+    errdefer std.debug.print("after second prepare:\n{s}\n", .{after_second_prepare});
+    try std.testing.expect(std.mem.find(u8, after_second_prepare, "Preparing a request for reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, after_second_prepare, "1 completed") != null);
+    try std.testing.expectEqualStrings(
+        "├ Preparing a request for reviewer · 1 completed\n└ Closed reviewer",
+        childLinesForTest(after_second_prepare),
+    );
+}
+
+test "the header counts three refused rows as one each and clears as they arrive" {
+    const alloc = std.testing.allocator;
+    const agents = [_][]const u8{ "aa", "bb", "cc" };
+    var entries: [6]TranscriptEntry = undefined;
+    var details: [6]ToolDetailRecord = undefined;
+    var args_bufs: [3][96]u8 = undefined;
+    var status_bufs: [3][64]u8 = undefined;
+    for (agents, 0..) |agent, index| {
+        const id: u32 = @intCast(index + 1);
+        const args = try std.mem.print(&args_bufs[index], "{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"Refused work\"}}", .{agent});
+        const status = try std.mem.print(&status_bufs[index], "● {s} failed · Refused work\n", .{agent});
+        entries[index] = rowsEntryForTest(id, status);
+        details[index] = subagentMessageDetailForTest(id, args, .failed, rows_unknown_model_result, null);
+    }
+    const refused = try groupTextForTest(alloc, entries[0..3], details[0..3]);
+    defer alloc.free(refused);
+    errdefer std.debug.print("three refused:\n{s}\n", .{refused});
+    try std.testing.expect(std.mem.find(u8, refused, "3 failed") != null);
+
+    const prep_args = "{\"action\":\"message\",\"agent\":\"aa\",\"message\":\"Second try\"}";
+    entries[3] = rowsEntryForTest(4, "● Preparing a request for aa\n");
+    details[3] = subagentMessageDetailForTest(4, prep_args, null, null, null);
+    details[3].streaming = true;
+    const preparing = try groupTextForTest(alloc, entries[0..4], details[0..4]);
+    defer alloc.free(preparing);
+    errdefer std.debug.print("preparing:\n{s}\n", .{preparing});
+    try std.testing.expect(std.mem.find(u8, preparing, "3 failed") != null);
+    try std.testing.expect(std.mem.find(u8, preparing, "completed") == null);
+
+    entries[3] = rowsEntryForTest(4, "● sent to aa · Second try\n");
+    details[3] = subagentMessageDetailForTest(4, prep_args, .completed, rows_ok_result, null);
+    const one_arrived = try groupTextForTest(alloc, entries[0..4], details[0..4]);
+    defer alloc.free(one_arrived);
+    errdefer std.debug.print("one arrived:\n{s}\n", .{one_arrived});
+    try std.testing.expect(std.mem.find(u8, one_arrived, "2 failed") != null);
+    try std.testing.expect(std.mem.find(u8, one_arrived, "Messaged aa") != null);
+
+    var all_entries: []const TranscriptEntry = entries[0..4];
+    var all_details: []const ToolDetailRecord = details[0..4];
+    for (1..3) |index| {
+        const id: u32 = @intCast(4 + index);
+        const args = try std.mem.print(&args_bufs[index], "{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"Second try\"}}", .{agents[index]});
+        entries[3 + index] = rowsEntryForTest(id, "● sent to agent · Second\n");
+        details[3 + index] = subagentMessageDetailForTest(id, args, .completed, rows_ok_result, null);
+        all_entries = entries[0 .. 4 + index];
+        all_details = details[0 .. 4 + index];
+    }
+    const all_arrived = try groupTextForTest(alloc, all_entries, all_details);
+    defer alloc.free(all_arrived);
+    errdefer std.debug.print("all arrived:\n{s}\n", .{all_arrived});
+    try std.testing.expect(std.mem.find(u8, all_arrived, "failed") == null);
+}
+
+test "a refused message keeps its failure beside a later close stop status or named wait" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const actions = [_]struct { args: []const u8, status: []const u8, row: []const u8 }{
+        .{ .args = "{\"action\":\"close\",\"agent\":\"reviewer\"}", .status = "● closed reviewer\n", .row = "Closed reviewer" },
+        .{ .args = "{\"action\":\"stop\",\"agent\":\"reviewer\"}", .status = "● stopped reviewer\n", .row = "Stopped reviewer" },
+        .{ .args = "{\"action\":\"status\",\"agent\":\"reviewer\"}", .status = "● checked reviewer\n", .row = "Checked reviewer" },
+        .{ .args = "{\"action\":\"wait\",\"agent\":\"reviewer\"}", .status = "● waited for reviewer\n", .row = "Waited for reviewer" },
+    };
+    for (actions) |action| {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, action.status),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentDetailForTest(2, action.args, .completed),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("action {s}:\n{s}\n", .{ action.row, text });
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't message reviewer · unknown model") != null);
+        try std.testing.expect(std.mem.find(u8, text, action.row) != null);
+        try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+        try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+    }
+}
+
+test "a refused message then close keeps its row place and count when a message arrives" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const close = "{\"action\":\"close\",\"agent\":\"reviewer\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    const entries = [_]TranscriptEntry{
+        rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+        rowsEntryForTest(2, "● closed reviewer\n"),
+        rowsEntryForTest(3, "● sent to reviewer · Second try\n"),
+    };
+    const details = [_]ToolDetailRecord{
+        subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+        subagentDetailForTest(2, close, .completed),
+        subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null),
+    };
+    const before = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(before);
+    const after = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(after);
+    errdefer std.debug.print("before:\n{s}\nafter:\n{s}\n", .{ before, after });
+    try std.testing.expectEqualStrings(
+        "├ Couldn't message reviewer · unknown model\n└ Closed reviewer",
+        childLinesForTest(before),
+    );
+    try std.testing.expectEqualStrings(
+        "├ Messaged reviewer\n└ Closed reviewer",
+        childLinesForTest(after),
+    );
+    try std.testing.expectEqual(std.mem.countScalar(u8, before, '\n'), std.mem.countScalar(u8, after, '\n'));
+    try std.testing.expect(std.mem.find(u8, after, "failed") == null);
+}
+
+test "a close before any refusal stays as today" {
+    const alloc = std.testing.allocator;
+    const close = "{\"action\":\"close\",\"agent\":\"reviewer\"}";
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const entries = [_]TranscriptEntry{
+        rowsEntryForTest(1, "● closed reviewer\n"),
+        rowsEntryForTest(2, "● reviewer failed · Refused work\n"),
+    };
+    const details = [_]ToolDetailRecord{
+        subagentDetailForTest(1, close, .completed),
+        subagentMessageDetailForTest(2, msg, .failed, rows_unknown_model_result, null),
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("close first:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings("└ Couldn't message reviewer · unknown model", childLinesForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "Closed reviewer") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+}
+
+test "edit shell read search and MCP rows stay as today" {
+    const alloc = std.testing.allocator;
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed notes.txt\n")};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"notes.txt\"}"), .outcome = .failed }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't read notes.txt", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed needle\n")};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"needle\"}"), .outcome = .failed }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't search needle", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Couldn't use Fixture to echo\n")};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .arguments_json = @constCast("{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}"), .outcome = .failed }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't use Fixture to echo", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed bench/evals/export.py: old_string not found in file\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .edit,
+            .arguments_json = @constCast("{\"path\":\"/w/bench/evals/export.py\",\"old_string\":\"a\",\"new_string\":\"b\"}"),
+            .result = @constCast("edit_file failed: old_string not found in file; the closest match is line 2.\nIt currently reads:\nb = 2\nIf the change is already applied, do not retry this edit."),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't edit export.py · text not found", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Exited 1 sh check.sh\n")};
+        const details = [_]ToolDetailRecord{storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"sh check.sh\"}", 1, "error: boom")};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Exited 1 sh check.sh · boom", std.mem.trim(u8, text, "\n"));
+    }
+}
+
+test "a failed subagent message without a code uses the result as its reason and never the message" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Do this: 1. item\n")};
+    const details = [_]ToolDetailRecord{subagentMessageDetailForTest(
+        1,
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}",
+        .failed,
+        "plain failure\nsecond line",
+        null,
+    )};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("plain result:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings("└ Couldn't message reviewer · plain failure", childLinesForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "second line") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+}
+
+fn frameCountForTest(text: []const u8) usize {
+    const trimmed = std.mem.trim(u8, text, "\n");
+    if (trimmed.len == 0) return 0;
+    return std.mem.countScalar(u8, trimmed, '\n') + 1;
+}
+
+test "a streaming subagent retry message after a refusal never removes a painted row" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const failed_args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const statuses = [_][]const u8{ "● Preparing a request for reviewer\n", "● Managing reviewer\n", "● sent to reviewer · Second try\n", "● Messaged reviewer\n" };
+    for ([_][4][]const u8{
+        .{ "{\"agent\":\"reviewer\"", "{\"agent\":\"reviewer\",\"action\":\"message\"", "{\"agent\":\"reviewer\",\"action\":\"message\",\"message\":\"Second try\"}", "" },
+        .{ "{\"action\":\"message\"", "{\"action\":\"message\",\"agent\":\"reviewer\"", "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}", "" },
+    }) |frames| {
+        var entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, statuses[0]),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, failed_args, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, failed_args, null, null, null),
+        };
+        details[0].origin = .live;
+        details[0].presentation_group_id = group_id;
+        details[1].arguments_json = null;
+        details[1].live_target = @constCast("reviewer");
+        details[1].streaming = true;
+        details[1].origin = .live;
+        details[1].presentation_group_id = group_id;
+        var last_count: usize = 0;
+        for (0..5) |step| {
+            if (step == 1) {
+                entries[1] = rowsEntryForTest(2, statuses[1]);
+                details[1].arguments_json = @constCast(frames[0]);
+            }
+            if (step == 2) details[1].arguments_json = @constCast(frames[1]);
+            if (step == 3) {
+                entries[1] = rowsEntryForTest(2, statuses[2]);
+                details[1].arguments_json = @constCast(frames[2]);
+                details[1].streaming = false;
+            }
+            if (step == 4) {
+                entries[1] = rowsEntryForTest(2, statuses[3]);
+                details[1] = subagentMessageDetailForTest(2, frames[2], .completed, rows_ok_result, null);
+                details[1].origin = .live;
+                details[1].presentation_group_id = group_id;
+            }
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const count = frameCountForTest(text);
+            errdefer std.debug.print("msg order {d} step {d} count {d} last {d}:\n{s}\n", .{ frames[0].len, step, count, last_count, text });
+            try std.testing.expect(count >= last_count);
+            last_count = count;
+        }
+    }
+}
+
+test "a streaming close after a refusal grows or stays, never removes a row" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const failed_args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const statuses = [_][]const u8{ "● Preparing a request for reviewer\n", "● closing reviewer\n", "● closed reviewer\n" };
+    for ([_][3][]const u8{
+        .{ "{\"agent\":\"reviewer\"", "{\"agent\":\"reviewer\",\"action\":\"close\"", "{\"agent\":\"reviewer\",\"action\":\"close\"}" },
+        .{ "{\"action\":\"close\"", "{\"action\":\"close\",\"agent\":\"reviewer\"", "{\"action\":\"close\",\"agent\":\"reviewer\"}" },
+    }) |frames| {
+        var entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, statuses[0]),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, failed_args, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, frames[0], null, null, null),
+        };
+        details[0].origin = .live;
+        details[0].presentation_group_id = group_id;
+        details[1].streaming = true;
+        details[1].live_target = @constCast("reviewer");
+        details[1].origin = .live;
+        details[1].presentation_group_id = group_id;
+        var last_count: usize = 0;
+        for (0..3) |step| {
+            if (step == 1) entries[1] = rowsEntryForTest(2, statuses[1]);
+            if (step == 2) {
+                entries[1] = rowsEntryForTest(2, statuses[2]);
+                details[1] = subagentDetailForTest(2, frames[2], .completed);
+                details[1].origin = .live;
+                details[1].presentation_group_id = group_id;
+            }
+            if (step == 1) details[1].arguments_json = @constCast(frames[1]);
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const count = frameCountForTest(text);
+            errdefer std.debug.print("close order {d} step {d} count {d} last {d}:\n{s}\n", .{ frames[0].len, step, count, last_count, text });
+            try std.testing.expect(count >= last_count);
+            last_count = count;
+        }
+    }
+}
+
+test "a failed subagent message with JSON result and no code uses the result first sentence" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}";
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Do this: 1. item\n")};
+    const result = "{\"ok\":false,\"result\":\"No such model. Retry with another.\",\"error_code\":null}";
+    const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, result, null)};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("json no code:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings("└ Couldn't message reviewer · No such model", childLinesForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "Retry with another") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+}
+
+test "a refused message that arrives reads as the second try and later messages do not" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, "● Messaged reviewer\n"),
+        };
+        const live = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, null, "unknown model"),
+            subagentMessageDetailForTest(2, next, .completed, rows_ok_result, null),
+        };
+        const resumed = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, next, .completed, rows_ok_result, null),
+        };
+        const live_text = try groupTextForTest(alloc, &entries, &live);
+        defer alloc.free(live_text);
+        const resumed_text = try groupTextForTest(alloc, &entries, &resumed);
+        defer alloc.free(resumed_text);
+        errdefer std.debug.print("live:\n{s}\nresumed:\n{s}\n", .{ live_text, resumed_text });
+        try std.testing.expectEqualStrings(resumed_text, live_text);
+        try std.testing.expectEqualStrings("└ Messaged reviewer · 2nd try", childLinesForTest(live_text));
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(3, "● Messaged reviewer\n"),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("twice:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings("└ Messaged reviewer · 3rd try", childLinesForTest(text));
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, "● Messaged reviewer\n"),
+            rowsEntryForTest(3, "● Messaged reviewer\n"),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, next, .completed, rows_ok_result, null),
+            subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("later message:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings("└ Messaged reviewer", childLinesForTest(text));
+    }
+}
+
+test "approve and deny after a refused message take the second row and keep different settings" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\",\"model\":\"openai/gpt-5\"}";
+    const cases = [_]struct { args: []const u8, status: []const u8, row: []const u8 }{
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"reviewer\"}", .status = "● approved reviewer\n", .row = "Approved reviewer" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"reviewer\"}", .status = "● denied reviewer\n", .row = "Denied reviewer" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, case.status),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_override_result, null),
+            subagentDetailForTest(2, case.args, .completed),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("action {s}:\n{s}\n", .{ case.row, text });
+        const expected = try std.mem.concat(alloc, u8, &.{ "├ Couldn't message reviewer · different settings\n└ ", case.row });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, childLinesForTest(text));
+    }
+}
+
+test "painted failed subagent messages keep the same try count as unpainted ones" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    for ([_]u32{ 1, 2 }) |failures| {
+        var texts: [2][]u8 = undefined;
+        for ([_]bool{ false, true }, 0..) |painted, index| {
+            var entries: [3]TranscriptEntry = undefined;
+            var details: [3]ToolDetailRecord = undefined;
+            for (0..failures) |i| {
+                const id: u32 = @intCast(i + 1);
+                entries[i] = rowsEntryForTest(id, "● reviewer failed · Refused work\n");
+                details[i] = subagentMessageDetailForTest(id, msg, .failed, rows_unknown_model_result, null);
+                details[i].compact_row_shown = painted;
+            }
+            const arrived_id: u32 = failures + 1;
+            entries[failures] = rowsEntryForTest(arrived_id, "● Messaged reviewer\n");
+            details[failures] = subagentMessageDetailForTest(arrived_id, next, .completed, rows_ok_result, null);
+            const text = try groupTextForTest(alloc, entries[0 .. failures + 1], details[0 .. failures + 1]);
+            errdefer std.debug.print("failures {d} painted {any}:\n{s}\n", .{ failures, painted, text });
+            texts[index] = text;
+        }
+        defer for (texts) |text| alloc.free(text);
+        errdefer std.debug.print("failures {d}: unpainted\n{s}\npainted\n{s}\n", .{ failures, texts[0], texts[1] });
+        try std.testing.expectEqualStrings(texts[0], texts[1]);
+        const want = try std.fmt.allocPrint(alloc, "└ Messaged reviewer · {s} try", .{if (failures == 1) "2nd" else "3rd"});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, childLinesForTest(texts[1]));
+    }
+    {
+        // Other actions and tools with a painted failure do not change:
+        // a painted failure is not cleared by a later completed call.
+        const cases = [_]struct { pre: []const u8, args: []const u8, failed: []const u8, done: []const u8, row: []const u8 }{
+            .{ .pre = "● couldn't close reviewer\n", .args = "{\"action\":\"close\",\"agent\":\"reviewer\"}", .failed = "close", .done = "● closed reviewer\n", .row = "Closed reviewer" },
+            .{ .pre = "● couldn't stop reviewer\n", .args = "{\"action\":\"stop\",\"agent\":\"reviewer\"}", .failed = "stop", .done = "● stopped reviewer\n", .row = "Stopped reviewer" },
+            .{ .pre = "● couldn't wait for reviewer\n", .args = "{\"action\":\"wait\",\"agent\":\"reviewer\"}", .failed = "wait", .done = "● waited for reviewer\n", .row = "Waited for reviewer" },
+        };
+        for (cases) |case| {
+            _ = case.failed;
+            const entries = [_]TranscriptEntry{
+                rowsEntryForTest(1, case.pre),
+                rowsEntryForTest(2, case.done),
+            };
+            var failed = subagentDetailForTest(1, case.args, .failed);
+            failed.compact_row_shown = true;
+            const details = [_]ToolDetailRecord{
+                failed,
+                subagentDetailForTest(2, case.args, .completed),
+            };
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            errdefer std.debug.print("painted action {s}:\n{s}\n", .{ case.row, text });
+            try std.testing.expect(std.mem.find(u8, text, case.row) != null);
+            try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+        }
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Failed notes.txt\n"),
+            rowsEntryForTest(2, "● Read notes.txt\n"),
+        };
+        var failed = storyReadDetailForTest(1, "notes.txt");
+        failed.outcome = .failed;
+        failed.compact_row_shown = true;
+        const details = [_]ToolDetailRecord{
+            failed,
+            storyReadDetailForTest(2, "notes.txt"),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("painted read:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
     }
 }
