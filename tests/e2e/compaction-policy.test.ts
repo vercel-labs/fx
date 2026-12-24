@@ -7,7 +7,7 @@ import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir }
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
-const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
+const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, nonRepeatingText, startDynamicFakeGateway } = await import("./tmux-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
 const { makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const checkpointMarker = "fx-compactor-v1\n";
@@ -522,7 +522,7 @@ const followUpCancelCases: FollowUpCancelCase[] = [
   { label: "on the Gateway after an attempt wrote part of its reply and was cut off", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on.", cutReply: "PARTIAL_BEFORE_THE_CUT" },
 ];
 for (const testCase of followUpCancelCases) test(`a cancel during the compaction's follow-up ends the turn as interrupted with nothing sent ${testCase.label}`, async () => {
-  const longReply = "alpha beta gamma ".repeat(14_000);
+  const longReply = nonRepeatingText("alpha beta gamma ".length * 14_000, 0, "alpha beta gamma ");
   const isNotes = (body: string) => body.includes("Write the compaction notes");
   const isFollowUp = (body: string) => body.includes("left some out");
   const seen = { followUp: 0, afterNotes: 0, beforeNotes: 0 };
@@ -742,7 +742,7 @@ test("a follow-up for a turn a folding compaction's notes skipped leaves out the
 test("a follow-up over its room keeps the ID and both ends of a long entry the first notes added", async () => {
   let reads = 0, refused = false, followUp = "", phase: "seed" | "turn" = "seed";
   let skipped: Heading = { turn: 0, tool: 0 };
-  const fact = `F1 (T1): CRITICAL_START ${"detail ".repeat(3_500)}CRITICAL_END`;
+  const fact = `F1 (T1): CRITICAL_START ${nonRepeatingText("detail ".length * 3_500, 0, "detail ")}CRITICAL_END`;
   const session = followUpSession("clip", (request) => {
     const text = lastUserText(request);
     if (text.includes(followUpAsk)) {

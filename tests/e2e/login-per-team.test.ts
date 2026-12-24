@@ -281,7 +281,7 @@ function fxEnv(world: World, name: string): Record<string, string | undefined> {
 function writeOldRecord(
   world: World,
   login: { access: string; refresh: string },
-  team: { team_id?: string; team_slug?: string },
+  team: { team_id?: string; team_slug?: string; fx_account?: string },
 ): void {
   const path = join(world.home, ".fx", "auth.json");
   const staged = `${path}.saving`;
@@ -680,13 +680,13 @@ tmuxTest(
 tmuxTest(
   "an old fx's one-login record stays the old fx's while new fx chats use it, and its next sign-in is never taken",
   async () => {
-    const world = startWorld([TEAM_A, TEAM_B]);
+    const world = startWorld([TEAM_A, TEAM_B], { userinfo: true });
     await withReport(world, async () => {
       const fx = join(world.home, ".fx");
       const oldRecord = join(fx, "auth.json");
       const recordToken = () => JSON.parse(readFileSync(oldRecord, "utf8")).access_token;
       const storeFiles = () => ["logins.json", "logins", "credentials"].filter((name) => existsSync(join(fx, name)));
-      writeOldRecord(world, world.issuer.seed("a1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      writeOldRecord(world, world.issuer.seed("a1", "acct_a"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug, fx_account: "acct_a" });
       world.acceptedLogins.add("a1");
 
       const chat1 = await startChat(world, "chat1");
@@ -700,7 +700,7 @@ tmuxTest(
 
       // The old fx signs in again, as a person does when it shows "sign-in
       // expired": a new login in its one record. AI Gateway takes only it.
-      writeOldRecord(world, world.issuer.seed("o1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      writeOldRecord(world, world.issuer.seed("o1", "acct_a"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
       world.acceptedLogins.delete("a1");
       world.acceptedLogins.add("o1");
       const chat2 = await startChat(world, "chat2");
@@ -749,9 +749,9 @@ tmuxTest(
 tmuxTest(
   "a team B pick on a working team A login renews once for both teams, and the chats on team A and team B both go on",
   async () => {
-    const world = startWorld([TEAM_A, TEAM_B]);
+    const world = startWorld([TEAM_A, TEAM_B], { userinfo: true });
     await withReport(world, async () => {
-      writeOldRecord(world, world.issuer.seed("a1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      writeOldRecord(world, world.issuer.seed("a1", "acct_a"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
       world.acceptedLogins.add("a1");
       const chat1 = await startChat(world, "chat1");
       const chat2 = await startChat(world, "chat2");

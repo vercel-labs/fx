@@ -5715,7 +5715,7 @@ fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Cr
     );
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
-    if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    if (state.capability_resolver.holdsCatalogFor(provider, input.access, .any)) return;
     watch.start();
     defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
@@ -5726,7 +5726,7 @@ fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Cr
 /// loaded for another provider or access, such as a saved chat's, does not
 /// answer for the server's model.
 fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provider) bool {
-    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access);
+    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access, .any);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
