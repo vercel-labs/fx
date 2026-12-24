@@ -1479,6 +1479,26 @@ print('{{}}')""",
         with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
             self.assertEqual("1", zig_build_env(self.paths)["NO_COLOR"])
 
+    def test_pipeline_paths_can_share_external_zig_global_cache(self) -> None:
+        shared_global = self.root / "shared-global-cache"
+        bench_paths = PipelinePaths.create(
+            self.root / "bench-shared",
+            selector="file_index",
+            global_cache=shared_global,
+        )
+        self.assertEqual(shared_global.resolve(), bench_paths.global_cache)
+        self.assertTrue(bench_paths.global_cache.is_dir())
+        self.assertEqual(
+            str(shared_global.resolve()),
+            zig_build_env(bench_paths)["ZIG_GLOBAL_CACHE_DIR"],
+        )
+        reopened = PipelinePaths.open(
+            bench_paths.root,
+            selector="file_index",
+            global_cache=shared_global,
+        )
+        self.assertEqual(shared_global.resolve(), reopened.global_cache)
+
     def test_benchmark_artifacts_use_their_existing_build_owners_and_names(self) -> None:
         cases = (
             ("file_index", "bench-file-index", "file-index-bench", "file-index.bc"),
