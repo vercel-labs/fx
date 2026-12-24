@@ -577,11 +577,7 @@ pub fn composeHintRow(
     // The armed interrupt hint shrinks through compact variants so narrow
     // terminals still show the confirming-press cue; when no variant fits
     // beside the left hint, the cue owns the whole row like ctrl+c does.
-    const esc_interrupt_variants = [_][]const u8{
-        "esc again to interrupt",
-        "esc esc interrupt",
-        "esc esc",
-    };
+    const esc_interrupt_variants = [_][]const u8{ "esc again to interrupt", "again, interrupt" };
     var esc_interrupt_hint: []const u8 = "";
     if (ctx.esc_interrupt_armed) {
         const left_width = display_width.visibleWidthIgnoringAnsi(hint_line);
@@ -592,7 +588,7 @@ pub fn composeHintRow(
             }
         }
         if (esc_interrupt_hint.len == 0) {
-            hint_line = "esc esc to interrupt";
+            hint_line = esc_interrupt_variants[1];
             hint_is_model_line = false;
         }
     }
@@ -2032,11 +2028,11 @@ test "compose hint row prioritizes the armed interrupt hint and shrinks it on na
     // The test context left hint is "ask · gpt-5.1" (13 columns).
     var compact = try composeHintRow(alloc, false, ctx, .hidden, 32);
     defer compact.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, compact.items, "esc esc interrupt") != null);
+    try std.testing.expect(std.mem.find(u8, compact.items, "again, interrupt") != null);
 
     var narrowest = try composeHintRow(alloc, false, ctx, .hidden, 18);
     defer narrowest.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, narrowest.items, "esc esc to") != null);
+    try std.testing.expect(std.mem.find(u8, narrowest.items, "again, interrupt") != null);
 
     ctx.esc_interrupt_armed = false;
     var clear_only = try composeHintRow(alloc, false, ctx, .hidden, 96);

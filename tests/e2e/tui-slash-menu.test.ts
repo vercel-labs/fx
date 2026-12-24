@@ -8100,7 +8100,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       await session.sendLiteralText("keep-me");
       await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
 
-      // Esc arms the clear for 500 ms.
+      // Esc arms the clear for 2.5 seconds.
       await session.sendHexBytes(["1b"]);
       await session.waitForText("esc again to clear", 2_000);
       // The shortcut ends the armed clear at once. Left armed, the hint would
@@ -8131,7 +8131,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       await session.sendLiteralText("keep-me");
       await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
 
-      // Esc arms the clear for 500 ms.
+      // Esc arms the clear for 2.5 seconds.
       await session.sendHexBytes(["1b"]);
       await session.waitForText("esc again to clear", 2_000);
       // The key ends the armed clear at once. Left armed, the hint would stay
@@ -8249,7 +8249,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
         await session.sendKeys("Enter");
         await session.waitForPane(() => fake.requests.length === 1, TIMEOUT);
 
-        // Esc arms the interrupt for one second.
+        // Esc arms the interrupt for 2.5 seconds.
         await session.sendHexBytes(["1b"]);
         await session.waitForText("esc again to interrupt", TIMEOUT);
         // The shortcut ends it at once. Left armed, the hint would stay until
