@@ -2636,7 +2636,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(5_000);
       // The warning exists (Ctrl+O showed it) but never reaches the inline transcript.
       const inline = await session.captureFullScrollback();
-      expect(inline).not.toContain("Skills:");
+      expect(inline).not.toContain("skills:");
       expect(inline).not.toContain("skill discovery warning:");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -7514,7 +7514,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-o");
       await session.waitForComposer(5_000);
       const inline = await session.captureFullScrollback();
-      expect(inline).not.toContain("Skills:");
+      expect(inline).not.toContain("skills:");
       expect(inline).not.toContain("skill discovery warning:");
       const startupDiagnosticCount = fileMarkerCount(
         tracePath,

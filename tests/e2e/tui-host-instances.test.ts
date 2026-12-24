@@ -929,9 +929,9 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
       // Title requests carry the marker too, but no tools.
       const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
       // Every instance runs monitors, and the default placement puts monitor behind toolbox on each.
-      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("Monitor");
+      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("monitor");
       expect(requestFor("MONITOR_FIRST")).toContain("- monitor:");
-      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("Monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
       expect(requestFor("MONITOR_SECOND")).toContain("- monitor:");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
     },
@@ -1344,7 +1344,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
       hold!.check(1);
       const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
       expect(subReq).toBeDefined();
-      expect(toolNames(subReq!)).not.toContain("Monitor");
+      expect(toolNames(subReq!)).not.toContain("monitor");
       expect(subReq!).not.toContain("- monitor:");
     },
     120_000,

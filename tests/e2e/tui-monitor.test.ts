@@ -134,7 +134,7 @@ for (const enabled of [false, true]) {
       const menu = toolboxMenu(profile);
       expect(tools).toContain("shell");
       // Default placement puts monitor behind toolbox, never in the direct tool list.
-      expect(tools).not.toContain("Monitor");
+      expect(tools).not.toContain("monitor");
       expect(menu.includes(MONITOR_MENU_LINE)).toBe(enabled);
       // Off, nothing of a monitor ran or was kept.
       if (!enabled) {
@@ -162,7 +162,7 @@ test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts 
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText("Watch the poller via toolbox.");
     await shell.session.waitForReplyAndTurnEnd("TOOLBOX_STARTED", 30_000);
-    expect(offeredTools(profile)).not.toContain("Monitor");
+    expect(offeredTools(profile)).not.toContain("monitor");
     expect(toolboxMenu(profile)).toContain(MONITOR_MENU_LINE);
     const badResult = (JSON.parse(toolResult(profile, "bad_until")) as { value: string }).value;
     expect(badResult).toContain('"(?i)" at byte 0');
@@ -186,7 +186,7 @@ test.skipIf(!tmuxAvailable())("tool_placement.monitor always restores the monito
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText("Say hello.");
     await shell.session.waitForText("HELLO_DIRECT", 30_000);
-    expect(offeredTools(profile)).toContain("Monitor");
+    expect(offeredTools(profile)).toContain("monitor");
     expect(toolboxMenu(profile)).not.toContain("- monitor:");
     passed = true;
   } finally {
@@ -859,7 +859,7 @@ scenario("a monitor stopped before quit leaves no record and does not start agai
   await second.prompt("Still clean?", "STILL_CLEAN");
   expect(profile.gateway.requests.slice(requestsBefore)).toHaveLength(1);
   expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
-  expect(footerRow(await second.session.capturePane())).not.toContain("Monitor");
+  expect(footerRow(await second.session.capturePane())).not.toContain("monitor");
   await second.quit();
 });
 
@@ -949,7 +949,7 @@ for (const [name, settings, listed] of [
       // monitor line is a real absence.
       expect(menu).toContain("- install_skill:");
       expect(menu.includes(MONITOR_MENU_LINE)).toBe(listed);
-      expect(offeredTools(profile)).not.toContain("Monitor");
+      expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
       expect(toolResult(profile, "open_monitor").includes("Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder.")).toBe(listed);
@@ -1902,7 +1902,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   expect(pane100).toContain("daily check");
   expect(pane100).toContain("every 1d");
   expect(pane100).toContain("reminder");
-  expect(pane100).not.toContain("Monitor: mon-1");
+  expect(pane100).not.toContain("monitor: mon-1");
   expect(pane100).not.toContain("--paginate");
 
   // 2. Narrow 40-column terminal keeps each monitor row on one line without wrapping.
@@ -1957,7 +1957,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   const emptyPane = await shell.session.capturePane();
   expect(menuShown(emptyPane, "Monitors")).toBe(true);
   expect(emptyPane).toContain("No monitors are running.");
-  expect(emptyPane).not.toContain("Monitor: No monitors are running.");
+  expect(emptyPane).not.toContain("monitor: No monitors are running.");
   await shell.session.sendKeys("Escape");
   await shell.quit();
 });

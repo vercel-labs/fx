@@ -1072,7 +1072,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("A hook refused this setting change: no rex names", TIMEOUT);
     expect(rexSessionRenameOff(fixture)).toBe(false);
     const hookInput = JSON.parse(readFileSync(input, "utf8")) as { source?: string; key?: string; new_value?: string };
-    expect(hookInput.source).toBe("Settings");
+    expect(hookInput.source).toBe("settings");
     expect(hookInput.key).toBe("rex_session_rename");
     expect(hookInput.new_value).toBe("off");
   },
