@@ -2409,7 +2409,7 @@ class SessionWorker {
     // the session already ran past the hard-stop margin, yield immediately
     // rather than running a step with no deadline timer.
     const pastHardStop = stopMargin > 0 && deadline - stopMargin <= Date.now();
-    const hardStop = stopMargin > 0 && !pastHardStop
+    let hardStop = stopMargin > 0 && !pastHardStop
       ? setTimeout(this.stopNow, Math.min(maxTimerDelayMs, deadline - stopMargin - Date.now()))
       : null;
     // A host handing this process off (agent.handOff()) stops the turn at its
@@ -2419,7 +2419,9 @@ class SessionWorker {
     // `cutAt` any hand-off asked for holds.
     let handOffStop = null;
     let handOffCutAt = null;
+    let yieldedOut = false;
     this.handOff = (cutAt) => {
+      if (yieldedOut) return;
       if (!this.handingOff) {
         this.handingOff = true;
         this.yielding = askToYield(turnNow);
@@ -2607,14 +2609,19 @@ class SessionWorker {
         const outcome = await this.drive(log, harness, turn, messageId, joining, ui, () => endsStored > endsBefore);
         turnNow = null;
         if (outcome === "fenced") return "fenced";
-        if (outcome === "yielded") {
+        if (outcome === "yielded" || outcome === "cutoff") {
+          // The turn already left its step, so disarm cut-off timers before
+          // saving the checkpoint and closing the harness.
+          yieldedOut = true;
+          if (hardStop) { clearTimeout(hardStop); hardStop = null; }
+          if (handOffStop) { clearTimeout(handOffStop); handOffStop = null; }
           // Commit, checkpoint, release: the next delivery loads the
           // checkpoint and the few records after it. A turn handed back at
           // the deadline stored nothing more, so it has none to save.
           await harness.saveCheckpoint();
           await harness.close();
           harness = null;
-          await release(this.stopping ? messageId : null);
+          await release(outcome === "cutoff" ? messageId : null);
           return failed ? broken() : "yielded";
         }
         if (outcome.stopped) {
@@ -2805,7 +2812,7 @@ class SessionWorker {
     if (!endedInLog() && (result.stopReason === "yielded" || (this.stopping && result.stopReason === "cancelled"))) {
       ui.push({ type: "turn_yield", messageId });
       await ui.settle();
-      return "yielded";
+      return result.stopReason === "yielded" ? "yielded" : "cutoff";
     }
     return { result };
   }

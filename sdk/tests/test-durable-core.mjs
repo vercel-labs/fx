@@ -538,6 +538,43 @@ if (durabilityKind !== "local") {
     await second.close();
   });
 
+  test("a hand-off bound that expires while a yielded turn closes its harness does not mark it cut off", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("kappa-teardown-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    const before = ran.length;
+    await first.newSessionId();
+    await second.newSessionId();
+    const turn = session.prompt("kappa-teardown", { messageId: "turn-kt" });
+    await holding;
+    closeDelay.ms = 120;
+    try {
+      const handedOff = first.handOff({ within: 30 });
+      release();
+      await handedOff;
+    } finally {
+      closeDelay.ms = 0;
+    }
+    holds.delete("kappa-teardown-1");
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "kappa-teardown-0 kappa-teardown-1 kappa-teardown-2");
+    assert.deepEqual(ran.slice(before), ["turn-kt:0", "turn-kt:1", "turn-kt:2"], "each step ran once");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.length > 0);
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a clean yield whose teardown outlasts within is not a cut-off");
+    assert.deepEqual(events, [], "no hand-off cut-off fires after a clean yield");
+    await first.close();
+    await second.close();
+  });
+
   test("a hand-off cuts off a step that outlasts its bound, as the deadline does, and the next delivery runs it once", async () => {
     const durability = await durabilityFor();
     const events = [];
