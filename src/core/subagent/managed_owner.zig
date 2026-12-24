@@ -11,6 +11,7 @@ const execution = @import("execution.zig");
 const live_metrics = @import("live_metrics.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const host_target = @import("../hosts/target.zig");
 const end_test_controls = @import("end_test_controls.zig");
 const start_test_controls = @import("start_test_controls.zig");
 const publish_test_controls = @import("publish_test_controls.zig");
@@ -293,7 +294,6 @@ pub const Owner = struct {
     start_changes: std.atomic.Value(u32) = .init(0),
     slots: std.ArrayList(*Slot) = .empty,
     feedback: std.ArrayList(*Feedback) = .empty,
-    /// Settings from messages that joined a running turn, until the next work.
     joined_settings: std.ArrayList(JoinedSettings) = .empty,
     closed: bool = false,
     /// `/close`, or a switch to another session, closed this owner's tree:
@@ -372,25 +372,22 @@ pub const Owner = struct {
         }
         if (forgotten > 0) debug_trace.eventf("subagent", "feedback_forgotten", .{}, "child_id={s} count={d}", .{ child_id, forgotten });
     }
-
     const JoinedSettings = struct {
         child_id: []u8,
         settings: child_state.ChildSettings,
-
-        fn prepare(alloc: Allocator, child_id: []const u8, settings: child_state.ChildSettings) !?JoinedSettings {
+        noinline fn prepare(alloc: Allocator, child_id: []const u8, settings: child_state.ChildSettings) !?JoinedSettings {
             if (settings.isEmpty()) return null;
             const owned_id = try alloc.dupe(u8, child_id);
             errdefer alloc.free(owned_id);
             return .{ .child_id = owned_id, .settings = try settings.clone(alloc) };
         }
-
-        fn deinit(self: *JoinedSettings, alloc: Allocator) void {
+        noinline fn deinit(self: *JoinedSettings, alloc: Allocator) void {
             alloc.free(self.child_id);
             self.settings.deinit(alloc);
         }
     };
-
-    fn storeJoinedSettingsLocked(self: *Owner, alloc: Allocator, incoming: *JoinedSettings) void {
+    noinline fn storeJoinedSettingsLocked(self: *Owner, alloc: Allocator, incoming: *JoinedSettings) void {
+        if (comptime host_target.is_wasm) return;
         for (self.joined_settings.items) |*entry| {
             if (!std.mem.eql(u8, entry.child_id, incoming.child_id)) continue;
             entry.settings.mergeOwned(alloc, &incoming.settings);
@@ -399,9 +396,8 @@ pub const Owner = struct {
         }
         self.joined_settings.appendAssumeCapacity(incoming.*);
     }
-
-    /// A copy of `child_id`'s joined-turn settings, without taking them.
-    pub fn peekJoinedSettings(self: *Owner, alloc: Allocator, child_id: []const u8) Allocator.Error!?child_state.ChildSettings {
+    pub noinline fn peekJoinedSettings(self: *Owner, alloc: Allocator, child_id: []const u8) Allocator.Error!?child_state.ChildSettings {
+        if (comptime host_target.is_wasm) return null;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         for (self.joined_settings.items) |entry| {
@@ -410,18 +406,36 @@ pub const Owner = struct {
         }
         return null;
     }
-
-    pub fn testAddJoinedSettings(self: *Owner, child_id: []const u8, settings: child_state.ChildSettings) !void {
-        var entry = (try JoinedSettings.prepare(self.alloc, child_id, settings)).?;
-        errdefer entry.deinit(self.alloc);
+    pub noinline fn restoreJoinedSettings(self: *Owner, child_id: []const u8, settings: child_state.ChildSettings) void {
+        if (comptime host_target.is_wasm) return;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        try self.joined_settings.ensureUnusedCapacity(self.alloc, 1);
-        self.storeJoinedSettingsLocked(self.alloc, &entry);
+        self.restoreJoinedSettingsLocked(child_id, settings);
+    }
+    noinline fn restoreJoinedSettingsLocked(self: *Owner, child_id: []const u8, settings: child_state.ChildSettings) void {
+        if (comptime host_target.is_wasm) return;
+        var owned = settings;
+        if (owned.isEmpty()) return;
+        for (self.joined_settings.items) |*entry| {
+            if (!std.mem.eql(u8, entry.child_id, child_id)) continue;
+            entry.settings.fillMissingFrom(self.alloc, &owned) catch |err| debug_trace.logf("subagent", "joined restore failed child_id={s} err={s}", .{ child_id, @errorName(err) });
+            owned.deinit(self.alloc);
+            return;
+        }
+        const id = self.alloc.dupe(u8, child_id) catch {
+            debug_trace.logf("subagent", "joined restore failed child_id={s}", .{child_id});
+            owned.deinit(self.alloc);
+            return;
+        };
+        self.joined_settings.append(self.alloc, .{ .child_id = id, .settings = owned }) catch {
+            self.alloc.free(id);
+            debug_trace.logf("subagent", "joined restore failed child_id={s}", .{child_id});
+            owned.deinit(self.alloc);
+        };
     }
 
-    /// Drops joined-turn settings when `child_id` closes.
-    pub fn forgetJoinedSettings(self: *Owner, child_id: []const u8) void {
+    pub noinline fn forgetJoinedSettings(self: *Owner, child_id: []const u8) void {
+        if (comptime host_target.is_wasm) return;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var index: usize = 0;
@@ -508,10 +522,13 @@ pub const Owner = struct {
         // The limit is this child's unread messages at one moment. A read
         // one stays only for a replay of its call, so it never counts.
         if (self.unreadFeedbackLocked(child_id) >= max_unread_feedback) return .capacity;
-        var joined: ?JoinedSettings = if (settings) |value| try JoinedSettings.prepare(self.alloc, child_id, value) else null;
+        var joined: ?JoinedSettings = null;
         var joined_stored = false;
-        defer if (joined) |*entry| if (!joined_stored) entry.deinit(self.alloc);
-        if (joined != null) try self.joined_settings.ensureUnusedCapacity(self.alloc, 1);
+        if (comptime !host_target.is_wasm) {
+            if (settings) |value| joined = try JoinedSettings.prepare(self.alloc, child_id, value);
+            if (joined != null) try self.joined_settings.ensureUnusedCapacity(self.alloc, 1);
+        }
+        defer if (comptime !host_target.is_wasm) if (joined) |*entry| if (!joined_stored) entry.deinit(self.alloc);
         try self.feedback.ensureUnusedCapacity(self.alloc, 1);
         const item = try Feedback.create(self.alloc, child_id, operation_id, fingerprint);
         var accepted = false;
@@ -545,9 +562,11 @@ pub const Owner = struct {
         // parent's message as one, as it takes the user's Enter.
         if (worker.parent_may_continue.swap(false, .seq_cst)) worker.requestRecoveryContinue();
         self.feedback.appendAssumeCapacity(item);
-        if (joined) |*entry| {
-            self.storeJoinedSettingsLocked(self.alloc, entry);
-            joined_stored = true;
+        if (comptime !host_target.is_wasm) {
+            if (joined) |*entry| {
+                self.storeJoinedSettingsLocked(self.alloc, entry);
+                joined_stored = true;
+            }
         }
         // The turn's end reads the rule under this lock too (`slotMain`), so
         // it sees the rule of every message the turn took, and a refused
@@ -864,6 +883,8 @@ pub const Owner = struct {
         const cause: ?child_state.Cause = if (stopped_by == .parent) null else self.cancelCause(outcome, stopped_by == .user) orelse
             if (outcome == .cancelled and started_by == .user) .user_stop else null;
         const end: child_state.EndFacts = .{ .started_by = started_by, .cause = cause };
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         return .{ .report_owed = self.finish(child_id, work_id, outcome, null, stopped_by == .parent, end).report_owed, .end = end };
     }
 
@@ -930,6 +951,8 @@ pub const Owner = struct {
             unstartedFailure(child_id, expected_work_id orelse active.id, "work_id", alloc_err);
             return null;
         };
+        var unused: ?*child_state.ChildSettings = self.takeUnusedSettings(&registry, child_id, work_id);
+        defer self.finishUnusedSettings(child_id, unused, false);
         const owed = owes_report and !self.tree_closed and reports.reportable(child.report_rule, active.started_by, .failed, false);
         const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by, .unrun_messages = messages } else .{};
         registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue(start_failed_code, @errorName(err)), owed, end) catch |finish_err| {
@@ -942,6 +965,8 @@ pub const Owner = struct {
             self.alloc.free(work_id);
             return null;
         };
+        self.restoreUnusedSettings(child_id, unused);
+        unused = null;
         return .{ .work_id = work_id, .report_owed = owed, .end = end };
     }
 
@@ -1212,7 +1237,7 @@ pub const Owner = struct {
         self.slots.deinit(self.alloc);
         for (self.feedback.items) |item| item.deinit(self.alloc);
         self.feedback.deinit(self.alloc);
-        for (self.joined_settings.items) |*entry| entry.deinit(self.alloc);
+        if (comptime !host_target.is_wasm) for (self.joined_settings.items) |*entry| entry.deinit(self.alloc);
         self.joined_settings.deinit(self.alloc);
         self.* = undefined;
     }
@@ -1265,6 +1290,32 @@ pub const Owner = struct {
     /// the parent a report under the child's report rule and who started
     /// it, unless the parent stopped it or the tree closed, and for one
     /// that does, `end`.
+    noinline fn takeUnusedSettings(self: *Owner, registry: *child_state.Registry, child_id: []const u8, work_id: []const u8) ?*child_state.ChildSettings {
+        if (comptime host_target.is_wasm) return null;
+        _ = self;
+        const child = registry.findById(child_id) orelse return null;
+        const active = if (child.active) |*value| value else return null;
+        if (!std.mem.eql(u8, active.id, work_id) or active.settings_used) return null;
+        const settings = active.carried orelse return null;
+        active.carried = null;
+        return settings;
+    }
+
+    noinline fn finishUnusedSettings(self: *Owner, child_id: []const u8, unused: ?*child_state.ChildSettings, keep: bool) void {
+        if (comptime host_target.is_wasm) return;
+        const settings = unused orelse return;
+        var value = settings.*;
+        self.alloc.destroy(settings);
+        if (keep) self.restoreJoinedSettingsLocked(child_id, value) else value.deinit(self.alloc);
+    }
+
+    noinline fn restoreUnusedSettings(self: *Owner, child_id: []const u8, unused: ?*child_state.ChildSettings) void {
+        const settings = unused orelse return;
+        const value = settings.*;
+        self.alloc.destroy(settings);
+        self.restoreJoinedSettings(child_id, value);
+    }
+
     fn finish(
         self: *Owner,
         child_id: []const u8,
@@ -1281,6 +1332,8 @@ pub const Owner = struct {
             return .{ .observation = null, .report_owed = false };
         };
         defer registry.deinit(self.alloc);
+        var unused: ?*child_state.ChildSettings = self.takeUnusedSettings(&registry, child_id, work_id);
+        defer self.finishUnusedSettings(child_id, unused, false);
         const rule = if (registry.findById(child_id)) |child| child.report_rule else .final;
         const owed = !self.tree_closed and reports.reportable(rule, end.started_by, outcome, stopped_by_parent);
         registry.finishWithReport(self.alloc, child_id, work_id, outcome, failure, owed, end) catch |err| {
@@ -1291,6 +1344,8 @@ pub const Owner = struct {
             debugFailure(child_id, "state_save", err);
             return .{ .observation = null, .report_owed = false };
         };
+        self.finishUnusedSettings(child_id, unused, true);
+        unused = null;
         const child = registry.findById(child_id) orelse return .{ .observation = null, .report_owed = owed };
         return .{ .observation = .{ .phase = child.phase, .outcome = child.last_outcome, .failure = child.last_failure }, .report_owed = owed };
     }
@@ -2123,6 +2178,16 @@ fn runOne(slot: *Slot) OneOutcome {
     return result;
 }
 
+noinline fn applyWorkSettings(owner: *Owner, child_id: []const u8, active: *const child_state.ActiveWork, prefs: *session_codec.DurableSessionPreferences) !bool {
+    if (active.carried == null and active.settings == null) return false;
+    const choices = try owner.children.parent.store.childChoices(child_id);
+    var changed = false;
+    for ([_]?*const child_state.ChildSettings{ active.carried, active.settings }) |source| {
+        if (source) |value| changed = (try value.apply(owner.alloc, prefs, choices)) or changed;
+    }
+    return changed;
+}
+
 fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneOutcome {
     const owner = slot.owner;
     const continues_yielded = blk: {
@@ -2146,40 +2211,11 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     else
         null;
     defer if (hosted_preferences) |*value| value.deinit(owner.alloc);
-    // Headless hosts write a message's new settings when the work starts,
-    // after the child's log is open (its flock held). The person's saved
-    // choice wins each field it marks; joined-turn settings come before the
-    // work's own message settings in time.
     var preferences_changed = false;
-    var joined_saved = false;
-    {
-        var joined = owner.peekJoinedSettings(owner.alloc, slot.child_id) catch |err| switch (err) {
-            error.OutOfMemory => return failedOutcome(work_id, "preferences", err),
-        };
-        defer if (joined) |*settings| settings.deinit(owner.alloc);
-        joined_saved = joined != null;
-        if (joined != null or snapshot.active.settings != null) {
-            const choices = owner.children.parent.store.childChoices(slot.child_id) catch |err|
-                return failedOutcome(work_id, "preferences", err);
-            var sources: [2]child_state.ChildSettings = undefined;
-            var source_count: usize = 0;
-            if (joined) |settings| {
-                sources[source_count] = settings;
-                source_count += 1;
-            }
-            if (snapshot.active.settings) |settings| {
-                sources[source_count] = settings.*;
-                source_count += 1;
-            }
-            const prefs: *session_codec.DurableSessionPreferences = if (child) |*value| &value.preferences else &hosted_preferences.?;
-            preferences_changed = false;
-            for (sources[0..source_count]) |source| preferences_changed = (source.apply(owner.alloc, prefs, choices) catch |err|
-                return failedOutcome(work_id, "preferences", err)) or preferences_changed;
-            if (!preferences_changed and joined_saved and child != null) {
-                owner.forgetJoinedSettings(slot.child_id);
-                joined_saved = false;
-            }
-        }
+    if (comptime !host_target.is_wasm) {
+        const prefs: *session_codec.DurableSessionPreferences = if (child) |*value| &value.preferences else &hosted_preferences.?;
+        preferences_changed = applyWorkSettings(owner, slot.child_id, &snapshot.active, prefs) catch |err|
+            return failedOutcome(work_id, "preferences", err);
     }
     turn.live_authority = owner.authority_resolver;
     turn.approval_registry = owner.approvals;
@@ -2257,6 +2293,8 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         .work_id = work_id,
         .outcome = .cancelled,
     } else admissionFailure(owner, work_id, slot.child_id, err);
+    if (comptime !host_target.is_wasm) owner.state_store.children.markWorkSettingsUsed(slot.child_id, snapshot.active.id) catch |err|
+        debug_trace.logf("subagent", "settings used mark failed child_id={s} work_id={s} err={s}", .{ slot.child_id, snapshot.active.id, @errorName(err) });
     @import("../shared/debug_trace.zig").logf(
         "subagent",
         "child turn admitted child_id={s} work_id={s} provider={s} model={s} effort={s}",
@@ -2270,11 +2308,8 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     );
     var owned_admission = admission;
     defer owned_admission.deinit(owner.alloc);
-    if (child) |*value| {
-        if (preferences_changed) value.session.setPreferences(value.preferences) catch |err|
-            return failedOutcome(work_id, "preferences", err);
-        if (joined_saved) owner.forgetJoinedSettings(slot.child_id);
-    }
+    if (comptime !host_target.is_wasm) if (child) |*value| if (preferences_changed) value.session.setPreferences(value.preferences) catch |err|
+        return failedOutcome(work_id, "preferences", err);
     const result = owner.services.run(
         &turn,
         message,

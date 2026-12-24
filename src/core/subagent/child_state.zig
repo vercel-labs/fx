@@ -6,6 +6,7 @@ const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const reports = @import("reports.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const session_sink = @import("../session/session_sink.zig");
@@ -78,31 +79,26 @@ pub const EndFacts = struct {
 pub const ChildSettings = struct {
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
-
-    pub fn deinit(self: *ChildSettings, alloc: Allocator) void {
+    pub noinline fn deinit(self: *ChildSettings, alloc: Allocator) void {
         if (self.model) |value| alloc.free(value);
         self.* = undefined;
     }
-
-    pub fn clone(self: ChildSettings, alloc: Allocator) !ChildSettings {
+    pub noinline fn clone(self: ChildSettings, alloc: Allocator) !ChildSettings {
         return .{
             .model = if (self.model) |value| try alloc.dupe(u8, value) else null,
             .effort = self.effort,
         };
     }
-
-    pub fn cloneOwned(self: ChildSettings, alloc: Allocator) !*ChildSettings {
+    pub noinline fn cloneOwned(self: ChildSettings, alloc: Allocator) !*ChildSettings {
         const owned = try alloc.create(ChildSettings);
         errdefer alloc.destroy(owned);
         owned.* = try self.clone(alloc);
         return owned;
     }
-
-    pub fn isEmpty(self: ChildSettings) bool {
+    pub noinline fn isEmpty(self: ChildSettings) bool {
         return self.model == null and self.effort == null;
     }
-
-    pub fn mergeOwned(self: *ChildSettings, alloc: Allocator, newer: *ChildSettings) void {
+    pub noinline fn mergeOwned(self: *ChildSettings, alloc: Allocator, newer: *ChildSettings) void {
         if (newer.model) |value| {
             if (self.model) |old| alloc.free(old);
             self.model = value;
@@ -110,9 +106,13 @@ pub const ChildSettings = struct {
         }
         if (newer.effort) |value| self.effort = value;
     }
-
+    pub noinline fn fillMissingFrom(self: *ChildSettings, alloc: Allocator, older: ?*const ChildSettings) Allocator.Error!void {
+        const value = older orelse return;
+        if (self.model == null and value.model != null) self.model = try alloc.dupe(u8, value.model.?);
+        if (self.effort == null) self.effort = value.effort;
+    }
     /// Applies this value, skipping each field the person chose.
-    pub fn apply(self: ChildSettings, alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_adapter.ChildChoice) Allocator.Error!bool {
+    pub noinline fn apply(self: ChildSettings, alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_adapter.ChildChoice) Allocator.Error!bool {
         var changed = false;
         if (!choices.model_by_person) if (self.model) |value| {
             if (!std.mem.eql(u8, value, preferences.model)) {
@@ -133,7 +133,6 @@ pub const ChildSettings = struct {
         return changed;
     }
 };
-
 pub const ActiveWork = struct {
     id: []u8,
     request_fingerprint: [32]u8 = @splat(0),
@@ -152,6 +151,8 @@ pub const ActiveWork = struct {
     replaces: ?[]const u8 = null,
     /// New settings a message in flight carries to this work. Memory only.
     settings: ?*ChildSettings = null,
+    carried: ?*ChildSettings = null,
+    settings_used: bool = false,
 
     pub fn deinit(self: *ActiveWork, alloc: Allocator) void {
         alloc.free(self.id);
@@ -161,10 +162,7 @@ pub const ActiveWork = struct {
         }
         freeStrings(alloc, self.root_user_messages);
         if (self.replaces) |value| alloc.free(value);
-        if (self.settings) |value| {
-            value.deinit(alloc);
-            alloc.destroy(value);
-        }
+        freeChildSettingsPair(&self.settings, &self.carried, alloc);
         self.* = undefined;
     }
 
@@ -177,24 +175,61 @@ pub const ActiveWork = struct {
         errdefer alloc.free(context);
         const replaces = if (self.replaces) |value| try alloc.dupe(u8, value) else null;
         errdefer if (replaces) |value| alloc.free(value);
-        const settings: ?*ChildSettings = if (self.settings) |value| try value.cloneOwned(alloc) else null;
-        errdefer if (settings) |value| {
-            value.deinit(alloc);
-            alloc.destroy(value);
-        };
+        const extras = try cloneWorkExtras(self, alloc);
         return .{
             .id = id,
             .request_fingerprint = self.request_fingerprint,
             .message = message,
             .root_user_intent_context = context,
-            .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
+            .root_user_messages = extras.root_user_messages,
             .root_user_evidence_complete = self.root_user_evidence_complete,
             .permission_mode = self.permission_mode,
             .created_at_ms = self.created_at_ms,
             .started_by = self.started_by,
             .replaces = replaces,
-            .settings = settings,
+            .settings = extras.settings.settings,
+            .carried = extras.settings.carried,
+            .settings_used = self.settings_used,
         };
+    }
+    pub const WorkSettings = struct {
+        settings: ?*ChildSettings = null,
+        carried: ?*ChildSettings = null,
+        pub noinline fn deinit(self: *WorkSettings, alloc: Allocator) void {
+            freeChildSettingsPair(&self.settings, &self.carried, alloc);
+        }
+    };
+    pub noinline fn cloneWorkSettings(self: ActiveWork, alloc: Allocator) !WorkSettings {
+        if (comptime host_target.is_wasm) return .{};
+        var result: WorkSettings = .{};
+        errdefer result.deinit(alloc);
+        if (self.settings) |value| result.settings = try value.cloneOwned(alloc);
+        if (self.carried) |value| result.carried = try value.cloneOwned(alloc);
+        return result;
+    }
+    const WorkExtras = struct { root_user_messages: [][]u8 = &.{}, settings: WorkSettings = .{} };
+    noinline fn cloneWorkExtras(self: ActiveWork, alloc: Allocator) !WorkExtras {
+        var extras: WorkExtras = .{};
+        errdefer {
+            freeStrings(alloc, extras.root_user_messages);
+            extras.settings.deinit(alloc);
+        }
+        extras.root_user_messages = try cloneStrings(alloc, self.root_user_messages);
+        extras.settings = try self.cloneWorkSettings(alloc);
+        return extras;
+    }
+    pub noinline fn freeChildSettingsPair(settings: *?*ChildSettings, carried: *?*ChildSettings, alloc: Allocator) void {
+        if (comptime host_target.is_wasm) return;
+        if (settings.*) |value| {
+            value.deinit(alloc);
+            alloc.destroy(value);
+            settings.* = null;
+        }
+        if (carried.*) |value| {
+            value.deinit(alloc);
+            alloc.destroy(value);
+            carried.* = null;
+        }
     }
 
     pub fn queuedMessage(
@@ -869,6 +904,15 @@ pub const V2Children = struct {
         return true;
     }
 
+    pub noinline fn markWorkSettingsUsed(self: *V2Children, child_id: []const u8, work_id: []const u8) !void {
+        self.state.lockUncancelable(io_mod.getIo());
+        defer self.state.unlock(io_mod.getIo());
+        const current = try self.currentLocked();
+        const child = current.findById(child_id) orelse return error.InvalidState;
+        const active = if (child.active) |*value| value else return error.InvalidState;
+        if (!std.mem.eql(u8, active.id, work_id)) return error.StaleWork;
+        active.settings_used = true;
+    }
     /// Closes idle child `child_id` for good: appends `closeLines` under
     /// `work_id` and drops the child from this copy, so neither this process
     /// nor a later open lists it again. Its own log stays on disk. Refused
@@ -4976,4 +5020,226 @@ test "childFromFolded returns OutOfMemory on parse OOM and InvalidState on malfo
         .finish_data = @constCast("{not json"),
         .seq = 4,
     }));
+}
+const ChildSettingsFuzzModel = struct {
+    carried_model: ?[]const u8 = null,
+    carried_effort: ?types.ReasoningEffort = null,
+    active_model: ?[]const u8 = null,
+    active_effort: ?types.ReasoningEffort = null,
+    joined_model: ?[]const u8 = null,
+    joined_effort: ?types.ReasoningEffort = null,
+    waiting_model: ?[]const u8 = null,
+    waiting_effort: ?types.ReasoningEffort = null,
+    model_by_person: bool = false,
+    effort_by_person: bool = false,
+    fn clearPending(self: *ChildSettingsFuzzModel) void {
+        self.carried_model = null;
+        self.carried_effort = null;
+        self.active_model = null;
+        self.active_effort = null;
+        self.joined_model = null;
+        self.joined_effort = null;
+        self.waiting_model = null;
+        self.waiting_effort = null;
+    }
+};
+fn childSettingsFuzzClear(alloc: Allocator, slot: *?ChildSettings) void {
+    if (slot.*) |*value| value.deinit(alloc);
+    slot.* = null;
+}
+fn childSettingsFuzzMerge(alloc: Allocator, slot: *?ChildSettings, incoming: ChildSettings) void {
+    if (slot.*) |*current| {
+        var copy = incoming;
+        current.mergeOwned(alloc, &copy);
+        if (copy.model) |value| alloc.free(value);
+    } else slot.* = incoming;
+}
+fn childSettingsFuzzEffective(
+    alloc: Allocator,
+    saved: *const session_codec.DurableSessionPreferences,
+    choices: session_adapter.ChildChoice,
+    carried: ?*const ChildSettings,
+    active: ?*const ChildSettings,
+    joined: ?*const ChildSettings,
+    waiting: ?*const ChildSettings,
+) !session_codec.DurableSessionPreferences {
+    var result = try saved.dupe(alloc);
+    errdefer result.deinit(alloc);
+    if (carried) |value| _ = try value.apply(alloc, &result, choices);
+    if (active) |value| _ = try value.apply(alloc, &result, choices);
+    if (joined) |value| _ = try value.apply(alloc, &result, choices);
+    if (waiting) |value| _ = try value.apply(alloc, &result, choices);
+    return result;
+}
+fn checkChildSettingsFuzz(
+    alloc: Allocator,
+    saved: *const session_codec.DurableSessionPreferences,
+    choices: session_adapter.ChildChoice,
+    carried: ?*const ChildSettings,
+    active: ?*const ChildSettings,
+    joined: ?*const ChildSettings,
+    waiting: ?*const ChildSettings,
+    model: ChildSettingsFuzzModel,
+) !void {
+    var actual = try childSettingsFuzzEffective(alloc, saved, choices, carried, active, joined, waiting);
+    defer actual.deinit(alloc);
+    const want_model = if (model.model_by_person)
+        saved.model
+    else
+        model.waiting_model orelse model.joined_model orelse model.active_model orelse model.carried_model orelse saved.model;
+    const want_effort = if (model.effort_by_person)
+        saved.effort
+    else
+        model.waiting_effort orelse model.joined_effort orelse model.active_effort orelse model.carried_effort orelse saved.effort;
+    try std.testing.expectEqualStrings(want_model, actual.model);
+    try std.testing.expect(actual.effort.eql(want_effort));
+}
+test "child settings keep the person's choice and the newest message, and lost settings do not return" {
+    try std.testing.fuzz({}, fuzzChildSettings, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x01\x00\x00",
+            "\x00\x01\x01\x01\x01\x00\x02\x02\x04\x01\x03\x01",
+            "\x00\x02\x03\x03\x03\x02\x02\x02\x04\x03\x05\x00\x01\x01\x07\x00",
+        }) ++ @import("fuzz_corpus").subagent_child_settings.*),
+    });
+}
+test "every saved input of the subagent_child_settings fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_child_settings, child_settings_fuzz_bytes);
+}
+const child_settings_fuzz_bytes = 64;
+fn fuzzChildSettings(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [child_settings_fuzz_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    const bytes = buffer[0..len];
+    const models = [_][]const u8{ "m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7" };
+    const efforts = [_]types.ReasoningEffort{
+        .auto,
+        types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("medium"),
+        types.ReasoningEffort.literal("high"),
+    };
+    var saved: session_codec.DurableSessionPreferences = .{
+        .provider = .gateway,
+        .model = try alloc.dupe(u8, "saved"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer saved.deinit(alloc);
+    var choices = session_adapter.ChildChoice{};
+    var carried: ?ChildSettings = null;
+    defer childSettingsFuzzClear(alloc, &carried);
+    var active: ?ChildSettings = null;
+    defer childSettingsFuzzClear(alloc, &active);
+    var joined: ?ChildSettings = null;
+    defer childSettingsFuzzClear(alloc, &joined);
+    var waiting: ?ChildSettings = null;
+    defer childSettingsFuzzClear(alloc, &waiting);
+    var model = ChildSettingsFuzzModel{};
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const op = bytes[at] % 9;
+        at += 1;
+        if (op <= 2) {
+            const flags = 1 + (if (at < bytes.len) bytes[at] % 3 else 0);
+            if (at < bytes.len) at += 1;
+            const model_index = if (at < bytes.len) bytes[at] % models.len else 0;
+            if (at < bytes.len) at += 1;
+            const effort_index = if (at < bytes.len) bytes[at] % efforts.len else 0;
+            if (at < bytes.len) at += 1;
+            const incoming = ChildSettings{
+                .model = if (flags & 1 != 0) try alloc.dupe(u8, models[model_index]) else null,
+                .effort = if (flags & 2 != 0) efforts[effort_index] else null,
+            };
+            switch (op) {
+                0 => {
+                    childSettingsFuzzMerge(alloc, &active, incoming);
+                    if (incoming.model != null) model.active_model = models[model_index];
+                    if (incoming.effort != null) model.active_effort = efforts[effort_index];
+                },
+                1 => {
+                    childSettingsFuzzMerge(alloc, &joined, incoming);
+                    if (incoming.model != null) model.joined_model = models[model_index];
+                    if (incoming.effort != null) model.joined_effort = efforts[effort_index];
+                },
+                else => {
+                    childSettingsFuzzMerge(alloc, &waiting, incoming);
+                    if (incoming.model != null) model.waiting_model = models[model_index];
+                    if (incoming.effort != null) model.waiting_effort = efforts[effort_index];
+                },
+            }
+        } else switch (op) {
+            3 => {
+                const bits = if (at < bytes.len) bytes[at] else 1;
+                if (at < bytes.len) at += 1;
+                if (bits & 1 != 0) {
+                    choices.model_by_person = true;
+                    model.model_by_person = true;
+                }
+                if (bits & 2 != 0) {
+                    choices.effort_by_person = true;
+                    model.effort_by_person = true;
+                }
+            },
+            4 => {},
+            5 => {
+                const next = try childSettingsFuzzEffective(alloc, &saved, choices, ptrOpt(&carried), ptrOpt(&active), ptrOpt(&joined), ptrOpt(&waiting));
+                var old = saved;
+                saved = next;
+                old.deinit(alloc);
+                childSettingsFuzzClear(alloc, &carried);
+                childSettingsFuzzClear(alloc, &active);
+                childSettingsFuzzClear(alloc, &joined);
+                childSettingsFuzzClear(alloc, &waiting);
+                model.clearPending();
+            },
+            6 => {
+                // A stop or failed start drops own settings; carried goes under newer joined settings.
+                childSettingsFuzzClear(alloc, &waiting);
+                model.waiting_model = null;
+                model.waiting_effort = null;
+                if (carried) |value| {
+                    if (joined != null) {
+                        joined.?.fillMissingFrom(alloc, &value) catch {};
+                        childSettingsFuzzClear(alloc, &carried);
+                    } else {
+                        joined = value;
+                        carried = null;
+                    }
+                    if (model.joined_model == null) model.joined_model = if (model.carried_model) |m| m else model.joined_model;
+                    if (model.joined_effort == null) model.joined_effort = model.carried_effort;
+                }
+                model.carried_model = null;
+                model.carried_effort = null;
+                childSettingsFuzzClear(alloc, &carried);
+                childSettingsFuzzClear(alloc, &active);
+                model.active_model = null;
+                model.active_effort = null;
+            },
+            7 => {
+                childSettingsFuzzClear(alloc, &carried);
+                childSettingsFuzzClear(alloc, &active);
+                childSettingsFuzzClear(alloc, &joined);
+                childSettingsFuzzClear(alloc, &waiting);
+                model.clearPending();
+            },
+            else => {
+                // A work starts: joined moves to carried, own settings stay.
+                childSettingsFuzzClear(alloc, &carried);
+                carried = joined;
+                joined = null;
+                model.carried_model = model.joined_model;
+                model.carried_effort = model.joined_effort;
+                model.joined_model = null;
+                model.joined_effort = null;
+            },
+        }
+        try checkChildSettingsFuzz(alloc, &saved, choices, ptrOpt(&carried), ptrOpt(&active), ptrOpt(&joined), ptrOpt(&waiting), model);
+    }
+    try checkChildSettingsFuzz(alloc, &saved, choices, ptrOpt(&carried), ptrOpt(&active), ptrOpt(&joined), ptrOpt(&waiting), model);
+}
+fn ptrOpt(slot: *const ?ChildSettings) ?*const ChildSettings {
+    if (slot.*) |*value| return value;
+    return null;
 }

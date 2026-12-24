@@ -47,14 +47,8 @@ const usage_ledger = @import("usage_ledger.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Test builds only: runs after an existing child lookup and before admission,
-/// so a test can close the child in that gap.
 var test_after_existing_lookup: if (builtin.is_test) ?*const fn (*Runtime, []const u8) void else void = if (builtin.is_test) null else {};
-
-/// Test builds only: runs after a message joined a running turn's steer, before
-/// its answer is built, so a test can end that turn at that point.
 var test_after_steer: if (builtin.is_test) ?*const fn (*Runtime, []const u8) void else void = if (builtin.is_test) null else {};
-
 /// Who wrote the mail that ended a `wait`.
 const MailSenders = std.EnumSet(types.MessageAuthor);
 
@@ -798,9 +792,8 @@ pub const Runtime = struct {
     }
 
     pub fn forgetJoinedSettings(self: *Runtime, child_id: []const u8) void {
-        self.managed.forgetJoinedSettings(child_id);
+        if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child_id);
     }
-
     pub const ChildListing = struct {
         id: []u8,
         /// The name its parent gave it, or empty for a one-off.
@@ -975,11 +968,14 @@ pub const Runtime = struct {
         errdefer alloc.free(instructions);
         var preferences = try managed_owner.readChildPreferences(&self.managed, child_id);
         defer preferences.deinit(self.managed.alloc);
-        var joined = try self.managed.peekJoinedSettings(self.managed.alloc, child_id);
+        var joined: ?child_state.ChildSettings = null;
         defer if (joined) |*settings| settings.deinit(self.managed.alloc);
-        if (joined) |settings| {
-            const choices = self.children.parent.store.childChoices(child_id) catch |err| return err;
-            _ = try settings.apply(self.managed.alloc, &preferences, choices);
+        if (comptime !host_target.is_wasm) {
+            joined = try self.managed.peekJoinedSettings(self.managed.alloc, child_id);
+            if (joined) |settings| {
+                const choices = self.children.parent.store.childChoices(child_id) catch |err| return err;
+                _ = try settings.apply(self.managed.alloc, &preferences, choices);
+            }
         }
         var snapshot = try self.authority_resolver.resolveForUser(alloc, child_id, permission_mode);
         defer snapshot.deinit(alloc);
@@ -989,6 +985,7 @@ pub const Runtime = struct {
             .source_id = self.managed.state_store.parent_id,
             .preferences = managed_owner.turnPreferencesForDurable(preferences),
         }, &snapshot);
+        if (comptime !host_target.is_wasm) if (joined != null) self.managed.forgetJoinedSettings(child_id);
         return .{ .admission = admission, .instructions = instructions };
     }
 
@@ -1086,8 +1083,6 @@ pub const Runtime = struct {
         const agent = request.message.agent;
         var retry_lookup = false;
         var retry_feedback = false;
-        // A pass runs again when the child went idle while the message waited
-        // for the admission lock, or closed while its lookup found it.
         admit: while (true) {
             var admitted = try self.admitAndStartManagedWork(admission_alloc, request.*, operation_id, prepared.options, prepared.resolved_model, prepared.started_with, prepared.existing);
             defer admitted.deinit(admission_alloc);
@@ -1123,7 +1118,7 @@ pub const Runtime = struct {
                             // Read before `steer`, so a change of the start
                             // after it ends the wait below.
                             var seen = self.managed.startChanges();
-                            accepted_plan = try self.planMessageSettings(admission_alloc, prepared, request, target.child_id);
+                            if (comptime !host_target.is_wasm) accepted_plan = try self.planMessageSettings(admission_alloc, prepared, request, target.child_id);
                             var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report, if (accepted_plan) |p| p.work else null);
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
@@ -1169,7 +1164,7 @@ pub const Runtime = struct {
                                         result = .waiting;
                                         break;
                                     }
-                                    accepted_plan = try self.planMessageSettings(admission_alloc, prepared, request, target.child_id);
+                                    if (comptime !host_target.is_wasm) accepted_plan = try self.planMessageSettings(admission_alloc, prepared, request, target.child_id);
                                     result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report, if (accepted_plan) |p| p.work else null);
                                 }
                             }
@@ -1206,7 +1201,7 @@ pub const Runtime = struct {
                             return self.refuse(alloc, .state_unavailable);
                         }
                         // It waits, and starts the child's next turn.
-                        accepted_plan = try self.planMessageSettings(admission_alloc, prepared, request, target.child_id);
+                        if (comptime !host_target.is_wasm) accepted_plan = try self.planMessageSettings(admission_alloc, prepared, request, target.child_id);
                         self.queuePendingLocked(target.child_id, agent, operation_id, fingerprint, request.*, request.message.report, prepared.options, prepared.resolved_model, if (accepted_plan) |p| p.work else null) catch |err| switch (err) {
                             error.QueueFull => return self.refuse(alloc, .{ .queue_full = .subagent }),
                             error.ReceiverRestarting => return self.refuse(alloc, .child_restarting),
@@ -1386,7 +1381,7 @@ pub const Runtime = struct {
         try self.ensureManagedChildSeed(child_id, effectiveDefaults(options.defaults, request.override(), resolved_model), true);
         var work = try makeManagedWork(self.alloc, operation_id, fingerprint, request, options);
         errdefer work.deinit(self.alloc);
-        try setActiveWorkSettings(self.alloc, &work, work_settings);
+        if (comptime !host_target.is_wasm) try setActiveWorkSettings(self.alloc, &work, work_settings);
         const owned_child = try self.alloc.dupe(u8, child_id);
         errdefer self.alloc.free(owned_child);
         const owned_agent = try self.alloc.dupe(u8, agent);
@@ -2208,7 +2203,7 @@ pub const Runtime = struct {
             const candidate = yieldedContinuationCandidate(child, self.closingIndexLocked(child.id) != null);
             if (candidate == .skip) continue;
             const stopped = self.children.parent.store.childTurnStoppedByFx(child.id) catch |err| {
-                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=log_read err={s}", .{ child.id, child.last_work_id.?, @errorName(err) });
+                traceContinueSkipped(child.id, child.last_work_id.?, "log_read", err);
                 continue;
             };
             if (!stopped) continue;
@@ -2226,14 +2221,14 @@ pub const Runtime = struct {
         const agent = child.agentName() orelse return;
 
         const seed = session_store.generateSessionId(a) catch |err| {
-            debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=work_id err={s}", .{ child.id, old_work_id, @errorName(err) });
+            traceContinueSkipped(child.id, old_work_id, "work_id", err);
             return;
         };
         const new_work_id = operationIdAlloc(a, seed, self.issueOperationIdentity(seed)) catch |err| {
-            debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=work_id err={s}", .{ child.id, old_work_id, @errorName(err) });
+            traceContinueSkipped(child.id, old_work_id, "work_id", err);
             return;
         };
-        const active: child_state.ActiveWork = .{
+        var active: child_state.ActiveWork = .{
             .id = new_work_id,
             .request_fingerprint = child.last_request_fingerprint orelse @splat(0),
             .message = @constCast(""),
@@ -2245,25 +2240,31 @@ pub const Runtime = struct {
             .started_by = admission.started_by,
             .replaces = old_work_id,
         };
+        defer child_state.ActiveWork.freeChildSettingsPair(&active.settings, &active.carried, self.alloc);
 
         {
             var lock = self.managed.state_store.acquireLock();
             defer lock.release();
             var registry = self.managed.state_store.load(self.alloc) catch |err| {
-                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=state_load err={s}", .{ child.id, old_work_id, @errorName(err) });
+                traceContinueSkipped(child.id, old_work_id, "state_load", err);
                 return;
             };
             defer registry.deinit(self.alloc);
             const current = registry.findById(child.id) orelse return;
             if (yieldedContinuationCandidate(current.*, self.closingIndexLocked(child.id) != null) != .ready) return;
+            if (comptime !host_target.is_wasm) adoptJoinedSettings(self, self.alloc, child.id, &active) catch |err| {
+                traceContinueSkipped(child.id, old_work_id, "settings", err);
+                return;
+            };
             _ = registry.startPersistentWork(self.alloc, agent, null, active) catch |err| {
-                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=start_work err={s}", .{ child.id, old_work_id, @errorName(err) });
+                traceContinueSkipped(child.id, old_work_id, "start_work", err);
                 return;
             };
             self.managed.state_store.save(self.alloc, registry) catch |err| {
-                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=state_save err={s}", .{ child.id, old_work_id, @errorName(err) });
+                traceContinueSkipped(child.id, old_work_id, "state_save", err);
                 return;
             };
+            if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child.id);
         }
 
         self.holdContinueLocked(child.id, old_work_id, new_work_id) catch |err| {
@@ -2667,15 +2668,17 @@ pub const Runtime = struct {
     /// released here, so the caller handles a failure with that lock free:
     /// `dropStart` asks the owner whether its tree is closed, and the owner's
     /// lock comes before the registry's (`managed_owner.zig`, the slot's end).
-    fn saveNextWorkLocked(self: *Runtime, item: *const Pending) !void {
+    fn saveNextWorkLocked(self: *Runtime, item: *Pending) !void {
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = try self.managed.state_store.load(self.alloc);
         defer registry.deinit(self.alloc);
         // The work's spawn line writes the newest rule its messages name.
         if (item.rule) |rule| try registry.setReportRule(item.child_id, rule);
+        if (comptime !host_target.is_wasm) try adoptJoinedSettings(self, self.alloc, item.child_id, &item.work);
         _ = try registry.startPersistentWork(self.alloc, item.agent, null, item.work);
         try self.managed.state_store.save(self.alloc, registry);
+        if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(item.child_id);
     }
 
     /// The messages waiting for `head`'s child behind it join the turn it
@@ -2701,7 +2704,7 @@ pub const Runtime = struct {
             std.mem.swap([]u8, &head.work.root_user_intent_context, &next.work.root_user_intent_context);
             std.mem.swap([][]u8, &head.work.root_user_messages, &next.work.root_user_messages);
             std.mem.swap(bool, &head.work.root_user_evidence_complete, &next.work.root_user_evidence_complete);
-            mergePendingWorkSettings(self.alloc, &head.work, next.work);
+            if (comptime !host_target.is_wasm) mergePendingWorkSettings(self.alloc, &head.work, &next.work);
             if (next.rule) |rule| head.rule = rule;
             debug_trace.eventf("mailbox", "absorbed", .{}, "child={s} work_id={s} into={s}", .{ head.child_id, next.work.id, head.work.id });
             var absorbed = self.takePendingLocked(index);
@@ -2846,13 +2849,17 @@ pub const Runtime = struct {
         defer registry.deinit(self.alloc);
         const child = registry.findById(child_id) orelse return error.ChildUnavailable;
         const agent = child.agentName() orelse return error.OneOffChild;
-        _ = try registry.startPersistentWork(self.alloc, agent, null, .{
+        var active: child_state.ActiveWork = .{
             .id = @constCast(work_id),
             .message = @constCast(""),
             .created_at_ms = io_mod.milliTimestamp(),
             .started_by = started_by,
-        });
+        };
+        defer child_state.ActiveWork.freeChildSettingsPair(&active.settings, &active.carried, self.alloc);
+        if (comptime !host_target.is_wasm) try adoptJoinedSettings(self, self.alloc, child_id, &active);
+        _ = try registry.startPersistentWork(self.alloc, agent, null, active);
         try self.managed.state_store.save(self.alloc, registry);
+        if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child_id);
     }
 
     /// Opens the turn work that waited for `child_id`'s ending work, as
@@ -3736,7 +3743,7 @@ pub const Runtime = struct {
                 if (name) |value| self.noteUserClosedLocked(value);
             }
             self.closing.appendAssumeCapacity(.{ .id = owned });
-            self.managed.forgetJoinedSettings(child_id);
+            if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child_id);
             // A message waiting for the closed child's start is refused now.
             self.managed.noteStartChange();
             self.closed_unseen.appendAssumeCapacity(unseen);
@@ -4059,7 +4066,7 @@ pub const Runtime = struct {
         if (failure != null) return .failed;
         debug_trace.eventf("mailbox", "closed", .{}, "child={s}", .{owned});
         self.managed.forgetFeedback(owned);
-        self.managed.forgetJoinedSettings(owned);
+        if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(owned);
         return .settled;
     }
 
@@ -4303,7 +4310,6 @@ pub const Runtime = struct {
         existing: bool,
         rejection: ?model_contract.Result = null,
     };
-
     fn existingChildForLookup(self: *Runtime, alloc: Allocator, agent: []const u8) !?[]const u8 {
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
@@ -4311,8 +4317,6 @@ pub const Runtime = struct {
         const child = registry.findPersistent(agent) orelse return null;
         return try alloc.dupe(u8, child.id);
     }
-
-    /// Looks up the child and loads its profile before admission.
     noinline fn prepareMessage(self: *Runtime, alloc: Allocator, request: model_contract.Request, options: ExecuteOptions) !PreparedMessage {
         var result: PreparedMessage = .{ .options = options, .resolved_model = null, .started_with = null, .existing = false };
         var model_override = request.override();
@@ -4330,7 +4334,6 @@ pub const Runtime = struct {
                 .loaded => |value| value,
             };
             if (existing_child == null) {
-                // `main` sets nothing and nothing can replace it, so it saves nothing.
                 if (!std.mem.eql(u8, profile.name, profiles.main_name)) result.started_with = started_with_mod.of(&profile);
                 if (model_override.model == null) model_override.model = profile.model;
                 if (model_override.effort == null) {
@@ -4357,7 +4360,6 @@ pub const Runtime = struct {
         }
         return result;
     }
-
     noinline fn planMessageSettings(
         self: *Runtime,
         alloc: Allocator,
@@ -4366,11 +4368,20 @@ pub const Runtime = struct {
         child_id: []const u8,
     ) !?SettingsPlan {
         if (request.override().model == null and request.override().effort == null) return null;
-        const plan = try self.planExistingSettingsLocked(alloc, child_id, prepared.options, request.override(), prepared.resolved_model);
+        var copied: child_state.ActiveWork.WorkSettings = .{};
+        defer copied.deinit(self.managed.alloc);
+        load: {
+            var lock = self.managed.state_store.acquireLock();
+            defer lock.release();
+            var registry = try self.managed.state_store.load(self.managed.alloc);
+            defer registry.deinit(self.managed.alloc);
+            const child = registry.findById(child_id) orelse break :load;
+            const work = child.active orelse break :load;
+            copied = try work.cloneWorkSettings(self.managed.alloc);
+        }
+        const plan = try self.planExistingSettingsLocked(alloc, child_id, prepared.options, request.override(), prepared.resolved_model, copied.carried, copied.settings);
         return plan;
     }
-
-    /// Final settings and reply for an existing child, under `admission_mutex`.
     noinline fn planExistingSettingsLocked(
         self: *Runtime,
         alloc: Allocator,
@@ -4378,14 +4389,18 @@ pub const Runtime = struct {
         options: ExecuteOptions,
         override: model_contract.Override,
         resolved_model: ?[]const u8,
+        carried_settings: ?*const child_state.ChildSettings,
+        active_settings: ?*const child_state.ChildSettings,
     ) !SettingsPlan {
+        var joined = try self.managed.peekJoinedSettings(self.managed.alloc, child_id);
+        defer if (joined) |*value| value.deinit(self.managed.alloc);
         var final_prefs = try managed_owner.readChildPreferences(&self.managed, child_id);
         defer final_prefs.deinit(self.managed.alloc);
         const choices = try self.children.parent.store.childChoices(child_id);
         const same_catalog = std.meta.eql(final_prefs.provider, options.defaults.provider);
-        var joined = try self.managed.peekJoinedSettings(self.managed.alloc, child_id);
-        defer if (joined) |*value| value.deinit(self.managed.alloc);
-        if (joined) |value| _ = try value.apply(self.managed.alloc, &final_prefs, choices);
+        for ([_]?*const child_state.ChildSettings{ carried_settings, active_settings, if (joined) |*value| value else null }) |source| {
+            if (source) |value| _ = try value.apply(self.managed.alloc, &final_prefs, choices);
+        }
         for (self.pending.items) |item| {
             if (!std.mem.eql(u8, item.child_id, child_id)) continue;
             if (item.work.settings) |value| _ = try value.apply(self.managed.alloc, &final_prefs, choices);
@@ -4509,7 +4524,6 @@ pub const Runtime = struct {
             child_id: ?[]u8 = null,
             refusal: refusal.Refusal,
         },
-        /// The lookup found a child that admission no longer finds.
         lookup_again,
         /// The work was saved and its slot could not start. `ended` is
         /// whether the registry now records the work as failed, which leaves
@@ -4553,7 +4567,7 @@ pub const Runtime = struct {
         return null;
     }
 
-    noinline fn admitAndStartManagedWork(
+    fn admitAndStartManagedWork(
         self: *Runtime,
         alloc: Allocator,
         request: model_contract.Request,
@@ -4738,10 +4752,15 @@ pub const Runtime = struct {
                         .create_persistent => unreachable,
                     }
                     var reply: ?SettingsReply = null;
-                    if (request.override().model != null or request.override().effort != null) {
-                        const settings_plan = try self.planExistingSettingsLocked(alloc, child.id, options, request.override(), resolved_model);
-                        if (settings_plan.work) |settings| try setActiveWorkSettings(alloc, &active, settings);
-                        reply = settings_plan.reply;
+                    if (comptime !host_target.is_wasm) {
+                        if (request.override().model != null or request.override().effort != null) {
+                            const carried: ?*const child_state.ChildSettings = if (child.active) |work| work.carried else null;
+                            const active_settings: ?*const child_state.ChildSettings = if (child.active) |work| work.settings else null;
+                            const settings_plan = try self.planExistingSettingsLocked(alloc, child.id, options, request.override(), resolved_model, carried, active_settings);
+                            if (settings_plan.work) |settings| try setActiveWorkSettings(alloc, &active, settings);
+                            reply = settings_plan.reply;
+                        }
+                        try adoptJoinedSettings(self, alloc, child.id, &active);
                     }
                     // The new work's spawn line writes the rule.
                     if (message.report) |rule| try registry.setReportRule(child.id, rule);
@@ -4759,6 +4778,7 @@ pub const Runtime = struct {
                     var ready = try managedAdmissionReady(alloc, started.id, false, reply);
                     errdefer ready.deinit(alloc);
                     try self.managed.state_store.save(alloc, registry);
+                    if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child.id);
                     return ready;
                 }
                 if (lookup_had_existing) return .lookup_again;
@@ -4853,8 +4873,6 @@ pub const Runtime = struct {
         return @as(?[]u8, try alloc.dupe(u8, text));
     }
 
-    /// True when the profile on `override` matches the profile the existing
-    /// child started in. Model and effort may change between works.
     fn overrideProfileMatchesChild(
         self: *Runtime,
         child: child_state.Child,
@@ -13179,25 +13197,18 @@ const StartWait = struct {
     closed: bool = false,
 };
 const sent_result_bytes = 256 + domain.max_agent_name_bytes;
-
 const SettingsReply = struct {
     model: []const u8,
     effort: types.ReasoningEffort,
     kept_model: bool = false,
     kept_effort: bool = false,
 };
-
 const SettingsPlan = struct {
     work: ?child_state.ChildSettings = null,
     reply: ?SettingsReply = null,
 };
-
 noinline fn replyWithSettings(alloc: Allocator, base: []const u8, reply: ?SettingsReply, starting_now: bool) Allocator.Error![]const u8 {
     const settings = reply orelse return base;
-    return settingsReply(alloc, base, settings, starting_now);
-}
-
-fn settingsReply(alloc: Allocator, base: []const u8, settings: SettingsReply, starting_now: bool) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.writeAll(base) catch return error.OutOfMemory;
@@ -13635,8 +13646,7 @@ fn managedAdmissionRejected(
         .refusal = why,
     } };
 }
-
-fn setActiveWorkSettings(
+noinline fn setActiveWorkSettings(
     alloc: Allocator,
     work: *child_state.ActiveWork,
     settings: ?child_state.ChildSettings,
@@ -13646,19 +13656,24 @@ fn setActiveWorkSettings(
     work.settings = try value.cloneOwned(alloc);
 }
 
-/// Newer waiting message fields win, and missing fields keep the older one.
-fn mergePendingWorkSettings(alloc: Allocator, head: *child_state.ActiveWork, next: child_state.ActiveWork) void {
+noinline fn traceContinueSkipped(child_id: []const u8, work_id: []const u8, reason: []const u8, err: anyerror) void {
+    debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason={s} err={s}", .{ child_id, work_id, reason, @errorName(err) });
+}
+noinline fn adoptJoinedSettings(self: *Runtime, alloc: Allocator, child_id: []const u8, work: *child_state.ActiveWork) !void {
+    var joined = try self.managed.peekJoinedSettings(alloc, child_id);
+    defer if (joined) |*value| value.deinit(alloc);
+    if (joined) |*value| work.carried = try value.cloneOwned(alloc);
+}
+
+noinline fn mergePendingWorkSettings(alloc: Allocator, head: *child_state.ActiveWork, next: *child_state.ActiveWork) void {
     const incoming = next.settings orelse return;
     if (incoming.isEmpty()) return;
     if (head.settings) |current| {
-        var copy = incoming.clone(alloc) catch |err| {
-            debug_trace.logf("mailbox", "absorbed settings merged partially child_work={s} err={s}", .{ head.id, @errorName(err) });
-            return;
-        };
-        current.mergeOwned(alloc, &copy);
-    } else setActiveWorkSettings(alloc, head, incoming.*) catch |err| {
-        debug_trace.logf("mailbox", "absorbed settings dropped child_work={s} err={s}", .{ head.id, @errorName(err) });
-    };
+        current.mergeOwned(alloc, incoming);
+    } else {
+        head.settings = incoming;
+        next.settings = null;
+    }
 }
 
 fn makeManagedWork(
@@ -13802,7 +13817,7 @@ fn effectiveDefaults(
     return resolved;
 }
 
-fn clampMessageEffort(
+noinline fn clampMessageEffort(
     arena: Allocator,
     options: ExecuteOptions,
     same_catalog: bool,
@@ -18684,11 +18699,9 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
     try expectBodyHas(approval.body, "reviewer: waiting for an approval, reports final");
 }
 
-// Settings with a message for headless hosts.
 fn childPrefsForTest(parent: *child_state.TestParent, child_id: []const u8) !session_codec.DurableSessionPreferences {
     return parent.store.childPreferences(std.testing.allocator, child_id);
 }
-
 fn saveChoiceForTest(
     parent: *child_state.TestParent,
     child_id: []const u8,
@@ -18699,11 +18712,9 @@ fn saveChoiceForTest(
     defer child.close();
     try child.setPreferencesWithChildChoice(preferences, choice);
 }
-
 fn readChoiceForTest(parent: *child_state.TestParent, child_id: []const u8) !ChildChoice {
     return parent.store.childChoices(child_id);
 }
-
 test "an idle subagent's message starts its work with the new model and effort, and a later plain message keeps them" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18716,7 +18727,6 @@ test "an idle subagent's message starts its work with the new model and effort, 
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     const first = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "idle-1", null);
     try std.testing.expect(std.mem.find(u8, first, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
@@ -18728,7 +18738,6 @@ test "an idle subagent's message starts its work with the new model and effort, 
     try std.testing.expectEqual(@as(usize, 1), fixture.admissions.items.len);
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[0].model);
     try std.testing.expect(fixture.admissions.items[0].effort.eql(.literal("low")));
-
     const second = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "high" } }, "idle-2", null);
     try std.testing.expect(std.mem.find(u8, second, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
@@ -18738,7 +18747,6 @@ test "an idle subagent's message starts its work with the new model and effort, 
     try std.testing.expect(prefs2.effort.eql(.literal("high")));
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
-
     const third = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .model = "openai/model-b" } }, "idle-3", null);
     try std.testing.expect(std.mem.find(u8, third, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
@@ -18749,7 +18757,6 @@ test "an idle subagent's message starts its work with the new model and effort, 
     try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[2].model);
     try std.testing.expect(fixture.admissions.items[2].effort.eql(.literal("high")));
 }
-
 test "a message whose start fails leaves the subagent's old settings" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18762,7 +18769,6 @@ test "a message whose start fails leaves the subagent's old settings" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "fail-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
@@ -18782,7 +18788,6 @@ test "a message whose start fails leaves the subagent's old settings" {
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("low")));
 }
-
 test "two waiting messages merge their settings for each field and the running work keeps the old ones" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18795,7 +18800,6 @@ test "two waiting messages merge their settings for each field and the running w
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "merge-1", null);
     try waitForRuns(&fixture, 1);
     const queued_model = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b" } }, "merge-2", null);
@@ -18812,7 +18816,103 @@ test "two waiting messages merge their settings for each field and the running w
     try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
-
+test "a message to a starting child keeps the settings the start has not written yet" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        first_model: ?[]const u8,
+        first_effort: ?[]const u8,
+        second_model: ?[]const u8,
+        second_effort: ?[]const u8,
+        first_want_model: []const u8,
+        second_want_model: []const u8,
+        want: []const u8,
+        want_effort: types.ReasoningEffort,
+    }{
+        .{ .first_model = "openai/model-a", .first_effort = "low", .second_model = null, .second_effort = "high", .first_want_model = "openai/model-a", .second_want_model = "openai/model-a", .want = "openai/model-a with effort high", .want_effort = .literal("high") },
+        .{ .first_model = null, .first_effort = "high", .second_model = "openai/model-b", .second_effort = null, .first_want_model = "test", .second_want_model = "openai/model-b", .want = "openai/model-b with effort high", .want_effort = .literal("high") },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var fixture = MailboxFixture{};
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+        defer runtime.deinit();
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "seed", null);
+        try waitUntilQuiet(runtime);
+        HeldStart.arm();
+        defer HeldStart.clear();
+        defer HeldStart.release();
+        _ = try callTool(runtime, arena, .{ .message = .{
+            .agent = "reviewer",
+            .message = "one",
+            .model = case.first_model,
+            .effort = case.first_effort,
+        } }, "start-1", null);
+        try HeldStart.waitHeld();
+        start_test_controls.test_wait_limit_ms = 50;
+        defer start_test_controls.test_wait_limit_ms = null;
+        const second = callTool(runtime, arena, .{ .message = .{
+            .agent = "reviewer",
+            .message = "two",
+            .model = case.second_model,
+            .effort = case.second_effort,
+        } }, "start-2", null) catch |err| {
+            std.debug.print("second message failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        if (std.mem.find(u8, second, case.want) == null) {
+            std.debug.print("wanted \"{s}\" in reply: {s}\n", .{ case.want, second });
+            return error.ReplyKeptOldSettings;
+        }
+        HeldStart.release();
+        try waitUntilQuiet(runtime);
+        try std.testing.expectEqual(@as(usize, 3), fixture.admissions.items.len);
+        try std.testing.expectEqualStrings(case.first_want_model, fixture.admissions.items[1].model);
+        try std.testing.expectEqualStrings(case.second_want_model, fixture.admissions.items[2].model);
+        try std.testing.expect(fixture.admissions.items[2].effort.eql(case.want_effort));
+    }
+}
+test "a message to a starting child lets a newer joined setting win over the work's" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "seed", null);
+    try waitUntilQuiet(runtime);
+    HeldStart.arm();
+    defer HeldStart.clear();
+    defer HeldStart.release();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-b" } }, "start-1", null);
+    try HeldStart.waitHeld();
+    const child_id = try reviewerId(runtime, arena);
+    runtime.managed.restoreJoinedSettings(child_id, .{ .model = try alloc.dupe(u8, "openai/model-stale"), .effort = .literal("high") });
+    start_test_controls.test_wait_limit_ms = 50;
+    defer start_test_controls.test_wait_limit_ms = null;
+    const second = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "low" } }, "start-2", null);
+    if (std.mem.find(u8, second, "openai/model-stale with effort low") == null) {
+        std.debug.print("wanted the joined model in reply: {s}\n", .{second});
+        return error.ReplyKeptOldSettings;
+    }
+    runtime.managed.forgetJoinedSettings(child_id);
+    HeldStart.release();
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 3), fixture.admissions.items.len);
+    try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[1].model);
+    try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[2].model);
+    try std.testing.expect(fixture.admissions.items[2].effort.eql(.literal("low")));
+}
 test "a message that joins a running turn keeps the current settings and gives them to the next work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18825,7 +18925,6 @@ test "a message that joins a running turn keeps the current settings and gives t
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "join-1", null);
     try waitForRuns(&fixture, 1);
     const joined = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "high" } }, "join-2", null);
@@ -18837,7 +18936,6 @@ test "a message that joins a running turn keeps the current settings and gives t
     fixture.hold = false;
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
-
     const later = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three" } }, "join-3", null);
     try std.testing.expect(std.mem.find(u8, later, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
@@ -18845,7 +18943,6 @@ test "a message that joins a running turn keeps the current settings and gives t
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
-
 test "a dropped waiting message takes its settings with it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18858,7 +18955,6 @@ test "a dropped waiting message takes its settings with it" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "drop-1", null);
     try waitForRuns(&fixture, 1);
     const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b", .effort = "high" } }, "drop-2", null);
@@ -18874,7 +18970,6 @@ test "a dropped waiting message takes its settings with it" {
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("low")));
 }
-
 test "a stopped turn keeps a joined message's settings and a closed child forgets them" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18887,7 +18982,6 @@ test "a stopped turn keeps a joined message's settings and a closed child forget
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "stop-1", null);
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
@@ -18898,12 +18992,10 @@ test "a stopped turn keeps a joined message's settings and a closed child forget
     var kept = (try runtime.managed.peekJoinedSettings(alloc, child_id)).?;
     defer kept.deinit(alloc);
     try std.testing.expect(kept.effort.?.eql(.literal("high")));
-
     _ = try callTool(runtime, arena, .{ .close = .{ .agent = "reviewer" } }, "close-call", null);
     try waitUntilClosed(runtime, child_id);
     try std.testing.expect((try runtime.managed.peekJoinedSettings(alloc, child_id)) == null);
 }
-
 test "a refused message changes no settings" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18916,7 +19008,6 @@ test "a refused message changes no settings" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "refuse-1", null);
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
@@ -18941,7 +19032,6 @@ test "a refused message changes no settings" {
     try std.testing.expectEqualStrings("openai/model-a", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("low")));
 }
-
 test "a person's saved model or effort choice wins for its field after the session opens again" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18954,11 +19044,9 @@ test "a person's saved model or effort choice wins for its field after the sessi
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "choice-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-
     try saveChoiceForTest(&parent, child_id, .{
         .provider = .gateway,
         .model = @constCast("openai/person-model"),
@@ -18968,7 +19056,6 @@ test "a person's saved model or effort choice wins for its field after the sessi
     }, .{ .model_by_person = true, .effort_by_person = false });
     const saved_model = try readChoiceForTest(&parent, child_id);
     try std.testing.expect(saved_model.model_by_person and !saved_model.effort_by_person);
-
     const model_kept = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/msg-model", .effort = "high" } }, "choice-2", null);
     try std.testing.expect(std.mem.find(u8, model_kept, "\"ok\":true") != null);
     try std.testing.expect(std.mem.find(u8, model_kept, "The person chose the model, so it stays.") != null);
@@ -18979,7 +19066,6 @@ test "a person's saved model or effort choice wins for its field after the sessi
     try std.testing.expect(prefs.effort.eql(.literal("high")));
     try std.testing.expectEqualStrings("openai/person-model", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
-
     try saveChoiceForTest(&parent, child_id, .{
         .provider = .gateway,
         .model = @constCast("openai/person-model"),
@@ -19000,7 +19086,6 @@ test "a person's saved model or effort choice wins for its field after the sessi
     try std.testing.expectEqualStrings("openai/msg-model-2", fixture.admissions.items[2].model);
     try std.testing.expect(fixture.admissions.items[2].effort.eql(.literal("high")));
 }
-
 test "a new model clears fast and ultrafast" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19037,7 +19122,6 @@ test "a new model clears fast and ultrafast" {
     defer before.deinit(alloc);
     try std.testing.expect(before.fast_mode);
     try std.testing.expect(before.ultrafast_mode);
-
     var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b" } });
     defer second.deinit(alloc);
     var second_options = options;
@@ -19052,7 +19136,6 @@ test "a new model clears fast and ultrafast" {
     try std.testing.expect(!fixture.admissions.items[1].fast_mode);
     try std.testing.expect(!fixture.admissions.items[1].ultrafast_mode);
 }
-
 test "an effort the model does not list gives the nearest one, and the reply names it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19065,7 +19148,6 @@ test "an effort the model does not list gives the nearest one, and the reply nam
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     const Capabilities = struct {
         fn resolve(_: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
             if (!std.mem.eql(u8, model, "openai/model-b")) return .{};
@@ -19095,7 +19177,6 @@ test "an effort the model does not list gives the nearest one, and the reply nam
     try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("xhigh")));
 }
-
 test "a child on another provider does not check a message model against the caller's catalog" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19119,7 +19200,6 @@ test "a child on another provider does not check a message model against the cal
     try std.testing.expectEqual(@as(usize, 2), fixture.runs);
     try std.testing.expectEqualStrings("codex-only-model", fixture.observed_model.?);
 }
-
 test "an unknown or ambiguous model on an existing child gives advice without the parent's model" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19146,8 +19226,6 @@ test "an unknown or ambiguous model on an existing child gives advice without th
     try std.testing.expect(std.mem.find(u8, ambiguous.body, "Send the message again with an exact catalog model ID") != null);
     try std.testing.expectEqual(@as(usize, 1), fixture.runs);
 }
-
-// Replies and settings.
 const EffortCatalog = struct {
     fn resolve(_: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         if (!std.mem.eql(u8, model, "openai/model-b")) return .{};
@@ -19159,7 +19237,6 @@ const EffortCatalog = struct {
     }
 };
 var effort_catalog_ctx: u8 = 0;
-
 fn executeWithEffort(
     alloc: Allocator,
     arena: Allocator,
@@ -19182,7 +19259,6 @@ fn executeWithEffort(
         .model_capability_resolver = .{ .ctx = &effort_catalog_ctx, .resolve_fn = EffortCatalog.resolve },
     });
 }
-
 fn damageLastPrefs(parent: *child_state.TestParent, child_id: []const u8) !void {
     const io = io_mod.getIo();
     const path = try std.testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{child_id});
@@ -19197,13 +19273,11 @@ fn damageLastPrefs(parent: *child_state.TestParent, child_id: []const u8) !void 
     bytes[start + 2] ^= 0x01;
     try parent.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
 }
-
 const CloseAfterLookup = struct {
     fn run(runtime: *Runtime, child_id: []const u8) void {
         _ = runtime.closeChild(child_id, .parent) catch null;
     }
 };
-
 test "settings are added after every old reply" {
     const alloc = std.testing.allocator;
     // Started (existing idle) with the never rule keeps its exact old reply.
@@ -19273,7 +19347,6 @@ test "settings are added after every old reply" {
         try waitUntilQuiet(runtime);
     }
 }
-
 test "a new subagent keeps main's reply and has no settings on its work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19286,7 +19359,6 @@ test "a new subagent keeps main's reply and has no settings on its work" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     const reply = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "p2-1", null);
     const expected = "Sent to reviewer, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.";
     try std.testing.expect(std.mem.find(u8, reply, expected) != null);
@@ -19301,7 +19373,6 @@ test "a new subagent keeps main's reply and has no settings on its work" {
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
 }
-
 test "reply settings merge saved, joined, waiting and clamp for the final model" {
     const alloc = std.testing.allocator;
     // Waiting messages: model from an earlier waiting message, effort from this one, clamped for the new model.
@@ -19346,7 +19417,6 @@ test "reply settings merge saved, joined, waiting and clamp for the final model"
         try waitUntilQuiet(runtime);
     }
 }
-
 test "a child log read error is returned, not guessed" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19373,7 +19443,6 @@ test "a child log read error is returned, not guessed" {
         .timestamp_ms = 1,
     }));
 }
-
 test "a child choice log read error is returned, not guessed" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19400,7 +19469,6 @@ test "a child choice log read error is returned, not guessed" {
         .timestamp_ms = 1,
     }));
 }
-
 test "a message without settings does not read the choice log" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19424,7 +19492,6 @@ test "a message without settings does not read the choice log" {
     try waitUntilQuiet(runtime);
     try std.testing.expect(session_adapter.Store.test_choice_reads > before_settings);
 }
-
 test "closing by parent or person removes joined settings" {
     const alloc = std.testing.allocator;
     {
@@ -19474,7 +19541,6 @@ test "closing by parent or person removes joined settings" {
         try waitUntilQuiet(runtime);
     }
 }
-
 test "a child closed between lookup and admission starts anew with its profile" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19515,8 +19581,6 @@ test "a child closed between lookup and admission starts anew with its profile" 
     try std.testing.expectEqualStrings("openai/profile-model", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("high")));
 }
-
-// Saved effort, joined settings, start of a work, and the profile lookup race.
 const WishCatalog = struct {
     fn resolve(_: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         if (!std.mem.eql(u8, model, "openai/model-b")) return .{};
@@ -19528,7 +19592,6 @@ const WishCatalog = struct {
     }
 };
 var wish_catalog_ctx: u8 = 0;
-
 fn executeWithWishCatalog(
     alloc: Allocator,
     arena: Allocator,
@@ -19550,7 +19613,6 @@ fn executeWithWishCatalog(
         .model_capability_resolver = .{ .ctx = &wish_catalog_ctx, .resolve_fn = WishCatalog.resolve },
     });
 }
-
 test "a saved effort wish stays across a model that lacks it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19563,7 +19625,6 @@ test "a saved effort wish stays across a model that lacks it" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "a1-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
@@ -19575,7 +19636,6 @@ test "a saved effort wish stays across a model that lacks it" {
     defer prefs_b.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-b", prefs_b.model);
     try std.testing.expect(prefs_b.effort.eql(.literal("max")));
-
     const to_a = try executeWithWishCatalog(alloc, arena, runtime, &parent, "three", "openai/model-a", null, "a1-3");
     try std.testing.expect(to_a.success);
     try std.testing.expect(std.mem.find(u8, to_a.body, "It now uses openai/model-a with effort max, starting now.") != null);
@@ -19585,7 +19645,6 @@ test "a saved effort wish stays across a model that lacks it" {
     try std.testing.expectEqualStrings("openai/model-a", prefs_a.model);
     try std.testing.expect(prefs_a.effort.eql(.literal("max")));
 }
-
 test "a person's max effort is lowered in the reply for a model without it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19598,7 +19657,6 @@ test "a person's max effort is lowered in the reply for a model without it" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "a2-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
@@ -19618,10 +19676,8 @@ test "a person's max effort is lowered in the reply for a model without it" {
     try std.testing.expectEqualStrings("openai/model-b", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("max")));
 }
-
 const AfterSteer = struct {
     var fixture: ?*MailboxFixture = null;
-
     fn run(_: *Runtime, _: []const u8) void {
         const f = fixture.?;
         f.hold = false;
@@ -19629,7 +19685,6 @@ const AfterSteer = struct {
         waitForRuns(f, 2) catch {};
     }
 };
-
 test "a turn that ends right after a join keeps the new settings for the next work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19642,7 +19697,6 @@ test "a turn that ends right after a join keeps the new settings for the next wo
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "b1-1", null);
     try waitForRuns(&fixture, 1);
     AfterSteer.fixture = &fixture;
@@ -19657,7 +19711,6 @@ test "a turn that ends right after a join keeps the new settings for the next wo
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
-
 test "every allocation failure of a joining message sends it or keeps it whole" {
     const alloc = std.testing.allocator;
     var fail_at: usize = 0;
@@ -19676,7 +19729,6 @@ test "every allocation failure of a joining message sends it or keeps it whole" 
         var faulted: FaultedHost = undefined;
         faulted.install(runtime);
         defer faulted.deinit();
-
         _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "b2-1", null);
         try waitForRuns(&fixture, 1);
         const child_id = try alloc.dupe(u8, try reviewerId(runtime, arena));
@@ -19707,7 +19759,6 @@ test "every allocation failure of a joining message sends it or keeps it whole" 
     try std.testing.expect(saw_success);
     try std.testing.expect(saw_failure);
 }
-
 test "a work that fails before its first request keeps joined settings for the next work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19720,14 +19771,12 @@ test "a work that fails before its first request keeps joined settings for the n
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "c1-1", null);
     try waitForRuns(&fixture, 1);
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "high" } }, "c1-2", null);
     fixture.hold = false;
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
-
     session_adapter.Store.test_choice_error = error.Io;
     defer session_adapter.Store.test_choice_error = null;
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three" } }, "c1-3", null);
@@ -19739,11 +19788,9 @@ test "a work that fails before its first request keeps joined settings for the n
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
-
 const StartWaitHook = struct {
     var event: std.Io.Event = .unset;
     var calls: std.atomic.Value(u32) = .init(0);
-
     fn at(_: []const u8) void {
         if (calls.fetchAdd(1, .seq_cst) == 0) event.set(io_mod.getIo());
     }
@@ -19752,13 +19799,11 @@ const StartWaitHook = struct {
         calls.store(0, .seq_cst);
     }
 };
-
 const JoinCall = struct {
     runtime: *Runtime,
     arena: Allocator,
     body: ?[]const u8 = null,
     err: ?anyerror = null,
-
     fn run(self: *JoinCall) void {
         self.body = callTool(self.runtime, self.arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b" } }, "c2-2", null) catch |err| {
             self.err = err;
@@ -19766,7 +19811,6 @@ const JoinCall = struct {
         };
     }
 };
-
 test "two messages waiting for a starting child keep order and true replies" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19779,7 +19823,6 @@ test "two messages waiting for a starting child keep order and true replies" {
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     HeldStart.arm();
     defer HeldStart.clear();
     defer HeldStart.release();
@@ -19790,7 +19833,6 @@ test "two messages waiting for a starting child keep order and true replies" {
     start_test_controls.test_start_wait_begins = StartWaitHook.at;
     defer start_test_controls.test_start_wait_begins = null;
     StartWaitHook.reset();
-
     var thread_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer thread_arena_state.deinit();
     var join_call = JoinCall{ .runtime = runtime, .arena = thread_arena_state.allocator() };
@@ -19809,7 +19851,6 @@ test "two messages waiting for a starting child keep order and true replies" {
     try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
-
 test "the profile race checks the profile model against the catalog" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19850,7 +19891,6 @@ test "the profile race checks the profile model against the catalog" {
     try std.testing.expect(!result.success);
     try std.testing.expect(std.mem.find(u8, result.body, "\"error_code\":\"unknown_model\"") != null);
 }
-
 test "a hosted run's admission uses joined settings and leaves them for the UI write" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19866,7 +19906,6 @@ test "a hosted run's admission uses joined settings and leaves them for the UI w
     defer fixture.release.set(io_mod.getIo());
     const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "step4-join-1", null);
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
@@ -19878,9 +19917,8 @@ test "a hosted run's admission uses joined settings and leaves them for the UI w
     try waitUntilQuiet(runtime);
     try std.testing.expectEqual(@as(usize, 2), fixture.admissions.items.len);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
-    try std.testing.expect((try runtime.managed.peekJoinedSettings(alloc, child_id)) != null);
+    try std.testing.expect((try runtime.managed.peekJoinedSettings(alloc, child_id)) == null);
 }
-
 test "a typed turn's admission uses joined settings" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19907,7 +19945,6 @@ test "a typed turn's admission uses joined settings" {
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
 }
-
 test "non-root caller calling subagent wait is refused as not_owner without overwriting root waiter" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19920,14 +19957,12 @@ test "non-root caller calling subagent wait is refused as not_owner without over
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-
     var root_worker: worker_runtime.WorkerRuntime = .{};
     defer root_worker.deinit(alloc);
     var child_worker: worker_runtime.WorkerRuntime = .{};
     defer child_worker.deinit(alloc);
     runtime.setWaiter(&root_worker);
     defer runtime.setWaiter(null);
-
     var request = try model_contract.validateRequest(alloc, .wait);
     defer request.deinit(alloc);
     const result = try runtime.executeManaged(arena, &request, .{

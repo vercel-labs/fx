@@ -5630,20 +5630,25 @@ pub fn Runtime(comptime App: type) type {
                     };
                 }
                 const next = without_run_model orelse preferences;
-                if (subagent and (patch.child_model_by_person or patch.child_effort_by_person)) {
-                    const existing = v2.childChoice() catch |err| {
-                        result.session_error = err;
-                        warnDegraded(app, agent, err) catch {};
-                        return result;
-                    };
-                    v2.setPreferencesWithChildChoice(next, .{
-                        .model_by_person = existing.model_by_person or patch.child_model_by_person,
-                        .effort_by_person = existing.effort_by_person or patch.child_effort_by_person,
-                    }) catch |err| {
-                        result.session_error = err;
-                        warnDegraded(app, agent, err) catch {};
-                    };
-                } else v2.setPreferences(next) catch |err| {
+                var saved_with_choice = false;
+                if (comptime !host_target.is_wasm) {
+                    if (subagent and (patch.child_model_by_person or patch.child_effort_by_person)) {
+                        const existing = v2.childChoice() catch |err| {
+                            result.session_error = err;
+                            warnDegraded(app, agent, err) catch {};
+                            return result;
+                        };
+                        v2.setPreferencesWithChildChoice(next, .{
+                            .model_by_person = existing.model_by_person or patch.child_model_by_person,
+                            .effort_by_person = existing.effort_by_person or patch.child_effort_by_person,
+                        }) catch |err| {
+                            result.session_error = err;
+                            warnDegraded(app, agent, err) catch {};
+                        };
+                        saved_with_choice = true;
+                    }
+                }
+                if (!saved_with_choice) v2.setPreferences(next) catch |err| {
                     result.session_error = err;
                     // Best-effort warning; the underlying error is returned in `result.session_error`.
                     warnDegraded(app, agent, err) catch {};

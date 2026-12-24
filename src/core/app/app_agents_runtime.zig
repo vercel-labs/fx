@@ -5995,16 +5995,15 @@ pub fn Runtime(comptime App: type) type {
         /// Syncs the child's worker and run to its admission, then saves what
         /// the person did not choose; a failure leaves the turn running.
         pub noinline fn applyChildAdmissionSettings(app: *App, child: *ChildAgent, run: *agents.ChildRun) void {
-            applyChildAdmissionSettingsInner(app, child, run) catch |err| {
-                debug_trace.logf("host", "child settings failed agent={s} err={s}", .{ child.id, @errorName(err) });
-                app_session_runtime.Runtime(App).warnPreferenceSaveFailed(app, &child.agent, err);
-            };
+            if (comptime runtime_profile.allows(App, .subagents)) {
+                applyChildAdmissionSettingsInner(app, child, run) catch |err| {
+                    debug_trace.logf("host", "child settings failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                    app_session_runtime.Runtime(App).warnPreferenceSaveFailed(app, &child.agent, err);
+                };
+            }
         }
-
         fn applyChildAdmissionSettingsInner(app: *App, child: *ChildAgent, run: *agents.ChildRun) !void {
             const agent = &child.agent;
-            const host = hostOf(app, child) orelse return;
-            host.forgetJoinedSettings(child.id);
             const v2 = agent.session_persistence.v2 orelse return;
             const persistence = &agent.session_persistence;
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
@@ -6046,7 +6045,6 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.effort = next.effort;
         }
-
         /// Gives a child agent its next run, replacing the last one, and takes
         /// ownership of `run`, which `app.alloc` owns. The child's turns take
         /// their effort from the admission and use ultrafast only when both main
@@ -7190,8 +7188,11 @@ const ChildAdmissionSettingsTest = struct {
             .authority_resolver = self.host.authorityResolver(),
             .work_id = try alloc.dupe(u8, "work-1"),
         };
-        try self.host.managed.testAddJoinedSettings(&self.child_id, .{
-            .model = @constCast("openai/model-joined"),
+    }
+
+    fn addJoined(self: *ChildAdmissionSettingsTest) !void {
+        self.host.managed.restoreJoinedSettings(&self.child_id, .{
+            .model = try self.alloc.dupe(u8, "openai/model-joined"),
             .effort = types.ReasoningEffort.literal("high"),
         });
     }
@@ -7223,7 +7224,6 @@ const ChildAdmissionSettingsTest = struct {
         return joined != null;
     }
 };
-
 test "a main message still runs when child settings cannot be read" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
@@ -7238,7 +7238,6 @@ test "a main message still runs when child settings cannot be read" {
     try std.testing.expectEqualStrings("openai/model-b", t.child.agent.child_run.?.admission.model);
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
 }
-
 test "child settings save failure keeps the turn's new admission and old saved preferences" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
@@ -7253,11 +7252,11 @@ test "child settings save failure keeps the turn's new admission and old saved p
     try std.testing.expect(!(try t.joinedStillSaved()));
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
 }
-
 test "a typed turn keeps its run when child settings cannot be saved" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
+    try t.addJoined();
     t.child.agent.child_run.?.deinit(std.testing.allocator);
     t.child.agent.child_run = null;
     session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
@@ -7269,7 +7268,6 @@ test "a typed turn keeps its run when child settings cannot be saved" {
     try std.testing.expect(!(try t.joinedStillSaved()));
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
 }
-
 test "a failed join and a failed later message do not leave joined settings for a plain message" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
@@ -7288,7 +7286,6 @@ test "a failed join and a failed later message do not leave joined settings for 
     try std.testing.expect(!std.mem.eql(u8, admitted.admission.model, "openai/model-joined"));
     try std.testing.expect(!admitted.admission.effort.eql(types.ReasoningEffort.literal("high")));
 }
-
 test "postDelivery and postAndWait set delivery_posted before waking and consume the mark once" {
     const Wake = struct {
         var count: std.atomic.Value(u32) = .init(0);

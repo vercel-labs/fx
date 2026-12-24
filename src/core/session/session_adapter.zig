@@ -53,6 +53,7 @@ const cancel_marker = @import("cancel_marker.zig");
 const turn_marks = @import("turn_marks.zig");
 pub const TurnMarks = turn_marks.TurnMarks;
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
@@ -633,7 +634,7 @@ pub const Store = struct {
     }
 
     /// A child's newest saved person choice, or none.
-    pub fn childChoices(store: *Store, child_id: []const u8) !ChildChoice {
+    pub noinline fn childChoices(store: *Store, child_id: []const u8) !ChildChoice {
         if (builtin.is_test) {
             test_choice_reads += 1;
             if (test_choice_error) |err| return err;
@@ -652,7 +653,6 @@ pub const Store = struct {
             from = .{ .at = page.next orelse return .{} };
         }
     }
-
     /// A child's newest preferences, read without its lock. Caller owns.
     /// Each page is read in the store's allocator and freed before the next.
     pub fn childPreferences(store: *Store, alloc: Allocator, child_id: []const u8) !session_codec.DurableSessionPreferences {
@@ -2695,10 +2695,9 @@ pub const Session = struct {
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
 
-    pub fn childChoice(self: *Session) !ChildChoice {
+    pub noinline fn childChoice(self: *Session) !ChildChoice {
         return self.store.childChoices(self.id());
     }
-
     /// A child's instructions (D34), or empty. Borrowed until `close`.
     pub fn childInstructions(self: *const Session) []const u8 {
         return self.instructions orelse "";
@@ -5513,15 +5512,17 @@ pub const Session = struct {
         if (builtin.is_test) if (Store.test_preferences_error) |err| return err;
         return self.writePreferences(preferences, null);
     }
-
     pub fn setPreferencesWithChildChoice(self: *Session, preferences: session_codec.DurableSessionPreferences, choice: ChildChoice) !void {
         return self.writePreferences(preferences, choice);
     }
-
-    fn writePreferences(self: *Session, preferences: session_codec.DurableSessionPreferences, choice: ?ChildChoice) !void {
+    noinline fn writePreferences(self: *Session, preferences: session_codec.DurableSessionPreferences, choice: ?ChildChoice) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const set = sm.Event{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } };
+        if (comptime host_target.is_wasm) {
+            _ = try self.write(&.{set});
+            return;
+        }
         _ = if (choice) |value|
             try self.write(&.{ set, .{ .child_choice = value } })
         else
@@ -12999,7 +13000,6 @@ test "child_choice record is written, read back, and skipped by the fold" {
     const newest = try t.store.childChoices(child_id);
     try testing.expectEqual(choice, newest);
 }
-
 test "preferences and the child choice are written in one batch" {
     var t: TestHome = undefined;
     try t.init();
@@ -13025,7 +13025,6 @@ test "preferences and the child choice are written in one batch" {
     }
     try testing.expect(saw_set and saw_choice);
 }
-
 test "a log with a record kind this fx does not know still opens" {
     const io = io_mod.getIo();
     var t: TestHome = undefined;
@@ -13060,7 +13059,6 @@ test "a log with a record kind this fx does not know still opens" {
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
 }
-
 test "a read of a child's newest preferences holds one page of its log at a time, however far back they are" {
     const short = try childPreferencesPeak(2);
     const long = try childPreferencesPeak(8);

@@ -22177,3 +22177,683 @@ test("shellResult parses a tool result after a mid-turn <fx-context-update>", as
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 40_000);
+
+// Outside fuzz for messages that change an existing subagent's settings.
+const FZ_MAIN_MODEL = MODEL;
+const FZ_KNOWN_MODELS = [
+  "anthropic/claude-opus-4.6",
+  "google/gemini-4-neon",
+  "deepseek/deepseek-v4.1-flash",
+] as const;
+const FZ_AMBIGUOUS_MODEL = "anthropic/claude-opus-4.5";
+const FZ_UNKNOWN_MODEL = "nosuch/model";
+const FZ_PROFILES = ["helper-a", "helper-b"] as const;
+const FZ_AGENT_NAMES = ["alpha", "beta", "gamma"] as const;
+
+type FzSettings = { model: string; effort: "low" | "high" };
+type FzAgentState = {
+  exists: boolean;
+  profile?: string;
+  current: FzSettings;
+  currentCall: string;
+  active: boolean;
+  pending: FzSettings | null;
+  pendingCall?: string;
+};
+type FzTurnExpectation = { agent: string; batch: number; settings: FzSettings; sourceCall: string };
+type FzAction = {
+  callId: string;
+  kind: "message" | "stop" | "close" | "broken";
+  agent: string;
+  marker?: string;
+  input: unknown;
+  accepted: boolean;
+  creation: boolean;
+  reply?: { model: string; effort: "low" | "high"; timing: "now" | "next_turn" };
+  why: string;
+};
+type FzBatch = { index: number; actions: FzAction[]; turns: FzTurnExpectation[] };
+
+function fzRng(seed: number) {
+  let state = (seed >>> 0) || 1;
+  const next = () => {
+    state ^= state << 13;
+    state >>>= 0;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    state >>>= 0;
+    return state;
+  };
+  return {
+    int: (n: number) => next() % n,
+    pick: <T>(items: readonly T[]): T => items[next() % items.length]!,
+    shuffle: <T>(items: readonly T[]): T[] => {
+      const copy = [...items];
+      for (let i = copy.length - 1; i > 0; i -= 1) {
+        const j = next() % (i + 1);
+        [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+      }
+      return copy;
+    },
+  };
+}
+
+function fzWriteProfiles(workspace: string) {
+  for (const name of FZ_PROFILES) {
+    const dir = join(workspace, ".fx", "agents", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "profile.json"),
+      JSON.stringify({ description: `A ${name} helper for the settings fuzz`, tools: ["read_file", "shell"] }),
+    );
+    writeFileSync(join(dir, "prompt.md"), `You are the ${name} helper.\n`);
+  }
+}
+
+function fzParseSeed(): number {
+  const raw = process.env.FX_DELIVER_FUZZ_SEED;
+  if (raw === undefined || raw === "") return 0x51f7e1d3;
+  const parsed = /^0x/i.test(raw) ? Number.parseInt(raw.slice(2), 16) : Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 0xffffffff) {
+    throw new Error(`FX_DELIVER_FUZZ_SEED must be a 32-bit number, got ${JSON.stringify(raw)}`);
+  }
+  return parsed >>> 0;
+}
+
+function fzChildAgent(body: string): string | undefined {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  const system = (request.prompt ?? []).filter((m) => m.role === "system").map((m) => contentText(m.content)).join("\n");
+  return /You are the subagent "([^"]+)"/.exec(system)?.[1];
+}
+
+function fzCollectResults(body: string, results: Map<string, string>) {
+  const request = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+  for (const message of request.prompt ?? []) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content as Array<Record<string, unknown>>) {
+      if (part.type !== "tool-result" || typeof part.toolCallId !== "string") continue;
+      if (results.has(part.toolCallId)) continue;
+      const value = (part.output as Record<string, unknown> | undefined)?.value ?? part.output;
+      results.set(part.toolCallId, typeof value === "string" ? value : JSON.stringify(value));
+    }
+  }
+}
+
+test("subagent settings: random messages to idle and working subagents obey delivery, next-turn settings, replies, and arrivals", async () => {
+  const seed = fzParseSeed();
+  const seedHex = (seed >>> 0).toString(16);
+  const rng = fzRng(seed);
+  const root = createFixtureRoot(`subagent-settings-fuzz-${seedHex}`);
+  const tracePath = join(root.root, "trace.log");
+  fzWriteProfiles(root.workspace);
+  const failures: Array<{ call: string; message: string }> = [];
+  const recordFailure = (call: string, message: string) => {
+    if (failures.length === 0) failures.push({ call, message });
+  };
+
+  const agentNames = rng.shuffle(FZ_AGENT_NAMES).slice(0, 1 + rng.int(3));
+  const agents = new Map<string, FzAgentState>();
+  for (const [index, name] of agentNames.entries()) {
+    agents.set(name, {
+      exists: false,
+      profile: index === 0 ? "helper-a" : index === 1 ? "helper-b" : undefined,
+      current: { model: FZ_KNOWN_MODELS[0], effort: "low" },
+      currentCall: "none",
+      active: false,
+      pending: null,
+    });
+  }
+
+  const batches: FzBatch[] = [];
+  const allActions: FzAction[] = [];
+  const turnExpectations = new Map<string, FzTurnExpectation[]>();
+  let callCounter = 0;
+  let markerCounter = 0;
+  let waitCounter = 0;
+  const batchHolds: Array<{ promise: Promise<void>; resolve: () => void }> = [];
+
+  const newCallId = () => `fz${seedHex}c${callCounter++}`;
+  const newMarker = () => `FZM${seedHex}M${markerCounter++}K`;
+  // Local turn list for the batch being built.
+  let currentTurns: FzTurnExpectation[] = [];
+  const pushTurn = (agent: string, sourceCall: string) => {
+    const state = agents.get(agent)!;
+    const turn: FzTurnExpectation = { agent, batch: batches.length, settings: { ...state.current }, sourceCall };
+    currentTurns.push(turn);
+    const list = turnExpectations.get(agent) ?? [];
+    list.push(turn);
+    turnExpectations.set(agent, list);
+  };
+
+  const idleBarrier = () => {
+    for (const state of agents.values()) {
+      if (state.active) {
+        state.active = false;
+        if (state.pending) {
+          state.current = state.pending;
+          state.currentCall = state.pendingCall ?? state.currentCall;
+          state.pending = null;
+          state.pendingCall = undefined;
+        }
+      }
+    }
+  };
+
+  const simulateMessage = (
+    callId: string,
+    agentName: string,
+    request: Record<string, unknown>,
+    marker: string | undefined,
+    isBroken: boolean,
+  ): FzAction => {
+    const state = agents.get(agentName)!;
+    const action: FzAction = {
+      callId,
+      kind: isBroken ? "broken" : "message",
+      agent: agentName,
+      marker,
+      input: isBroken ? request.requestText : { request },
+      accepted: false,
+      creation: false,
+      why: "",
+    };
+    if (isBroken) {
+      action.why = "broken JSON";
+      return action;
+    }
+    const hasWrongType =
+      (request.model !== undefined && typeof request.model !== "string") ||
+      (request.effort !== undefined && typeof request.effort !== "string") ||
+      (request.profile !== undefined && typeof request.profile !== "string") ||
+      typeof request.message !== "string";
+    if (hasWrongType) {
+      action.why = "wrong field type";
+      return action;
+    }
+    const modelField = typeof request.model === "string" && request.model !== "" ? request.model : undefined;
+    const effortField = typeof request.effort === "string" && request.effort !== "" ? request.effort : undefined;
+    const profileField = typeof request.profile === "string" && request.profile !== "" ? request.profile : undefined;
+    if (modelField !== undefined && !FZ_KNOWN_MODELS.includes(modelField as typeof FZ_KNOWN_MODELS[number])) {
+      action.why = modelField === "opus" ? "ambiguous model" : "unknown model";
+      return action;
+    }
+    if (effortField !== undefined && !["low", "high", "xhigh"].includes(effortField)) {
+      action.why = "unknown effort";
+      return action;
+    }
+    if (profileField !== undefined) {
+      if (state.exists && profileField !== (state.profile ?? "")) {
+        action.why = "other profile";
+        return action;
+      }
+      if (!state.exists && profileField !== "helper-a" && profileField !== "helper-b") {
+        action.why = "unknown profile";
+        return action;
+      }
+    }
+    const usedModel = modelField as string | undefined;
+    const usedEffort = effortField === "xhigh" ? "high" : (effortField as "low" | "high" | undefined);
+    const namesSettings = modelField !== undefined || usedEffort !== undefined;
+    if (!state.exists) {
+      if (usedModel === undefined || usedEffort === undefined) {
+        action.why = "creation needs explicit known model and effort";
+        return action;
+      }
+      state.exists = true;
+      if (profileField !== undefined) state.profile = profileField;
+      state.current = { model: usedModel, effort: usedEffort };
+      state.currentCall = callId;
+      state.active = true;
+      state.pending = null;
+      action.accepted = true;
+      action.creation = true;
+      pushTurn(agentName, callId);
+      return action;
+    }
+    const base = state.active ? (state.pending ?? state.current) : state.current;
+    const next: FzSettings = {
+      model: usedModel ?? base.model,
+      effort: usedEffort ?? base.effort,
+    };
+    if (!state.active) {
+      state.current = next;
+      state.currentCall = callId;
+      state.active = true;
+      state.pending = null;
+      action.reply = namesSettings ? { model: next.model, effort: next.effort, timing: "now" } : undefined;
+      action.accepted = true;
+      pushTurn(agentName, callId);
+    } else {
+      state.pending = next;
+      state.pendingCall = callId;
+      action.reply = namesSettings ? { model: next.model, effort: next.effort, timing: "next_turn" } : undefined;
+      action.accepted = true;
+    }
+    return action;
+  };
+
+  type Variant = {
+    name: string;
+    build: () => { action: FzAction; agent: string };
+  };
+  const messageAction = (
+    agentName: string,
+    fields: Record<string, unknown>,
+    text: string,
+    marker: string,
+    extra: { broken?: boolean; agentInRequest?: string } = {},
+  ) => {
+    const callId = newCallId();
+    const markerNow = text.includes(marker) ? marker : marker;
+    if (extra.broken) {
+      const brokenText = `{"request":{"action":"message","agent":"${agentName}","message":"${markerNow}"`;
+      const action = simulateMessage(callId, agentName, { requestText: brokenText }, markerNow, true);
+      return action;
+    }
+    const request: Record<string, unknown> = { action: "message", agent: agentName, ...fields };
+    if (fields.message === undefined) request.message = text;
+    if (fields.message !== undefined) request.message = fields.message;
+    const action = simulateMessage(callId, agentName, request, typeof fields.message === "string" || fields.message === undefined ? markerNow : undefined, false);
+    if (typeof fields.message === "string") action.marker = (fields.message as string).includes(markerNow) ? markerNow : undefined;
+    return action;
+  };
+  const existingAgent = () => rng.pick(agentNames.filter((name) => agents.get(name)!.exists));
+  const textOf = (style: "plain" | "long" | "unicode", marker: string) =>
+    style === "long"
+      ? `${marker} ${"long-message-".repeat(40)}`
+      : style === "unicode"
+        ? `${marker} 你好 🚀 café naïve — 日本語`
+        : `${marker} task`;
+
+  // Initial batch: create 1 to 3 subagents, and send a second message to the first while it starts.
+  const initial = (() => {
+    currentTurns = [];
+    const index = batches.length;
+    const actions: FzAction[] = [];
+    const first = agentNames[0]!;
+    const firstState = agents.get(first)!;
+    const firstFields: Record<string, unknown> = {
+      model: rng.pick(FZ_KNOWN_MODELS),
+      effort: rng.pick(["low", "high"] as const),
+    };
+    if (firstState.profile !== undefined) firstFields.profile = firstState.profile;
+    const firstMarker = newMarker();
+    actions.push(messageAction(first, firstFields, textOf(rng.pick(["plain", "unicode"] as const), firstMarker), firstMarker));
+    const marker2 = newMarker();
+    const fields2 = rng.int(3) === 0 ? { effort: "high" } : rng.int(2) === 0 ? { model: rng.pick(FZ_KNOWN_MODELS) } : { model: rng.pick(FZ_KNOWN_MODELS), effort: "high" };
+    actions.push(messageAction(first, fields2, textOf("plain", marker2), marker2));
+    const batch: FzBatch = { index, actions, turns: currentTurns };
+    batches.push(batch);
+    batchHolds.push((() => { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; })());
+    allActions.push(...actions);
+    return batch;
+  })();
+  idleBarrier();
+
+  const variants: Variant[] = [
+    {
+      name: "none",
+      build: () => { const marker = newMarker(); const ag = existingAgent(); return { agent: ag, action: messageAction(ag, {}, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "model known",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const model = rng.pick(FZ_KNOWN_MODELS.filter((m) => m !== cur.model)); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "effort change",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const effort = cur.effort === "low" ? "high" : "low"; const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "effort the model does not have",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort: "xhigh" }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "model and effort",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const model = rng.pick(FZ_KNOWN_MODELS.filter((m) => m !== cur.model)); const effort = cur.effort === "low" ? "high" : "low"; const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model, effort }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "unknown model",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: FZ_UNKNOWN_MODEL }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "ambiguous model",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: "opus" }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "same profile",
+      build: () => {
+        const ag = agentNames.find((name) => agents.get(name)!.exists && agents.get(name)!.profile !== undefined) ?? existingAgent();
+        const marker = newMarker();
+        return { agent: ag, action: messageAction(ag, { profile: agents.get(ag)!.profile ?? "helper-a" }, textOf("plain", marker), marker) };
+      },
+    },
+    {
+      name: "other profile",
+      build: () => {
+        const ag = existingAgent();
+        const state = agents.get(ag)!;
+        const other = state.profile === "helper-a" ? "helper-b" : "helper-a";
+        const marker = newMarker();
+        return { agent: ag, action: messageAction(ag, { profile: other }, textOf("plain", marker), marker) };
+      },
+    },
+    {
+      name: "unknown profile",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { profile: "ghost" }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type model",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: 42 }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type effort",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort: true }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type profile",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { profile: ["helper-a"] }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "wrong type message",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { message: 12345 }, textOf("plain", marker), marker) }; },
+    },
+    {
+      name: "broken JSON",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, {}, textOf("plain", marker), marker, { broken: true }) }; },
+    },
+    {
+      name: "long text",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { effort: "high" }, textOf("long", marker), marker) }; },
+    },
+    {
+      name: "Unicode text",
+      build: () => { const ag = existingAgent(); const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: rng.pick(FZ_KNOWN_MODELS) }, textOf("unicode", marker), marker) }; },
+    },
+    {
+      name: "same as current settings",
+      build: () => { const ag = existingAgent(); const cur = agents.get(ag)!.current; const marker = newMarker(); return { agent: ag, action: messageAction(ag, { model: cur.model, effort: cur.effort }, textOf("plain", marker), marker) }; },
+    },
+  ];
+
+  const makeBatch = (build: () => FzAction[]) => {
+    currentTurns = [];
+    const actions: FzAction[] = build();
+    const batch: FzBatch = { index: batches.length, actions, turns: currentTurns };
+    batches.push(batch);
+    batchHolds.push((() => { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; })());
+    allActions.push(...actions);
+    idleBarrier();
+    return batch;
+  };
+
+  // Create the remaining subagents one at a time, so one step has one turn.
+  for (const name of agentNames.slice(1)) {
+    makeBatch(() => {
+      const state = agents.get(name)!;
+      const fields: Record<string, unknown> = {
+        model: rng.pick(FZ_KNOWN_MODELS),
+        effort: rng.pick(["low", "high"] as const),
+      };
+      if (state.profile !== undefined) fields.profile = state.profile;
+      const marker = newMarker();
+      return [messageAction(name, fields, textOf(rng.pick(["plain", "unicode"] as const), marker), marker)];
+    });
+  }
+  const shuffledVariants = rng.shuffle(variants);
+  const variantBatches: Array<() => FzAction[]> = [];
+  for (let at = 0; at < shuffledVariants.length; ) {
+    const size = 1 + rng.int(3);
+    const slice = shuffledVariants.slice(at, at + size);
+    at += size;
+    variantBatches.push(() => slice.map((variant) => variant.build().action));
+  }
+  // A batch where two settings messages go to one idle subagent in one step.
+  const workingBatch = () => {
+    const ag = existingAgent();
+    const cur = agents.get(ag)!.current;
+    const model = rng.pick(FZ_KNOWN_MODELS.filter((m) => m !== cur.model));
+    const markerA = newMarker();
+    const markerB = newMarker();
+    return [
+      messageAction(ag, { effort: cur.effort === "low" ? "high" : "low" }, textOf("plain", markerA), markerA),
+      messageAction(ag, { model, effort: cur.effort }, textOf("unicode", markerB), markerB),
+    ];
+  };
+  const stopBatch = () => {
+    const stopAgent = agentNames.find((name) => agents.get(name)!.exists) ?? agentNames[0]!;
+    const stopCall = newCallId();
+    const stopInput = { request: { action: "stop", agent: stopAgent } };
+    const stopAction: FzAction = { callId: stopCall, kind: "stop", agent: stopAgent, input: stopInput, accepted: true, creation: false, why: "stop idle" };
+    const other = rng.pick(agentNames.filter((name) => agents.get(name)!.exists && name !== stopAgent)) ?? stopAgent;
+    const marker = newMarker();
+    const fields = rng.int(2) === 0 ? { effort: "low" as const } : { model: rng.pick(FZ_KNOWN_MODELS) };
+    const msg = messageAction(other, fields, textOf("plain", marker), marker);
+    return [stopAction, msg];
+  };
+  const closeBatch = () => {
+    const closeAgent = rng.pick(agentNames.filter((name) => agents.get(name)!.exists));
+    const state = agents.get(closeAgent)!;
+    const oldProfile = state.profile;
+    const closeCall = newCallId();
+    const closeAction: FzAction = { callId: closeCall, kind: "close", agent: closeAgent, input: { request: { action: "close", agent: closeAgent } }, accepted: true, creation: false, why: "close idle" };
+    state.exists = false;
+    state.profile = undefined;
+    state.active = false;
+    state.pending = null;
+    const marker = newMarker();
+    const recModel = rng.pick(FZ_KNOWN_MODELS);
+    const recEffort = rng.pick(["low", "high"] as const);
+    const fields: Record<string, unknown> = { model: recModel, effort: recEffort };
+    if (oldProfile !== undefined || rng.int(2) === 0) fields.profile = oldProfile ?? "helper-a";
+    const recreate = messageAction(closeAgent, fields, textOf("plain", marker), marker);
+    return [closeAction, recreate];
+  };
+
+  const batchBuilders: Array<{ fn: () => FzAction[] }> = [
+    ...variantBatches.map((fn) => ({ fn })),
+    { fn: workingBatch },
+    { fn: stopBatch },
+    { fn: closeBatch },
+  ];
+  // Keep the setup variants before close/stop? Any order works because close recreates its agent.
+  const ordered = rng.shuffle(batchBuilders);
+  for (const entry of ordered) makeBatch(entry.fn);
+  // A final no-settings message to each subagent makes a next turn, so a pending setting from a working message is checked.
+  for (const name of agentNames.filter((name) => agents.get(name)!.exists)) {
+    makeBatch(() => {
+      const marker = newMarker();
+      return [messageAction(name, {}, textOf("plain", marker), marker)];
+    });
+  }
+
+  // Runtime execution.
+  const results = new Map<string, string>();
+  const childBodies = new Map<string, string[]>();
+  const childState = new Map<string, { open: boolean; turn: number; stepId: string; expected?: FzTurnExpectation }>();
+  const expectedQueue = new Map<string, FzTurnExpectation[]>();
+  for (const [name, queue] of turnExpectations) expectedQueue.set(name, [...queue]);
+  let phase: "send" | "after" | "wait" | "done" = "send";
+  let nextBatch = 0;
+  let afterBatch: FzBatch | null = null;
+  let waitIds: string[] = [];
+
+
+  const checkChild = (agent: string, body: string, expected: FzTurnExpectation | undefined) => {
+    const bodies = childBodies.get(agent) ?? [];
+    bodies.push(body);
+    childBodies.set(agent, bodies);
+    if (!expected) {
+      recordFailure("child", `unexpected request to subagent ${agent}`);
+      return;
+    }
+    const effort = (JSON.parse(body) as { reasoning?: string }).reasoning;
+    // The model rides the header; the gateway's requests array has the headers.
+    const match = gateway.requests.findLast((request) => request.body === body);
+    const header = match?.headers.get("ai-language-model-id") ?? "<missing model header>";
+    if (header !== expected.settings.model) {
+      recordFailure(expected.sourceCall, `subagent ${agent} request model is ${header}, expected ${expected.settings.model}`);
+    }
+    if (effort !== expected.settings.effort) {
+      recordFailure(expected.sourceCall, `subagent ${agent} request effort is ${effort}, expected ${expected.settings.effort}`);
+    }
+  };
+
+  const finish = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
+  const sseCalls = (calls: Array<{ id: string; input: unknown }>) =>
+    fakeGatewaySse([...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "subagent", input: call.input })), finish]);
+
+  const gateway = startDynamicFakeGateway(async (body) => {
+    const childAgent = fzChildAgent(body);
+    if (childAgent) {
+      fzCollectResults(body, results);
+      const state = childState.get(childAgent) ?? { open: false, turn: 0, stepId: "" };
+      if (!state.open) {
+        state.turn += 1;
+        state.open = true;
+        state.stepId = `fzstep_${seedHex}_${childAgent}_${state.turn}`;
+        const queue = expectedQueue.get(childAgent) ?? [];
+        state.expected = queue.shift();
+        expectedQueue.set(childAgent, queue);
+        childState.set(childAgent, state);
+        checkChild(childAgent, body, state.expected);
+        if (!state.expected) return fakeGatewayFinalText("FZ_CHILD_UNEXPECTED");
+        await batchHolds[state.expected.batch]!.promise;
+        return fakeGatewayToolCall(state.stepId, "shell", { request: { action: "run", command: "true" } });
+      }
+      checkChild(childAgent, body, state.expected);
+      state.open = false;
+      return fakeGatewayFinalText(`FZ_CHILD_DONE_${childAgent}_${state.turn}`);
+    }
+    fzCollectResults(body, results);
+    for (;;) {
+      if (phase === "done") return fakeGatewayFinalText(`FZ_DONE_${seedHex}`);
+      if (phase === "wait") {
+        for (const id of waitIds) {
+          if (!results.has(id)) {
+            recordFailure("wait", `wait result ${id} missing before the next step`);
+            break;
+          }
+        }
+        waitIds = [];
+        phase = "send";
+      }
+      if (phase === "after") {
+        const batch = afterBatch!;
+        for (const action of batch.actions) {
+          if (!results.has(action.callId)) {
+            recordFailure(action.callId, `tool result missing for ${action.callId}`);
+          }
+        }
+        batchHolds[batch.index]!.resolve();
+        if (batch.turns.length > 0) {
+          waitIds = [];
+          const waits = batch.turns.map((turn, i) => {
+            const id = `fzw${seedHex}_${batch.index}_${i}_${waitCounter++}`;
+            waitIds.push(id);
+            return { id, input: { request: { action: "wait" } } };
+          });
+          phase = "wait";
+          return sseCalls(waits);
+        }
+        phase = "send";
+        afterBatch = null;
+      }
+      if (phase === "send") {
+        if (nextBatch >= batches.length) {
+          phase = "done";
+          return fakeGatewayFinalText(`FZ_DONE_${seedHex}`);
+        }
+        const batch = batches[nextBatch++]!;
+        afterBatch = batch;
+        phase = "after";
+        return sseCalls(batch.actions.map((action) => ({ id: action.callId, input: action.input })));
+      }
+    }
+  }, {
+    classifierDecision: "clear",
+    models: [
+      { id: FZ_MAIN_MODEL, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+      ...FZ_KNOWN_MODELS.map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] })),
+      { id: FZ_AMBIGUOUS_MODEL, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+    ],
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "--", `Fuzz messages to subagents, seed ${seed}.`], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway, tracePath), FX_SOUND: "0" },
+      timeoutMs: 12_000,
+    });
+    const fail = (call: string, message: string): never => {
+      throw new Error(`seed=${seed} call=${call}: ${message}`);
+    };
+    if (failures.length > 0) fail(failures[0]!.call, failures[0]!.message);
+    if (result.code !== 0) {
+      fail("run", `fx exited ${result.code ?? "timed out"}; stderr=${JSON.stringify(result.stderr.slice(0, 400))}; stdout=${JSON.stringify(result.stdout.slice(0, 200))}`);
+    }
+    if (/panic:|error:|unreachable/.test(result.stderr)) fail("run", `fx stderr reported a failure: ${result.stderr.slice(0, 400)}`);
+    const json = parseAskJson(result.stdout);
+    if (!String(json.output).includes(`FZ_DONE_${seedHex}`)) fail("run", `final output lacks FZ_DONE_${seedHex}: ${JSON.stringify(json.output.slice(0, 200))}`);
+    const askToolCalls = (JSON.parse(result.stdout) as { tool_calls?: Array<{ call_id?: string; status?: string }> }).tool_calls ?? [];
+    const statusOf = (id: string) => askToolCalls.find((call) => call.call_id === id)?.status;
+
+    for (const queue of expectedQueue.values()) {
+      if (queue.length > 0) fail(queue[0]!.sourceCall, `subagent turn never started for accepted message ${queue[0]!.sourceCall}`);
+    }
+    for (const [agent, state] of childState) {
+      if (state.open) fail("child", `subagent ${agent} turn ${state.turn} stayed open`);
+    }
+
+    for (const action of allActions) {
+      const raw = results.get(action.callId);
+      if (raw === undefined) fail(action.callId, "no tool result reached main");
+      let parsed: { ok?: boolean; result?: unknown; error_code?: string | null } | null = null;
+      try { parsed = JSON.parse(raw!) as typeof parsed; } catch { parsed = null; }
+      if (action.kind === "broken") {
+        if (statusOf(action.callId) !== "error") fail(action.callId, `broken JSON call did not end as an error: ${raw!.slice(0, 200)}`);
+      } else if (action.kind === "message") {
+        if (action.accepted) {
+          if (!parsed || parsed.ok !== true) fail(action.callId, `expected an accepted message, got ${raw!.slice(0, 300)}`);
+          if (action.reply) {
+            const reply = String(parsed.result ?? "");
+            const expected = `input=${JSON.stringify(action.input)} expected=${JSON.stringify(action.reply)}`;
+            if (!reply.includes(action.reply.model)) fail(action.callId, `reply lacks model ${action.reply.model}; ${expected}; got: ${reply.slice(0, 240)}`);
+            if (!new RegExp(`\\b${action.reply.effort}\\b`, "i").test(reply)) fail(action.callId, `reply lacks effort ${action.reply.effort}; ${expected}; got: ${reply.slice(0, 240)}`);
+            const timingOk = action.reply.timing === "now" ? /\bnow\b/i.test(reply) : /next turn/i.test(reply);
+            if (!timingOk) fail(action.callId, `reply lacks "${action.reply.timing}"; ${expected}; got: ${reply.slice(0, 240)}`);
+          }
+        } else if (!parsed || parsed.ok !== false) {
+          fail(action.callId, `expected refusal (${action.why}), got ${raw!.slice(0, 300)}`);
+        }
+      } else if (parsed && parsed.ok === false) {
+        fail(action.callId, `${action.kind} was refused: ${raw!.slice(0, 200)}`);
+      }
+
+      if (action.marker !== undefined) {
+        const marker = action.marker;
+        for (const [agent, bodies] of childBodies) {
+          for (const childBody of bodies) {
+            const count = occurrenceCount(childBody, marker);
+            if (agent !== action.agent || !action.accepted) {
+              if (count > 0) fail(action.callId, `${action.accepted ? "message went to wrong subagent" : "refused message reached"} ${agent} (target ${action.agent}, marker ${marker})`);
+            } else if (count > 1) {
+              fail(action.callId, `accepted message appeared ${count} times in one request of ${agent} (marker ${marker})`);
+            }
+          }
+        }
+        if (action.accepted) {
+          const bodies = childBodies.get(action.agent) ?? [];
+          if (!bodies.some((childBody) => occurrenceCount(childBody, marker) > 0)) {
+            fail(action.callId, `accepted message never reached subagent ${action.agent}`);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith(`seed=${seed}`)) throw err;
+    throw new Error(`seed=${seed} call=<harness>: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 20_000);
