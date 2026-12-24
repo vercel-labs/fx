@@ -47,6 +47,7 @@ pub const Config = struct {
     gateway_routing: model_capabilities.GatewayRouting = .{},
     /// The provider JSON parse tree lives here and is freed before each batch returns.
     scratch_allocator: Allocator = std.heap.c_allocator,
+    cap_ping_only: bool = false,
 };
 
 pub fn execute(
@@ -311,6 +312,7 @@ fn runBatchAttempt(
             .retry_count = config.retry_count,
             .gateway_routing = config.gateway_routing,
             .cancel_flag = cancel_flag,
+            .cap_ping_only = config.cap_ping_only,
             .trace_ctx = config.trace_ctx,
             .capture_limit_bytes = @min(
                 output_limit_bytes +| 1,

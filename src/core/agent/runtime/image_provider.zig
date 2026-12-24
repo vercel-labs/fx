@@ -32,6 +32,7 @@ pub const Request = struct {
     /// The session's AI Gateway routing; the request sends what a side
     /// request sends.
     gateway_routing: model_capabilities.GatewayRouting = .{},
+    cap_ping_only: bool = false,
 };
 
 pub const Result = struct {
@@ -93,6 +94,7 @@ pub fn inspect(
             .attempt_evidence = &attempt_evidence,
             .events = .{ .context = &capture, .emit_fn = onEvent },
             .cancel_flag = request.cancel_flag,
+            .cap_ping_only = request.cap_ping_only,
         },
     );
     defer streamed.deinit(alloc);
@@ -171,4 +173,42 @@ test "shared image provider capture counts all streamed bytes while retaining it
 
     try std.testing.expectEqual(@as(usize, "abc二xyz".len), capture.observed_bytes);
     try std.testing.expectEqualStrings("abc\xe4", capture.text.items);
+}
+
+test "image provider inspect forwards cap_ping_only and defaults false" {
+    const Fake = struct {
+        seen: bool = false,
+        cap_ping_only: bool = false,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.seen = true;
+            self.cap_ping_only = request.cap_ping_only;
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "{}"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+    };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]?bool{ null, true }) |flag| {
+        const expected = flag orelse false;
+        var fake: Fake = .{ .cap_ping_only = !expected };
+        var req: Request = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "k",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+            .capture_limit_bytes = 64,
+            .response_format = .{ .name = "v", .description = "d", .schema = .null },
+        };
+        if (flag) |v| req.cap_ping_only = v;
+        var res = try inspect(std.testing.allocator, "s", "u", &.{}, req);
+        res.deinit(std.testing.allocator);
+        try std.testing.expect(fake.seen);
+        try std.testing.expectEqual(expected, fake.cap_ping_only);
+    }
 }

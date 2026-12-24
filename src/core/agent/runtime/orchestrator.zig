@@ -14796,6 +14796,7 @@ fn processQueuedPromptLoop(
                     var turn_compaction_usage: TurnCompactionUsage = .{ .agent = agent, .deps = deps, .job = &job };
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
+                        .cap_ping_only = config.recovery_retry_budget_ms != null,
                         .model_calls = turn_model_calls.sink(&job.provider),
                         .usage_sink = turn_compaction_usage.sink(),
                         .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
@@ -15232,6 +15233,7 @@ fn processQueuedPromptLoop(
                 .cancel_flag = config.cancel_flag,
                 .provider_attempt_owner = .agent,
                 .relaxed_repetition_limit = next_repetition_relaxed,
+                .cap_ping_only = config.recovery_retry_budget_ms != null,
             };
             send: while (true) {
                 request_recovery.beginSend();

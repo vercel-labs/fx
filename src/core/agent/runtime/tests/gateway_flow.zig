@@ -21740,3 +21740,35 @@ test "streaming repetition breaker: relaxes every third identical cut to 64 KiB 
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     }
 }
+
+test "orchestrator sets ModelRequest.cap_ping_only iff recovery_retry_budget_ms is set" {
+    const alloc = std.testing.allocator;
+    const Tracker = struct {
+        var seen: bool = false;
+        var cap_ping_only: bool = false;
+        fn observe(req: agent_stream_provider.ModelRequest) !void {
+            seen = true;
+            cap_ping_only = req.cap_ping_only;
+        }
+    };
+    const cases = [_]struct { budget: ?u64, expected: bool }{
+        .{ .budget = null, .expected = false },
+        .{ .budget = 300_000, .expected = true },
+    };
+    for (cases) |tc| {
+        Tracker.seen = false;
+        Tracker.cap_ping_only = !tc.expected;
+        const completions = [_]FakeCompletion{.{ .content = "ok" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.observe_request = Tracker.observe;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var cfg = fixture.config();
+        cfg.recovery_retry_budget_ms = tc.budget;
+        try runFakePrompt(&gateway, &hooks, cfg, fixture.job());
+        try std.testing.expect(Tracker.seen);
+        try std.testing.expectEqual(tc.expected, Tracker.cap_ping_only);
+    }
+}

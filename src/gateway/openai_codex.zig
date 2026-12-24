@@ -326,9 +326,11 @@ pub fn streamPrepared(
     });
     defer opened.deinit();
     const http_request = &opened.request;
+    const stall_timeout_ms = gateway_client.ConnectionWatch.bodyStallTimeoutMs(request.deadline);
     var watch: gateway_client.ConnectionWatch = .init(.{
         .patient = true,
-        .stall_timeout_ms = gateway_client.ConnectionWatch.bodyStallTimeoutMs(request.deadline),
+        .stall_timeout_ms = stall_timeout_ms,
+        .no_data_timeout_ms = gateway_client.ConnectionWatch.bodyNoDataTimeoutMs(request.deadline, stall_timeout_ms, request.cap_ping_only),
     });
     defer watch.stop();
     if (http_request.connection) |connection|
@@ -1818,6 +1820,9 @@ test "OpenAI Codex default stall window allows one hour of silence and resets on
         .raw = .fromMilliseconds(1_000),
     });
     try std.testing.expectEqual(std.math.maxInt(i64), gateway_client.ConnectionWatch.bodyStallTimeoutMs(deadline));
+    try std.testing.expectEqual(@as(i64, 3_600_000), gateway_client.ConnectionWatch.bodyNoDataTimeoutMs(null, 3_600_000, true));
+    try std.testing.expectEqual(std.math.maxInt(i64), gateway_client.ConnectionWatch.bodyNoDataTimeoutMs(null, 3_600_000, false));
+    try std.testing.expectEqual(std.math.maxInt(i64), gateway_client.ConnectionWatch.bodyNoDataTimeoutMs(deadline, 3_600_000, true));
 }
 
 test "OpenAI Codex stalled SSE triggers StreamStalled when test stall timeout expires" {

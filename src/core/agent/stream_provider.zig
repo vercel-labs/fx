@@ -788,6 +788,8 @@ pub const ModelRequest = struct {
     /// When true, raise the gateway repetition cut threshold from 8 KiB to
     /// 64 KiB for this single attempt after two identical repetition cuts.
     relaxed_repetition_limit: bool = false,
+    /// When true, cap comment-only keepalive stretches without a `data:` event; set for non-interactive `fx ask` runs.
+    cap_ping_only: bool = false,
 
     pub fn data(self: ModelRequest) RequestData {
         return .{

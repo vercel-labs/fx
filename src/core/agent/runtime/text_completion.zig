@@ -67,6 +67,7 @@ pub const Request = struct {
     /// `window_unknown`, a refusal that names no cause of a larger request
     /// counts as too long (`agent_stream_provider.refusedForLength`).
     last_taken_bytes: ?usize = null,
+    cap_ping_only: bool = false,
 };
 
 /// The bytes of text `request` sends. Its serialized body is larger, so a
@@ -178,6 +179,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             .cancel_flag = request.cancel_flag,
             .trace_ctx = request.trace_ctx,
             .cooperative_pulse = request.cooperative_pulse,
+            .cap_ping_only = request.cap_ping_only,
         },
     ) catch |err| {
         if (comptime experiment_build.included) {
@@ -437,6 +439,7 @@ pub const CompactorCaller = struct {
     /// person started, so it is part of that turn's first request
     /// (`agent_stream_provider.ModelRequest.starts_user_turn`).
     starts_user_turn: bool = false,
+    cap_ping_only: bool = false,
     retry_count: usize,
     provider_options: model_capabilities.ResolvedProviderOptions = .{},
     max_output_tokens: ?u32 = null,
@@ -657,6 +660,7 @@ pub const CompactorCaller = struct {
                 .cancel_flag = call.cancel_flag,
                 .trace_ctx = call.trace_ctx,
                 .cooperative_pulse = self.cooperative_transport_pulse,
+                .cap_ping_only = self.cap_ping_only,
             },
         ) catch |err| {
             if (comptime experiment_build.included) {
@@ -759,6 +763,7 @@ pub const CompactorCaller = struct {
             .model_calls = self.model_calls,
             .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
             .last_taken_bytes = if (own) self.last_taken_bytes else null,
+            .cap_ping_only = self.cap_ping_only,
         });
     }
 
@@ -2176,6 +2181,105 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 try testing.expectEqualStrings("gen_stop_p1", reply.source.?.request_id.?);
                 try testing.expectEqual(session_usage.Price{ .reported = .{ .unit = .usd, .value = debit } }, reply.source.?.price);
             }
+        }
+    }
+}
+
+test "text completion Request and CompactorCaller forward cap_ping_only and default false" {
+    const testing = std.testing;
+    const Fake = struct {
+        seen: bool = false,
+        cap_ping_only: bool = false,
+        fail_cancel: bool = false,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.seen = true;
+            self.cap_ping_only = request.cap_ping_only;
+            if (self.fail_cancel) return error.Cancelled;
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "ok"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "sys" }};
+    const history = [_]types.ChatMessage{.{ .role = .user, .content = "hi" }};
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]?bool{ null, true }) |flag| {
+        const expected = flag orelse false;
+        // Direct Request via `complete`.
+        {
+            var fake: Fake = .{ .cap_ping_only = !expected };
+            var req: Request = .{
+                .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+                .credential = .{ .direct = .{ .secret_bytes = "k" } },
+                .model = "m",
+                .retry_count = 0,
+                .cancel_flag = &cancel,
+                .max_bytes = 64,
+                .trace_ctx = .{},
+                .system = "s",
+                .user = "u",
+            };
+            if (flag) |v| req.cap_ping_only = v;
+            const outcome = try complete(testing.allocator, req);
+            switch (outcome) {
+                .text => |t| testing.allocator.free(t),
+                .failed => |f| {
+                    testing.allocator.free(f.detail);
+                    return error.TestUnexpectedResult;
+                },
+            }
+            try testing.expect(fake.seen);
+            try testing.expectEqual(expected, fake.cap_ping_only);
+        }
+        // CompactorCaller `send` (`completeCall`) and `compact_with_provider` (`sendProviderCompaction`).
+        {
+            var fake: Fake = .{ .cap_ping_only = !expected };
+            var summary_model: CompactorCaller = .{
+                .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream, .provider_compaction_fn = Fake.providerCompaction },
+                .provider = .gateway,
+                .model = "m",
+                .api_key = "k",
+                .retry_count = 0,
+                .capabilities_context = &fake,
+                .capabilities_fn = Fake.capabilities,
+                .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{}, .tool_choice = .none, .provider_options = .{} },
+            };
+            if (flag) |v| summary_model.cap_ping_only = v;
+            const caller = summary_model.caller();
+            const sent = try caller.vtable.send(caller.context, testing.allocator, .{
+                .model = "m",
+                .reasoning = types.ReasoningEffort.literal("none"),
+                .system = "s",
+                .user = "u",
+                .after_conversation = false,
+                .max_bytes = 64,
+                .cancel_flag = &cancel,
+                .trace_ctx = .{},
+            });
+            testing.allocator.free(sent.text);
+            try testing.expect(fake.seen);
+            try testing.expectEqual(expected, fake.cap_ping_only);
+
+            fake = .{ .cap_ping_only = !expected, .fail_cancel = true };
+            try testing.expectError(error.Cancelled, caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{
+                .older = null,
+                .cancel_flag = &cancel,
+                .trace_ctx = .{},
+            }));
+            try testing.expect(fake.seen);
+            try testing.expectEqual(expected, fake.cap_ping_only);
         }
     }
 }

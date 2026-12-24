@@ -217,10 +217,6 @@ fn firstResponseMs(definition: *const definitions.Definition) u32 {
     return definition.timeouts.first_response_ms orelse default_first_response_ms;
 }
 
-fn stallTimeoutMs(timeouts: definitions.Timeouts, deadline: ?std.Io.Clock.Timestamp) i64 {
-    return if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(deadline);
-}
-
 /// Sends `payload` to the connection's request URL and reads the reply with
 /// `consume`. A wait that runs out ends this attempt
 /// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`); request recovery
@@ -318,11 +314,13 @@ fn post(
     defer opened.deinit();
     wait.* = .awaiting_head;
     const http = &opened.request;
+    const stall_timeout_ms: i64 = if (timeouts.stall_ms) |stall_ms| stall_ms else client_mod.ConnectionWatch.bodyStallTimeoutMs(request.deadline);
     var watch: client_mod.ConnectionWatch = .init(.{
         .timeout_ms = firstResponseMs(definition),
         // The connection's own bound holds for every request on it. Without
         // one, a request with a deadline of its own needs no stall window.
-        .stall_timeout_ms = stallTimeoutMs(timeouts, request.deadline),
+        .stall_timeout_ms = stall_timeout_ms,
+        .no_data_timeout_ms = client_mod.ConnectionWatch.bodyNoDataTimeoutMs(request.deadline, stall_timeout_ms, request.cap_ping_only),
     });
     defer watch.stop();
     if (http.connection) |connection| try watch.start(request.cancel_flag, request.deadline, connection.stream_writer.stream);
@@ -1511,13 +1509,74 @@ test "commandConnection uses homeDir as its working directory" {
     try std.testing.expectEqualStrings(home, commandConnection(s).cwd.?);
 }
 
-test "configured provider default stall window allows one hour of silence" {
-    const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{
-        .clock = .awake,
-        .raw = .fromMilliseconds(1_000),
-    });
-    try std.testing.expectEqual(@as(i64, 3_600_000), stallTimeoutMs(.{}, null));
-    try std.testing.expectEqual(std.math.maxInt(i64), stallTimeoutMs(.{}, deadline));
-    try std.testing.expectEqual(@as(i64, 500), stallTimeoutMs(.{ .stall_ms = 500 }, null));
-    try std.testing.expectEqual(@as(i64, 500), stallTimeoutMs(.{ .stall_ms = 500 }, deadline));
+test "configured provider send sets stall and no-data timeouts across stall_ms, deadline, and cap_ping_only" {
+    const Observed = struct {
+        stall_timeout_ms: i64 = -1,
+        no_data_timeout_ms: i64 = -1,
+
+        fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) anyerror!streams.Result {
+            const WatchState = @FieldType(client_mod.ConnectionWatch, "state");
+            const watch: *const WatchState = @ptrCast(@alignCast(progress.?.context));
+            const out: *@This() = @ptrCast(@alignCast(request.events.context));
+            out.* = .{
+                .stall_timeout_ms = watch.timing.stall_timeout_ms,
+                .no_data_timeout_ms = watch.timing.no_data_timeout_ms,
+            };
+            const body = try reader.allocRemaining(alloc, .unlimited);
+            alloc.free(body);
+            return .{ .completed = .{ .completion = .{}, .ownership = .borrowed } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "data: {}\n\n");
+    defer alloc.free(answer);
+    const max_ms = std.math.maxInt(i64);
+    const stall_cases = [_]?u32{ null, 500, 7_200_000 };
+    for (stall_cases) |stall_ms| for ([_]bool{ false, true }) |has_deadline| for ([_]bool{ false, true }) |cap_ping_only| {
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"none\"}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+        var def = registry.get("local").?.*;
+        def.timeouts.stall_ms = stall_ms;
+        var delivery = streams.DeliveryCertainty.init();
+        var evidence = streams.AttemptEvidence{};
+        var admission = TestAdmission{};
+        var observed: Observed = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        const deadline: ?std.Io.Clock.Timestamp = if (has_deadline) std.Io.Clock.Timestamp.fromNow(io.getIo(), .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(10_000),
+        }) else null;
+        var res = try send(alloc, &def, .{
+            .credential = .{ .direct = .{ .secret_bytes = "", .source = .configured } },
+            .model = "m",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .none,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = 1024,
+            .deadline = deadline,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .admission = .{ .context = &admission, .admit_fn = TestAdmission.admit },
+            .events = .{ .context = &observed, .emit_fn = ignoreTestEvent },
+            .cancel_flag = &cancel,
+            .cap_ping_only = cap_ping_only,
+        }, "{}", Observed.consume);
+        res.deinit(alloc);
+        try server.finish();
+        const expected_stall: i64 = if (stall_ms) |ms| ms else if (has_deadline) max_ms else 3_600_000;
+        const expected_no_data: i64 = if (!cap_ping_only or has_deadline) max_ms else @max(@as(i64, 3_600_000), expected_stall);
+        try std.testing.expectEqual(expected_stall, observed.stall_timeout_ms);
+        try std.testing.expectEqual(expected_no_data, observed.no_data_timeout_ms);
+    };
 }

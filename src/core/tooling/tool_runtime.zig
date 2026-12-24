@@ -189,6 +189,7 @@ pub const Context = struct {
     agent_settings: worker_runtime.AgentTurnSettings = .{},
     api_key: []const u8,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
+    cap_ping_only: bool = false,
     gateway_team: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]const u8 = null,
@@ -2783,6 +2784,7 @@ fn executeVisionRequest(
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
         .gateway_routing = state.runtime.gatewayRouting(),
+        .cap_ping_only = state.runtime.cap_ping_only,
         // A Token Pass session of a team with Token Pass reads images with a
         // Token Pass model. A custom connection reads images with its own
         // vision_model.
