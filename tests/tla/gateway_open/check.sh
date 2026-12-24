@@ -33,4 +33,7 @@ OpenCancel open-cancel-mutation-no-close temporal
 OpenCancel open-cancel-mutation-not-atomic temporal
 OpenCancel open-cancel-mutation-no-stop-connect temporal
 OpenCancel open-cancel-mutation-free-on-return NoFreeUnderJob
+OpenRace open-race -
+OpenRace open-race-mutation-no-stop-losers temporal
+OpenRace open-race-mutation-take-after-stop NoSendAfterStop
 VERDICTS

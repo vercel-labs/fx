@@ -67,6 +67,7 @@ test {
     _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
+    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
     _ = @import("core/agent/runtime/model_call_record.zig");
     _ = @import("core/agent/runtime/observation.zig");
@@ -435,6 +436,8 @@ test {
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/monitor/schedule.zig");
+    _ = @import("core/net_steps/net_steps.zig");
+    _ = @import("core/network_watch/network_watch.zig");
     _ = @import("core/notifications/sound.zig");
     _ = @import("core/output/activity_runtime.zig");
     _ = @import("core/output/activity_status.zig");

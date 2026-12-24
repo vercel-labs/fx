@@ -102,6 +102,8 @@ pub const Config = struct {
     tool_image_display: ?*tool_image_display.Store = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     subagent_id: u64 = 0,
+    /// Human-readable subagent name recorded in `/trace` so closed subagents stay identifiable.
+    subagent_name: []const u8 = "",
     /// The chat this turn's work belongs to (`diagnostics.openChat`), which
     /// its trace records carry; a subagent's turn takes its instance's.
     trace_chat: u64 = 0,
