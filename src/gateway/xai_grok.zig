@@ -495,14 +495,17 @@ fn consumeSseCallbacks(
     };
     while (sse.next(alloc, reader, cancel_flag) catch |err| return mapReducerError(err)) |json_text| {
         if (std.mem.eql(u8, json_text, "[DONE]")) break;
-        if (reducer.applyJson(
+        const before = reducer.content_marks;
+        const done = reducer.applyJson(
             alloc,
             json_text,
             callbacks,
             cancel_flag,
             content_capture_limit,
             stream_limits,
-        ) catch |err| return mapReducerError(err)) break;
+        ) catch |err| return mapReducerError(err);
+        if (reducer.content_marks != before) if (progress) |p| p.mark_fn(p.context, .content);
+        if (done) break;
     }
     return reducer.finish(alloc, cancel_flag, stream_limits) catch |err|
         return mapReducerError(err);

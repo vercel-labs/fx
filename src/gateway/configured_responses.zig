@@ -199,7 +199,10 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
     while (lines.next(alloc, reader, request.cancel_flag) catch |err| return named(err)) |json_text| {
         // Some servers end with the Chat Completions sentinel as well.
         if (std.mem.eql(u8, json_text, "[DONE]")) break;
-        if (reducer.applyJson(alloc, json_text, callbacks, request.cancel_flag, request.content_capture_limit, stream_limits) catch |err| return named(err)) break;
+        const before = reducer.content_marks;
+        const done = reducer.applyJson(alloc, json_text, callbacks, request.cancel_flag, request.content_capture_limit, stream_limits) catch |err| return named(err);
+        if (reducer.content_marks != before) if (progress) |p| p.mark_fn(p.context, .content);
+        if (done) break;
     }
     const completion = reducer.finish(alloc, request.cancel_flag, stream_limits) catch |err| return named(err);
     return .{ .completed = .{ .completion = completion, .ownership = .owned } };
@@ -623,4 +626,95 @@ test "configured responses wipes the parse of a failure that quotes the key, rea
         result.deinit(scan.allocator());
         try scan.expectWiped();
     };
+}
+
+test "configured responses marks content progress only on substantive deltas" {
+    const Counter = struct {
+        content: usize = 0,
+        keepalive: usize = 0,
+
+        fn mark(ctx: *anyopaque, kind: sse.Progress.Kind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (kind) {
+                .content => self.content += 1,
+                .keepalive => self.keepalive += 1,
+            }
+        }
+        fn progress(self: *@This()) sse.Progress {
+            return .{ .context = self, .mark_fn = mark };
+        }
+    };
+    const Runner = struct {
+        fn run(alloc: Allocator, wire: []const u8) !Counter {
+            var source = std.Io.Reader.fixed(wire);
+            var recorded: RecordedEvents = .{};
+            defer recorded.deinit();
+            var cancel = std.atomic.Value(bool).init(false);
+            var delivery = stream_provider.DeliveryCertainty.init();
+            var evidence: stream_provider.AttemptEvidence = .{};
+            var counter: Counter = .{};
+            const res = consume(alloc, &source, .{
+                .credential = .{ .direct = .{ .source = .configured } },
+                .model = "qwen2.5:0.5b",
+                .retry_count = 0,
+                .messages = &.{},
+                .tool_choice = .auto,
+                .provider_options = .{},
+                .trace_ctx = .{},
+                .content_capture_limit = null,
+                .delivery = &delivery,
+                .attempt_evidence = &evidence,
+                .events = .{ .context = &recorded, .emit_fn = RecordedEvents.emit },
+                .cancel_flag = &cancel,
+            }, counter.progress(), &.{});
+            if (res) |ok| {
+                var owned = ok;
+                owned.deinit(alloc);
+            } else |err| try std.testing.expectEqual(error.ResponsesStreamIncomplete, err);
+            return counter;
+        }
+    };
+    const alloc = std.testing.allocator;
+
+    // Non-content frames only emit keepalive.
+    const no_content =
+        "data: {}\n\n" ++
+        "data: []\n\n" ++
+        "data: null\n\n" ++
+        "data: {\"type\":\"response.created\"}\n\n" ++
+        "data: {\"type\":\"response.in_progress\"}\n\n" ++
+        "data: {\"type\":\"unknown.ping\"}\n\n" ++
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n" ++
+        "data: {\"type\":\"response.reasoning_summary_part.done\",\"output_index\":0}\n\n" ++
+        "data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"\"}\n\n" ++
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"content_index\":0,\"delta\":\"\"}\n\n" ++
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"item_id\":\"fc_0\",\"delta\":\"\"}\n\n";
+    const empty_cnt = try Runner.run(alloc, no_content);
+    try std.testing.expectEqual(@as(usize, 0), empty_cnt.content);
+    try std.testing.expect(empty_cnt.keepalive > 0);
+
+    // Substantive frames emit content; empty deltas and duplicate reasoning done do not increment.
+    const text_cnt = try Runner.run(alloc, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hi\"}\n\n");
+    try std.testing.expectEqual(@as(usize, 1), text_cnt.content);
+
+    const reasoning_cnt = try Runner.run(alloc, "data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"think\"}\n\n");
+    try std.testing.expectEqual(@as(usize, 1), reasoning_cnt.content);
+
+    const tool_cnt = try Runner.run(
+        alloc,
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n" ++
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"\"}\n\n" ++
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\"}\n\n" ++
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}\n\n" ++
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}\n\n",
+    );
+    try std.testing.expectEqual(@as(usize, 3), tool_cnt.content);
+
+    const encrypted_cnt = try Runner.run(
+        alloc,
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"}}\n\n" ++
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"}}\n\n",
+    );
+    try std.testing.expectEqual(@as(usize, 1), encrypted_cnt.content);
 }

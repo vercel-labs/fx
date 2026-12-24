@@ -285,7 +285,7 @@ pub const Stream = struct {
 
     fn markProgress(self: *Stream) void {
         const progress = self.watch.progress();
-        progress.mark_fn(progress.context, .data);
+        progress.mark_fn(progress.context, .content);
     }
 };
 

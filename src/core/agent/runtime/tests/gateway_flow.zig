@@ -21755,7 +21755,7 @@ test "orchestrator sets ModelRequest.cap_ping_only iff recovery_retry_budget_ms 
         .{ .budget = null, .expected = false },
         .{ .budget = 300_000, .expected = true },
     };
-    for (cases) |tc| {
+    inline for (.{ .root, .subagent }) |origin| for (cases) |tc| {
         Tracker.seen = false;
         Tracker.cap_ping_only = !tc.expected;
         const completions = [_]FakeCompletion{.{ .content = "ok" }};
@@ -21766,9 +21766,10 @@ test "orchestrator sets ModelRequest.cap_ping_only iff recovery_retry_budget_ms 
         defer hooks.deinit();
         var fixture = PromptFixture{};
         var cfg = fixture.config();
+        cfg.origin = origin;
         cfg.recovery_retry_budget_ms = tc.budget;
         try runFakePrompt(&gateway, &hooks, cfg, fixture.job());
         try std.testing.expect(Tracker.seen);
         try std.testing.expectEqual(tc.expected, Tracker.cap_ping_only);
-    }
+    };
 }

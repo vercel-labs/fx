@@ -1002,6 +1002,7 @@ pub const Reducer = struct {
     finish_reason: ?types.ProviderFinishReason = null,
     phase: enum { receiving, finished, done, closed } = .receiving,
     event_count: usize = 0,
+    content_marks: usize = 0,
     json_bytes: usize = 0,
 
     pub fn init(alloc: Allocator, request: stream_provider.RequestData, limits: Limits) Error!Reducer {
@@ -1132,9 +1133,13 @@ pub const Reducer = struct {
         self.reasoning_seen = self.reasoning_seen or reasoned;
         const content_start = self.content.items.len;
         if (non_null(delta, "content")) |value| try append_bounded(self.alloc, &self.content, try string(value), self.limits.content_bytes, error.ContentTooLarge);
+        if (self.content.items.len > content_start) self.content_marks += 1;
         if (non_null(delta, "refusal")) |value| {
             const refusal = try string(value);
-            self.refusal_seen = self.refusal_seen or refusal.len != 0;
+            if (refusal.len != 0) {
+                self.refusal_seen = true;
+                self.content_marks += 1;
+            }
         }
         if (non_null(delta, "tool_calls")) |value| try self.accept_tools(value);
         if (non_null(root, "usage")) |usage| try self.accept_usage(usage, non_null(choice, "finish_reason") != null);
@@ -1174,7 +1179,10 @@ pub const Reducer = struct {
             const start = part.bytes.items.len;
             try part.bytes.appendSlice(self.alloc, text);
             part.presence = .value;
-            if (text.len != 0) deltas[index] = part.bytes.items[start..];
+            if (text.len != 0) {
+                deltas[index] = part.bytes.items[start..];
+                self.content_marks += 1;
+            }
         }
         if (fields.get("reasoning_details")) |value| {
             const part = &self.reasoning_details;
@@ -1190,6 +1198,7 @@ pub const Reducer = struct {
                     try self.count_reasoning(encoded.len + 1);
                     if (part.bytes.items.len != 0) try part.bytes.append(self.alloc, ',');
                     try part.bytes.appendSlice(self.alloc, encoded);
+                    if (item.object.count() != 0) self.content_marks += 1;
                 }
             }
         }
@@ -1379,6 +1388,7 @@ pub const Reducer = struct {
                 if (non_null(function, "arguments")) |arguments| try append_bounded(self.alloc, &tool.arguments, try string(arguments), self.limits.arguments_bytes, error.ArgumentsTooLarge);
             }
             const args_len = tool.arguments.items.len - args_start;
+            if (name_fragment_len != 0 or args_len != 0) self.content_marks += 1;
             if (tool.live_id == null) {
                 // Only emit mid-stream once `function.name` is an exact advertised tool:
                 // immediately when unambiguous, or on an arguments-only follow-up when
@@ -1636,7 +1646,9 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             reducer.phase = .done;
             return reducer.finish(cancel_flag.load(.seq_cst));
         };
+        const before = reducer.content_marks;
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
+        if (reducer.content_marks != before) if (progress) |p| p.mark_fn(p.context, .content);
         if (events) |sink| {
             if (deltas.reasoning_started) {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -4154,5 +4166,67 @@ test "chat completions waits for unambiguous split tool names and avoids late wi
         const calls = result.completed.completion.tool_calls;
         try std.testing.expectEqualStrings("fx_stream_1", calls[0].id);
         try std.testing.expect(calls[0].provisional_id == null);
+    }
+}
+
+test "chat completions marks content progress only on substantive deltas" {
+    const Counter = struct {
+        content: usize = 0,
+        keepalive: usize = 0,
+
+        fn mark(ctx: *anyopaque, kind: sse.Progress.Kind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (kind) {
+                .content => self.content += 1,
+                .keepalive => self.keepalive += 1,
+            }
+        }
+        fn progress(self: *@This()) sse.Progress {
+            return .{ .context = self, .mark_fn = mark };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const cancelled = std.atomic.Value(bool).init(false);
+
+    // Non-content chunks only emit keepalive.
+    {
+        const no_content =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\"}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[]}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{}]}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[]}}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0,\"total_tokens\":1}}\n\n" ++
+            "data: " ++ test_stop ++ "\n\n" ++
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0,\"total_tokens\":1}}\n\n" ++
+            "data: [DONE]\n\n";
+        var source = std.Io.Reader.fixed(no_content);
+        var counter: Counter = .{};
+        var result = try consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, counter.progress());
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), counter.content);
+        try std.testing.expect(counter.keepalive > 0);
+    }
+
+    // Substantive chunks emit content.
+    const positive = [_][]const u8{
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: " ++ test_stop ++ "\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\ndata: " ++ test_stop ++ "\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"thinking\",\"text\":\"x\"}]}}]}\n\ndata: " ++ test_stop ++ "\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"read_\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\ndata: " ++ test_tools_finish ++ "\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"}}]}\n\ndata: " ++ test_stop ++ "\n\n",
+    };
+    const expected_marks = [_]usize{ 1, 1, 1, 2, 1 };
+    for (positive, expected_marks) |wire, expected| {
+        var source = std.Io.Reader.fixed(wire);
+        var counter: Counter = .{};
+        const res = consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, counter.progress());
+        if (res) |ok| {
+            var owned = ok;
+            owned.deinit(alloc);
+        } else |err| try std.testing.expectEqual(error.Refused, err);
+        try std.testing.expectEqual(expected, counter.content);
     }
 }

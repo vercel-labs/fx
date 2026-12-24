@@ -34,10 +34,10 @@ fn line_end(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Told about each delivered data event and each complete comment line, so a
-/// connection watch can measure total body silence and data-less keepalive runs.
+/// Told about each complete comment line or delivered data event (`.keepalive`)
+/// and, by protocol decoders, about substantive content (`.content`).
 pub const Progress = struct {
-    pub const Kind = enum { data, comment };
+    pub const Kind = enum { content, keepalive };
 
     context: *anyopaque,
     mark_fn: *const fn (*anyopaque, Kind) void,
@@ -81,10 +81,10 @@ pub const Reader = struct {
             const line = if (self.first_line and std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
             self.first_line = false;
             switch (classify(line)) {
-                .comment => if (self.progress) |progress| progress.mark_fn(progress.context, .comment),
+                .comment => if (self.progress) |progress| progress.mark_fn(progress.context, .keepalive),
                 .ignored => {},
                 .boundary => if (saw_data) {
-                    if (self.progress) |progress| progress.mark_fn(progress.context, .data);
+                    if (self.progress) |progress| progress.mark_fn(progress.context, .keepalive);
                     return self.data.items;
                 },
                 .data => |value| {
@@ -481,15 +481,15 @@ test "provider framing cancellation during a read prevents publication" {
     try std.testing.expectError(error.Cancelled, reader.next(std.testing.allocator, &source.reader, &source.cancelled));
 }
 
-test "provider framing marks progress on comments and delivered data events" {
+test "provider framing marks keepalive on comments and delivered data events" {
     const Counter = struct {
-        data: usize = 0,
-        comment: usize = 0,
+        content: usize = 0,
+        keepalive: usize = 0,
         fn mark(ctx: *anyopaque, kind: Progress.Kind) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             switch (kind) {
-                .data => self.data += 1,
-                .comment => self.comment += 1,
+                .content => self.content += 1,
+                .keepalive => self.keepalive += 1,
             }
         }
         fn progress(self: *@This()) Progress {
@@ -497,18 +497,18 @@ test "provider framing marks progress on comments and delivered data events" {
         }
     };
     const alloc = std.testing.allocator;
-    const positive = [_]struct { wire: []const u8, data: usize, comment: usize, events: []const []const u8 }{
-        .{ .wire = ":\n", .data = 0, .comment = 1, .events = &.{} },
-        .{ .wire = ": ping\n", .data = 0, .comment = 1, .events = &.{} },
-        .{ .wire = ": keep-alive\n\n", .data = 0, .comment = 1, .events = &.{} },
-        .{ .wire = ": ping\r\n", .data = 0, .comment = 1, .events = &.{} },
-        .{ .wire = ": ping\r\n\n", .data = 0, .comment = 1, .events = &.{} },
-        .{ .wire = ": ping\rdata: a\r\r", .data = 1, .comment = 1, .events = &.{"a"} },
-        .{ .wire = "\xef\xbb\xbf: ping\n", .data = 0, .comment = 1, .events = &.{} },
-        .{ .wire = "\xef\xbb\xbfdata: ok\n\n", .data = 1, .comment = 0, .events = &.{"ok"} },
-        .{ .wire = ": data: fake\ndata: {\"k\":1}\n\n", .data = 1, .comment = 1, .events = &.{"{\"k\":1}"} },
-        .{ .wire = "data: one\n: mid\ndata: two\n\ndata: [DONE]\n\n", .data = 2, .comment = 1, .events = &.{ "one\ntwo", "[DONE]" } },
-        .{ .wire = ": before done\ndata: [DONE]\n\n", .data = 1, .comment = 1, .events = &.{"[DONE]"} },
+    const positive = [_]struct { wire: []const u8, keepalive: usize, events: []const []const u8 }{
+        .{ .wire = ":\n", .keepalive = 1, .events = &.{} },
+        .{ .wire = ": ping\n", .keepalive = 1, .events = &.{} },
+        .{ .wire = ": keep-alive\n\n", .keepalive = 1, .events = &.{} },
+        .{ .wire = ": ping\r\n", .keepalive = 1, .events = &.{} },
+        .{ .wire = ": ping\r\n\n", .keepalive = 1, .events = &.{} },
+        .{ .wire = ": ping\rdata: a\r\r", .keepalive = 2, .events = &.{"a"} },
+        .{ .wire = "\xef\xbb\xbf: ping\n", .keepalive = 1, .events = &.{} },
+        .{ .wire = "\xef\xbb\xbfdata: ok\n\n", .keepalive = 1, .events = &.{"ok"} },
+        .{ .wire = ": data: fake\ndata: {\"k\":1}\n\n", .keepalive = 2, .events = &.{"{\"k\":1}"} },
+        .{ .wire = "data: one\n: mid\ndata: two\n\ndata: [DONE]\n\n", .keepalive = 3, .events = &.{ "one\ntwo", "[DONE]" } },
+        .{ .wire = ": before done\ndata: [DONE]\n\n", .keepalive = 2, .events = &.{"[DONE]"} },
     };
     for (positive) |case| for (1..case.wire.len + 1) |size| {
         const buffer = try alloc.alloc(u8, size);
@@ -523,8 +523,8 @@ test "provider framing marks progress on comments and delivered data events" {
             try std.testing.expectEqualStrings(expected, (try reader.next(alloc, &source.interface, &cancelled)).?);
         }
         try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
-        try std.testing.expectEqual(case.data, counter.data);
-        try std.testing.expectEqual(case.comment, counter.comment);
+        try std.testing.expectEqual(@as(usize, 0), counter.content);
+        try std.testing.expectEqual(case.keepalive, counter.keepalive);
     };
 
     const negative = [_][]const u8{
@@ -554,8 +554,8 @@ test "provider framing marks progress on comments and delivered data events" {
             defer reader.deinit(alloc);
             const cancelled = std.atomic.Value(bool).init(false);
             try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
-            try std.testing.expectEqual(@as(usize, 0), counter.data);
-            try std.testing.expectEqual(@as(usize, 0), counter.comment);
+            try std.testing.expectEqual(@as(usize, 0), counter.content);
+            try std.testing.expectEqual(@as(usize, 0), counter.keepalive);
         }
     }
 
@@ -578,8 +578,8 @@ test "provider framing marks progress on comments and delivered data events" {
     var reader = Reader{ .max_event_bytes = 64, .progress = counter.progress() };
     defer reader.deinit(alloc);
     try std.testing.expectError(error.Cancelled, reader.next(alloc, &source.reader, &source.cancelled));
-    try std.testing.expectEqual(@as(usize, 0), counter.data);
-    try std.testing.expectEqual(@as(usize, 0), counter.comment);
+    try std.testing.expectEqual(@as(usize, 0), counter.content);
+    try std.testing.expectEqual(@as(usize, 0), counter.keepalive);
 }
 
 /// The most bytes of an input that the `sse_framing` fuzz function reads. A
@@ -589,13 +589,13 @@ const sse_framing_buffer_bytes = 128;
 test "provider framing fuzzes chunk-invariant event data" {
     const Probe = struct {
         const Counter = struct {
-            data: usize = 0,
-            comment: usize = 0,
+            content: usize = 0,
+            keepalive: usize = 0,
             fn mark(ctx: *anyopaque, kind: Progress.Kind) void {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 switch (kind) {
-                    .data => self.data += 1,
-                    .comment => self.comment += 1,
+                    .content => self.content += 1,
+                    .keepalive => self.keepalive += 1,
                 }
             }
             fn progress(self: *@This()) Progress {
@@ -635,11 +635,11 @@ test "provider framing fuzzes chunk-invariant event data" {
             defer reader.deinit(alloc);
             try std.testing.expectEqualStrings(expected, (try reader.next(alloc, &source.interface, &cancelled)).?);
             try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
-            try std.testing.expectEqual(@as(usize, 1), counter.data);
-            try std.testing.expectEqual(@as(usize, 3), counter.comment);
+            try std.testing.expectEqual(@as(usize, 0), counter.content);
+            try std.testing.expectEqual(@as(usize, 4), counter.keepalive);
 
             // Arbitrary delimiter-rich stream: whole and chunked reads agree on
-            // every delivered event and on the data and comment progress mark counts.
+            // every delivered event and on the keepalive progress mark count.
             const alphabet = [_]u8{ '\r', '\n', ':', ' ', 'd', 'a', 't', 'e', 0xef, 0xbb, 0xbf, 'x' };
             var arb: [sse_framing_buffer_bytes]u8 = undefined;
             for (raw[0..len], 0..) |byte, i| arb[i] = alphabet[byte % alphabet.len];
@@ -658,8 +658,9 @@ test "provider framing fuzzes chunk-invariant event data" {
                 try std.testing.expectEqualStrings(whole_ev, chunk_ev);
             }
             try std.testing.expectEqual(null, try chunk_reader.next(alloc, &chunk_src.interface, &cancelled));
-            try std.testing.expectEqual(whole_cnt.data, chunk_cnt.data);
-            try std.testing.expectEqual(whole_cnt.comment, chunk_cnt.comment);
+            try std.testing.expectEqual(@as(usize, 0), whole_cnt.content);
+            try std.testing.expectEqual(@as(usize, 0), chunk_cnt.content);
+            try std.testing.expectEqual(whole_cnt.keepalive, chunk_cnt.keepalive);
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "one", "split every field" }) ++ @import("fuzz_corpus").sse_framing.*) });

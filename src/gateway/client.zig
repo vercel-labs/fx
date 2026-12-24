@@ -1785,7 +1785,7 @@ const ConnectedRequestWatch = struct {
             .seq_cst,
             .seq_cst,
         )) |winner| return phase_error(winner);
-        self.markStreamProgress(.data);
+        self.markStreamProgress(.content);
         return null;
     }
 
@@ -1848,7 +1848,7 @@ const ConnectedRequestWatch = struct {
         const now_ns = std.Io.Clock.Timestamp.now(zio, .awake).raw.toNanoseconds();
         const now_ms: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_ms));
         self.last_progress_ms.store(now_ms, .seq_cst);
-        if (kind == .data) self.last_data_ms.store(now_ms, .seq_cst);
+        if (kind == .content) self.last_data_ms.store(now_ms, .seq_cst);
         self.last_activity_boot_ms.store(bootMilliTimestamp(zio), .release);
     }
 
@@ -3099,6 +3099,7 @@ fn streamGatewayCompletionCore(
     expected_provider_tool_name: ?[]const u8,
     watch_connected_socket: bool,
 ) !StreamResult {
+    const stall_timeout_ms = ConnectionWatch.bodyStallTimeoutMs(null);
     return streamGatewayCompletionCoreWithOptions(
         alloc,
         request,
@@ -3108,21 +3109,12 @@ fn streamGatewayCompletionCore(
         cancel_flag,
         expected_provider_tool_name,
         watch_connected_socket,
-        .{ .response_head_timing = agentResponseHeadTiming(request.cap_ping_only) },
+        .{ .response_head_timing = .{
+            .patient = true,
+            .stall_timeout_ms = stall_timeout_ms,
+            .no_data_timeout_ms = ConnectionWatch.bodyNoDataTimeoutMs(null, stall_timeout_ms, request.cap_ping_only),
+        } },
     );
-}
-
-/// The agent path waits patiently for long-thinking models: head silence
-/// alone never aborts a sent request. Mid-stream stalls still get
-/// positive-evidence detection via the stall watchdog.
-/// Passes `deadline = null`, matching `bodyStallTimeoutMs(null)`.
-fn agentResponseHeadTiming(cap_ping_only: bool) ResponseHeadTiming {
-    const stall = ConnectionWatch.bodyStallTimeoutMs(null);
-    return .{
-        .patient = true,
-        .stall_timeout_ms = stall,
-        .no_data_timeout_ms = ConnectionWatch.bodyNoDataTimeoutMs(null, stall, cap_ping_only),
-    };
 }
 
 /// Mid-stream stall patience on the agent streaming path. Silence is
@@ -3134,13 +3126,12 @@ const agent_stream_stall_timeout_ms: i64 = 3_600_000;
 test "agent stream stall window gives every model one hour of silence" {
     try std.testing.expectEqual(@as(i64, 3_600_000), agent_stream_stall_timeout_ms);
     try std.testing.expectEqual(@as(i64, 3_600_000), ConnectionWatch.bodyStallTimeoutMs(null));
-    try std.testing.expectEqual(@as(i64, 3_600_000), agentResponseHeadTiming(false).stall_timeout_ms);
-    try std.testing.expectEqual(std.math.maxInt(i64), agentResponseHeadTiming(false).no_data_timeout_ms);
-    try std.testing.expectEqual(@as(i64, 3_600_000), agentResponseHeadTiming(true).no_data_timeout_ms);
+    try std.testing.expectEqual(std.math.maxInt(i64), ConnectionWatch.bodyNoDataTimeoutMs(null, 3_600_000, false));
+    try std.testing.expectEqual(@as(i64, 3_600_000), ConnectionWatch.bodyNoDataTimeoutMs(null, 3_600_000, true));
     {
         test_body_stall_timeout_ms = 120;
         defer test_body_stall_timeout_ms = null;
-        try std.testing.expectEqual(@as(i64, 120), agentResponseHeadTiming(false).stall_timeout_ms);
+        try std.testing.expectEqual(@as(i64, 120), ConnectionWatch.bodyStallTimeoutMs(null));
     }
     {
         test_body_no_data_timeout_ms = 200;
@@ -5207,6 +5198,344 @@ test "AI Gateway data event resets the comment-only keepalive cap" {
     try std.testing.expect(elapsed_ms >= 750);
 }
 
+test "AI Gateway caps empty data frames when cap_ping_only is set" {
+    test_body_stall_timeout_ms = 300;
+    test_body_no_data_timeout_ms = 500;
+    defer {
+        test_body_stall_timeout_ms = null;
+        test_body_no_data_timeout_ms = null;
+    }
+    const alloc = std.testing.allocator;
+    var server: SilentBodyServer = .{
+        .server = undefined,
+        .drain_request = true,
+        .preamble = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        .frame = "data: {}\n\n",
+        .events = 25,
+        .gap_ms = 40,
+        .close = false,
+        .max_hold_ms = 3_000,
+    };
+    try server.start();
+    defer server.stop();
+    const url = try alloc.print("http://127.0.0.1:{d}/v4/ai/language-model", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const result = streamGatewayCompletionCore(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = null,
+            .cap_ping_only = true,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        true,
+    );
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    const frames_sent = server.frames_sent.load(.seq_cst);
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.StreamStalled, err);
+    try std.testing.expect(elapsed_ms >= 480);
+    try std.testing.expect(elapsed_ms < 1_800);
+    try std.testing.expect(frames_sent < 25);
+}
+
+test "AI Gateway caps empty text-delta and ping data frames when cap_ping_only is set" {
+    test_body_stall_timeout_ms = 300;
+    test_body_no_data_timeout_ms = 500;
+    defer {
+        test_body_stall_timeout_ms = null;
+        test_body_no_data_timeout_ms = null;
+    }
+    const alloc = std.testing.allocator;
+    var server: SilentBodyServer = .{
+        .server = undefined,
+        .drain_request = true,
+        .preamble = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        .frame = "data: {\"type\":\"ping\"}\n\ndata: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"\"}\n\n",
+        .events = 25,
+        .gap_ms = 40,
+        .close = false,
+        .max_hold_ms = 3_000,
+    };
+    try server.start();
+    defer server.stop();
+    const url = try alloc.print("http://127.0.0.1:{d}/v4/ai/language-model", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const result = streamGatewayCompletionCore(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = null,
+            .cap_ping_only = true,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        true,
+    );
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    const frames_sent = server.frames_sent.load(.seq_cst);
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.StreamStalled, err);
+    try std.testing.expect(elapsed_ms >= 480);
+    try std.testing.expect(elapsed_ms < 1_800);
+    try std.testing.expect(frames_sent < 25);
+}
+
+test "anthropic-messages caps event ping frames when cap_ping_only is set" {
+    const configured_definitions = @import("../core/config/configured_provider.zig");
+    const chat_completions = @import("chat_completions.zig");
+    const Hooks = struct {
+        fn admit(_: *anyopaque) anyerror!void {}
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    test_body_stall_timeout_ms = 300;
+    test_body_no_data_timeout_ms = 500;
+    defer {
+        test_body_stall_timeout_ms = null;
+        test_body_no_data_timeout_ms = null;
+    }
+    const alloc = std.testing.allocator;
+    var server: SilentBodyServer = .{
+        .server = undefined,
+        .drain_request = true,
+        .preamble = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        .frame = "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+        .events = 25,
+        .gap_ms = 40,
+        .close = false,
+        .max_hold_ms = 3_000,
+    };
+    try server.start();
+    defer server.stop();
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"anthropic-messages\",\"base_url\":\"http://127.0.0.1:{d}/v1\",\"auth\":{{\"type\":\"none\"}}}}}}",
+        .{server.server.socket.address.getPort()},
+    );
+    defer alloc.free(json);
+    var registry = try configured_definitions.Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    const provider = chat_completions.bundle(registry.get("local").?).agent_stream.?;
+    var delivery = agent_stream_provider.DeliveryCertainty.init();
+    var evidence = agent_stream_provider.AttemptEvidence{};
+    var ctx: u8 = 0;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "hi" }};
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const result = provider.stream(alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "", .source = .configured } },
+        .model = "claude-test",
+        .retry_count = 1,
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = 1024,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .admission = .{ .context = &ctx, .admit_fn = Hooks.admit },
+        .events = .{ .context = &ctx, .emit_fn = Hooks.emit },
+        .cancel_flag = &cancel_flag,
+        .cap_ping_only = true,
+    });
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    const frames_sent = server.frames_sent.load(.seq_cst);
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.StreamStalled, err);
+    try std.testing.expect(elapsed_ms >= 480);
+    try std.testing.expect(elapsed_ms < 1_800);
+    try std.testing.expect(frames_sent < 25);
+}
+
+test "AI Gateway allows empty data frames past no-data cap when cap_ping_only is false" {
+    test_body_stall_timeout_ms = 300;
+    test_body_no_data_timeout_ms = 500;
+    defer {
+        test_body_stall_timeout_ms = null;
+        test_body_no_data_timeout_ms = null;
+    }
+    const alloc = std.testing.allocator;
+    var server: SilentBodyServer = .{
+        .server = undefined,
+        .drain_request = true,
+        .preamble = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        .frame = "data: {}\n\n",
+        .events = 22,
+        .gap_ms = 40,
+        .trailer = "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n",
+        .close = true,
+    };
+    try server.start();
+    defer server.stop();
+    const url = try alloc.print("http://127.0.0.1:{d}/v4/ai/language-model", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    var result = try streamGatewayCompletionCore(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = null,
+            .cap_ping_only = false,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        true,
+    );
+    defer result.deinit(alloc);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectEqualStrings("ok", result.completion.content.?);
+    try std.testing.expect(elapsed_ms >= 700);
+}
+
+test "consumeSseStreamTraced marks content only on substantive progress and monotonic replay payloads" {
+    const StepReader = struct {
+        reader: std.Io.Reader,
+        watch: *ConnectedRequestWatch,
+        frames: []const []const u8,
+        index: usize = 0,
+        hits: [32]bool = @splat(false),
+
+        fn readVec(raw: *std.Io.Reader, _: [][]u8) std.Io.Reader.Error!usize {
+            const self: *@This() = @fieldParentPtr("reader", raw);
+            if (self.index > 0) {
+                self.hits[self.index - 1] = self.watch.last_data_ms.load(.seq_cst) != -1;
+                self.watch.last_data_ms.store(-1, .seq_cst);
+            }
+            if (self.index >= self.frames.len) return error.EndOfStream;
+            if (raw.seek == raw.end) {
+                raw.seek = 0;
+                raw.end = 0;
+            }
+            const frame = self.frames[self.index];
+            self.index += 1;
+            @memcpy(raw.buffer[raw.end..][0..frame.len], frame);
+            raw.end += frame.len;
+            return 0;
+        }
+    };
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const frames = [_][]const u8{
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r1\"}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{\"gateway\":{\"n\":\"x\"},\"anthropic\":{\"itemId\":\"i1\"}}}\n\n",
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"anthropic\":{\"redactedData\":\"opaque\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"partial\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"complete\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"complete\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{\"gateway\":{\"n\":\"2\"},\"anthropic\":{\"signature\":\"complete\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r2\",\"delta\":\"\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"a\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r2\",\"delta\":\"\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"b\"}}}\n\n",
+        "data: {\"type\":\"reasoning-delta\",\"id\":\"r2\",\"delta\":\"\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"a\"}}}\n\n",
+        "data: {\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerMetadata\":{\"gateway\":{\"encryptedContent\":\"skip\"}}}\n\n",
+        "data: {\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerMetadata\":{\"openai\":{\"encryptedContent\":\"sealed\"}}}\n\n",
+        "data: {\"type\":\"error\",\"errorText\":\"boom\"}\n\n",
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"tc1\",\"toolName\":\"web_search\",\"input\":\"{\\\"q\\\":\\\"a\\\"}\",\"providerExecuted\":true}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":true,\"result\":\"1\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":true,\"result\":\"2\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":true,\"result\":\"1\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":true,\"result\":\"12345\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":true,\"result\":\"1\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":true,\"result\":\"12345\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":false,\"result\":\"ok\"}\n\n",
+        "data: {\"type\":\"tool-result\",\"toolCallId\":\"tc1\",\"preliminary\":false,\"result\":\"dup\"}\n\n",
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"tc1\",\"toolName\":\"web_search\",\"input\":\"{\\\"q\\\":\\\"a\\\"}\",\"providerExecuted\":true}\n\n",
+        "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"\"}\n\n",
+        "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}\n\n",
+    };
+    const expected = [_]bool{
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+    };
+    const alloc = std.testing.allocator;
+    for ([_]?usize{ null, 64 }) |capture_limit| {
+        var watch = ConnectedRequestWatch.init(.{});
+        watch.last_progress_ms.store(-1, .seq_cst);
+        watch.last_data_ms.store(-1, .seq_cst);
+        var buf: [512]u8 = undefined;
+        var source: StepReader = .{
+            .reader = .{ .buffer = &buf, .seek = 0, .end = 0, .vtable = &.{ .stream = std.Io.Reader.failing.vtable.stream, .readVec = StepReader.readVec } },
+            .watch = &watch,
+            .frames = &frames,
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStreamTraced(alloc, &source.reader, undefined, Noop.chunk, null, null, null, null, null, null, &cancel, null, null, capture_limit, &watch, .{}, null, null);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqualSlices(bool, &expected, source.hits[0..frames.len]);
+        try std.testing.expect(watch.last_progress_ms.load(.seq_cst) != -1);
+    }
+
+    // Bare reasoning-start never allocates or consumes ReplayPayloadProgress slots.
+    var replay: ReplayPayloadProgress = .{};
+    defer replay.entries.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-start\",\"id\":\"bare\",\"providerMetadata\":{\"anthropic\":{\"signature\":\"\"}}}", .{});
+    defer parsed.deinit();
+    try std.testing.expect(!try replay.observe(alloc, "reasoning-start", parsed.value));
+    try std.testing.expectEqual(@as(usize, 0), replay.entries.items.len);
+}
+
 test "connection watch deadline wins Timeout over a failed read" {
     var server: SilentBodyServer = .{ .server = undefined, .events = 0, .gap_ms = 0, .close = false };
     try server.start();
@@ -6191,6 +6520,7 @@ const SseToolCallAccumulator = struct {
     argument_integrity: types.ToolArgumentIntegrity = .valid,
     argument_diagnostic: ?types.ToolArgumentDiagnostic = null,
     provider_result: ?[]u8 = null,
+    max_preliminary_result_len: usize = 0,
     provider_result_state: ProviderResultState = .none,
     final_identity: types.FinalToolIdentity = .valid,
     provenance: types.ToolExecutionProvenance = .fx_local,
@@ -7407,6 +7737,88 @@ pub fn consumeGatewaySseStream(
     );
 }
 
+/// Tracks monotonic length growth of replay-only provider metadata so reasoning
+/// metadata and compaction blocks count as progress without letting toggles or
+/// unbounded id floods bypass the ping-only cap.
+const ReplayPayloadProgress = struct {
+    const max_entries: usize = 1024;
+    const max_compactions: u8 = 16;
+    const payload_keys = [_][]const u8{
+        "redactedData",
+        "reasoningEncryptedContent",
+        "signature",
+        "thoughtSignature",
+        "encryptedContent",
+    };
+
+    const Entry = struct {
+        id_hash: u64,
+        lens: [payload_keys.len]usize,
+    };
+
+    entries: std.ArrayList(Entry) = .empty,
+    compactions: u8 = 0,
+
+    fn observe(self: *ReplayPayloadProgress, alloc: std.mem.Allocator, event_type: []const u8, root: std.json.Value) !bool {
+        if (root != .object) return false;
+        const metadata = root.object.get("providerMetadata") orelse return false;
+        if (metadata != .object) return false;
+        if (std.mem.eql(u8, event_type, "custom")) {
+            if (self.compactions >= max_compactions) return false;
+            const kind = root.object.get("kind") orelse return false;
+            if (kind != .string or !std.mem.eql(u8, kind.string, types.ProviderReplay.openai_compaction_kind)) return false;
+            var providers = metadata.object.iterator();
+            while (providers.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "gateway")) continue;
+                if (entry.value_ptr.* != .object) continue;
+                const encrypted = entry.value_ptr.object.get("encryptedContent") orelse continue;
+                if (encrypted == .string and encrypted.string.len > 0) {
+                    self.compactions += 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!std.mem.eql(u8, event_type, "reasoning-start") and
+            !std.mem.eql(u8, event_type, "reasoning-delta") and
+            !std.mem.eql(u8, event_type, "reasoning-end")) return false;
+        const id_val = root.object.get("id") orelse return false;
+        if (id_val != .string or id_val.string.len == 0) return false;
+
+        var observed: [payload_keys.len]usize = @splat(0);
+        var any_payload = false;
+        var providers = metadata.object.iterator();
+        while (providers.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, "gateway")) continue;
+            if (entry.value_ptr.* != .object) continue;
+            for (payload_keys, 0..) |key, i| {
+                const val = entry.value_ptr.object.get(key) orelse continue;
+                if (val == .string and val.string.len > 0) {
+                    if (val.string.len > observed[i]) observed[i] = val.string.len;
+                    any_payload = true;
+                }
+            }
+        }
+        if (!any_payload) return false;
+
+        const id_hash = std.hash.Wyhash.hash(0, id_val.string);
+        for (self.entries.items) |*slot| {
+            if (slot.id_hash != id_hash) continue;
+            var grew = false;
+            for (observed, 0..) |len, i| {
+                if (len > slot.lens[i]) {
+                    slot.lens[i] = len;
+                    grew = true;
+                }
+            }
+            return grew;
+        }
+        if (self.entries.items.len >= max_entries) return false;
+        try self.entries.append(alloc, .{ .id_hash = id_hash, .lens = observed });
+        return true;
+    }
+};
+
 /// Top-level resources owned by `consumeSseStreamTraced`. Consolidating the
 /// unwind sequence in one out-of-line helper avoids repeating 12 defer and
 /// errdefer chains across every early exit in the stream loop.
@@ -7420,6 +7832,7 @@ const SseStreamScope = struct {
     content_buf_live: bool = false,
     replay: GatewayReplayBuilder = undefined,
     replay_live: bool = false,
+    replay_payload: ReplayPayloadProgress = .{},
     call_ids: ?SseCallIds = null,
     event_arena: std.heap.ArenaAllocator = undefined,
     event_arena_live: bool = false,
@@ -7461,6 +7874,7 @@ const SseStreamScope = struct {
         }
         if (self.event_arena_live) mem_utils.deinit_arena(self.event_arena);
         if (self.call_ids) |*ids| ids.deinit(alloc);
+        self.replay_payload.entries.deinit(alloc);
         if (self.replay_live) self.replay.deinit();
         if (self.content_buf_live) self.content_buf.deinit(alloc);
     }
@@ -7679,6 +8093,7 @@ fn consumeSseStreamBounded(
             on_content_chunk(callback_ctx, separator);
         }
         if (content_capture_limit == null) try scope.replay.observe(root, scope.content_buf.items.len, separated);
+        var has_content = if (progress_watch != null) try scope.replay_payload.observe(alloc, event_type, root) else false;
 
         // A provider that cannot send the request's compaction block, such as
         // AI Gateway's Bedrock fallback with an `openai.compaction` part,
@@ -7733,6 +8148,7 @@ fn consumeSseStreamBounded(
                     }
                     try scope.content_buf.appendSlice(alloc, capturedText(delta_val.string, content_capture_limit, scope.content_buf.items.len));
                     on_content_chunk(callback_ctx, delta_val.string);
+                    has_content = true;
                 }
             }
         } else if (std.mem.eql(u8, event_type, "reasoning-start")) {
@@ -7750,6 +8166,7 @@ fn consumeSseStreamBounded(
                 } else if (on_reasoning_chunk) |callback| {
                     callback(callback_ctx, delta);
                 }
+                has_content = true;
             }
         } else if (std.mem.eql(u8, event_type, "tool-input-start")) {
             const id = streamedToolInputId(root, .invalid_start) orelse continue;
@@ -7775,6 +8192,7 @@ fn consumeSseStreamBounded(
             };
             if (name.len > 0) {
                 if (on_tool_start) |cb| cb(callback_ctx, id, name, null, null);
+                has_content = true;
             }
             if (providerRunsCall(root, expected_provider_tool_name)) {
                 if (on_provider_tool_start) |cb| cb(callback_ctx, name);
@@ -7808,6 +8226,7 @@ fn consumeSseStreamBounded(
                 }
                 if (on_tool_input_chunk) |callback| callback(callback_ctx, delta_value.string);
                 if (on_tool_input_progress) |callback| callback(callback_ctx, record.id.items, record.arguments.items);
+                if (delta_value.string.len > 0) has_content = true;
             } else {
                 record.state = .ended;
                 record.repetition.deinit(alloc);
@@ -7994,8 +8413,14 @@ fn consumeSseStreamBounded(
             if (acc.provenance == .provider_executed) {
                 if (on_provider_tool_start) |cb| cb(callback_ctx, acc.name.items);
             }
+            const counted_tool_call = acc.final_identity == .valid and
+                !duplicate_final_id and
+                acc.name.items.len > 0 and
+                final_name_compatible and
+                final_input_state == .valid;
             try scope.tool_accumulators.append(alloc, acc);
             acc_owned = false;
+            if (counted_tool_call) has_content = true;
             if (stream_index) |index| {
                 scope.streamed_tool_inputs.items[index].state = .finalized;
                 scope.streamed_tool_inputs.items[index].repetition.deinit(alloc);
@@ -8075,6 +8500,12 @@ fn consumeSseStreamBounded(
             }
 
             const owned_result = try stringifyJsonValueOwned(alloc, result_value);
+            if (!preliminary) {
+                has_content = true;
+            } else if (acc.provider_result == null or owned_result.len > acc.max_preliminary_result_len) {
+                acc.max_preliminary_result_len = @max(acc.max_preliminary_result_len, owned_result.len);
+                has_content = true;
+            }
             if (acc.provider_result) |old_result| alloc.free(old_result);
             acc.provider_result = owned_result;
             acc.provider_result_state = if (preliminary) .preliminary else .final;
@@ -8116,6 +8547,7 @@ fn consumeSseStreamBounded(
             traceSseTermination(resolved_model_trace, "valid_finish", finish_reason_holder);
             break;
         }
+        if (has_content) if (progress_watch) |watch| watch.markStreamProgress(.content);
     }
 
     var completion: types.ModelCompletion = .{};

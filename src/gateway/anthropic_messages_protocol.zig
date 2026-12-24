@@ -582,6 +582,7 @@ const Reducer = struct {
     failure: ?Failure = null,
     phase: enum { initial, streaming, done, failed, closed } = .initial,
     event_count: usize = 0,
+    content_marks: usize = 0,
     json_bytes: usize = 0,
     reasoning_bytes: usize = 0,
 
@@ -747,8 +748,9 @@ const Reducer = struct {
         try self.tools.ensureUnusedCapacity(self.alloc, 1);
         self.blocks.appendAssumeCapacity(.{ .kind = .tool_use, .slot = self.tools.items.len });
         self.tools.appendAssumeCapacity(tool);
-        if (structured) return .{};
         const stored = &self.tools.items[self.tools.items.len - 1];
+        if (stored.name.?.len != 0 or stored.start_input != null) self.content_marks += 1;
+        if (structured) return .{};
         if (stored.name.?.len == 0) return .{};
         return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
@@ -793,11 +795,13 @@ const Reducer = struct {
             const partial = try string(delta.get("partial_json") orelse return error.InvalidEvent);
             if (tool.structured) {
                 try append_bounded(self.alloc, &tool.arguments, partial, self.limits.content_bytes, error.ContentTooLarge);
+                if (partial.len != 0) self.content_marks += 1;
                 return .{};
             }
             const start = tool.arguments.items.len;
             try append_bounded(self.alloc, &tool.arguments, partial, self.limits.arguments_bytes, error.ArgumentsTooLarge);
             if (partial.len == 0) return .{};
+            self.content_marks += 1;
             return .{
                 .tool_input = tool.arguments.items[start..],
                 .tool_input_progress = if (tool.name.?.len > 0) .{ .id = tool.id.?, .arguments = tool.arguments.items } else null,
@@ -824,6 +828,7 @@ const Reducer = struct {
     fn append_text(self: *Reducer, text: []const u8) Error!?[]const u8 {
         const start = self.content.items.len;
         try append_bounded(self.alloc, &self.content, text, self.limits.content_bytes, error.ContentTooLarge);
+        if (text.len != 0) self.content_marks += 1;
         if (self.structured_name != null or text.len == 0) return null;
         return self.content.items[start..];
     }
@@ -834,6 +839,7 @@ const Reducer = struct {
         self.reasoning_bytes += text.len;
         const start = destination.items.len;
         try destination.appendSlice(self.alloc, text);
+        if (text.len != 0) self.content_marks += 1;
         return if (text.len == 0) null else destination.items[start..];
     }
 
@@ -1117,7 +1123,9 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             else => return err,
         };
         const chunk = data orelse return error.IncompleteStream;
+        const before = reducer.content_marks;
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
+        if (reducer.content_marks != before) if (progress) |p| p.mark_fn(p.context, .content);
         if (events) |sink| try emit(sink, deltas, cancel_flag);
         if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
     }
@@ -2380,4 +2388,98 @@ test "anthropic messages reports complete tool_use blocks and input progress onc
     });
     try std.testing.expectError(error.InvalidToolName, test_consume(alloc, empty_wire, test_tool_request(), .{ .context = &empty_sink, .emit_fn = Sink.emit }));
     try std.testing.expectEqualStrings("", empty_sink.started.items);
+}
+
+test "anthropic messages ping event does not count as data progress" {
+    const Counter = struct {
+        content: usize = 0,
+        keepalive: usize = 0,
+
+        fn mark(ctx: *anyopaque, kind: sse.Progress.Kind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (kind) {
+                .content => self.content += 1,
+                .keepalive => self.keepalive += 1,
+            }
+        }
+        fn progress(self: *@This()) sse.Progress {
+            return .{ .context = self, .mark_fn = mark };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const cancelled = std.atomic.Value(bool).init(false);
+
+    {
+        var source = std.Io.Reader.fixed("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        var counter: Counter = .{};
+        try std.testing.expectError(
+            error.IncompleteStream,
+            consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, counter.progress()),
+        );
+        try std.testing.expectEqual(@as(usize, 0), counter.content);
+        try std.testing.expect(counter.keepalive > 0);
+    }
+
+    // Non-content frames only emit keepalive.
+    {
+        const no_content = sse_wire(&.{
+            "{\"type\":\"ping\"}",
+            test_start,
+            "{\"type\":\"future_event\"}",
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}",
+            test_stop_0,
+            "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":1}",
+            "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t0\",\"name\":\"\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":2}",
+            test_end_turn,
+        });
+        var source = std.Io.Reader.fixed(no_content);
+        var counter: Counter = .{};
+        try std.testing.expectError(
+            error.IncompleteStream,
+            consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, counter.progress()),
+        );
+        try std.testing.expectEqual(@as(usize, 0), counter.content);
+        try std.testing.expect(counter.keepalive > 0);
+    }
+
+    // Substantive frames emit content.
+    const positive = [_][]const u8{
+        test_text_wire,
+        sse_wire(&.{ test_start, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}", test_stop_0, test_end_turn, test_message_stop }),
+        sse_wire(&.{ test_start, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}", test_stop_0, test_end_turn, test_message_stop }),
+        test_tool_wire,
+    };
+    for (positive) |wire| {
+        var source = std.Io.Reader.fixed(wire);
+        var counter: Counter = .{};
+        var result = try consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, counter.progress());
+        defer result.deinit(alloc);
+        try std.testing.expect(counter.content > 0);
+    }
+
+    // Structured output input_json_delta emits content even when structured_name is set.
+    {
+        var structured_req = test_request();
+        structured_req.tool_choice = .none;
+        structured_req.response_format = .{ .name = "answer", .description = "", .schema = .{ .object = .empty } };
+        const wire = sse_wire(&.{
+            test_start,
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"answer\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"ok\\\":true}\"}}",
+            test_stop_0,
+            test_tool_use_stop,
+            test_message_stop,
+        });
+        var source = std.Io.Reader.fixed(wire);
+        var counter: Counter = .{};
+        var result = try consume_stream(alloc, &source, structured_req, .{}, null, &cancelled, counter.progress());
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), counter.content);
+    }
 }

@@ -754,26 +754,29 @@ const ToolAccumulator = struct {
         arguments: []const u8,
         callbacks: StreamCallbacks,
         limits: StreamLimits,
-    ) !void {
+    ) !bool {
         if (arguments.len > limits.tool_arguments_bytes) return error.ToolArgumentsTooLarge;
         if (self.arguments_finalized) {
             if (!try json_comparison.serializedEqual(alloc, self.arguments.items, arguments)) return error.ResponsesToolCallConflict;
-            return;
+            return false;
         }
         const previous_len = self.arguments.items.len;
-        if (std.mem.startsWith(u8, arguments, self.arguments.items)) {
+        const changed = if (std.mem.startsWith(u8, arguments, self.arguments.items)) blk: {
             const suffix = arguments[previous_len..];
             try appendToolArguments(alloc, &self.arguments, suffix, limits.tool_arguments_bytes);
             if (suffix.len > 0) if (callbacks.on_tool_input) |callback| callback(callbacks.context, suffix);
-        } else {
+            break :blk suffix.len > 0;
+        } else blk: {
             try self.arguments.ensureTotalCapacity(alloc, arguments.len);
             self.arguments.clearRetainingCapacity();
             self.arguments.appendSliceAssumeCapacity(arguments);
-        }
+            break :blk arguments.len > 0;
+        };
         self.arguments_finalized = true;
         if (self.arguments.items.len > 0) if (callbacks.on_tool_input_progress) |callback| {
             callback(callbacks.context, self.id, self.arguments.items);
         };
+        return changed;
     }
 };
 
@@ -902,6 +905,7 @@ pub const Reducer = struct {
     last_text_key: ?TextKey = null,
     text_bytes: usize = 0,
     event_count: usize = 0,
+    content_marks: usize = 0,
     aggregate_bytes: usize = 0,
     call_ids: tool_call_ids.ReplyIds,
 
@@ -987,6 +991,7 @@ pub const Reducer = struct {
                         if (value != .string) return error.InvalidEvent;
                         try appendToolArguments(alloc, &tool.arguments, value.string, limits.tool_arguments_bytes);
                     }
+                    if (name.len != 0 or tool.arguments.items.len != 0) self.content_marks += 1;
                     const has_valid_args = tool.arguments.items.len > 0 and
                         !json_depth.exceeds(tool.arguments.items) and
                         (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, tool.arguments.items)) == .valid;
@@ -1040,6 +1045,7 @@ pub const Reducer = struct {
         {
             if (try optional_index(parsed.value.object, "output_index")) |index| try self.check_output_kind(index, .reasoning);
             const delta = stringField(parsed.value.object, "delta") orelse return false;
+            if (delta.len != 0) self.content_marks += 1;
             if (callbacks.on_reasoning) |callback| callback(callbacks.context, delta);
         } else if (std.mem.eql(u8, event_type, "response.reasoning_summary_part.done")) {
             if (try optional_index(parsed.value.object, "output_index")) |index| try self.check_output_kind(index, .reasoning);
@@ -1052,6 +1058,7 @@ pub const Reducer = struct {
             try self.tools.items[index].reconcileIdentity(alloc, parsed.value.object, "item_id", limits);
             if (self.tools.items[index].arguments_finalized and delta.len > 0) return error.ResponsesToolCallConflict;
             try appendToolArguments(alloc, &self.tools.items[index].arguments, delta, limits.tool_arguments_bytes);
+            if (delta.len != 0) self.content_marks += 1;
             if (callbacks.on_tool_input) |callback| callback(callbacks.context, delta);
             if (delta.len > 0) if (callbacks.on_tool_input_progress) |callback| {
                 callback(callbacks.context, self.tools.items[index].id, self.tools.items[index].arguments.items);
@@ -1062,7 +1069,7 @@ pub const Reducer = struct {
             const arguments = stringField(parsed.value.object, "arguments") orelse return error.InvalidEvent;
             const index = findTool(self.tools.items, output_index) orelse return error.ResponsesToolCallConflict;
             try self.tools.items[index].reconcileIdentity(alloc, parsed.value.object, "item_id", limits);
-            try self.tools.items[index].finalizeArguments(alloc, arguments, callbacks, limits);
+            if (try self.tools.items[index].finalizeArguments(alloc, arguments, callbacks, limits)) self.content_marks += 1;
         } else if (std.mem.eql(u8, event_type, "response.output_item.done")) {
             const output_index = try optional_index(parsed.value.object, "output_index") orelse return false;
             const item = parsed.value.object.get("item") orelse return false;
@@ -1194,6 +1201,7 @@ pub const Reducer = struct {
             try self.reasoning_items.insert(alloc, low, .{ .output_index = output_index, .id_hash = id_hash, .json = json });
         }
         self.reasoning_bytes = total;
+        if (json != null and encrypted.string.len != 0) self.content_marks += 1;
     }
 
     fn reconcile_message(self: *Reducer, alloc: std.mem.Allocator, output_index: i64, id_hash: ?[TextDigest.digest_length]u8, phase: ?AssistantMessagePhase, limits: StreamLimits) !*MessageItem {
@@ -1279,6 +1287,7 @@ pub const Reducer = struct {
             part.received_bytes += suffix.len; // Bounded by the aggregate total above.
             self.text_bytes = total;
             self.last_text_key = update.key;
+            self.content_marks += 1;
             if (boundary) callbacks.on_content(callbacks.context, "\n\n");
         }
         if (update.mode == .final) part.finalized = true;
@@ -1345,7 +1354,7 @@ pub const Reducer = struct {
         try tool.reconcileIdentity(alloc, fields, "id", limits);
         if (fields.get("arguments")) |value| {
             if (value != .string) return error.InvalidEvent;
-            try tool.finalizeArguments(alloc, value.string, callbacks, limits);
+            if (try tool.finalizeArguments(alloc, value.string, callbacks, limits)) self.content_marks += 1;
         }
     }
 
