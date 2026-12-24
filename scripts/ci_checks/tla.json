@@ -287,6 +287,22 @@
       ],
       "why": "User hooks and folder trust model."
     },
+    "tla-intercom": {
+      "covers": [
+        "src/core/intercom/",
+        "src/core/app/app_intercom_runtime.zig"
+      ],
+      "own": [
+        "tests/tla/intercom/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-intercom"
+      ],
+      "why": "Intercom discovery v2 and spool/doorbell TLA+ models and planted mutants."
+    },
     "tla-live-steering": {
       "covers": [
         "src/core/live_steering/"
