@@ -178,6 +178,7 @@
         "tests/e2e/oauth-keychain-migration.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/session-usage-sync.test.ts",
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
