@@ -59,6 +59,7 @@
     "verify-session-title": 34,
     "verify-sessions": 445,
     "verify-slack-install": 11,
+    "verify-subagent-retry-budget": 45,
     "verify-theme-cli": 4,
     "verify-toolbox": 4,
     "verify-tui-auth-source-selection": 821,

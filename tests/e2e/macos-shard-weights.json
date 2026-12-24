@@ -52,6 +52,7 @@
   { "file": "session-title.test.ts", "weight": 39 },
   { "file": "sessions.test.ts", "weight": 447 },
   { "file": "slack-install.test.ts", "weight": 10 },
+  { "file": "subagent-retry-budget.test.ts", "weight": 45 },
   { "file": "theme-cli.test.ts", "weight": 2 },
   { "file": "tmux-helpers.test.ts", "weight": 77 },
   { "file": "toolbox.test.ts", "weight": 2 },
