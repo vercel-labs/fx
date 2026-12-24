@@ -1308,7 +1308,7 @@ fn refreshFxLoginCredentialSteps(
     }
     const saved_expired = session.expired(io_mod.milliTimestamp());
     if (refreshed_at_ms == null and fxLoginNeedsRotation(mode, session.access_token, saved_expired)) {
-        const reverify_rotated = old_login.use == .verify and !old_login.learn;
+        const reverify_rotated = mutation.holdsOldRecord() and ((old_login.use == .verify and !old_login.learn) or (old_login.expected != null and old_login.tokens_changed));
         if (reverify_rotated) {
             // `checkOldLoginAccount` only checked the pre-rotation access token;
             // drop any temporary `fx_account` before saving a rotated token from

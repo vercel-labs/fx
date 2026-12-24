@@ -1035,6 +1035,7 @@ fn checkOldRecordForProcess(alloc: Allocator, session: Session) CheckedLogin {
         if (expected == null) {
             if (owned.fx_account) |account| {
                 noteProcessOldAccount(account);
+                noteProcessOldTokens(owned);
             } else {
                 noteProcessOldTokens(owned);
                 noteProcessOldRecordTeam(OldLoginTeam.of(owned));
@@ -1080,9 +1081,9 @@ fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]con
     // another: no record can be both, so the chat waits for the person.
     const disagree = if (process_account) |*value| if (entry_account) |picked| !std.mem.eql(u8, value.slice(), picked) else false else false;
     const known_raw_team = processOldRecordTeam();
-    const same_team = expected != null or !known_raw_team.known() or known_raw_team.matches(raw_team);
+    const same_team = process_account != null or !known_raw_team.known() or known_raw_team.matches(raw_team);
     var use: OldLoginUse = if (disagree) .changed else checkOldLogin(owned.fx_account, expected, same_team);
-    if (use == .use and expected == null and !processOldTokensMatch(owned)) {
+    if (use != .changed and process_account == null and !processOldTokensMatch(owned)) {
         use = .changed;
     }
     if (use != .use) {
@@ -1091,9 +1092,13 @@ fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]con
         return if (use == .verify) .verify else .changed;
     }
     if (expected) |account| {
-        if (process_account == null) noteProcessOldAccount(account);
+        if (process_account == null) {
+            noteProcessOldAccount(account);
+            noteProcessOldTokens(owned);
+        }
     } else if (owned.fx_account) |account| {
         noteProcessOldAccount(account);
+        noteProcessOldTokens(owned);
     } else {
         noteProcessOldTokens(owned);
         noteProcessOldRecordTeam(raw_team);
@@ -1890,6 +1895,10 @@ pub const OldLoginCheck = struct {
     /// fx has no account to compare yet: a check only learns it, and a check
     /// that cannot run leaves the login usable.
     learn: bool = false,
+    /// True when the record's `(access_token, refresh_token)` pair differs from
+    /// the last pair this process trusted on the old record (for example, an
+    /// external refresh or spliced refresh token).
+    tokens_changed: bool = false,
     /// The team the chats keep in place of the record's.
     keep_team: ?OldLoginTeam = null,
 
@@ -2170,7 +2179,8 @@ const StoreMutation = union(enum) {
     /// loaded, when it is the old record's, which an older fx can change at
     /// any time (`checkOldLogin`). Any other login is `.use`.
     pub fn oldLoginCheck(self: *StoreMutation, session: Session) OldLoginCheck {
-        var check: OldLoginCheck = .{ .expected = processOldAccount() };
+        const process_account = processOldAccount();
+        var check: OldLoginCheck = .{ .expected = process_account };
         var same_team = true;
         switch (self.*) {
             .key => |*mutation| {
@@ -2185,7 +2195,7 @@ const StoreMutation = union(enum) {
                         return check;
                     }
                 }
-                if (check.expected == null) {
+                if (process_account == null) {
                     const known_raw_team = processOldRecordTeam();
                     same_team = !known_raw_team.known() or known_raw_team.matches(mutation.raw_old_team);
                 }
@@ -2196,9 +2206,11 @@ const StoreMutation = union(enum) {
                 if (!same_team) check.keep_team = processOldTeam();
             },
         }
+        const tokens_match = processOldTokensMatch(session);
+        check.tokens_changed = !tokens_match;
         check.use = checkOldLogin(session.fx_account, check.expectedAccount(), same_team);
-        const can_learn = check.expected == null and session.fx_account == null and !oldAccountUncheckable();
-        if (check.use == .use and check.expected == null and !processOldTokensMatch(session)) {
+        const can_learn = process_account == null and check.expected == null and session.fx_account == null and !oldAccountUncheckable();
+        if (check.use != .changed and process_account == null and !tokens_match) {
             check.use = .changed;
             // Keep `learn` so a model-pick account check can still record the
             // turn token's account while `.changed` blocks silent reuse.
