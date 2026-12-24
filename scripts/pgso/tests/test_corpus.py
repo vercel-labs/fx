@@ -55,6 +55,7 @@ TRAINING_WORKLOADS = (
     "auth-providers.ts",
     "gateway-errors-vision.ts",
     "session-recovery-fork.ts",
+    "tui-first-frame.ts",
 )
 
 TRAINING_E2E_TESTS: tuple[str, ...] = ()
@@ -102,6 +103,9 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-interrupt-recovery.test.ts",
     "tui-terminal-tool.test.ts",
     "tui-native-clear-recovery.test.ts",
+    "network-chaos-sandbox.test.ts",
+    "network-recovery-rsi.test.ts",
+    "tui-network-recovery-rsi.test.ts",
     "tui-gateway-stream-lifecycle.test.ts",
     "tui-tool-story.test.ts",
     "slack-install.test.ts",
@@ -152,6 +156,10 @@ PR_CI_ONLY_E2E_TESTS = (
     "login-per-team.test.ts",
     "gateway-endpoint.test.ts",
     "tui-wait-wakeups.test.ts",
+    "tui-cache-warming-stop.test.ts",
+    "imitated-turn.test.ts",
+    "imitated-turn-providers.test.ts",
+    "tui-imitated-turn.test.ts",
     "tui-shell-history.test.ts",
 )
 
@@ -2939,6 +2947,93 @@ class PgsoCorpusListOutputTests(unittest.TestCase):
         expected.append("intentional exclusions:")
         expected += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         self.assertEqual(expected, stdout.getvalue().splitlines())
+
+
+    def test_workload_harness_enforces_loopback_gateway_and_no_network_guard(self) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            self.skipTest("bun is not installed")
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        probe = (
+            'import { startNoNetworkGuard, workloadEnv } from "./scripts/pgso/workloads/lib/harness";\n'
+            'const env = workloadEnv("/tmp/fake-home");\n'
+            'for (const key of ["FX_GATEWAY_BASE_URL", "FX_GATEWAY_CHAT_URL", "FX_TEST_GATEWAY_CHAT_URL", "FX_TEST_GATEWAY_MODELS_URL"]) {\n'
+            '  const val = env[key];\n'
+            '  if (!val || !val.startsWith("http://127.0.0.1:")) throw new Error(`missing loopback ${key}: ${val}`);\n'
+            '}\n'
+            'const guard = startNoNetworkGuard();\n'
+            'try {\n'
+            '  guard.assertNoAttempts();\n'
+            '  const url = new URL(guard.proxyUrl);\n'
+            '  await fetch(`http://${url.hostname}:${url.port}/connect-test`, { method: "GET" }).catch(() => {});\n'
+            '  let caught = false;\n'
+            '  try { guard.assertNoAttempts(); } catch (e) { caught = String(e).includes("non-loopback"); }\n'
+            '  if (!caught) throw new Error("expected no-network guard to fail after proxy hit");\n'
+            '} finally { guard.stop(); }\n'
+        )
+        result = subprocess.run([bun, "-e", probe], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr or result.stdout)
+
+    def test_tui_first_frame_pty_script_waits_for_exit_after_pty_close(self) -> None:
+        # On Linux, closing the slave PTY (during do_exit() / profile flush)
+        # makes os.read(master) raise OSError(EIO) before waitpid(WNOHANG) can
+        # reap the process. PTY_PICKER_SCRIPT must wait until its deadline
+        # instead of immediately killing the exiting process.
+        import sys
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        source = (repo / "scripts/pgso/workloads/tui-first-frame.ts").read_text(encoding="utf-8")
+        match = re.search(r"const PTY_PICKER_SCRIPT = `([\s\S]*?)`;", source)
+        self.assertIsNotNone(match, "PTY_PICKER_SCRIPT not found in tui-first-frame.ts")
+        assert match is not None
+        # Decode the JS template-literal double-escaped backslashes (`\\r`, `\\x1b`, `\\x04`).
+        pty_script = match.group(1).replace("\\\\", "\\")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            marker = tmp_path / "exited-cleanly"
+            fake_fx = tmp_path / "fake-fx"
+            fake_fx.write_text(
+                f"""#!{sys.executable}
+import os, sys, time, tty
+tty.setraw(0)
+os.write(1, b"Run /help\\r\\n")
+buf = b""
+while True:
+    ch = os.read(0, 64)
+    if not ch:
+        break
+    buf += ch
+    if b"/resume\\r" in buf:
+        buf = b""
+        os.write(1, b"Benchmark session 01\\r\\n")
+    elif b"05" in buf:
+        buf = b""
+        os.write(1, b"Benchmark session 05\\r\\n")
+    elif b"/model\\r" in buf:
+        buf = b""
+        os.write(1, b"synthetic-pgso/model-picker-catalog-probe\\r\\n")
+    elif b"\\x04" in ch:
+        os.close(0)
+        os.close(1)
+        os.close(2)
+        time.sleep(0.25)
+        with open({str(marker)!r}, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            fake_fx.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, "-c", pty_script, str(repo), str(fake_fx), str(tmp_path), "synthetic-pgso/model-picker-catalog-probe"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, result.returncode, result.stderr or result.stdout)
+            self.assertTrue(marker.exists(), "fake-fx was killed before finishing its post-PTY-close exit")
 
 
 if __name__ == "__main__":

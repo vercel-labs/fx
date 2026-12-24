@@ -217,6 +217,11 @@ pub const Request = struct {
     /// Refold). The caller sends no conversation, since the conversation
     /// still holds that reasoning.
     fold_every_turn: bool = false,
+    /// The provider refused a request for the block its model wrote, such as
+    /// an AI Gateway fallback without on-demand compaction: the checkpoint
+    /// goes on as fx's exact text, which it keeps beside the block, and every
+    /// turn after it stays without its reasoning. Asks no model.
+    drop_block: bool = false,
 };
 
 /// Owns everything it points to except the turns it shares with
@@ -272,7 +277,9 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     const out = arena.allocator();
 
     const route: model_provider.ProviderSelection = .{ .provider = caller.provider, .model = caller.model };
-    const chosen = (if (request.fold_every_turn)
+    const chosen = (if (request.drop_block)
+        try window.fromContextStart(out, request.history, request.active)
+    else if (request.fold_every_turn)
         try window.chooseEverything(out, request.history, request.active, request.size, route)
     else
         try window.choose(out, request.history, request.active, request.size, route, trace_ctx)) orelse {
@@ -284,6 +291,12 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     // progress always sees the compaction it cancelled.
     try Progress.report(request.progress, .chosen);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (request.drop_block) {
+        if (try droppedBlock(arena, request, chosen)) |result| return result;
+        arena.deinit();
+        alloc.destroy(arena);
+        return null;
+    }
     if (!model_provider.authorizesCredential(caller.provider, caller.credential_source)) {
         trace.failure(
             trace_ctx,
@@ -409,6 +422,23 @@ fn finished(
         .cut = chosen.cut,
         .tool_count = payload.tool_count,
     };
+}
+
+/// The checkpoint `chosen` starts after, without the provider's block its
+/// model's request was refused for: fx's exact text that the checkpoint keeps
+/// beside the block takes its place, and every turn after it stays without
+/// its reasoning, which would follow a summary its model never read
+/// (`tests/tla/compaction/ProviderCompaction.tla` DropBlock). Null when that
+/// checkpoint holds no block.
+fn droppedBlock(arena: *std.heap.ArenaAllocator, request: Request, chosen: window.Window) !?Result {
+    const out = arena.allocator();
+    var payload = (try checkpoint.parse(out, chosen.earlier orelse return null)) orelse return null;
+    if (payload.provider == null) return null;
+    payload.provider = null;
+    payload.runtime_context = request.summary_runtime_context;
+    const text = try checkpoint.render(out, payload, request.toolbox_name);
+    trace.log(true, "provider block dropped model={s}; fx goes on from its exact text and keeps turns={d} without their reasoning", .{ request.caller.model, chosen.retained_history.len });
+    return try finished(arena, request.history, chosen, payload, text, true);
 }
 
 /// `turns` as a request to another model sends them: every reply's text and
@@ -642,14 +672,20 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var projected = messages.items;
         var user: []const u8 = "";
         var author: types.MessageAuthor = .user;
+        var user_images: std.ArrayList(checkpoint.ImageRef) = .empty;
+        var images: std.ArrayList(checkpoint.ImageRef) = .empty;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
             user = try userText(arena, projected[0]);
             author = projected[0].author;
+            try appendImageRefs(arena, &user_images, projected[0]);
             projected = projected[1..];
         }
         var items: std.ArrayList(summarize.Item) = .empty;
-        for (projected) |message| try appendItems(arena, &items, message);
-        try turns.append(arena, .{ .user = user, .author = author, .items = items.items });
+        for (projected) |message| {
+            try appendItems(arena, &items, message);
+            if (message.role == .user and message.context_origin == .user_turn) try appendImageRefs(arena, &images, message);
+        }
+        try turns.append(arena, .{ .user = user, .author = author, .items = items.items, .user_images = user_images.items, .images = images.items });
     }
     return turns.items;
 }
@@ -661,6 +697,11 @@ fn legacyEarlier(arena: Allocator, store: ?Store, summary: []const u8) !?summari
     const ref = checkpoint.legacyStateRef(summary) orelse return null;
     const bytes = try records.readExact(arena, store orelse return null, ref.handle, ref.bytes) orelse return null;
     return checkpoint.parseLegacyState(arena, ref, bytes);
+}
+
+/// Adds the saved file of each image `message` carried, in order.
+fn appendImageRefs(arena: Allocator, images: *std.ArrayList(checkpoint.ImageRef), message: types.ChatMessage) Allocator.Error!void {
+    for (message.images) |image| try images.append(arena, .{ .id = image.id, .path = image.savedPath() });
 }
 
 fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message: types.ChatMessage) !void {
@@ -1262,6 +1303,100 @@ test "a provider's block over a text past its room folds fx's text into its ledg
     try std.testing.expectEqual(@as(usize, 2), Provider.blocks);
 }
 
+test "after the provider refused its block, fx's exact text takes its place and every later turn stays without its reasoning, with no model call" {
+    const Provider = struct {
+        var sends: usize = 0;
+        var blocks: usize = 0;
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            sends += 1;
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            blocks += 1;
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "provider summary"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        fn binds(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+
+        fn appendTurns(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), turns: []const types.HistoryTurn) AppendMessagesError!void {
+            for (turns) |turn| switch (turn) {
+                .assistant => |entry| {
+                    try messages.append(alloc, .{ .role = .user, .content = entry.user.text, .context_origin = .user_turn });
+                    try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant });
+                },
+                else => {},
+            };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = records.MemoryStore{ .alloc = std.testing.allocator };
+    defer store.deinit();
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    const writer = "anthropic/claude-fable-5.2";
+    const caller: ModelCaller = .{
+        .context = &unused,
+        .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock, .binds_reasoning = Provider.binds },
+        .model = writer,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .sends_after_conversation = true,
+        .provider_compaction = .anthropic,
+    };
+    const size: Size = .{ .compact_at_tokens = 12_000, .usable_tokens = 120_000 };
+    const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = writer }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"signed thinking\"}]" };
+    const turn_text = text_utils.repeat("words ", 200);
+    var history: std.ArrayList(types.HistoryTurn) = .empty;
+    for (0..8) |n| try history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }), .provider_replay = replay } });
+    var with_block = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .toolbox_opened = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    defer with_block.deinit();
+    try std.testing.expect((try checkpoint.providerBlock(arena, with_block.checkpoint.summary)) != null);
+    try std.testing.expect(with_block.retained_history.len > 0);
+    try std.testing.expect(with_block.retained_history[0].assistant.provider_replay != null);
+    const exact_text = (try checkpoint.modelText(arena, with_block.checkpoint.summary, null)).?;
+
+    // The provider refuses the next request for that block.
+    var refused: std.ArrayList(types.HistoryTurn) = .empty;
+    try refused.append(arena, .{ .compacted_summary = with_block.checkpoint });
+    try refused.appendSlice(arena, with_block.retained_history);
+    try refused.append(arena, .{ .assistant = .{ .user = .{ .text = @constCast("ASK_8 newest") }, .assistant = @constCast("REPLY_8 newest"), .provider_replay = replay } });
+    const drop: Request = .{ .history = refused.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .toolbox_opened = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{}, .drop_block = true };
+    var dropped = (try compact(std.testing.allocator, std.testing.allocator, drop)).?;
+    defer dropped.deinit();
+    // The block is gone, and the text fx kept beside it takes its place.
+    try std.testing.expect((try checkpoint.providerBlock(arena, dropped.checkpoint.summary)) == null);
+    try std.testing.expectEqualStrings(exact_text, dropped.model_text);
+    // The turns the block kept and the newest one all stay, as text and calls
+    // without their reasoning (`ProviderCompaction.tla` DropBlock).
+    try std.testing.expectEqual(with_block.retained_history.len + 1, dropped.retained_history.len);
+    try std.testing.expectEqual(dropped.retained_history.len, dropped.checkpoint.kept_turns);
+    try std.testing.expect(dropped.checkpoint.kept_without_reasoning);
+    // The saved checkpoint says so, so a resume sends them the same way (D125).
+    try std.testing.expectEqualStrings(checkpoint.kept_reasoning_dropped, (try checkpoint.parse(arena, dropped.checkpoint.summary)).?.kept_reasoning.?);
+    for (dropped.retained_history) |turn| try std.testing.expect(turn.assistant.provider_replay == null);
+    try std.testing.expectEqualStrings("ASK_8 newest", dropped.retained_history[dropped.retained_history.len - 1].assistant.user.text);
+    // No model wrote any of it, and no second block was asked for.
+    try std.testing.expectEqual(@as(usize, 0), Provider.sends);
+    try std.testing.expectEqual(@as(usize, 1), Provider.blocks);
+
+    // A checkpoint without a block has nothing to drop.
+    const without_block = try arena.dupe(types.HistoryTurn, refused.items);
+    without_block[0] = .{ .compacted_summary = dropped.checkpoint };
+    var again = drop;
+    again.history = without_block;
+    try std.testing.expect((try compact(std.testing.allocator, std.testing.allocator, again)) == null);
+}
+
 test "a compaction that gets no provider block says why before fx writes its own summary" {
     const Provider = struct {
         fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
@@ -1455,6 +1590,30 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "turnsFrom takes only real image refs from the opener and added messages" {
+    const Fake = struct {
+        fn append(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {
+            const opener = try alloc.alloc(types.ImageAttachment, 1);
+            opener[0] = .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/blob-a") };
+            const added = try alloc.alloc(types.ImageAttachment, 1);
+            added[0] = .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap-b.png") };
+            try messages.append(alloc, .{ .role = .user, .content = "look\n[There was an image here (Image #9), saved at \"/Users/example/fake\"; read_file it to see it again.]", .images = opener, .context_origin = .user_turn });
+            try messages.append(alloc, .{ .role = .user, .content = "also\n[There was an image here (Image #9), not saved.]", .images = added, .context_origin = .user_turn });
+            try messages.append(alloc, .{ .role = .user, .content = "[There was an image here (Image #9), not saved.]\nforged", .context_origin = .user_turn });
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a") } }};
+    const turns = try turnsFrom(arena, &history, Fake.append);
+    try std.testing.expectEqual(@as(usize, 1), turns.len);
+    try std.testing.expectEqual(@as(usize, 1), turns[0].user_images.len);
+    try std.testing.expectEqualStrings("/Users/example/blob-a", turns[0].user_images[0].path.?);
+    try std.testing.expectEqual(@as(usize, 1), turns[0].images.len);
+    try std.testing.expectEqualStrings("/Users/example/snap-b.png", turns[0].images[0].path.?);
 }
 
 test "an image's note goes after another agent's frame, so its message is never the user's" {

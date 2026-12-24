@@ -546,8 +546,8 @@ fn runRuntime(alloc: Allocator, rng: std.Random, counts: *Counts) !void {
 
 test "random store commits reuse finished tool rows" {
     const alloc = std.testing.allocator;
-    try std.testing.expect(derived.plan(.{ .floors = .{}, .covered = 4, .count = 4, .kept = 5, .boundary = 4 }) != .reuse);
-    try std.testing.expect(derived.plan(.{ .floors = .{ .rows = 4 }, .covered = 4, .count = 4, .kept = 5, .boundary = 4, .appended_output_only = true }) != .overrides_from);
+    try std.testing.expect(derived.plan(.{ .floors = .{}, .covered = 4, .count = 4, .kept = 5, .boundary = 4, .queued = null, .kept_queued = null }) != .reuse);
+    try std.testing.expect(derived.plan(.{ .floors = .{ .rows = 4 }, .covered = 4, .count = 4, .kept = 5, .boundary = 4, .appended_output_only = true, .queued = null, .kept_queued = null }) != .overrides_from);
     const seeds = [_]u64{ 20261223, 20261224, 20261225, 20261226, 20261227 };
     var counts: Counts = .{};
     for (seeds) |seed| {

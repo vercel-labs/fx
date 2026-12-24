@@ -4492,6 +4492,39 @@ class CompressColdRodataTests(LlvmCase):
                 self.assertIn(f'section "{expected_sec}"', cleaned)
                 self.assertIn(expected_align, cleaned)
 
+    def test_cold_rodata_page_align_uses_4096_on_elf_x86_64(self) -> None:
+        from scripts.pgso import ir_size
+
+        self.assertEqual(16384, ir_size.COLD_RODATA_PAGE_ALIGN_DARWIN)
+        self.assertEqual(65536, ir_size.COLD_RODATA_PAGE_ALIGN_ELF)
+        self.assertEqual(4096, ir_size.COLD_RODATA_PAGE_ALIGN_ELF_X86_64)
+        msg, _ = self._compressible_str("s_msg", "cold_page_align_payload", repeats=14)
+        body = (
+            self.INFLATE_RO_STUB
+            + msg
+            + "declare void @sink(ptr)\n"
+            + "define void @cold_reader() minsize {\n"
+            + "  call void @sink(ptr @s_msg)\n"
+            + "  ret void\n}\n"
+        )
+        for triple, expected_align in (
+            ("x86_64-unknown-linux-musl", 4096),
+            ("aarch64-unknown-linux-musl", 65536),
+            ("x86_64-apple-macosx15.0.0", 16384),
+        ):
+            with self.subTest(triple=triple):
+                ll = self.root / f"ro_align_{triple}.ll"
+                source = self.root / f"ro_align_{triple}.bc"
+                ll.write_text(f'target triple = "{triple}"\n{body}', encoding="utf-8")
+                subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll), "-o", str(source)], check=True)
+                result, output = self.run_pass("compress-cold-rodata", source)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(expected_align, summary["mapped_bss_bytes"], summary)
+                cleaned = self.cleaned_ir(output)
+                buf_line = next(line for line in cleaned.splitlines() if line.startswith("@pgso.cold_rodata.0 ="))
+                self.assertIn(f"align {expected_align}", buf_line)
+
     def test_end_to_end_native_inflate_ro_mprotect_and_untaken_branch(self) -> None:
         zig = shutil.which("zig")
         llvm_link = LLVM_BIN / "llvm-link"
