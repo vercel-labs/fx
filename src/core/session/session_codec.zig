@@ -8217,6 +8217,134 @@ test "every saved input of the session_work_provenance fuzz target starts with t
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_work_provenance, session_work_provenance_buffer_bytes);
 }
 
+const session_codec_append_answered_running_buffer_bytes = 512;
+
+test "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzAppendAnsweredRunning, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "",
+        "\x01\x03\x02\x01\x00\x00\x00\x01\x00\x01\x01\x01\x01\x02\x00\x00\x00",
+        "\x00\x04\x03\x02\x01\x00\x01\x01\x01\x01\x02\x01\x00\x03\x00\x01\x02",
+    }) ++ @import("fuzz_corpus").session_codec_append_answered_running.*) });
+}
+
+test "every saved input of the session_codec_append_answered_running fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_codec_append_answered_running, session_codec_append_answered_running_buffer_bytes);
+}
+
+fn fuzzAppendAnsweredRunning(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input_arena = std.heap.ArenaAllocator.init(alloc);
+    defer input_arena.deinit();
+    const ia = input_arena.allocator();
+
+    var raw: [session_codec_append_answered_running_buffer_bytes]u8 = undefined;
+    const bytes = raw[0..smith.slice(&raw)];
+    const Plan = struct {
+        data: []const u8,
+        at: usize = 0,
+        fn byte(self: *@This()) u8 {
+            if (self.at >= self.data.len) return 0;
+            defer self.at += 1;
+            return self.data[self.at];
+        }
+        fn below(self: *@This(), n: usize) usize {
+            return self.byte() % n;
+        }
+    };
+    var plan: Plan = .{ .data = bytes };
+
+    const id_pool = [_][]const u8{ "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7" };
+    const recorded_only = (plan.byte() & 1) != 0;
+    const entry_count = plan.below(17);
+    const prefix_count = plan.below(9);
+    const rep_count = plan.below(9);
+    const prior_count = plan.below(3);
+
+    const prior_template = try ia.alloc(types.ToolExecutionStep, prior_count);
+    for (prior_template, 0..) |*step, i| {
+        const pid = try ia.print("prior_{d}", .{i});
+        const pcalls = try ia.alloc(types.ToolCall, 1);
+        pcalls[0] = .{ .id = pid, .name = "exa_search", .arguments_json = "{}" };
+        const presults = try ia.alloc(types.PersistedToolResult, 1);
+        presults[0] = answeredResult(pid, "exa_search", .{ .failed = false, .output = "ok" });
+        step.* = .{ .assistant = null, .tool_calls = pcalls, .tool_results = presults };
+    }
+    var exec: types.ExecutionMemory = .{
+        .tool_steps = try types.dupeToolExecutionSteps(alloc, prior_template),
+    };
+    defer types.freeExecutionMemory(alloc, exec);
+
+    const entries = try ia.alloc(AnsweredRunning, entry_count);
+    for (entries) |*entry| {
+        const id = id_pool[plan.below(id_pool.len)];
+        const name = if ((plan.byte() & 1) == 0) "exa_search" else "shell";
+        const has_rec = (plan.byte() & 1) != 0;
+        const failed = (plan.byte() & 1) != 0;
+        const out_start = plan.below(bytes.len + 1);
+        const out_end = out_start + plan.below(@min(bytes.len - out_start + 1, 16));
+        entry.* = .{
+            .call = .{ .id = id, .name = name, .arguments_json = "{}" },
+            .recorded = if (has_rec) .{ .failed = failed, .output = bytes[out_start..out_end] } else null,
+        };
+    }
+
+    const represented = try ia.alloc([]const u8, rep_count);
+    for (represented) |*id| id.* = id_pool[plan.below(id_pool.len)];
+
+    const prefixes = try ia.alloc(RunningPrefix, prefix_count);
+    var cursor: usize = 0;
+    var prev_text: []const u8 = "";
+    for (prefixes) |*prefix| {
+        const span = @min(entry_count - cursor + 1, 5);
+        cursor += plan.below(span);
+        const start = plan.below(bytes.len + 1);
+        const end = start + plan.below(@min(bytes.len - start + 1, 12));
+        const piece = bytes[start..end];
+        const text = if ((plan.byte() & 1) == 0)
+            try std.mem.concat(ia, u8, &.{ prev_text, piece })
+        else
+            piece;
+        prev_text = text;
+        prefix.* = .{ .first = cursor, .text = text };
+    }
+
+    var expected_ids: std.ArrayList([]const u8) = .empty;
+    for (entries) |entry| {
+        if (containsCallId(represented, entry.call.id)) continue;
+        if (recorded_only and entry.recorded == null) continue;
+        try expected_ids.append(ia, entry.call.id);
+    }
+    var last_consumed: []const u8 = "";
+    for (prefixes) |prefix| {
+        if (prefix.first < entry_count) last_consumed = prefix.text;
+    }
+
+    const res = try appendAnsweredRunning(alloc, &exec, entries, represented, prefixes, recorded_only);
+    try std.testing.expectEqual(expected_ids.items.len, res.count);
+    if (res.count == 0) {
+        try std.testing.expectEqual(@as(usize, 0), res.consumed_prefix.len);
+        try std.testing.expectEqual(prior_count, exec.tool_steps.len);
+    } else {
+        try @import("fuzz_seed").expectEqualEscaped(last_consumed, res.consumed_prefix);
+        try std.testing.expect(exec.tool_steps.len > prior_count);
+    }
+    for (0..prior_count) |i| {
+        try std.testing.expectEqualStrings(prior_template[i].tool_calls[0].id, exec.tool_steps[i].tool_calls[0].id);
+    }
+    var seen: usize = 0;
+    for (exec.tool_steps[prior_count..]) |step| {
+        try std.testing.expect(step.tool_calls.len > 0);
+        try std.testing.expectEqual(step.tool_calls.len, step.tool_results.len);
+        for (step.tool_calls, step.tool_results) |call, result| {
+            try std.testing.expect(!containsCallId(represented, call.id));
+            try std.testing.expectEqualStrings(call.id, result.tool_call_id);
+            try std.testing.expectEqualStrings(expected_ids.items[seen], call.id);
+            seen += 1;
+        }
+    }
+    try std.testing.expectEqual(expected_ids.items.len, seen);
+}
+
 /// The most bytes of an input that `fuzzWorkProvenanceHistoryTurn` reads. A saved input past it
 /// reads as empty.
 const session_work_provenance_buffer_bytes = 4096;

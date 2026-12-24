@@ -17432,17 +17432,18 @@ describe("interrupted provider search history parity", () => {
   const LIVE_PROMPT = "LIVE_FOLLOW_UP_CHECK";
   const RESUME_PROMPT = "RESUME_FOLLOW_UP_CHECK";
 
+  type ProviderSearchToolName = "exa_search" | "perplexity_search" | "parallel_search";
   type PromptToolEntry = { messageIndex: number; role: string; part: Record<string, unknown> };
-  type HeldStage = { events: Record<string, unknown>[]; readyTexts: string[] };
+  type HeldStage = { events: Record<string, unknown>[]; readyTexts: string[]; readyLogNeedles?: string[] };
   type ParityCase =
     | { interrupt: "none"; events: Record<string, unknown>[]; normalReply: string }
-    | { interrupt: "ctrl-c" | "double-esc" | "steer"; stages: HeldStage[] };
+    | { interrupt: "ctrl-c" | "double-esc" | "steer"; stages: HeldStage[]; nextChunkSize?: () => number };
 
   type HeldParityStream = {
     readonly response: Response;
     readonly started: boolean;
     readonly cancelled: boolean;
-    sendEvents(events: Record<string, unknown>[]): void;
+    sendEvents(events: Record<string, unknown>[], nextChunkSize?: () => number): void;
     close(): void;
   };
 
@@ -17453,7 +17454,7 @@ describe("interrupted provider search history parity", () => {
     let started = false;
     let closed = false;
     let cancelled = false;
-    const queued: string[] = [];
+    const queued: Uint8Array[] = [];
 
     const close = () => {
       if (closed) return;
@@ -17469,26 +17470,28 @@ describe("interrupted provider search history parity", () => {
       }
     };
 
-    const write = (chunk: string) => {
+    const writeBytes = (chunk: Uint8Array) => {
       if (closed) return;
       if (!controller) {
         queued.push(chunk);
         return;
       }
       try {
-        controller.enqueue(encoder.encode(chunk));
+        controller.enqueue(chunk);
       } catch {
         cancelled = true;
         close();
       }
     };
 
+    const write = (chunk: string) => writeBytes(encoder.encode(chunk));
+
     const response = new Response(
       new ReadableStream<Uint8Array>({
         start(ctrl) {
           controller = ctrl;
           started = true;
-          for (const chunk of queued.splice(0)) write(chunk);
+          for (const chunk of queued.splice(0)) writeBytes(chunk);
           write(": hold-active-turn\n\n");
           timer = setInterval(() => write(": hold-active-turn\n\n"), 50);
         },
@@ -17508,28 +17511,46 @@ describe("interrupted provider search history parity", () => {
       get cancelled() {
         return cancelled;
       },
-      sendEvents(events) {
-        for (const event of events) write(sseData(event));
+      sendEvents(events, nextChunkSize) {
+        const payload = events.map((event) => sseData(event)).join("");
+        if (!nextChunkSize) {
+          write(payload);
+          return;
+        }
+        const bytes = encoder.encode(payload);
+        for (let offset = 0; offset < bytes.length; ) {
+          const size = Math.max(1, nextChunkSize());
+          writeBytes(bytes.subarray(offset, offset + size));
+          offset += size;
+        }
       },
       close,
     };
   }
 
-  function providerSearchStart(id: string, query: string): Record<string, unknown>[] {
+  function providerSearchStart(
+    id: string,
+    query: string,
+    toolName: ProviderSearchToolName = "exa_search",
+  ): Record<string, unknown>[] {
     const input = { query };
     return [
-      { type: "tool-input-start", id, toolName: "exa_search", providerExecuted: true },
+      { type: "tool-input-start", id, toolName, providerExecuted: true },
       { type: "tool-input-delta", id, delta: JSON.stringify(input) },
       { type: "tool-input-end", id },
-      { type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true },
+      { type: "tool-call", toolCallId: id, toolName, input, providerExecuted: true },
     ];
   }
 
-  function providerSearchResult(id: string, marker: string): Record<string, unknown> {
+  function providerSearchResult(
+    id: string,
+    marker: string,
+    toolName: ProviderSearchToolName = "exa_search",
+  ): Record<string, unknown> {
     return {
       type: "tool-result",
       toolCallId: id,
-      toolName: "exa_search",
+      toolName,
       providerExecuted: true,
       result: {
         results: [{ title: "Example result", url: "https://example.com/result", highlights: [marker] }],
@@ -17573,6 +17594,7 @@ describe("interrupted provider search history parity", () => {
   async function runParityCase(spec: ParityCase): Promise<{ steerPrompt: unknown; livePrompt: unknown; resumePrompt: unknown }> {
     let home: string | null = null;
     let resumeHome: string | null = null;
+    let caseRoot: string | null = null;
     let host: ReturnType<typeof startDynamicFakeGateway> | null = null;
     let heldStream: HeldParityStream | null = null;
     const routeErrors: string[] = [];
@@ -17586,9 +17608,10 @@ describe("interrupted provider search history parity", () => {
       resumeHome = createIsolatedTestHome();
       const fxHome = join(home, ".fx");
       const resumeFxHome = join(resumeHome, ".fx");
-      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-parity-")));
-      const workspace = join(root, "workspace");
-      const stderrPath = join(root, "stderr.log");
+      caseRoot = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-parity-")));
+      root = caseRoot;
+      const workspace = join(caseRoot, "workspace");
+      const stderrPath = join(caseRoot, "stderr.log");
       mkdirSync(fxHome, { recursive: true });
       mkdirSync(resumeFxHome, { recursive: true });
       mkdirSync(workspace, { recursive: true });
@@ -17666,11 +17689,21 @@ describe("interrupted provider search history parity", () => {
       } else {
         await waitForCondition(() => heldStream?.started === true, "initial provider search stream started", TIMEOUT);
         for (const stage of spec.stages) {
-          heldStream!.sendEvents(stage.events);
+          heldStream!.sendEvents(stage.events, spec.nextChunkSize);
           await session.waitForPane(
             (pane) => stage.readyTexts.every((text) => pane.includes(text)),
             TIMEOUT,
           );
+          if (stage.readyLogNeedles && stage.readyLogNeedles.length > 0) {
+            await waitForCondition(() => {
+              const id = singleRootSessionId(home!);
+              if (!id) return false;
+              const path = join(sessionDir(home!, id), "log.jsonl");
+              if (!existsSync(path)) return false;
+              const rawLog = readFileSync(path, "utf8");
+              return stage.readyLogNeedles!.every((needle) => rawLog.includes(needle));
+            }, `session log recorded ${stage.readyLogNeedles.join(",")}`, TIMEOUT);
+          }
         }
         if (spec.interrupt === "ctrl-c") {
           await session.sendKeys("C-c");
@@ -17741,6 +17774,10 @@ describe("interrupted provider search history parity", () => {
       gateway = null;
       if (home) cleanupIsolatedTestHome(home);
       if (resumeHome) cleanupIsolatedTestHome(resumeHome);
+      if (caseRoot) {
+        rmSync(caseRoot, { recursive: true, force: true });
+        if (root === caseRoot) root = null;
+      }
     }
   }
 
@@ -17922,5 +17959,117 @@ describe("interrupted provider search history parity", () => {
       expectCompletedSearchParity(livePrompt, resumePrompt);
     },
     TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "seeded randomized interrupted provider searches match live and on resume across chunk sizes and interrupt modes",
+    async () => {
+      let state = 0x5eed7530;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const nextInt = (max: number): number => nextU32() % max;
+      const tools: readonly ProviderSearchToolName[] = ["exa_search", "perplexity_search", "parallel_search"];
+      const interrupts = ["ctrl-c", "double-esc", "steer"] as const;
+      const allToolEntries = (prompt: unknown): PromptToolEntry[] => {
+        if (!Array.isArray(prompt)) return [];
+        const entries: PromptToolEntry[] = [];
+        for (const [messageIndex, message] of (prompt as Array<{ role?: unknown; content?: unknown }>).entries()) {
+          if (typeof message?.role !== "string" || !Array.isArray(message.content)) continue;
+          for (const part of message.content as Array<Record<string, unknown>>) {
+            if (part && typeof part === "object" && (part.type === "tool-call" || part.type === "tool-result")) {
+              entries.push({ messageIndex, role: message.role, part });
+            }
+          }
+        }
+        return entries;
+      };
+      const payload = (entries: PromptToolEntry[]) => entries.map(({ role, part }) => ({ role, part }));
+
+      for (let c = 0; c < 9; c++) {
+        const completedCount = 1 + nextInt(3);
+        const interrupt = interrupts[nextInt(interrupts.length)]!;
+        const tailKind = nextInt(3);
+        const stages: HeldStage[] = [];
+        const completed: Array<{ id: string; query: string; marker: string; toolName: ProviderSearchToolName }> = [];
+        for (let k = 0; k < completedCount; k++) {
+          const toolName = tools[nextInt(tools.length)]!;
+          const id = `fz_${c}_${k}`;
+          const query = `fzq ${c} ${k}`;
+          const marker = `FZM_${c}_${k}`;
+          const events: Record<string, unknown>[] = [];
+          const readyTexts = ["Searched"];
+          if (nextInt(2) === 1) {
+            const prose = `FZPROSE_${c}_${k} `;
+            events.push({ type: "text-delta", id: `p_${c}_${k}`, delta: prose });
+            readyTexts.push(prose.trim());
+          }
+          events.push(...providerSearchStart(id, query, toolName));
+          events.push(providerSearchResult(id, marker, toolName));
+          stages.push({ events, readyTexts, readyLogNeedles: [id] });
+          completed.push({ id, query, marker, toolName });
+        }
+        let held: { id: string; query: string; toolName: ProviderSearchToolName } | null = null;
+        if (tailKind === 0) {
+          const trail = `FZTRAIL_${c}`;
+          stages.push({
+            events: [{ type: "text-delta", id: `t_${c}`, delta: trail }],
+            readyTexts: [trail],
+          });
+        } else if (tailKind === 1) {
+          held = { id: `fz_${c}_held`, query: `fzq ${c} held`, toolName: tools[nextInt(tools.length)]! };
+          stages.push({
+            events: providerSearchStart(held.id, held.query, held.toolName),
+            readyTexts: ["Searching"],
+          });
+        }
+
+        const label = `seed=0x5eed7530 case=${c} interrupt=${interrupt} tail=${tailKind} completed=${completed.map((x) => `${x.id}:${x.toolName}`).join(",")}`;
+        try {
+          const { steerPrompt, livePrompt, resumePrompt } = await runParityCase({
+            interrupt,
+            stages,
+            nextChunkSize: () => 1 + nextInt(48),
+          });
+          const liveTools = allToolEntries(livePrompt);
+          const resumeTools = allToolEntries(resumePrompt);
+          expect(payload(liveTools)).toEqual(payload(resumeTools));
+          if (interrupt === "steer") {
+            expect(payload(allToolEntries(steerPrompt))).toEqual(payload(liveTools));
+          }
+          const checkPrompt = (prompt: unknown, followUp: string) => {
+            const entries = allToolEntries(prompt);
+            expect(entries).toHaveLength(completed.length * 2);
+            const initialIndex = userMessageIndex(prompt, INITIAL_PROMPT);
+            const followUpIndex = userMessageIndex(prompt, followUp);
+            expect(initialIndex).toBeGreaterThanOrEqual(0);
+            expect(followUpIndex).toBeGreaterThan(initialIndex);
+            const callIds = entries.filter((e) => e.part.type === "tool-call").map((e) => e.part.toolCallId ?? e.part.id);
+            const resultIds = entries.filter((e) => e.part.type === "tool-result").map((e) => e.part.toolCallId ?? e.part.id);
+            expect(callIds).toEqual(completed.map((x) => x.id));
+            expect(resultIds).toEqual(completed.map((x) => x.id));
+            for (const item of completed) {
+              const pair = toolEntriesForCall(prompt, item.id);
+              expect(pair.map((e) => e.role)).toEqual(["assistant", "tool"]);
+              expect(pair.map((e) => e.part.type)).toEqual(["tool-call", "tool-result"]);
+              expect(JSON.stringify(pair)).toContain(item.marker);
+              expect(pair[0]!.messageIndex).toBeGreaterThan(initialIndex);
+              expect(pair[1]!.messageIndex).toBeGreaterThan(pair[0]!.messageIndex);
+              expect(pair[1]!.messageIndex).toBeLessThan(followUpIndex);
+            }
+            if (held) expectCallAbsent(prompt, held.id, held.query);
+          };
+          checkPrompt(livePrompt, LIVE_PROMPT);
+          checkPrompt(resumePrompt, RESUME_PROMPT);
+          if (interrupt === "steer") checkPrompt(steerPrompt, STEER_PROMPT);
+        } catch (error) {
+          throw new Error(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    },
+    TIMEOUT * 5,
   );
 });
