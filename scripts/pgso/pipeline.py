@@ -1203,6 +1203,31 @@ def rewrite_sparse_constants(
         _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = cold_sched
+    if paths.selector in ("fx", "unit_tests"):
+        # Run after all helper-emitting passes (`cold-memops`, `merge-similar-cold`,
+        # `compress-cold-rodata`) so every cold `minsize` helper gets
+        # `"frame-pointer"="non-leaf"` while hot functions stay `"none"`. Later
+        # `zeroext-i16` and `name-functions` only edit attributes or linkage.
+        cold_fp = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-fp"
+        )
+        run_checked(
+            ir_size_argv(
+                toolchain,
+                "cold-frame-pointer",
+                cleanup_input,
+                cold_fp,
+                options=("--mode", "non-leaf"),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-frame-pointer.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_fp, "cold-frame-pointer bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = cold_fp
     run_checked(
         (
             str(toolchain.opt),
