@@ -25018,6 +25018,81 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP: a subagent with ask_user_question routed to its parent omits the noninteractive question-UI note while a parent without question UI keeps it",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-no-ni-note-");
+      const noQuestionUiNote = "noninteractive run with no question UI";
+      const childBodies: string[] = [];
+      const parentBodies: string[] = [];
+      let resolveChildObserved!: () => void;
+      const childObserved = new Promise<void>((resolve) => {
+        resolveChildObserved = resolve;
+      });
+      const route = (body: string) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Delegate question");
+        if (body.includes("You are the subagent")) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("acp_ni_child_ask", "ask_user_question", {
+              questions: [{ question: "ACP_NI_PICK a side", options: [{ label: "Left" }, { label: "Right" }] }],
+            });
+          }
+          if (childBodies.length === 2) resolveChildObserved();
+          return finalText("ACP_NI_CHILD_WAITS");
+        }
+        if (body.includes('"name":"subagent"')) {
+          parentBodies.push(body);
+          if (parentBodies.length === 1) {
+            return fakeGatewayToolCall("acp_ni_delegate", "subagent", {
+              request: { action: "message", agent: "asker", message: "Ask the parent about the side." },
+            });
+          }
+          return finalText("ACP_NI_PARENT_DONE");
+        }
+        return finalText("OK");
+      };
+      const gateway = startDynamicFakeGateway(route, { classifierDecision: "clear" });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Delegate the question.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        await childObserved;
+
+        const systemText = (body: string) =>
+          ((JSON.parse(body).prompt ?? []) as Array<{ role: string; content: unknown }>)
+            .filter((message) => message.role === "system")
+            .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+            .join("\n");
+
+        expect(parentBodies.length).toBeGreaterThanOrEqual(1);
+        expect(acpOfferedTools(parentBodies[0]!)).not.toContain("ask_user_question");
+        expect(systemText(parentBodies[0]!)).toContain(noQuestionUiNote);
+
+        expect(childBodies.length).toBeGreaterThanOrEqual(2);
+        expect(acpOfferedTools(childBodies[0]!)).toContain("ask_user_question");
+        expect(systemText(childBodies[0]!)).toContain("ask_user_question sends them to it");
+        expect(systemText(childBodies[0]!)).toContain("<fx-turn-context>");
+        expect(systemText(childBodies[0]!)).toContain("Runtime context: permission mode is auto.");
+        expect(childBodies[1]!).toContain("fx sent your question to your parent, not to the user.");
+        for (const body of childBodies) {
+          expect(body).not.toContain(noQuestionUiNote);
+        }
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP starts a subagent in the profile its session's workspace has, not the one in the directory fx acp started in",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-profile-");

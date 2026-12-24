@@ -2535,6 +2535,271 @@ describe("filesystem path handling", () => {
     TIMEOUT,
   );
 
+  test(
+    "read_file preserves valid UTF-8 across 2000-byte and 10 MiB clips, prints a truthful clipped footer when all lines are shown, and omits line-number padding",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const lineClipCases = [
+          { name: "e_acute.txt", asciiLen: 1999, char: "é" },
+          { name: "cjk_1998.txt", asciiLen: 1998, char: "界" },
+          { name: "cjk_1999.txt", asciiLen: 1999, char: "界" },
+          { name: "smp_1997.txt", asciiLen: 1997, char: "𐐀" },
+          { name: "smp_1999.txt", asciiLen: 1999, char: "𐐀" },
+        ] as const;
+        for (const item of lineClipCases) {
+          writeFileSync(
+            join(root.workspace, item.name),
+            Buffer.concat([
+              Buffer.alloc(item.asciiLen, 0x61),
+              Buffer.from(item.char, "utf8"),
+              Buffer.from("\n"),
+            ]),
+          );
+        }
+
+        const TEN_MIB = 10 * 1024 * 1024;
+        const unitLine = Buffer.concat([Buffer.alloc(1023, 0x61), Buffer.from("\n")]);
+        const prefixLines = Buffer.alloc(TEN_MIB - unitLine.length);
+        for (let offset = 0; offset < prefixLines.length; offset += unitLine.length) {
+          unitLine.copy(prefixLines, offset);
+        }
+        writeFileSync(
+          join(root.workspace, "over10mib_e.txt"),
+          Buffer.concat([prefixLines, Buffer.alloc(1023, 0x62), Buffer.from("é\ntail\n", "utf8")]),
+        );
+        writeFileSync(
+          join(root.workspace, "over10mib_smp.txt"),
+          Buffer.concat([prefixLines, Buffer.alloc(1021, 0x62), Buffer.from("𐐀\ntail\n", "utf8")]),
+        );
+
+        writeFileSync(join(root.workspace, "clip2.txt"), `${"a".repeat(2500)}\nend\n`);
+        writeFileSync(
+          join(root.workspace, "clip12.txt"),
+          `${["a".repeat(2500), ...Array.from({ length: 11 }, (_, i) => `L${i + 2}`)].join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "pad100.txt"),
+          `${Array.from({ length: 100 }, (_, i) => `L${i + 1}`).join("\n")}\n`,
+        );
+
+        const outputs = await runToolSequence(root, [
+          ...lineClipCases.map((item) => ({ name: "read_file", input: { path: item.name } })),
+          { name: "read_file", input: { path: "over10mib_e.txt", start_line: 1, line_count: 2 } },
+          { name: "read_file", input: { path: "over10mib_e.txt", start_line: 10240, line_count: 2 } },
+          { name: "read_file", input: { path: "over10mib_smp.txt", start_line: 10240, line_count: 2 } },
+          { name: "read_file", input: { path: "clip2.txt" } },
+          { name: "read_file", input: { path: "clip12.txt" } },
+          { name: "read_file", input: { path: "pad100.txt" } },
+        ]);
+
+        const contentBody = (out: string): string | null => {
+          const match = out.match(/<content>\n([\s\S]*?)\n<\/content>$/);
+          return match ? match[1]! : null;
+        };
+        const summarize = (out: string) =>
+          out.length > 220 ? `${out.slice(0, 90)} ... ${out.slice(-110)}` : out;
+        const isCleanUtf8 = (out: string) =>
+          !/binary or non-utf8/i.test(out) &&
+          !out.includes("\uFFFD") &&
+          !/\\x[0-9a-f]{2}/i.test(out) &&
+          Buffer.from(out, "utf8").toString("utf8") === out;
+
+        const failures: string[] = [];
+
+        lineClipCases.forEach((item, index) => {
+          const out = outputs[index]!;
+          const body = contentBody(out);
+          const firstLine = body?.split("\n")[0] ?? "";
+          const footer = body?.split("\n").slice(1).join("\n") ?? "";
+          const expectedPrefix = `1\t${"a".repeat(item.asciiLen)}`;
+          const suffix = firstLine.startsWith(expectedPrefix)
+            ? firstLine.slice(expectedPrefix.length)
+            : "";
+          const ok =
+            isCleanUtf8(out) &&
+            out.includes(`<path>${item.name}</path>`) &&
+            !out.includes(item.char) &&
+            firstLine.startsWith(expectedPrefix) &&
+            !firstLine.startsWith(`${expectedPrefix}a`) &&
+            /clipped|truncated|\.\.\.|…/i.test(suffix) &&
+            !/use\s+start_line\/line_count/i.test(out) &&
+            /clipped/i.test(footer) &&
+            /2,?000\s*bytes/i.test(footer);
+          if (!ok) {
+            failures.push(`${item.name}: ${JSON.stringify(summarize(out))}`);
+          }
+        });
+
+        const over10Head = outputs[5]!;
+        if (
+          !isCleanUtf8(over10Head) ||
+          !over10Head.includes("<path>over10mib_e.txt</path>") ||
+          !over10Head.includes(`<content>\n1\t${"a".repeat(1023)}\n`)
+        ) {
+          failures.push(`over10mib_e(head): ${JSON.stringify(summarize(over10Head))}`);
+        }
+
+        const over10TailE = outputs[6]!;
+        if (
+          !isCleanUtf8(over10TailE) ||
+          over10TailE.includes("é") ||
+          !over10TailE.includes(`<content>\n10240\t${"b".repeat(1023)}\n`)
+        ) {
+          failures.push(`over10mib_e(tail): ${JSON.stringify(summarize(over10TailE))}`);
+        }
+
+        const over10TailSmp = outputs[7]!;
+        if (
+          !isCleanUtf8(over10TailSmp) ||
+          over10TailSmp.includes("𐐀") ||
+          !over10TailSmp.includes(`<content>\n10240\t${"b".repeat(1021)}\n`)
+        ) {
+          failures.push(`over10mib_smp(tail): ${JSON.stringify(summarize(over10TailSmp))}`);
+        }
+
+        const clip2 = outputs[8]!;
+        const clip2Body = contentBody(clip2) ?? "";
+        const clip2Footer = clip2Body.split("\n").slice(2).join("\n");
+        if (
+          !isCleanUtf8(clip2) ||
+          !clip2Body.startsWith(`1\t${"a".repeat(2000)}`) ||
+          clip2Body.startsWith(`1\t${"a".repeat(2001)}`) ||
+          !clip2Body.includes("\n2\tend\n") ||
+          /use\s+start_line\/line_count/i.test(clip2) ||
+          !/clipped/i.test(clip2Footer) ||
+          !/2,?000\s*bytes/i.test(clip2Footer)
+        ) {
+          failures.push(`clip2.txt: ${JSON.stringify(summarize(clip2))}`);
+        }
+
+        const clip12 = outputs[9]!;
+        const clip12Body = contentBody(clip12) ?? "";
+        const clip12Footer = clip12Body.split("\n").slice(12).join("\n");
+        if (
+          !isCleanUtf8(clip12) ||
+          /^\d+ +\t/m.test(clip12Body) ||
+          !clip12Body.startsWith(`1\t${"a".repeat(2000)}`) ||
+          clip12Body.startsWith(`1\t${"a".repeat(2001)}`) ||
+          !clip12Body.includes("\n2\tL2\n") ||
+          !clip12Body.includes("\n9\tL9\n") ||
+          !clip12Body.includes("\n10\tL10\n") ||
+          !clip12Body.includes("\n12\tL12\n") ||
+          /use\s+start_line\/line_count/i.test(clip12) ||
+          !/clipped/i.test(clip12Footer) ||
+          !/2,?000\s*bytes/i.test(clip12Footer)
+        ) {
+          failures.push(`clip12.txt: ${JSON.stringify(summarize(clip12))}`);
+        }
+
+        const pad100 = outputs[10]!;
+        const pad100Body = contentBody(pad100) ?? "";
+        const pad100Lines = pad100Body.split("\n");
+        if (
+          pad100Lines.length !== 100 ||
+          pad100Lines.some((line, i) => line !== `${i + 1}\tL${i + 1}`)
+        ) {
+          failures.push(`pad100.txt: ${JSON.stringify(summarize(pad100))}`);
+        }
+
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file still rejects genuine binary or invalid UTF-8 files, keeps start_line and line_count guidance when lines remain, and keeps a multibyte char fitting at byte 2000",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "nul.bin"), Buffer.from([0x61, 0x62, 0x00, 0x63, 0x0a]));
+        writeFileSync(join(root.workspace, "badutf8.txt"), Buffer.from([0x61, 0xff, 0xfe, 0x62, 0x0a]));
+        writeFileSync(join(root.workspace, "small_bad_tail.txt"), Buffer.from([0x61, 0x62, 0xc3]));
+        writeFileSync(
+          join(root.workspace, "bad_at_1999.txt"),
+          Buffer.concat([Buffer.alloc(1999, 0x61), Buffer.from([0xc3, 0x28, 0x0a])]),
+        );
+        writeFileSync(
+          join(root.workspace, "pad12.txt"),
+          `${Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "clip12.txt"),
+          `${["a".repeat(2500), ...Array.from({ length: 11 }, (_, i) => `L${i + 2}`)].join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "e_fits.txt"),
+          Buffer.concat([Buffer.alloc(1998, 0x61), Buffer.from("é\n", "utf8")]),
+        );
+        writeFileSync(
+          join(root.workspace, "e_fits_z.txt"),
+          Buffer.concat([Buffer.alloc(1998, 0x61), Buffer.from("éz\n", "utf8")]),
+        );
+        writeFileSync(join(root.workspace, "short2.txt"), "foo\nbar\n");
+
+        const [
+          nulOut,
+          badUtf8Out,
+          smallBadTailOut,
+          badAt1999Out,
+          pagedHead,
+          pagedMid,
+          clippedPaged,
+          eFits,
+          eFitsZ,
+          short2,
+        ] = await runToolSequence(root, [
+          { name: "read_file", input: { path: "nul.bin" } },
+          { name: "read_file", input: { path: "badutf8.txt" } },
+          { name: "read_file", input: { path: "small_bad_tail.txt" } },
+          { name: "read_file", input: { path: "bad_at_1999.txt" } },
+          { name: "read_file", input: { path: "pad12.txt", line_count: 5 } },
+          { name: "read_file", input: { path: "pad12.txt", start_line: 3, line_count: 4 } },
+          { name: "read_file", input: { path: "clip12.txt", line_count: 5 } },
+          { name: "read_file", input: { path: "e_fits.txt" } },
+          { name: "read_file", input: { path: "e_fits_z.txt" } },
+          { name: "read_file", input: { path: "short2.txt" } },
+        ]);
+
+        for (const rejected of [nulOut!, badUtf8Out!, smallBadTailOut!, badAt1999Out!]) {
+          expect(rejected).toMatch(/binary or non-utf8/i);
+          expect(rejected).not.toContain("1\t");
+        }
+
+        expect(pagedHead).toContain("1\tL1\n");
+        expect(pagedHead).toContain("5\tL5\n");
+        expect(pagedHead).not.toContain("L6");
+        expect(pagedHead).toContain("start_line/line_count");
+
+        expect(pagedMid).toContain("3\tL3\n");
+        expect(pagedMid).toContain("6\tL6\n");
+        expect(pagedMid).not.toContain("L2");
+        expect(pagedMid).not.toContain("L7");
+        expect(pagedMid).toContain("start_line/line_count");
+
+        expect(clippedPaged).toContain(`1\t${"a".repeat(2000)}`);
+        expect(clippedPaged).toContain("5\tL5\n");
+        expect(clippedPaged).not.toContain("L6");
+        expect(clippedPaged).toContain("start_line/line_count");
+
+        expect(eFits).not.toMatch(/binary or non-utf8/i);
+        expect(eFits).toContain(`<content>\n1\t${"a".repeat(1998)}é\n</content>`);
+
+        expect(eFitsZ).not.toMatch(/binary or non-utf8/i);
+        expect(eFitsZ).toContain(`<content>\n1\t${"a".repeat(1998)}é`);
+        expect(eFitsZ).not.toContain(`${"a".repeat(1998)}éz`);
+
+        expect(short2).toBe("<path>short2.txt</path>\n<content>\n1\tfoo\n2\tbar\n</content>");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   liveTest(
     "live Gateway uses shell for removed filesystem operations",
     async () => {
