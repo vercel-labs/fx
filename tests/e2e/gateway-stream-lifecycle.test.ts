@@ -21534,3 +21534,612 @@ test("shellResult parses a tool result after a mid-turn <fx-context-update>", as
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 40_000);
+
+test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested preview artifacts or resume collapse, and documents byte_count default and max", async () => {
+  const root = createFixtureRoot("rtr-b19a");
+  const tracePath = join(root.root, "trace.log");
+  const makeBig = (prefix: string) =>
+    `${Array.from({ length: 220 }, (_, i) => `${prefix}${String(i).padStart(3, "0")}: ${"a".repeat(590)}`).join("\n")}\n`;
+  writeFileSync(join(root.workspace, "big-rs.txt"), makeBig("R"));
+  writeFileSync(join(root.workspace, "big-sh.txt"), makeBig("S"));
+
+  let step = 0;
+  let rsHandle = "";
+  let shHandle = "";
+  let byteCountSchema: Record<string, unknown> | undefined;
+  const live: Record<string, string> = {};
+  const resumed: Record<string, string> = {};
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Wrapper cap test");
+    switch (step++) {
+      case 0: {
+        const req = JSON.parse(body) as {
+          tools?: Array<{ name?: string; inputSchema?: { properties?: Record<string, Record<string, unknown>> } }>;
+        };
+        const rtr = (req.tools ?? []).find((tool) => tool.name === "read_tool_result");
+        byteCountSchema = rtr?.inputSchema?.properties?.byte_count;
+        return fakeGatewayToolCall("rf_big", "read_file", { path: "big-rs.txt" });
+      }
+      case 1: {
+        const out = toolResultOutput(body, "rf_big");
+        rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(out)?.[1] ?? "";
+        expect(rsHandle).toMatch(/^result-[a-f0-9]{64}\.txt$/);
+        return fakeGatewayToolCall("rs_65536", "read_tool_result", {
+          handle: rsHandle,
+          start_byte: 1,
+          byte_count: 65_536,
+        });
+      }
+      case 2:
+        live.rs_65536 = toolResultOutput(body, "rs_65536");
+        return fakeGatewayToolCall("rs_100000", "read_tool_result", {
+          handle: rsHandle,
+          start_byte: 1,
+          byte_count: 100_000,
+        });
+      case 3:
+        live.rs_100000 = toolResultOutput(body, "rs_100000");
+        return fakeGatewayToolCall("sh_big", "shell", {
+          action: "run",
+          command: "cat big-sh.txt",
+          profile: "clean",
+        });
+      case 4: {
+        const parsed = shellResult(body, "sh_big");
+        expect(parsed.exit_code).toBe(0);
+        shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        return fakeGatewayToolCall("sh_65536", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 65_536,
+        });
+      }
+      case 5:
+        live.sh_65536 = toolResultOutput(body, "sh_65536");
+        return fakeGatewayToolCall("sh_100000", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 100_000,
+        });
+      case 6:
+        live.sh_100000 = toolResultOutput(body, "sh_100000");
+        return fakeGatewayFinalText("B19A_DONE");
+      case 7:
+        for (const id of ["rs_65536", "rs_100000", "sh_65536", "sh_100000"]) {
+          resumed[id] = toolResultOutput(body, id);
+        }
+        return fakeGatewayFinalText("B19A_RESUMED");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const env = fixtureEnv(root, gateway, tracePath);
+    const first = await runFx(["ask", "--json", "--yolo", "Read large stored handles."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = parseAskJson(first.stdout).session_id;
+    expect(sessionId).toBeString();
+
+    const second = await runFx(["ask", "--json", "--yolo", "--resume", sessionId, "Confirm resumed reads."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(second.code, second.stderr).toBe(0);
+    expect(parseAskJson(second.stdout).output).toContain("B19A_RESUMED");
+
+    const failures: string[] = [];
+    const cases = [
+      { id: "rs_65536", handle: rsHandle, tag: "tool_result" },
+      { id: "rs_100000", handle: rsHandle, tag: "tool_result" },
+      { id: "sh_65536", handle: shHandle, tag: "command_output" },
+      { id: "sh_100000", handle: shHandle, tag: "command_output" },
+    ] as const;
+
+    for (const { id, handle, tag } of cases) {
+      const out = live[id] ?? "";
+      const res = resumed[id] ?? "";
+      const outBytes = Buffer.byteLength(out, "utf8");
+      const resBytes = Buffer.byteLength(res, "utf8");
+      if (outBytes > 65_536) failures.push(`${id}: live bytes ${outBytes} > 65536`);
+      if (outBytes <= 60_000) failures.push(`${id}: live bytes ${outBytes} <= 60000`);
+      if (!out.startsWith(`<${tag} handle="${handle}" start_byte="1" `)) {
+        failures.push(`${id}: missing opening <${tag}> header`);
+      }
+      if (!out.endsWith(`</${tag}>`)) {
+        failures.push(`${id}: missing closing </${tag}> (tail=${JSON.stringify(out.slice(-140))})`);
+      }
+      if (out.includes("tool result truncated for read_tool_result")) {
+        failures.push(`${id}: live output carries outer truncation notice`);
+      }
+      if (out.includes("<tool_result_preview") || out.includes("<tool_result_handle>")) {
+        failures.push(`${id}: live output wrapped in nested preview handle`);
+      }
+      const endByte = Number(/end_byte="(\d+)"/.exec(out)?.[1] ?? "-1");
+      if (!(endByte >= 60_000 && endByte < 65_536)) {
+        failures.push(`${id}: expected 60000 <= end_byte < 65536, got ${endByte}`);
+      }
+      if (res !== out) {
+        failures.push(`${id}: resumed output differs from live (live=${outBytes}, resumed=${resBytes})`);
+      }
+      if (resBytes <= 60_000) {
+        failures.push(`${id}: resumed output collapsed to ${resBytes} bytes`);
+      }
+      if (res.includes("<tool_result_preview") || res.includes("<tool_result_handle>")) {
+        failures.push(`${id}: resumed output spawned nested preview handle`);
+      }
+    }
+
+    const saved = savedText(root.home, sessionId);
+    if (saved.includes("result-read_tool_result")) {
+      failures.push("session log contains nested result-read_tool_result handle");
+    }
+    const blobsDir = join(sessionDir(root.home, sessionId), "blobs");
+    for (const hash of readdirSync(blobsDir)) {
+      if (rsHandle.includes(hash) || shHandle.includes(hash)) continue;
+      const size = readFileSync(join(blobsDir, hash)).byteLength;
+      if (size > 65_536) {
+        failures.push(`overflow blob ${hash} is ${size} bytes (> 65536)`);
+      }
+    }
+
+    const desc = typeof byteCountSchema?.description === "string" ? byteCountSchema.description : "";
+    const normalizedDesc = desc.replaceAll(",", "");
+    if (byteCountSchema?.type !== "integer") {
+      failures.push(`byte_count schema type is ${JSON.stringify(byteCountSchema?.type)}`);
+    }
+    if (!normalizedDesc.includes("8192") || !normalizedDesc.includes("65536") || !/default/i.test(desc) || !/max/i.test(desc)) {
+      failures.push(`byte_count schema description missing default 8192 / max 65536: ${JSON.stringify(desc)}`);
+    }
+
+    expect(failures).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result query caps a 60000-byte matching line to a match-centered snippet on result_store and command-replay handles", async () => {
+  const root = createFixtureRoot("rtr-b19b");
+  const tracePath = join(root.root, "trace.log");
+  const needle = "NEEDLE_AT_30K_W11";
+  const suffix = "q".repeat(30_000 - needle.length);
+  writeFileSync(join(root.workspace, "long-60k.txt"), `${"p".repeat(30_000)}${needle}${suffix}\n`);
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(
+    join(root.home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+          enabled: true,
+          environment: {
+            FX_MCP_RESULT_PAD_BYTES: "30000",
+            FX_MCP_RESULT_TEXT: `${needle}${suffix}`,
+          },
+        },
+      },
+    }),
+  );
+
+  let step = 0;
+  let rsQueryLive = "";
+  let shQueryLive = "";
+  let rsQueryResumed = "";
+  let shQueryResumed = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Query cap test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("mcp_open", "toolbox", { open: "mcp_fixture_echo" });
+      case 1:
+        return fakeGatewayToolCall("mcp_run", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "END" } });
+      case 2: {
+        const out = toolResultOutput(body, "mcp_run");
+        const rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(out)?.[1] ?? "";
+        expect(rsHandle).toMatch(/^result-[a-f0-9]{64}\.txt$/);
+        return fakeGatewayToolCall("rs_query", "read_tool_result", { handle: rsHandle, query: needle });
+      }
+      case 3:
+        rsQueryLive = toolResultOutput(body, "rs_query");
+        return fakeGatewayToolCall("sh_long", "shell", {
+          action: "run",
+          command: "cat long-60k.txt",
+          profile: "clean",
+        });
+      case 4: {
+        const parsed = shellResult(body, "sh_long");
+        expect(parsed.exit_code).toBe(0);
+        const shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        return fakeGatewayToolCall("sh_query", "read_tool_result", { handle: shHandle, query: needle });
+      }
+      case 5:
+        shQueryLive = toolResultOutput(body, "sh_query");
+        return fakeGatewayFinalText("B19B_DONE");
+      case 6:
+        rsQueryResumed = toolResultOutput(body, "rs_query");
+        shQueryResumed = toolResultOutput(body, "sh_query");
+        return fakeGatewayFinalText("B19B_RESUMED");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const env = fixtureEnv(root, gateway, tracePath);
+    const first = await runFx(["ask", "--json", "--yolo", "Query long single lines."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = parseAskJson(first.stdout).session_id;
+    expect(sessionId).toBeString();
+
+    const second = await runFx(["ask", "--json", "--yolo", "--resume", sessionId, "Confirm resumed queries."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(second.code, second.stderr).toBe(0);
+
+    const failures: string[] = [];
+    const queryHeader = `query: "${needle}"\n`;
+    for (const [label, tag, out, res] of [
+      ["result_store", "tool_result_query", rsQueryLive, rsQueryResumed],
+      ["command_replay", "command_output_query", shQueryLive, shQueryResumed],
+    ] as const) {
+      const bytes = Buffer.byteLength(out, "utf8");
+      if (bytes > 2_500) failures.push(`${label}: query reply is ${bytes} bytes (> 2500)`);
+      if (!out.startsWith(`<${tag} handle="`)) failures.push(`${label}: missing opening <${tag}>`);
+      if (!out.endsWith(`</${tag}>`)) failures.push(`${label}: missing closing </${tag}>`);
+      if (out.includes("<tool_result_preview") || out.includes("tool result truncated for read_tool_result")) {
+        failures.push(`${label}: query reply wrapped in outer truncation or preview`);
+      }
+      const headerIdx = out.indexOf(queryHeader);
+      if (headerIdx < 0) {
+        failures.push(`${label}: missing query header`);
+      } else {
+        const matchedBody = out.slice(headerIdx + queryHeader.length);
+        const matchIdx = matchedBody.indexOf(needle);
+        if (matchIdx < 0) {
+          failures.push(`${label}: matched body omits needle`);
+        } else {
+          const before = matchedBody.slice(0, matchIdx);
+          const after = matchedBody.slice(matchIdx + needle.length);
+          if (!before.includes("p".repeat(100)) || !after.includes("q".repeat(100))) {
+            failures.push(
+              `${label}: snippet is not match-centered (before_p=${(before.match(/p/g) ?? []).length}, after_q=${(after.match(/q/g) ?? []).length})`,
+            );
+          }
+        }
+      }
+      if (res !== out) {
+        failures.push(`${label}: resumed query reply differs from live (live=${bytes}, resumed=${Buffer.byteLength(res, "utf8")})`);
+      }
+    }
+
+    expect(failures).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result coalesces adjacent stdout lines into a single block on command-replay byte-range reads", async () => {
+  const root = createFixtureRoot("rtr-b19c");
+  const tracePath = join(root.root, "trace.log");
+  const shortLines = Array.from({ length: 100 }, (_, i) => `line-${String(i).padStart(3, "0")}`);
+  const padLines = Array.from({ length: 300 }, (_, i) => `pad-${String(i).padStart(3, "0")}:${"x".repeat(80)}`);
+  writeFileSync(join(root.workspace, "short100.txt"), `${[...shortLines, ...padLines].join("\n")}\n`);
+
+  let step = 0;
+  let shHandle = "";
+  let partialOut = "";
+  let fullOut = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Replay framing test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("sh_short", "shell", {
+          action: "run",
+          command: "cat short100.txt",
+          profile: "clean",
+        });
+      case 1: {
+        const parsed = shellResult(body, "sh_short");
+        expect(parsed.exit_code).toBe(0);
+        shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        return fakeGatewayToolCall("sh_partial", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 2_048,
+        });
+      }
+      case 2:
+        partialOut = toolResultOutput(body, "sh_partial");
+        return fakeGatewayToolCall("sh_full", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 45_000,
+        });
+      case 3:
+        fullOut = toolResultOutput(body, "sh_full");
+        return fakeGatewayFinalText("B19C_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Read short stdout lines."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain("B19C_DONE");
+
+    const failures: string[] = [];
+    if (!partialOut.startsWith(`<command_output handle="${shHandle}" start_byte="1" `) || !partialOut.endsWith("</command_output>")) {
+      failures.push("partial: missing <command_output> wrapper");
+    }
+    const partialOpens = (partialOut.match(/\[stdout\]/g) ?? []).length;
+    const partialCloses = (partialOut.match(/\[\/stdout\]/g) ?? []).length;
+    if (partialOpens !== 1) failures.push(`partial: expected 1 [stdout] block, got ${partialOpens}`);
+    if (partialCloses > 1) failures.push(`partial: expected <= 1 [/stdout] tag, got ${partialCloses}`);
+    for (const marker of ["line-000", "line-050", "line-099"]) {
+      if (!partialOut.includes(marker)) failures.push(`partial: missing ${marker} inside 2048-byte slice`);
+    }
+
+    const fullOpens = (fullOut.match(/\[stdout\]/g) ?? []).length;
+    const fullCloses = (fullOut.match(/\[\/stdout\]/g) ?? []).length;
+    if (fullOpens !== 1 || fullCloses !== 1) {
+      failures.push(`full: expected 1 [stdout] and 1 [/stdout], got open=${fullOpens} close=${fullCloses}`);
+    }
+    const fullEnd = Number(/end_byte="(\d+)"/.exec(fullOut)?.[1] ?? "-1");
+    const fullTotal = Number(/total_bytes="(\d+)"/.exec(fullOut)?.[1] ?? "-2");
+    if (fullEnd !== fullTotal) failures.push(`full: expected end_byte === total_bytes (${fullEnd} vs ${fullTotal})`);
+
+    expect(failures).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result keeps normal 8192-byte and default range reads intact across live calls and resume", async () => {
+  const root = createFixtureRoot("rtr-ctrl-8k");
+  const tracePath = join(root.root, "trace.log");
+  const makeBig = (prefix: string) =>
+    `${Array.from({ length: 220 }, (_, i) => `${prefix}${String(i).padStart(3, "0")}: ${"a".repeat(590)}`).join("\n")}\n`;
+  writeFileSync(join(root.workspace, "big-rs.txt"), makeBig("R"));
+  writeFileSync(join(root.workspace, "big-sh.txt"), makeBig("S"));
+
+  let step = 0;
+  let rsHandle = "";
+  let shHandle = "";
+  let rs8 = "";
+  let rsDefault = "";
+  let sh8 = "";
+  let shDefault = "";
+  let rs8Resumed = "";
+  let sh8Resumed = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Range control test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("rf_big", "read_file", { path: "big-rs.txt" });
+      case 1:
+        rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(toolResultOutput(body, "rf_big"))?.[1] ?? "";
+        return fakeGatewayToolCall("rs_8k", "read_tool_result", { handle: rsHandle, start_byte: 1, byte_count: 8_192 });
+      case 2:
+        rs8 = toolResultOutput(body, "rs_8k");
+        return fakeGatewayToolCall("rs_def", "read_tool_result", { handle: rsHandle, start_byte: 1 });
+      case 3:
+        rsDefault = toolResultOutput(body, "rs_def");
+        return fakeGatewayToolCall("sh_big", "shell", { action: "run", command: "cat big-sh.txt", profile: "clean" });
+      case 4:
+        shHandle = shellResult(body, "sh_big").full_output_handle ?? "";
+        return fakeGatewayToolCall("sh_8k", "read_tool_result", { handle: shHandle, start_byte: 1, byte_count: 8_192 });
+      case 5:
+        sh8 = toolResultOutput(body, "sh_8k");
+        return fakeGatewayToolCall("sh_def", "read_tool_result", { handle: shHandle, start_byte: 1 });
+      case 6:
+        shDefault = toolResultOutput(body, "sh_def");
+        return fakeGatewayFinalText("CTRL_8K_DONE");
+      case 7:
+        rs8Resumed = toolResultOutput(body, "rs_8k");
+        sh8Resumed = toolResultOutput(body, "sh_8k");
+        return fakeGatewayFinalText("CTRL_8K_RESUMED");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const env = fixtureEnv(root, gateway, tracePath);
+    const first = await runFx(["ask", "--json", "--yolo", "Read 8 KiB ranges."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = parseAskJson(first.stdout).session_id;
+    const second = await runFx(["ask", "--json", "--yolo", "--resume", sessionId, "Resume 8 KiB ranges."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(second.code, second.stderr).toBe(0);
+
+    expect(rs8.startsWith(`<tool_result handle="${rsHandle}" start_byte="1" end_byte="8192" total_bytes="`)).toBe(true);
+    expect(rs8.endsWith("</tool_result>")).toBe(true);
+    expect(Buffer.byteLength(rs8, "utf8")).toBeGreaterThan(8_192);
+    expect(Buffer.byteLength(rs8, "utf8")).toBeLessThanOrEqual(8_192 + 512);
+    expect(rsDefault).toBe(rs8);
+    expect(rs8Resumed).toBe(rs8);
+    expect(rs8).not.toContain("<tool_result_preview");
+
+    expect(sh8.startsWith(`<command_output handle="${shHandle}" start_byte="1" end_byte="8192" total_bytes="`)).toBe(true);
+    expect(sh8.endsWith("</command_output>")).toBe(true);
+    expect(Buffer.byteLength(sh8, "utf8")).toBeGreaterThan(8_192);
+    expect(Buffer.byteLength(sh8, "utf8")).toBeLessThanOrEqual(8_192 + 512);
+    expect(shDefault).toBe(sh8);
+    expect(sh8Resumed).toBe(sh8);
+    expect(sh8).not.toContain("<tool_result_preview");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result keeps mixed stdout and stderr separated into distinct stream blocks on command-replay reads", async () => {
+  const root = createFixtureRoot("rtr-ctrl-mixed");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.workspace, "mixed.py"),
+    [
+      "import sys",
+      "sys.stdout.write('MIX_OUT_1\\nMIX_OUT_2\\n'); sys.stdout.flush()",
+      "sys.stderr.write('MIX_ERR_1\\nMIX_ERR_2\\n'); sys.stderr.flush()",
+      "sys.stdout.write('MIX_OUT_3\\nMIX_OUT_4\\n'); sys.stdout.flush()",
+      "sys.stdout.write(('P' * 99 + '\\n') * 200); sys.stdout.flush()",
+    ].join("\n"),
+  );
+
+  let step = 0;
+  let shHandle = "";
+  let out = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Mixed streams test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("sh_mix", "shell", {
+          action: "run",
+          command: "python3 mixed.py",
+          profile: "clean",
+        });
+      case 1:
+        shHandle = shellResult(body, "sh_mix").full_output_handle ?? "";
+        return fakeGatewayToolCall("sh_mix_read", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 45_000,
+        });
+      case 2:
+        out = toolResultOutput(body, "sh_mix_read");
+        return fakeGatewayFinalText("CTRL_MIX_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Read mixed stdout and stderr."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+    expect(out.startsWith(`<command_output handle="${shHandle}" start_byte="1" `)).toBe(true);
+    expect(out.endsWith("</command_output>")).toBe(true);
+    const endByte = Number(/end_byte="(\d+)"/.exec(out)?.[1] ?? "-1");
+    const totalBytes = Number(/total_bytes="(\d+)"/.exec(out)?.[1] ?? "-2");
+    expect(endByte).toBe(totalBytes);
+
+    const stdoutBlocks: string[] = [];
+    const stderrBlocks: string[] = [];
+    for (const match of out.matchAll(/\[(stdout|stderr)\]([\s\S]*?)\[\/\1\]/g)) {
+      if (match[1] === "stdout") stdoutBlocks.push(match[2]!);
+      else stderrBlocks.push(match[2]!);
+    }
+    expect(stdoutBlocks.length).toBeGreaterThanOrEqual(1);
+    expect(stderrBlocks.length).toBeGreaterThanOrEqual(1);
+    const stdoutText = stdoutBlocks.join("");
+    const stderrText = stderrBlocks.join("");
+    for (const marker of ["MIX_OUT_1", "MIX_OUT_2", "MIX_OUT_3", "MIX_OUT_4"]) {
+      expect(stdoutText).toContain(marker);
+      expect(stderrText).not.toContain(marker);
+    }
+    for (const marker of ["MIX_ERR_1", "MIX_ERR_2"]) {
+      expect(stderrText).toContain(marker);
+      expect(stdoutText).not.toContain(marker);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result query returns short matching lines whole on result_store and command-replay handles", async () => {
+  const root = createFixtureRoot("rtr-ctrl-short-query");
+  const tracePath = join(root.root, "trace.log");
+  const rsLine = "SHORT_RS_MATCH_42 alpha beta gamma omega";
+  const shLine = "SHORT_SH_MATCH_99 one two three four";
+  const makeLines = (mid: string) => {
+    const rows = Array.from({ length: 220 }, (_, i) => `row-${String(i).padStart(3, "0")}: ${"m".repeat(590)}`);
+    rows[100] = mid;
+    return `${rows.join("\n")}\n`;
+  };
+  writeFileSync(join(root.workspace, "rs.txt"), makeLines(rsLine));
+  writeFileSync(join(root.workspace, "sh.txt"), makeLines(shLine));
+
+  let step = 0;
+  let rsOut = "";
+  let shOut = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Short query test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("rf_s", "read_file", { path: "rs.txt" });
+      case 1: {
+        const rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(toolResultOutput(body, "rf_s"))?.[1] ?? "";
+        return fakeGatewayToolCall("rs_q", "read_tool_result", { handle: rsHandle, query: "SHORT_RS_MATCH_42" });
+      }
+      case 2:
+        rsOut = toolResultOutput(body, "rs_q");
+        return fakeGatewayToolCall("sh_s", "shell", { action: "run", command: "cat sh.txt", profile: "clean" });
+      case 3: {
+        const shHandle = shellResult(body, "sh_s").full_output_handle ?? "";
+        return fakeGatewayToolCall("sh_q", "read_tool_result", { handle: shHandle, query: "SHORT_SH_MATCH_99" });
+      }
+      case 4:
+        shOut = toolResultOutput(body, "sh_q");
+        return fakeGatewayFinalText("CTRL_SHORT_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Query short matching lines."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(rsOut.startsWith('<tool_result_query handle="')).toBe(true);
+    expect(rsOut.endsWith("</tool_result_query>")).toBe(true);
+    expect(rsOut).toContain(rsLine);
+    expect(Buffer.byteLength(rsOut, "utf8")).toBeLessThan(1_024);
+
+    expect(shOut.startsWith('<command_output_query handle="')).toBe(true);
+    expect(shOut.endsWith("</command_output_query>")).toBe(true);
+    expect(shOut).toContain(shLine);
+    expect(Buffer.byteLength(shOut, "utf8")).toBeLessThan(1_024);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
