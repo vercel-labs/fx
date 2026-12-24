@@ -92,12 +92,11 @@ from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
-    build_control,
+    build_control_and_bitcode,
     build_instrumented,
     check_profile_use_stderr,
     collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
-    emit_bitcode,
     exempt_cold_startup_functions,
     GENERATION_FLAGS,
     instrumentation_argv,
@@ -656,9 +655,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, arguments.target)
     spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel=night.update_channel)
 
-    control = build_control(toolchain, spec, paths)
+    control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
     control_identity = toolchain.platform.read_control_identity(toolchain, control, paths.logs / "control-load-commands.json")
-    bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
 
     copy_file(night.profile, paths.merged_profile, "night's profile", "stale candidate profile")
     for name, path in night.lists.items():
@@ -783,9 +781,8 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
     corpus = load_corpus(arguments.corpus)
     spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel="stable")
 
-    control = build_control(toolchain, spec, paths)
+    control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
     control_identity = toolchain.platform.read_control_identity(toolchain, control, paths.logs / "control-load-commands.json")
-    bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
 
     smoke_profiles = build_instrumented(toolchain, paths, control_identity)
     merge_profile_batch(
