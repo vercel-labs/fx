@@ -1379,6 +1379,7 @@ fn checkOldLoginAccount(
     };
     defer alloc.free(account);
     try mutation.saveOldAccount(alloc, session, account);
+    if (!renewed) oauth_session.noteProcessOldRtUnverified();
     if (check.expectedAccount()) |expected| if (!std.mem.eql(u8, expected, account)) {
         debug_trace.logf("auth", "old login withheld reason=another_account", .{});
         return error.OldFxLoginChanged;

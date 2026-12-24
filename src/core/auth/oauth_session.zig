@@ -683,6 +683,11 @@ const ProcessKey = struct {
     /// while no checked account is known (`old_account == null`), so a rewrite
     /// by another process is not adopted without account proof.
     old_tokens_digest: ?[old_tokens_digest_len]u8 = null,
+    /// True after `checkOldLoginAccount` stamped `fx_account` on an unrotated
+    /// legacy record via `userinfo` (which verifies only the access token, not
+    /// a potentially spliced refresh token); cleared on this process's own save
+    /// or `forgetProcessOldLogin`.
+    old_rt_unverified: bool = false,
     /// The raw team stored in the old record when an entry naming it was first
     /// read without a checked account, kept separate from `old_team` (which
     /// tracks an in-place take).
@@ -842,6 +847,7 @@ fn oldTokensDigest(session: Session) [old_tokens_digest_len]u8 {
 fn clearProcessOldTokensLocked() void {
     if (process_key.old_tokens_digest) |*digest| std.crypto.secureZero(u8, digest);
     process_key.old_tokens_digest = null;
+    process_key.old_rt_unverified = false;
 }
 
 fn noteProcessOldTokens(session: Session) void {
@@ -851,6 +857,23 @@ fn noteProcessOldTokens(session: Session) void {
     defer process_key.mutex.unlock(io);
     if (!sameProcessHome()) return;
     process_key.old_tokens_digest = digest;
+    process_key.old_rt_unverified = false;
+}
+
+pub fn noteProcessOldRtUnverified() void {
+    const io = io_mod.getIo();
+    process_key.mutex.lockUncancelable(io);
+    defer process_key.mutex.unlock(io);
+    if (!sameProcessHome()) return;
+    process_key.old_rt_unverified = true;
+}
+
+fn isProcessOldRtUnverified() bool {
+    const io = io_mod.getIo();
+    process_key.mutex.lockUncancelable(io);
+    defer process_key.mutex.unlock(io);
+    if (!sameProcessHome()) return false;
+    return process_key.old_rt_unverified;
 }
 
 fn processOldTokensMatch(session: Session) bool {
@@ -2207,7 +2230,7 @@ const StoreMutation = union(enum) {
             },
         }
         const tokens_match = processOldTokensMatch(session);
-        check.tokens_changed = !tokens_match;
+        check.tokens_changed = !tokens_match and isProcessOldRtUnverified();
         check.use = checkOldLogin(session.fx_account, check.expectedAccount(), same_team);
         const can_learn = process_account == null and check.expected == null and session.fx_account == null and !oldAccountUncheckable();
         if (check.use != .changed and process_account == null and !tokens_match) {
