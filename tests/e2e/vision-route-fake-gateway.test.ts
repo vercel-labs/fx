@@ -5218,6 +5218,60 @@ describe("provider-scoped image limits", () => {
     }
   }, TIMEOUT * 3);
 
+  test("DeepSeek applies the 15-image 4096px cliff for 14x5000, 15x5000, and 15x4096", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const ds5k = writeDistinctPngs(root.workspace, "ds5k_", 15, solidPng(5000, 5000));
+      const ds4k = writeDistinctPngs(root.workspace, "ds4k_", 15, solidPng(4096, 4096));
+      const runCase = async (names: string[], prefix: string) => {
+        const gateway = startLimitGateway({
+          model: DEEPSEEK_FLASH_MODEL,
+          contextWindow: 200_000,
+          respond: (index) => (index === 0 ? readCalls(names, prefix) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", `Read ${names.length} frames.`], {
+            cwd: root.workspace,
+            env: gateway.env(root.home),
+            timeoutMs: TIMEOUT * 2,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          return { body, sent: nativeFileParts(body).map((part) => part.data.data) };
+        } finally {
+          gateway.stop();
+        }
+      };
+      const fourteen5k = await runCase(ds5k.names.slice(0, 14), "d14");
+      const fifteen5k = await runCase(ds5k.names, "d15");
+      const fifteen4k = await runCase(ds4k.names, "d4k");
+      expect({
+        fourteen5kCount: fourteen5k.sent.length,
+        fourteen5kExact: fourteen5k.sent.every((d, i) => d === ds5k.data[i]),
+        fourteen5kNotSent: fourteen5k.body.includes("not sent"),
+        fifteen5kCount: fifteen5k.sent.length,
+        fifteen5kDroppedOldest: fifteen5k.sent.every((d, i) => d === ds5k.data[i + 1]),
+        fifteen5kCliffNotice: /at most 4096 per side/.test(fifteen5k.body),
+        fifteen4kCount: fifteen4k.sent.length,
+        fifteen4kExact: fifteen4k.sent.every((d, i) => d === ds4k.data[i]),
+        fifteen4kNotSent: fifteen4k.body.includes("not sent"),
+      }).toEqual({
+        fourteen5kCount: 14,
+        fourteen5kExact: true,
+        fourteen5kNotSent: false,
+        fifteen5kCount: 14,
+        fifteen5kDroppedOldest: true,
+        fifteen5kCliffNotice: true,
+        fifteen4kCount: 15,
+        fifteen4kExact: true,
+        fifteen4kNotSent: false,
+      });
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
   test("OpenAI and Gemini send 200 small images and OpenAI retains all 200 after a 201st refusal", async () => {
     const root = createIsolatedRoot();
     const arraysEqual = (left: string[], right: string[]) =>

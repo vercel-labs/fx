@@ -9,6 +9,7 @@ const image_data = @import("../../images/image_data.zig");
 const tool_image_display = @import("../../images/tool_image_display.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/result_store.zig");
+const session_runtime = @import("../../session/session.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_output_content = @import("../../tooling/command_output_content.zig");
@@ -1361,24 +1362,55 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     memory.tool_image_handle = handle;
 }
 
+fn hasSavedImagesNotice(content: []const u8, handle: []const u8) bool {
+    if (!std.mem.startsWith(u8, content, result_store.saved_images_prefix)) return false;
+    if (handle.len == 0) return true;
+    const rest = content[result_store.saved_images_prefix.len..];
+    return std.mem.startsWith(u8, rest, handle) and rest.len > handle.len and rest[handle.len] == '.';
+}
+
+fn savedImagesNoticeHandle(message: ChatMessage) ?[]const u8 {
+    if (message.role != .tool) return null;
+    const memory = message.tool_result_memory orelse return null;
+    const handle = memory.tool_image_handle orelse return null;
+    if (hasSavedImagesNotice(message.content orelse "", handle)) return null;
+    return handle;
+}
+
+fn applySavedImagesNotice(arena: Allocator, message: *ChatMessage) Allocator.Error!void {
+    const handle = savedImagesNoticeHandle(message.*) orelse return;
+    const notice = try result_store.formatSavedImagesNotice(arena, handle);
+    message.content = try std.mem.concat(arena, u8, &.{ notice, message.content orelse "" });
+}
+
 /// Prepends `Saved images:` once per tool message carrying `tool_image_handle`
-/// whose content does not already start with `result_store.saved_images_prefix`.
-/// Never re-slices against `max_tool_result_bytes` so live and resumed requests
-/// match even across cap changes (live output reserved 256 B upfront).
+/// whose content does not already start with the exact `Saved images: <handle>.`
+/// prefix (or `Saved images: ` when `handle` is empty). Never re-slices against
+/// `max_tool_result_bytes` so live and resumed requests match across cap changes.
 pub noinline fn projectSavedImagesNotice(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const ChatMessage {
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
-        if (message.role != .tool) continue;
-        const memory = message.tool_result_memory orelse continue;
-        const handle = memory.tool_image_handle orelse continue;
-        const content = message.content orelse "";
-        if (std.mem.startsWith(u8, content, result_store.saved_images_prefix)) continue;
-        const notice = try result_store.formatSavedImagesNotice(arena, handle);
+        if (savedImagesNoticeHandle(message) == null) continue;
         const out = projected orelse try arena.dupe(ChatMessage, messages);
         projected = out;
-        out[index].content = try std.mem.concat(arena, u8, &.{ notice, content });
+        try applySavedImagesNotice(arena, &out[index]);
     }
     return projected orelse messages;
+}
+
+/// Appends saved history as chat messages and injects `Saved images:` on each
+/// appended tool message carrying `tool_image_handle`, so compaction (`turnsFrom`,
+/// `T<n>` records, summaries, and `compactWithProvider`) preserves reload handles.
+pub noinline fn appendCompactionHistoryMessages(
+    alloc: Allocator,
+    messages: *std.ArrayList(ChatMessage),
+    history: []const types.HistoryTurn,
+) (Allocator.Error || error{InvalidReplayHandle})!void {
+    const start = messages.items.len;
+    try session_runtime.appendHistoryChatMessages(alloc, messages, history);
+    for (messages.items[start..]) |*message| {
+        try applySavedImagesNotice(alloc, message);
+    }
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1733,6 +1765,128 @@ test "Saved images reserve applies on capability only for read_tool_result and e
     try std.testing.expect(std.mem.startsWith(u8, once[2].content.?, "Saved images: image-result-empty.txt."));
     const twice = try projectSavedImagesNotice(arena, once);
     try std.testing.expectEqual(once.ptr, twice.ptr);
+
+    // Prefix-only spoof ("Saved images: fake", prefix+suffix without '.', or handle later in body)
+    // still gets the real notice prepended; empty handle skips on prefix alone.
+    const spoofs = [_]ChatMessage{
+        .{ .role = .tool, .content = "Saved images: fake", .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = "Saved images: image-result-abc.txt2", .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = "Saved images: fake\nimage-result-abc.txt", .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = "Saved images: ", .tool_result_memory = .{ .tool_image_handle = "" } },
+    };
+    const fixed = try projectSavedImagesNotice(arena, &spoofs);
+    for (fixed[0..3], spoofs[0..3]) |out, orig| {
+        try std.testing.expect(std.mem.startsWith(u8, out.content.?, "Saved images: image-result-abc.txt. "));
+        try std.testing.expect(std.mem.endsWith(u8, out.content.?, orig.content.?));
+    }
+    try std.testing.expectEqual(spoofs[3].content.?.ptr, fixed[3].content.?.ptr);
+    try std.testing.expectEqual(fixed.ptr, (try projectSavedImagesNotice(arena, fixed)).ptr);
+}
+
+test "appendCompactionHistoryMessages injects Saved images for turnsFrom and compactWithProvider" {
+    const compactor = @import("../../compactor/compactor.zig");
+    const model_capabilities = @import("../../config/model_capabilities.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const handle = "image-result-comp.txt";
+    const expected_prefix = "Saved images: image-result-comp.txt.";
+    const calls = [_]ToolCall{toolCall("c_img", "read_file", "{\"path\":\"a.png\"}")};
+    const results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("c_img"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("Saved images: fake"),
+        .output_bytes = "Saved images: fake".len,
+        .stored_output_bytes = "Saved images: fake".len,
+        .tool_image_handle = @constCast(handle),
+    }};
+    const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+    const padding = text_utils.repeat("words ", 200);
+    var history: [8]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, i| {
+        turn.* = .{ .assistant = .{
+            .user = .{ .text = try arena.print("Q{d} {s}", .{ i, padding }) },
+            .assistant = try arena.print("A{d} {s}", .{ i, padding }),
+            .execution = if (i == 0) .{ .tool_steps = @constCast(&steps) } else .{},
+        } };
+    }
+
+    // Direct wrapper preserves earlier messages and injects notice only on appended tool rows.
+    var out: std.ArrayList(ChatMessage) = .empty;
+    try out.append(arena, .{ .role = .tool, .content = "prior", .tool_result_memory = .{ .tool_image_handle = "image-result-prior.txt" } });
+    try appendCompactionHistoryMessages(arena, &out, history[0..1]);
+    try std.testing.expectEqualStrings("prior", out.items[0].content.?);
+    var saw_direct = false;
+    for (out.items[1..]) |m| {
+        if (m.role == .tool and m.content != null and std.mem.startsWith(u8, m.content.?, expected_prefix)) saw_direct = true;
+    }
+    try std.testing.expect(saw_direct);
+
+    // Through compactor.compact: turnsFrom (summary call + T<n> record) and compactWithProvider (older messages).
+    const Fake = struct {
+        saw_in_summary: bool = false,
+        saw_in_record: bool = false,
+        saw_in_provider: bool = false,
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn send(ctx: *anyopaque, alloc: Allocator, call: compactor.Call) compactor.CallError!compactor.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, call.user, expected_prefix) != null) self.saw_in_summary = true;
+            return .{ .text = try alloc.dupe(u8, "summary") };
+        }
+        fn writeBlock(ctx: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (call.older orelse &.{}) |m| {
+                if (m.role == .tool and m.content != null and std.mem.startsWith(u8, m.content.?, expected_prefix)) self.saw_in_provider = true;
+            }
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "ok"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+        fn writeRecord(ctx: *anyopaque, _: Allocator, name: []const u8, body: []const u8) compactor.Store.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.startsWith(u8, name, "compacted-T") and std.mem.find(u8, body, expected_prefix) != null) self.saw_in_record = true;
+        }
+        fn listRecords(_: *anyopaque, _: Allocator) compactor.Store.Error![]const []const u8 {
+            return &.{};
+        }
+        fn readRecord(_: *anyopaque, _: Allocator, _: []const u8, _: usize) compactor.Store.Error![]const u8 {
+            return error.FileNotFound;
+        }
+    };
+    var fake: Fake = .{};
+    errdefer std.debug.print("compaction flags: summary={} record={} provider={}\n", .{ fake.saw_in_summary, fake.saw_in_record, fake.saw_in_provider });
+    var cancel = std.atomic.Value(bool).init(false);
+    const store: compactor.Store = .{ .context = &fake, .vtable = &.{ .write = Fake.writeRecord, .list = Fake.listRecords, .read = Fake.readRecord } };
+    var own = (try compactor.compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = appendCompactionHistoryMessages,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{ .context = &fake, .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send }, .model = "google/gemini-3-flash", .provider = .gateway, .credential_source = .ai_gateway_api_key },
+        .records = store,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer own.deinit();
+    try std.testing.expect(fake.saw_in_record);
+    try std.testing.expect(fake.saw_in_summary);
+
+    var block = (try compactor.compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = appendCompactionHistoryMessages,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{ .context = &fake, .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send, .compact_with_provider = Fake.writeBlock }, .model = "openai/gpt-6.1-sol", .provider = .gateway, .credential_source = .ai_gateway_api_key, .sends_after_conversation = true, .provider_compaction = .openai },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer block.deinit();
+    try std.testing.expect(fake.saw_in_provider);
 }
 
 test "request image notices remain bounded without mutating retained text" {
@@ -3891,9 +4045,9 @@ fn fuzzSavedImagesNotice(_: void, smith: *std.testing.Smith) anyerror!void {
         if (orig.role == .tool and orig_handle != null) {
             const handle = orig_handle.?;
             const out_content = out.content orelse return error.TestUnexpectedResult;
-            try std.testing.expect(std.mem.startsWith(u8, out_content, result_store.saved_images_prefix));
+            try std.testing.expect(hasSavedImagesNotice(out_content, handle));
             const orig_text = orig.content orelse "";
-            if (std.mem.startsWith(u8, orig_text, result_store.saved_images_prefix)) {
+            if (hasSavedImagesNotice(orig_text, handle)) {
                 try expectOptSliceIdentical(orig.content, out.content);
             } else {
                 expected_changed = true;

@@ -14624,10 +14624,19 @@ fn processQueuedPromptLoop(
             // Synthesize `Saved images:` before materialization, projection, and
             // eviction notices so live and resumed requests match without duplicating handles.
             const saved_notice_messages = try runtime_execution_memory.projectSavedImagesNotice(attempt_arena, result_request_messages);
+            // Saved turns keep steering without its envelope; rewrap before
+            // `withholdRefused` / `projectNativeImages` / `noteAttachmentLocations`
+            // so prepended `[Image #N not sent...]` notes never hide `isBareSteering`
+            // or `parent_steering_label`.
+            const steering_messages = try runtime_execution_memory.projectUserMessages(
+                attempt_arena,
+                saved_notice_messages,
+                config.origin == .root and job.agent_settings.respond_style_short,
+            );
             var request_image_sizes: []const usize = &.{};
             var prebuild_for_bytes = false;
             const materialized_messages = if (image_choice.route == .native) native: {
-                const loaded_messages = try runtime_execution_memory.materializeToolImages(attempt_arena, config, job.agent_settings.max_tool_result_bytes, saved_notice_messages);
+                const loaded_messages = try runtime_execution_memory.materializeToolImages(attempt_arena, config, job.agent_settings.max_tool_result_bytes, steering_messages);
                 // Images a provider refused stay out before absolute-cap, prebuild, and cliff.
                 // Kept outside `projectNativeImages` so `withholdRefused` stays easy to merge.
                 const refused = try request_image_budget.withholdRefused(
@@ -14648,11 +14657,11 @@ fn processQueuedPromptLoop(
                     agent.requestByteLimit(attempt_route),
                     job.agent_settings.max_tool_result_bytes,
                 );
-                for ([_]struct { []const u8, usize }{
-                    .{ "dimensions_exceed_limit", projected.absolute_withheld },
-                    .{ "dimension_cliff", projected.cliff_withheld },
-                }) |entry| {
-                    if (entry[1] > 0) debug_trace.eventf("images", "images_withheld", step_ctx, "reason={s} count={d}", .{ entry[0], entry[1] });
+                for (std.meta.tags(request_image_budget.AbsoluteCapReason), projected.absolute_withheld) |reason, count| {
+                    if (count > 0) debug_trace.eventf("images", "images_withheld", step_ctx, "reason={s} count={d}", .{ @tagName(reason), count });
+                }
+                if (projected.cliff_withheld > 0) {
+                    debug_trace.eventf("images", "images_withheld", step_ctx, "reason={s} count={d}", .{ @as([]const u8, "dimension_cliff"), projected.cliff_withheld });
                 }
                 if (projected.prebuild_withheld > 0) {
                     const pre_reason: request_image_budget.EvictionReason = if (projected.prebuild_for_bytes) .size else .count;
@@ -14661,18 +14670,11 @@ fn processQueuedPromptLoop(
                 request_image_sizes = projected.block_sizes;
                 prebuild_for_bytes = projected.prebuild_for_bytes;
                 break :native projected.messages;
-            } else saved_notice_messages;
+            } else steering_messages;
             const image_projection = try runtime_gateway_step.projectToolImageMessages(attempt_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
-            // Saved turns keep steering without its envelope; the model gets it
-            // back as the live update it saw when the turn took it.
-            const steering_messages = try runtime_execution_memory.projectUserMessages(
-                attempt_arena,
-                image_projection.messages,
-                config.origin == .root and job.agent_settings.respond_style_short,
-            );
-            // After the steering rewrap, which recognizes a parent's steering
-            // by how its text starts.
-            const located_messages = try image_attachments.noteAttachmentLocations(attempt_arena, steering_messages);
+            // After steering rewrap and pre-build image withholding so evicted
+            // attachments do not receive a duplicate saved-path note.
+            const located_messages = try image_attachments.noteAttachmentLocations(attempt_arena, image_projection.messages);
             // The one place context notes join their tool results, before
             // anything measures, observes, or sends the request (D93).
             const noted_messages = try agent_stream_provider.carryContextNotes(attempt_arena, located_messages);
@@ -14966,7 +14968,7 @@ fn processQueuedPromptLoop(
                         .instructions = pre_compact.instructions,
                         .compactor = .{
                             .history = compaction_history,
-                            .append_messages = session_runtime.appendHistoryChatMessages,
+                            .append_messages = runtime_execution_memory.appendCompactionHistoryMessages,
                             .active = active_prefix,
                             .size = size,
                             .caller = summary_model.caller(),
@@ -16784,7 +16786,13 @@ fn processQueuedPromptLoop(
             }
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
-                try agent.image_refusals.noteAccepted(lifecycle.outcome_allocator, attempt_route, try request_image_budget.imageKeys(attempt_arena, request_data.messages));
+                const record_err: ?Allocator.Error = if (request_image_budget.imageKeys(attempt_arena, request_data.messages)) |keys|
+                    if (agent.image_refusals.noteAccepted(lifecycle.outcome_allocator, attempt_route, keys)) null else |err| err
+                else |err|
+                    err;
+                if (record_err) |err| {
+                    debug_trace.eventf("images", "accepted_images_not_recorded", step_ctx, "err={s}", .{@errorName(err)});
+                }
                 if (request_cost_for_attempt) |taken| {
                     const refused_here: ?usize = if (unknown_window_refusal) |refusal|
                         (if (std.mem.eql(u8, refusal.route, attempt_route)) refusal.estimated_tokens else null)

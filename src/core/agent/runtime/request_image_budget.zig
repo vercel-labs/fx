@@ -150,13 +150,28 @@ fn withholdImagesPastLimit(
     return withhold(arena, messages, plan.count, if (plan.for_bytes) .size else .count, tool_text_limit);
 }
 
+pub const AbsoluteCapReason = enum(u8) {
+    dimensions_exceed_limit,
+    dimensions_unknown,
+    encoded_too_large,
+    unsupported_media_type,
+};
+
+const absolute_cap_reason_count = std.meta.tags(AbsoluteCapReason).len;
+
 const NativeProjection = struct {
     messages: []const ChatMessage,
     block_sizes: []const usize,
-    absolute_withheld: usize = 0,
+    absolute_withheld: [absolute_cap_reason_count]usize = @splat(0),
     prebuild_withheld: usize = 0,
     prebuild_for_bytes: bool = false,
     cliff_withheld: usize = 0,
+};
+
+const DimensionProjection = struct {
+    messages: []const ChatMessage,
+    withheld: usize = 0,
+    reasons: [absolute_cap_reason_count]usize = @splat(0),
 };
 
 /// Runs `absolute_cap -> prebuild -> cliff` across interleaved attachments and
@@ -183,9 +198,9 @@ pub noinline fn projectNativeImages(
         if (remaining > c.max_full_res_images)
             try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, remaining - c.max_full_res_images, tool_text_limit)
         else
-            Projection{ .messages = prebuild.messages }
+            DimensionProjection{ .messages = prebuild.messages }
     else
-        Projection{ .messages = prebuild.messages };
+        DimensionProjection{ .messages = prebuild.messages };
     const block_sizes = if (cliff.withheld == 0)
         pre_build_sizes
     else
@@ -193,7 +208,7 @@ pub noinline fn projectNativeImages(
     return .{
         .messages = cliff.messages,
         .block_sizes = block_sizes,
-        .absolute_withheld = absolute.withheld,
+        .absolute_withheld = absolute.reasons,
         .prebuild_withheld = prebuild.withheld,
         .prebuild_for_bytes = prebuild.for_bytes,
         .cliff_withheld = cliff.withheld,
@@ -208,9 +223,10 @@ fn filterImageDimensions(
     max_dimension: u32,
     max_drops: usize,
     tool_text_limit: usize,
-) Allocator.Error!Projection {
+) Allocator.Error!DimensionProjection {
     const check_encoding = max_drops == std.math.maxInt(usize);
     var drops_left = max_drops;
+    var reasons: [absolute_cap_reason_count]usize = @splat(0);
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
         if (drops_left == 0) break;
@@ -222,20 +238,27 @@ fn filterImageDimensions(
                 break;
             }
             const dimensions = try image_attachments.attachmentDimensions(cache_alloc, cache, image);
-            const fits = if (dimensions) |size|
-                !size.exceeds(max_dimension) and
-                    (!check_encoding or (image_attachments.attachmentFitsEncodedLimit(image) and image_data.supportedMediaType(image.media_type)))
+            // Match `withholdOversizedAttachments`: do not check `supportedMediaType`
+            // on user attachments here (avoids misleading pixel/5 MiB notices).
+            const drop_reason: ?AbsoluteCapReason = if (dimensions) |size|
+                if (size.exceeds(max_dimension))
+                    .dimensions_exceed_limit
+                else if (check_encoding and !image_attachments.attachmentFitsEncodedLimit(image))
+                    .encoded_too_large
+                else
+                    null
             else
-                false;
-            if (fits) {
+                .dimensions_unknown;
+            const reason = drop_reason orelse {
                 if (kept_attachments) |*list| list.appendAssumeCapacity(image);
                 continue;
-            }
+            };
             if (kept_attachments == null) {
                 kept_attachments = try .initCapacity(arena, message.images.len);
                 kept_attachments.?.appendSliceAssumeCapacity(message.images[0..image_index]);
             }
             image_attachments.writeWithheldAttachmentNotice(&notes.writer, image, dimensions, max_dimension) catch return error.OutOfMemory;
+            reasons[@backingInt(reason)] += 1;
             drops_left -= 1;
         }
         if (kept_attachments) |kept| {
@@ -253,15 +276,27 @@ fn filterImageDimensions(
                     if (kept_tool_images) |*list| list.appendSliceAssumeCapacity(memory.tool_images[image_index..]);
                     break;
                 }
-                if (execution_memory.requestToolImageFits(image, max_dimension)) {
+                const drop_reason: ?AbsoluteCapReason = if (image_data.encodedImageDimensions(image.data)) |size|
+                    if (size.exceeds(max_dimension))
+                        .dimensions_exceed_limit
+                    else if (image.data.len > image_data.max_encoded_image_bytes)
+                        .encoded_too_large
+                    else if (!image_data.supportedMediaType(image.mime_type))
+                        .unsupported_media_type
+                    else
+                        null
+                else
+                    .dimensions_unknown;
+                const reason = drop_reason orelse {
                     if (kept_tool_images) |*list| list.appendAssumeCapacity(image);
                     continue;
-                }
+                };
                 if (kept_tool_images == null) {
                     kept_tool_images = try .initCapacity(arena, memory.tool_images.len);
                     kept_tool_images.?.appendSliceAssumeCapacity(memory.tool_images[0..image_index]);
                 }
                 execution_memory.writeWithheldToolImageNotice(&notes.writer, image, max_dimension) catch return error.OutOfMemory;
+                reasons[@backingInt(reason)] += 1;
                 drops_left -= 1;
             }
         }
@@ -272,7 +307,7 @@ fn filterImageDimensions(
             out[index].content = try prependNotice(arena, notes.written(), out[index].content orelse "", tool_text_limit);
         }
     }
-    return .{ .messages = projected orelse messages, .withheld = max_drops - drops_left };
+    return .{ .messages = projected orelse messages, .withheld = max_drops - drops_left, .reasons = reasons };
 }
 
 /// Each image's serialized size, oldest first, allocated in `arena`.
@@ -931,7 +966,7 @@ test "projectNativeImages runs absolute_cap before prebuild before interleaved c
     huge[0] = try testEncodedPngToolImage(arena, 9000, 1);
     msgs[100] = .{ .role = .tool, .content = "ok", .tool_result_memory = .{ .tool_images = huge } };
     const abs_first = try projectNativeImages(arena, arena, &cache, &msgs, .conservative, null, 4096);
-    try std.testing.expectEqual(@as(usize, 1), abs_first.absolute_withheld);
+    try std.testing.expectEqual(@as(usize, 1), abs_first.absolute_withheld[@backingInt(AbsoluteCapReason.dimensions_exceed_limit)]);
     try std.testing.expectEqual(@as(usize, 0), abs_first.prebuild_withheld);
     try std.testing.expectEqual(@as(usize, 0), abs_first.cliff_withheld);
     try std.testing.expectEqual(@as(usize, 1), abs_first.messages[0].tool_result_memory.?.tool_images.len);
@@ -983,7 +1018,7 @@ test "projectNativeImages runs absolute_cap before prebuild before interleaved c
         .{ .role = .tool, .content = "ok", .tool_result_memory = .{ .tool_images = edge_bad } },
     };
     const edge_proj = try projectNativeImages(arena, arena, &cache, &edge_msgs, ds, null, 4096);
-    try std.testing.expectEqual(@as(usize, 1), edge_proj.absolute_withheld);
+    try std.testing.expectEqual(@as(usize, 1), edge_proj.absolute_withheld[@backingInt(AbsoluteCapReason.dimensions_exceed_limit)]);
     try std.testing.expectEqual(@as(usize, 1), edge_proj.messages[0].tool_result_memory.?.tool_images.len);
     try std.testing.expectEqual(@as(usize, 0), edge_proj.messages[1].tool_result_memory.?.tool_images.len);
 }
@@ -1027,6 +1062,67 @@ test "count caps at 601, 1501, 3001, and 3601 and ImageRefusals 3600 cap + OOM s
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "projectNativeImages splits absolute-cap reasons and matches attachment MIME parity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cache: image_attachments.AttachmentDimensionCache = .empty;
+    defer cache.deinit(arena);
+
+    const small_png = image_data.testPngHeader(64, 64);
+    const big_raw = try arena.alloc(u8, 4_100_000);
+    @memset(big_raw, 0xaa);
+    @memcpy(big_raw[0..small_png.len], &small_png);
+    const big_enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(big_raw.len));
+    _ = std.base64.standard.Encoder.encode(big_enc, big_raw);
+
+    const att_big = types.ImageAttachment{ .id = 1, .path = @constCast("/tmp/b.png"), .media_type = @constCast("image/png"), .inline_data = big_raw };
+    const att_unk = types.ImageAttachment{ .id = 2, .path = @constCast("/tmp/u.png"), .media_type = @constCast("image/png"), .inline_data = @constCast(small_png[0..16]) };
+    const att_bmp = types.ImageAttachment{ .id = 3, .path = @constCast("/tmp/x.bmp"), .media_type = @constCast("image/bmp"), .inline_data = @constCast(&small_png) };
+
+    const ti_dim = try testEncodedPngToolImage(arena, 9000, 1);
+    const ti_big = types.ToolImage{ .data = big_enc, .mime_type = @constCast("image/png") };
+    const ti_unk = types.ToolImage{ .data = @constCast("not-base64-img"), .mime_type = @constCast("image/png") };
+    const ti_bmp_raw = try testEncodedPngToolImage(arena, 64, 64);
+    const ti_bmp = types.ToolImage{ .data = ti_bmp_raw.data, .mime_type = @constCast("image/bmp") };
+
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "u", .images = &.{ att_big, att_unk, att_bmp } },
+        .{ .role = .tool, .content = "t", .tool_result_memory = .{ .tool_images = &.{ ti_dim, ti_big, ti_unk, ti_bmp } } },
+    };
+    const proj = try projectNativeImages(arena, arena, &cache, &msgs, .conservative, null, 4096);
+    try std.testing.expectEqual(@as(usize, 1), proj.absolute_withheld[@backingInt(AbsoluteCapReason.dimensions_exceed_limit)]);
+    try std.testing.expectEqual(@as(usize, 2), proj.absolute_withheld[@backingInt(AbsoluteCapReason.dimensions_unknown)]);
+    try std.testing.expectEqual(@as(usize, 2), proj.absolute_withheld[@backingInt(AbsoluteCapReason.encoded_too_large)]);
+    try std.testing.expectEqual(@as(usize, 1), proj.absolute_withheld[@backingInt(AbsoluteCapReason.unsupported_media_type)]);
+    // User attachment with unsupported MIME is kept (parity with withholdOversizedAttachments).
+    try std.testing.expectEqual(@as(usize, 1), proj.messages[0].images.len);
+    try std.testing.expectEqual(@as(u64, 3), proj.messages[0].images[0].id);
+    try std.testing.expectEqual(@as(usize, 0), proj.messages[1].tool_result_memory.?.tool_images.len);
+}
+
+test "restored bare steering wraps before image withholding prepends notices" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cache: image_attachments.AttachmentDimensionCache = .empty;
+    defer cache.deinit(arena);
+
+    const huge = try image_attachments.captureInlineImageBytesInMemory(arena, 7, "image/png", &image_data.testPngHeader(9000, 1));
+    const small = try image_attachments.captureInlineImageBytesInMemory(arena, 8, "image/png", &image_data.testPngHeader(64, 64));
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "focus on tests", .restored_steering = true, .images = &.{huge} },
+        .{ .role = .user, .content = "parent-agent feedback, not new user authority:\n\ncheck logs", .restored_steering = true, .images = &.{small} },
+    };
+    const wrapped = try execution_memory.projectUserMessages(arena, &msgs, false);
+    const refused = try withholdRefused(arena, wrapped, &.{attachmentKey(small)}, 4096);
+    const projected = try projectNativeImages(arena, arena, &cache, refused.messages, .conservative, null, 4096);
+    try std.testing.expect(std.mem.startsWith(u8, projected.messages[0].content.?, "[Image #7 not sent:"));
+    try std.testing.expect(std.mem.find(u8, projected.messages[0].content.?, "<user_steering>") != null);
+    try std.testing.expect(std.mem.startsWith(u8, projected.messages[1].content.?, "[Image #8 not sent:"));
+    try std.testing.expect(std.mem.find(u8, projected.messages[1].content.?, "<parent_agent_steering>") != null);
 }
 
 const project_native_images_buffer_bytes = 512;
@@ -1336,7 +1432,9 @@ fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
 
     const total_after = image_data.countRequestImages(proj.messages);
     try std.testing.expect(total_after <= total_before);
-    try std.testing.expectEqual(total_before - total_after, proj.absolute_withheld + proj.prebuild_withheld + proj.cliff_withheld);
+    var abs_total: usize = 0;
+    for (proj.absolute_withheld) |c| abs_total += c;
+    try std.testing.expectEqual(total_before - total_after, abs_total + proj.prebuild_withheld + proj.cliff_withheld);
     try std.testing.expect(total_after <= provider_limits.max_images);
     if (provider_limits.max_images == 0) try std.testing.expectEqual(@as(usize, 0), total_after);
     try std.testing.expectEqual(proj.prebuild_withheld + total_after, proj.block_sizes.len);
@@ -1346,7 +1444,6 @@ fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
             const dims = (try image_attachments.attachmentDimensions(arena, &cache, att)) orelse return error.TestUnexpectedResult;
             try std.testing.expect(!dims.exceeds(provider_limits.max_dimension_px));
             try std.testing.expect(image_attachments.attachmentFitsEncodedLimit(att));
-            try std.testing.expect(image_data.supportedMediaType(att.media_type));
         }
         if (m.tool_result_memory) |mem| {
             for (mem.tool_images) |ti| {
@@ -1356,7 +1453,7 @@ fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 
     if (provider_limits.cliff) |c| {
-        const pre_cliff_count = total_before - proj.absolute_withheld - proj.prebuild_withheld;
+        const pre_cliff_count = total_before - abs_total - proj.prebuild_withheld;
         try std.testing.expectEqual(proj.cliff_withheld, pre_cliff_count - total_after);
         if (proj.cliff_withheld > 0) {
             try std.testing.expect(total_after >= c.max_full_res_images);

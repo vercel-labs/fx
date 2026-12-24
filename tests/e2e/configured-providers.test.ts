@@ -4293,4 +4293,58 @@ describe("a custom connection as a run's choice", () => {
       });
     } finally { f.close(); }
   }, 60_000);
+
+  test("DeepSeek flash sends 21 oversized 2500x2500 images over anthropic-messages and openai-responses", async () => {
+    const model = "deepseek-v4.1-flash";
+    const base = solidPng(2500, 2500);
+    const protocols = [
+      {
+        protocol: "anthropic-messages" as const,
+        fake: messagesFake,
+        countImages: (body: { messages: Array<{ content?: unknown }> }) =>
+          body.messages
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<{ type?: string }>)
+            .filter((p) => p.type === "image").length,
+      },
+      {
+        protocol: "openai-responses" as const,
+        fake: responsesFake,
+        countImages: (body: { input: Array<{ content?: unknown }> }) =>
+          body.input
+            .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as Array<{ type?: string }>)
+            .filter((p) => p.type === "input_image").length,
+      },
+    ];
+    const results: Record<string, { count: number; notSent: boolean }> = {};
+    for (const { protocol, fake, countImages } of protocols) {
+      const f = fixture(undefined, { [fake.path]: (body) => fake.completion(body.model, "ALL_SEEN") });
+      try {
+        f.settings.providers.local.protocol = protocol;
+        f.settings.providers.local.model_metadata = {
+          [model]: { context_window: 200_000, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true },
+        } as typeof f.settings.providers.local.model_metadata;
+        f.settings.models.local = model;
+        f.save();
+        const paths = Array.from({ length: 21 }, (_, index) => {
+          const p = join(f.workspace, `ds-${index + 1}.png`);
+          writeFileSync(p, paddedPng(base, index + 1));
+          return p;
+        });
+        const env = { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" };
+        const res = await runFx(
+          ["ask", "--json", "--no-save", ...paths.flatMap((p) => ["--image", p]), "Count these DeepSeek images."],
+          { cwd: f.workspace, env, timeoutMs: 30_000 },
+        );
+        expect(res.code, `${protocol}: ${res.stdout}${res.stderr}`).toBe(0);
+        const sent = f.requests.filter((r) => r.path === fake.path);
+        expect(sent, protocol).toHaveLength(1);
+        const raw = JSON.stringify(sent[0]!.body);
+        results[protocol] = { count: countImages(sent[0]!.body), notSent: raw.includes("not sent") };
+      } finally { f.close(); }
+    }
+    expect(results).toEqual({
+      "anthropic-messages": { count: 21, notSent: false },
+      "openai-responses": { count: 21, notSent: false },
+    });
+  }, 60_000);
 });
