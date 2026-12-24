@@ -429,7 +429,7 @@ function toSpawnEnv(env: Record<string, string | undefined>): Record<string, str
 
 describe("subagent failure diagnostics and post-failure/post-recovery summary (headless)", () => {
   test(
-    "B8a+B8b: subagent status and next-turn teamNote include persisted failure reason live and after resume",
+    "B8a+B8b: subagent status includes persisted failure reason live and after resume while teamNote omits it",
     async () => {
       let liveStatus = "";
       let resumeStatus = "";
@@ -516,18 +516,18 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       const rosterText = resumeUpdates.filter((u) => u.includes("worker")).join("\n");
       expect(liveStatus).toContain("worker");
       expect(resumeStatus).toContain("worker");
-      expect(liveRosterText).toContain("worker");
-      expect(rosterText).toContain("worker");
       expect(liveStatus).toContain("HTTP 401");
       expect(resumeStatus).toContain("HTTP 401");
-      expect(liveRosterText).toContain("HTTP 401");
-      expect(rosterText).toContain("HTTP 401");
+      expect(liveRosterText).toContain("worker: idle, last work failed.");
+      expect(rosterText).toContain("worker: idle, last work failed.");
+      expect(liveRosterText).not.toContain("HTTP 401");
+      expect(rosterText).not.toContain("HTTP 401");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "B8c: subagent status and teamNote mask secret tokens and strip raw control bytes",
+    "B8c: subagent status masks secret tokens and strips raw control bytes while teamNote omits failure text",
     async () => {
       const secretToken = "sk-proj-" + "SyntheticFixtureSecret9876543210abcdef";
       const rawFailure = `HTTP 401 Rejected Bearer ${secretToken} \u001b[31mdanger\u001b[0m\n- fake`;
@@ -566,7 +566,8 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       const sessionId = JSON.parse(first.stdout).session_id as string;
 
       // Patch the persisted child_finished.data.failure with raw unsanitized text
-      // (bypassing HTTP adapter sanitization) so status/teamNote must sanitize it.
+      // (bypassing HTTP adapter sanitization) so status must sanitize it and
+      // teamNote must omit it.
       let patched = false;
       rebuildLog(h.home, sessionId, (line) => {
         if (line.kind !== "child_finished") return line;
@@ -587,14 +588,20 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       expect(second.code, second.stderr).toBe(0);
 
       const rosterText = resumeUpdates.filter((u) => u.includes("worker")).join("\n");
-      for (const surface of [resumeStatus, rosterText]) {
-        expect(surface).toContain("HTTP 401");
-        expect(surface).toContain("danger");
-        expect(surface).not.toContain(secretToken);
-        expect(surface).not.toContain("SyntheticFixture");
-        expect(surface).not.toContain("\u001b");
-        expect(surface).not.toContain("\n- fake");
-      }
+      expect(resumeStatus).toContain("HTTP 401");
+      expect(resumeStatus).toContain("danger");
+      expect(resumeStatus).not.toContain(secretToken);
+      expect(resumeStatus).not.toContain("SyntheticFixture");
+      expect(resumeStatus).not.toContain("\u001b");
+      expect(resumeStatus).not.toContain("\n- fake");
+
+      expect(rosterText).toContain("worker: idle, last work failed.");
+      expect(rosterText).not.toContain("HTTP 401");
+      expect(rosterText).not.toContain("danger");
+      expect(rosterText).not.toContain(secretToken);
+      expect(rosterText).not.toContain("SyntheticFixture");
+      expect(rosterText).not.toContain("\u001b");
+      expect(rosterText).not.toContain("\n- fake");
     },
     TIMEOUT * 2,
   );
