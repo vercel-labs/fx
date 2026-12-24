@@ -3253,6 +3253,8 @@ fn agentShellWriteLeaseSessionId(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
+    // libfx's kernel never registers `.terminal` tools (`allowsNativeTools()` is false).
+    if (comptime build_options.libfx_kernel) return null;
     const tool = registry.lookup(call.name) orelse return null;
     if (tool.executor_kind != .terminal or
         !std.mem.eql(u8, tool.name, "shell")) return null;
@@ -3450,6 +3452,10 @@ fn repair_builtin_tool_calls(
     decode_ctx: tool_dispatch.DispatchContext,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
+    // libfx's kernel leaves out built-in tools (`builtin_tools == false`); host tools
+    // skip repair (`checksTool`), and `providerProjection(web_search)` has no path fields
+    // and accepts every JSON object through `host_tool_runtime.decode`.
+    if (comptime build_options.libfx_kernel) return source;
     if (!attempt_eligible) return source;
     var repaired: ?[]ToolCall = null;
     for (source, 0..) |call, index| {
@@ -7724,6 +7730,8 @@ fn yieldTurn(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     trace_ctx: TraceContext,
 ) bool {
+    // libfx's kernel never sets `yield_flag` or `mark_turn_yielded` (`src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return false;
     // The turn's start capture is saved first (D98), so the record and the
     // marker after it stay the turn's newest items (`interruptedRequest`).
     if (deps.start_workspace_capture) |capture| capture(deps.ctx, false, .settle);
@@ -7749,7 +7757,7 @@ fn yieldTurn(
 /// those builds leave the hold and its cancel out
 /// (`sdk/tests/package-size-ceilings.json`).
 inline fn holdForRestart(deps: *const AgentRuntimeDeps) AgentRuntimeDeps.RestartHoldEnd {
-    if (comptime host_target.is_wasm) return .stop;
+    if (comptime host_target.is_wasm or build_options.libfx) return .stop;
     const hold = deps.hold_for_restart orelse return .stop;
     return hold(deps.ctx);
 }
@@ -10807,6 +10815,8 @@ const PromptReturn = struct {
     /// whole when it can, or else as a copy, as `copy` allows. Returns what
     /// went back, now or earlier in the turn.
     fn giveBack(self: PromptReturn, job: QueuedPrompt, answered_nothing: bool, copy: Copy) Outcome {
+        // libfx's kernel has no composer and leaves `give_back_prompt`/`copy_prompt_back` null.
+        if (comptime build_options.libfx_kernel) return .kept;
         if (!answered_nothing) return if (self.finalization.given_back) .given_back else .kept;
         if (self.giveBackWhole(job)) return .given_back;
         return if (self.copyBack(job, copy)) .copied else .kept;
@@ -10816,6 +10826,7 @@ const PromptReturn = struct {
     /// (`givesPromptBack`). Returns whether it went back, now or earlier in
     /// the turn.
     fn giveBackWhole(self: PromptReturn, job: QueuedPrompt) bool {
+        if (comptime build_options.libfx_kernel) return false;
         if (self.finalization.given_back) return true;
         if (!givesPromptBack(job, self.origin)) return false;
         const give_back = self.deps.give_back_prompt orelse return false;
@@ -10833,6 +10844,7 @@ const PromptReturn = struct {
     /// Puts a copy of the person's prompt in the composer, as fx did before
     /// prompts went back whole. The text goes without its images.
     fn copyBack(self: PromptReturn, job: QueuedPrompt, copy: Copy) bool {
+        if (comptime build_options.libfx_kernel) return false;
         if (self.finalization.prompt_copied) return true;
         if (self.origin != .root or job.author != .user) return false;
         if (copy != .provider_switch and job.resumed.checkpoint != null) return false;

@@ -377,6 +377,8 @@ pub const TurnFinalizationGuard = struct {
         self: *TurnFinalizationGuard,
         session_id: []const u8,
     ) Allocator.Error!void {
+        // libfx's kernel never registers `.terminal` tools (`allowsNativeTools()` is false).
+        if (comptime build_options.libfx_kernel) return;
         for (self.agent_terminal_leases.items) |tracked| {
             if (std.mem.eql(u8, tracked, session_id)) return;
         }
@@ -389,6 +391,7 @@ pub const TurnFinalizationGuard = struct {
         self: *TurnFinalizationGuard,
         session_id: []const u8,
     ) void {
+        if (comptime build_options.libfx_kernel) return;
         for (self.agent_terminal_leases.items, 0..) |tracked, index| {
             if (!std.mem.eql(u8, tracked, session_id)) continue;
             const removed = self.agent_terminal_leases.swapRemove(index);
@@ -398,6 +401,7 @@ pub const TurnFinalizationGuard = struct {
     }
 
     fn cleanup_agent_terminal_leases(self: *TurnFinalizationGuard) void {
+        if (comptime build_options.libfx_kernel) return;
         for (self.agent_terminal_leases.items) |session_id| {
             self.deps.release_agent_terminal_lease(
                 self.deps.ctx,
@@ -418,6 +422,7 @@ pub const TurnFinalizationGuard = struct {
     /// so its interruption is not counted as the user's. The host is asked at most
     /// once per finish, while the turn is still the active one.
     fn endsByUserCancel(self: *TurnFinalizationGuard, outcome: types.TurnPresentationOutcome) bool {
+        if (comptime build_options.libfx_kernel) return false;
         if (outcome != .interrupted) return false;
         const explicit = self.deps.turn_ends_by_explicit_cancel orelse return false;
         return explicit(self.deps.ctx, self.turn_id);
@@ -426,10 +431,12 @@ pub const TurnFinalizationGuard = struct {
     /// Whether the turn's end must stop the commands steering moved to the
     /// background: only when the user cancelled it.
     fn stops_steering_detached_commands(self: *TurnFinalizationGuard, ended_by_user: bool) bool {
+        if (comptime build_options.libfx_kernel) return false;
         return ended_by_user and self.deps.stop_steering_detached_commands != null;
     }
 
     fn stop_steering_detached_commands(self: *TurnFinalizationGuard) void {
+        if (comptime build_options.libfx_kernel) return;
         const stop = self.deps.stop_steering_detached_commands orelse return;
         stop(self.deps.ctx, self.turn_id) catch |err| {
             debug_trace.logf(

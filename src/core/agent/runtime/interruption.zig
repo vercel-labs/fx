@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const lifecycle_hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -193,6 +194,8 @@ pub fn persistInterruptedWaitTurnOnce(
 /// What the person's cancel of this turn decided its "Cancelled" line asks,
 /// so the saved turn shows the same line on resume.
 fn cancelQuestion(hooks: *const AgentRuntimeDeps, finalization: *const TurnFinalizationGuard) types.CancelQuestion {
+    // libfx's kernel leaves `cancel_question` null (`src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return .ask;
     const decided = hooks.cancel_question orelse return .ask;
     return decided(hooks.ctx, finalization.turn_id);
 }
@@ -268,13 +271,15 @@ fn persistInterruptedTurnWithPresentation(
     )) null else partial_assistant;
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
-    if (finalization.hasRecordedSearches()) {
-        const folded = try finalization.foldRecordedSearches(std.heap.c_allocator, &full_execution, full_execution);
-        if (folded.consumed_prefix.len > 0) if (effective_partial_assistant) |partial| {
-            if (std.mem.startsWith(u8, partial, folded.consumed_prefix)) {
-                effective_partial_assistant = if (partial.len == folded.consumed_prefix.len) null else partial[folded.consumed_prefix.len..];
-            }
-        };
+    if (comptime !build_options.libfx) {
+        if (finalization.hasRecordedSearches()) {
+            const folded = try finalization.foldRecordedSearches(std.heap.c_allocator, &full_execution, full_execution);
+            if (folded.consumed_prefix.len > 0) if (effective_partial_assistant) |partial| {
+                if (std.mem.startsWith(u8, partial, folded.consumed_prefix)) {
+                    effective_partial_assistant = if (partial.len == folded.consumed_prefix.len) null else partial[folded.consumed_prefix.len..];
+                }
+            };
+        }
     }
     const execution = try finalization.persistedExecution(projection_arena.allocator(), full_execution);
     terminal_materializing.* = true;
