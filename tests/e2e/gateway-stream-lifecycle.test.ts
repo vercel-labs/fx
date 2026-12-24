@@ -22321,4 +22321,353 @@ describe("parallel tool batch execution", () => {
     }
     expect(observed).toEqual(expected);
   }, 90_000);
+
+  test("fuzzes seeded mixed parallel batches across modes and chunked SSE (0x5eed7401)", async () => {
+    const SEED = 0x5eed7401;
+    let state = SEED >>> 0;
+    const nextUint32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const nextInt = (bound: number): number => nextUint32() % bound;
+    const encoder = new TextEncoder();
+
+    const chunkedToolCallsReply = (
+      calls: Array<{ id: string; name: string; input: Record<string, unknown> }>,
+    ): Response => {
+      const events: object[] = [];
+      for (const call of calls) {
+        if (nextInt(2) === 0) {
+          events.push({
+            type: "tool-call",
+            toolCallId: call.id,
+            toolName: call.name,
+            input: call.input,
+          });
+        } else {
+          const json = JSON.stringify(call.input);
+          const parts = 1 + nextInt(Math.min(4, Math.max(1, json.length)));
+          const cuts = new Set<number>([0, json.length]);
+          while (cuts.size < parts + 1 && json.length > 1) {
+            cuts.add(1 + nextInt(json.length - 1));
+          }
+          const sorted = [...cuts].sort((a, b) => a - b);
+          events.push({ type: "tool-input-start", id: call.id, toolName: call.name });
+          for (let i = 0; i < sorted.length - 1; i += 1) {
+            events.push({
+              type: "tool-input-delta",
+              id: call.id,
+              delta: json.slice(sorted[i]!, sorted[i + 1]!),
+            });
+          }
+          events.push({ type: "tool-input-end", id: call.id });
+          events.push({
+            type: "tool-call",
+            toolCallId: call.id,
+            toolName: call.name,
+            input: call.input,
+          });
+        }
+      }
+      events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      const payload = encoder.encode(
+        `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
+      );
+      const chunks: Uint8Array[] = [];
+      for (let offset = 0; offset < payload.length; ) {
+        const size = 1 + nextInt(29);
+        chunks.push(payload.subarray(offset, Math.min(payload.length, offset + size)));
+        offset += size;
+      }
+      let cursor = 0;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (cursor >= chunks.length) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunks[cursor++]!);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+
+    type PlannedCall = {
+      id: string;
+      name: string;
+      input: Record<string, unknown>;
+      mutating: boolean;
+      expectedType: "text" | "error-text";
+      expectedSubstrings: string[];
+      writeFile?: { path: string; content: string };
+      editFile?: { path: string; before: string; after: string };
+    };
+    type ToolKind = "read_file" | "glob_files" | "grep_files" | "write_file" | "edit_file" | "subagent";
+    const allKinds: readonly ToolKind[] = [
+      "read_file",
+      "glob_files",
+      "grep_files",
+      "write_file",
+      "edit_file",
+      "subagent",
+    ];
+    const readOnlyKinds: readonly ToolKind[] = ["read_file", "glob_files", "grep_files", "subagent"];
+    const mutatingKinds: readonly ToolKind[] = ["write_file", "edit_file"];
+    // `--no-save` runs without a saved-session subagent host, so subagent calls still traverse
+    // `leadingParallelGroup` and `subagent.decode` before failing with `host_unavailable`.
+    const subagentShapes: ReadonlyArray<Record<string, unknown>> = [
+      { action: "status" },
+      { action: "status", agent: "worker-a" },
+      { action: "status", agent: "worker-b" },
+      { request: { action: "status" } },
+      { request: { action: "status", agent: "worker-a" } },
+    ];
+
+    const plan: ReadonlyArray<{ mode: "auto" | "yolo" | "ask"; mutations: "mixed" | "none" | "require" }> = [
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "none" },
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "require" },
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "none" },
+      { mode: "auto", mutations: "mixed" },
+      { mode: "yolo", mutations: "mixed" },
+      { mode: "ask", mutations: "require" },
+    ];
+
+    const makeCall = (batchIndex: number, callIndex: number, kind: ToolKind): PlannedCall => {
+      const id = `b${batchIndex}_c${callIndex}`;
+      switch (kind) {
+        case "read_file": {
+          const slot = nextInt(3);
+          return {
+            id,
+            name: "read_file",
+            input: { path: `seed-${slot}.txt` },
+            mutating: false,
+            expectedType: "text",
+            expectedSubstrings: [`SEED_NEEDLE_${slot}`],
+          };
+        }
+        case "glob_files": {
+          if (nextInt(2) === 0) {
+            return {
+              id,
+              name: "glob_files",
+              input: { pattern: "seed-*.txt" },
+              mutating: false,
+              expectedType: "text",
+              expectedSubstrings: ["seed-0.txt", "seed-1.txt", "seed-2.txt"],
+            };
+          }
+          return {
+            id,
+            name: "glob_files",
+            input: { pattern: "seed-1.txt" },
+            mutating: false,
+            expectedType: "text",
+            expectedSubstrings: ["seed-1.txt"],
+          };
+        }
+        case "grep_files": {
+          const slot = nextInt(3);
+          return {
+            id,
+            name: "grep_files",
+            input: { pattern: `SEED_NEEDLE_${slot}` },
+            mutating: false,
+            expectedType: "text",
+            expectedSubstrings: [`seed-${slot}.txt`, `SEED_NEEDLE_${slot}`],
+          };
+        }
+        case "write_file": {
+          const path = `w_${batchIndex}_${callIndex}.txt`;
+          const content = `WRITTEN_${batchIndex}_${callIndex}\n`;
+          return {
+            id,
+            name: "write_file",
+            input: { path, content },
+            mutating: true,
+            expectedType: "text",
+            expectedSubstrings: [],
+            writeFile: { path, content },
+          };
+        }
+        case "edit_file": {
+          const path = `e_${batchIndex}_${callIndex}.txt`;
+          const before = `BEFORE_${batchIndex}_${callIndex}\n`;
+          const after = `AFTER_${batchIndex}_${callIndex}\n`;
+          return {
+            id,
+            name: "edit_file",
+            input: {
+              path,
+              old_string: `BEFORE_${batchIndex}_${callIndex}`,
+              new_string: `AFTER_${batchIndex}_${callIndex}`,
+            },
+            mutating: true,
+            expectedType: "text",
+            expectedSubstrings: [],
+            editFile: { path, before, after },
+          };
+        }
+        case "subagent": {
+          const input = subagentShapes[nextInt(subagentShapes.length)]!;
+          return {
+            id,
+            name: "subagent",
+            input,
+            mutating: false,
+            expectedType: "error-text",
+            expectedSubstrings: ['"error_code":"host_unavailable"'],
+          };
+        }
+      }
+    };
+
+    const seenKinds = new Set<string>();
+    let askBlockedCount = 0;
+    let askCleanCount = 0;
+    let parallelGroupStarts = 0;
+
+    for (let batchIndex = 0; batchIndex < plan.length; batchIndex += 1) {
+      const { mode, mutations } = plan[batchIndex]!;
+      const count = 2 + nextInt(4);
+      const pool = mutations === "none" ? readOnlyKinds : allKinds;
+      const kinds: ToolKind[] = Array.from({ length: count }, () => pool[nextInt(pool.length)]!);
+      if (mutations === "require" && !kinds.some((kind) => kind === "write_file" || kind === "edit_file")) {
+        kinds[nextInt(count)] = mutatingKinds[nextInt(mutatingKinds.length)]!;
+      }
+      const calls = kinds.map((kind, callIndex) => makeCall(batchIndex, callIndex, kind));
+      for (const call of calls) seenKinds.add(call.name);
+      const hasMutation = calls.some((call) => call.mutating);
+
+      const root = createFixtureRoot(`fuzz-par-${batchIndex}-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      for (let slot = 0; slot < 3; slot += 1) {
+        writeFileSync(join(root.workspace, `seed-${slot}.txt`), `SEED_NEEDLE_${slot}\n`);
+      }
+      for (const call of calls) {
+        if (call.editFile) {
+          writeFileSync(join(root.workspace, call.editFile.path), call.editFile.before);
+        }
+      }
+
+      let step2Body: string | null = null;
+      const gateway = startToolGateway((body) => {
+        if (hasCurrentToolResult(body, calls[0]!.id)) {
+          step2Body = body;
+          return fakeGatewayFinalText(`FUZZ_BATCH_DONE_${batchIndex}_${mode}`);
+        }
+        return chunkedToolCallsReply(
+          calls.map((call) => ({ id: call.id, name: call.name, input: call.input })),
+        );
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--no-save", `--${mode}`, "--", `Run seeded batch ${batchIndex}.`],
+          {
+            cwd: root.workspace,
+            env: parallelEnv(root, gateway, tracePath),
+            timeoutMs: 20_000,
+          },
+        );
+        expect(result.timedOut, `batch ${batchIndex} (${mode}) timed out`).toBe(false);
+        expect(result.signal, `batch ${batchIndex} (${mode}) signal`).toBeNull();
+        const parsed = parseAskJson(result.stdout);
+        const traceText = readTrace(tracePath);
+        const traceLines = traceText.split("\n");
+        const parallelEvents = readParallelEvents(tracePath);
+
+        if (mode === "ask") {
+          expect(
+            parallelEvents.filter((event) => event.kind === "read_only"),
+            `batch ${batchIndex} (ask) ran read_only in parallel`,
+          ).toHaveLength(0);
+        }
+
+        const activeGroups: Array<{ kind: string; count: number }> = [];
+        for (const event of parallelEvents) {
+          if (event.phase === "start") {
+            parallelGroupStarts += 1;
+            activeGroups.push({ kind: event.kind, count: event.count });
+          } else {
+            expect(activeGroups.pop(), `batch ${batchIndex} unpaired finish`).toEqual({
+              kind: event.kind,
+              count: event.count,
+            });
+          }
+        }
+        expect(activeGroups, `batch ${batchIndex} unclosed start`).toEqual([]);
+
+        if (mode === "ask" && hasMutation) {
+          askBlockedCount += 1;
+          expect(result.code, `batch ${batchIndex} (ask blocked)`).toBe(1);
+          expect(parsed.exit_code).toBe(1);
+          expect(parsed.error).toBe("NonInteractivePermissionRequired");
+          expect(step2Body).toBeNull();
+          expect(gateway.requests).toHaveLength(1);
+          for (const call of calls) {
+            if (call.writeFile) {
+              expect(existsSync(join(root.workspace, call.writeFile.path))).toBe(false);
+            }
+            if (call.editFile) {
+              expect(readFileSync(join(root.workspace, call.editFile.path), "utf8")).toBe(call.editFile.before);
+            }
+            if (call.mutating) {
+              expect(
+                traceLines.some(
+                  (line) => line.includes("event=execution_start") && line.includes(`call_id=${call.id}`),
+                ),
+              ).toBe(false);
+            }
+          }
+        } else {
+          if (mode === "ask") askCleanCount += 1;
+          expect(result.code, `batch ${batchIndex} (${mode}) stderr=${result.stderr}`).toBe(0);
+          expect(parsed.exit_code).toBe(0);
+          expect(gateway.requests).toHaveLength(2);
+          expect(step2Body).not.toBeNull();
+          const toolResults = gatewayRequest(step2Body!).prompt
+            .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+            .filter(
+              (part): part is Record<string, unknown> =>
+                typeof part === "object" && part !== null && (part as Record<string, unknown>).type === "tool-result",
+            );
+          expect(toolResults.map((part) => [part.toolCallId, part.toolName])).toEqual(
+            calls.map((call) => [call.id, call.name]),
+          );
+          for (const call of calls) {
+            expect(toolResultType(step2Body!, call.id), `batch ${batchIndex} ${call.id}`).toBe(call.expectedType);
+            const output = toolResultOutput(step2Body!, call.id);
+            for (const needle of call.expectedSubstrings) {
+              expect(output, `batch ${batchIndex} ${call.id}`).toContain(needle);
+            }
+            if (call.writeFile) {
+              expect(readFileSync(join(root.workspace, call.writeFile.path), "utf8")).toBe(call.writeFile.content);
+            }
+            if (call.editFile) {
+              expect(readFileSync(join(root.workspace, call.editFile.path), "utf8")).toBe(call.editFile.after);
+            }
+          }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(seenKinds.size).toBe(allKinds.length);
+    expect(askBlockedCount).toBeGreaterThanOrEqual(2);
+    expect(askCleanCount).toBeGreaterThanOrEqual(2);
+    expect(parallelGroupStarts).toBeGreaterThan(0);
+  }, 40_000);
 });
