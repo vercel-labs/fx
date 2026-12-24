@@ -24,6 +24,9 @@ const HistoryTurn = types.HistoryTurn;
 /// room the request aims for: at most this share of the usable input, and at
 /// most half of the compaction point.
 const after_percent: usize = 20;
+/// Share of the post-compaction conversation room that a split turn's kept
+/// suffix may use when retaining steps before its newest one.
+const kept_step_percent: usize = 40;
 /// The latest turns a compaction keeps unchanged when they fit.
 const max_kept_turns: usize = 4;
 
@@ -317,12 +320,16 @@ const Recent = struct { cut: types.ContextHistoryCut, tokens: usize = 0 };
 /// never shortened.
 ///
 /// With a nonzero `open_target`, the last of `history` is a turn in progress
-/// (`keptSteps`): when it does not fit whole, only its newest step stays and
-/// no older turn does. So does the only raw turn when nothing newer stays.
+/// (`keptSteps`): when it does not fit whole, a bounded suffix of its newest
+/// steps stays within `@min(target, step_target)` (with its newest step allowed
+/// up to `@max(target, open_target)`) and no older turn does. So does the only
+/// raw turn when nothing newer stays, without the `open_target` boost when
+/// already finished.
 fn selectRecentContext(
     history: []const HistoryTurn,
     target: usize,
     open_target: usize,
+    step_target: usize,
     input_capacity: ?usize,
     provider: ?model_provider.ProviderSelection,
     max_turns: usize,
@@ -337,11 +344,11 @@ fn selectRecentContext(
         if (turn == .compacted_summary) continue;
         raw_count -= 1;
         // The turn in progress, or the only raw turn left with nothing newer
-        // kept, keeps its newest step when it cannot stay whole, so a
-        // compaction always has something to compact.
+        // kept, keeps a bounded suffix of its newest steps when it cannot stay
+        // whole, so a compaction always has something to compact.
         const in_progress = open_target > 0 and index + 1 == history.len;
         if (in_progress or (turns_used == 0 and raw_count == 0)) {
-            const steps = keptSteps(turn, raw_count, target, if (in_progress) open_target else 0, input_capacity, provider);
+            const steps = keptSteps(turn, raw_count, target, if (in_progress) open_target else 0, step_target, input_capacity, provider);
             if (steps.tokens == 0) return selected;
             selected = steps;
             if (steps.cut.tool_steps > 0 or steps.cut.steering > 0) return selected;
@@ -360,17 +367,22 @@ fn selectRecentContext(
 
 /// What stays of `turn`, the turn in progress or the only raw turn left, and
 /// the `raw_index`th raw turn: all of it when it fits `target` and an older
-/// raw turn is left to compact, else only its newest step. In a turn in
-/// progress that step holds results the model has not answered yet, so it
-/// stays within `open_target`, the room after compaction, even past
+/// raw turn is left to compact, else a suffix starting from its newest step. In
+/// a turn in progress that newest step holds results the model has not answered
+/// yet, so it stays within `open_target`, the room after compaction, even past
 /// `target`; summarized, its results would reach the model only as notes. A
-/// newest step past that, or as large as `input_capacity`, keeps nothing
-/// (tokens 0). A turn without steps is only its messages, which stay.
+/// newest step past `@max(target, open_target)`, or as large as
+/// `input_capacity`, keeps nothing (tokens 0). Earlier steps are prepended
+/// while the suffix stays within `@min(target, step_target)` and strictly below
+/// `input_capacity`, stopping before step 0 on the oldest raw turn so a
+/// compaction always has something to compact. A turn without steps is only its
+/// messages, which stay.
 fn keptSteps(
     turn: HistoryTurn,
     raw_index: usize,
     target: usize,
     open_target: usize,
+    step_target: usize,
     input_capacity: ?usize,
     provider: ?model_provider.ProviderSelection,
 ) Recent {
@@ -383,21 +395,41 @@ fn keptSteps(
         if (whole >= capacity) return nothing;
         return .{ .cut = .{ .turns = raw_index }, .tokens = whole };
     }
-    const newest = execution.tool_steps.len - 1;
-    var cost = textTokens(parts.user) +| textTokens(parts.reply) +| replay_tokens(parts.replay, provider) +| 8 +|
-        executionStepTokens(execution.tool_steps[newest], provider);
-    var steering = execution.steering.len;
-    while (steering > 0 and execution.steering[steering - 1].after_tool_step_count >= newest) {
-        steering -= 1;
-        cost +|= textTokens(execution.steering[steering].text);
-        if (execution.steering[steering].assistant_prefix) |prefix| cost +|= textTokens(prefix);
+    const step_budget = @min(target, step_target);
+    var base = textTokens(parts.user) +| textTokens(parts.reply) +| replay_tokens(parts.replay, provider) +| 8;
+    var steering_index = execution.steering.len;
+    var note_index = execution.context_notes.len;
+    var step_index = execution.tool_steps.len;
+    var selected = nothing;
+    var selected_any = false;
+    while (step_index > 0) {
+        step_index -= 1;
+        if (selected_any and raw_index == 0 and step_index == 0) break;
+        var cost = base +| executionStepTokens(execution.tool_steps[step_index], provider);
+        var next_steering = steering_index;
+        while (next_steering > 0 and execution.steering[next_steering - 1].after_tool_step_count >= step_index) {
+            next_steering -= 1;
+            cost +|= textTokens(execution.steering[next_steering].text);
+            if (execution.steering[next_steering].assistant_prefix) |prefix| cost +|= textTokens(prefix);
+        }
+        // A cut here keeps the notes at and after this boundary (D93), scanning
+        // in step order to match `history_range.coveredContextNotes`.
+        while (note_index > 0 and execution.context_notes[note_index - 1].after_tool_step_count >= step_index) {
+            note_index -= 1;
+            cost +|= textTokens(execution.context_notes[note_index].text);
+        }
+        const next_total = selected.tokens +| cost;
+        if (!selected_any) {
+            if (next_total > @max(target, open_target) or next_total >= capacity) return nothing;
+        } else if (next_total > step_budget or next_total >= capacity) {
+            break;
+        }
+        selected = .{ .cut = .{ .turns = raw_index, .tool_steps = step_index, .steering = next_steering }, .tokens = next_total };
+        selected_any = true;
+        steering_index = next_steering;
+        base = 0;
     }
-    // A cut here keeps the notes at and after this boundary (D93).
-    for (execution.context_notes) |note| {
-        if (note.after_tool_step_count >= newest) cost +|= textTokens(note.text);
-    }
-    if (cost > @max(target, open_target) or cost >= capacity) return nothing;
-    return .{ .cut = .{ .turns = raw_index, .tool_steps = newest, .steering = steering }, .tokens = cost };
+    return selected;
 }
 
 const TurnParts = struct {
@@ -512,8 +544,9 @@ pub fn chooseEverything(
 
 /// Splits the context: the newest turns stay unchanged, at most
 /// `max_kept_turns` of them within `kept_tokens`; everything older is
-/// compacted. The newest step of the turn in progress, `active`, may use
-/// `room`, the room after compaction, instead (`selectRecentContext`).
+/// compacted. When a turn splits, earlier steps share `kept_step_percent` of
+/// `room` (clamped by `kept_tokens`), while the newest step of the turn in
+/// progress, `active`, may use `room` itself (`selectRecentContext`).
 /// `kept_tokens == 0` keeps nothing.
 fn split(
     arena: Allocator,
@@ -530,7 +563,7 @@ fn split(
     const recent: Recent = if (kept_tokens == 0)
         .{ .cut = .{ .turns = history_range.rawHistoryTurnCount(combined.items) } }
     else
-        selectRecentContext(combined.items, kept_tokens, if (active != null) room else 0, input_capacity, route, max_kept_turns);
+        selectRecentContext(combined.items, kept_tokens, if (active != null) room else 0, percentOf(room, kept_step_percent), input_capacity, route, max_kept_turns);
     var cut = recent.cut;
     if (active) |turn| {
         // The unfinished turn lives outside `history`; compacting all of it
@@ -665,14 +698,15 @@ test "retained context budgets provider replay on completed exchanges" {
     } }};
     // Counted for the model that wrote it, the replay makes the turn larger
     // than the kept budget, so all of it is compacted.
+    const step_target = percentOf(5_990, kept_step_percent);
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
-    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 0, step_target, 119_808, same_model, max_kept_turns).cut);
     // Another model never receives it, so the steps are small. As the only
-    // turn, its newest step stays and the ones before it are compacted, so
-    // the compaction has something to compact.
+    // turn, its newest steps stay within the step budget and step 0 is
+    // compacted, so the compaction has something to compact.
     const other_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/other" };
-    const kept = selectRecentContext(&history, 5_990, 0, 119_808, other_model, max_kept_turns);
-    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 2 }, kept.cut);
+    const kept = selectRecentContext(&history, 5_990, 0, step_target, 119_808, other_model, max_kept_turns);
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, kept.cut);
     try testing.expect(kept.tokens > 0 and kept.tokens <= 5_990);
 }
 
@@ -685,10 +719,10 @@ test "retained context budgets replay on standalone assistant replies" {
     const history = [_]HistoryTurn{ .{ .assistant = turn }, .{ .assistant = turn }, .{ .assistant = turn } };
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
     // Each turn's replay is past the kept budget, so none stays.
-    try testing.expectEqual(@as(usize, 3), selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut.turns);
+    try testing.expectEqual(@as(usize, 3), selectRecentContext(&history, 5_990, 0, 0, 119_808, same_model, max_kept_turns).cut.turns);
     // Within a budget for two of them, the two newest stay.
     const one = turnTokens(history[0], same_model);
-    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, one * 2, 0, 119_808, same_model, max_kept_turns).cut.turns);
+    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, one * 2, 0, 0, 119_808, same_model, max_kept_turns).cut.turns);
 }
 
 test "retained context keeps or compacts a parallel tool exchange whole without shortening results" {
@@ -711,11 +745,11 @@ test "retained context keeps or compacts a parallel tool exchange whole without 
     };
     // Room for both results keeps the current turn; the oldest turn is
     // always compacted.
-    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, 0, null, selection, max_kept_turns).cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, 0, 0, null, selection, max_kept_turns).cut);
     // Too little room for both compacts the exchange whole, never one result
     // of it, and so does a model that could not take it.
-    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, 0, null, selection, max_kept_turns));
-    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 0, 10_000, selection, max_kept_turns));
+    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, 0, 0, null, selection, max_kept_turns));
+    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 0, 0, 10_000, selection, max_kept_turns));
     try testing.expectEqualStrings(body, results[0].output);
     try testing.expectEqualStrings(body, results[1].output);
 }
@@ -724,8 +758,8 @@ test "retained context keeps at most the requested number of turns" {
     var history: [6]HistoryTurn = undefined;
     for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
     // The oldest turn is always compacted.
-    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, 0, null, selection, 6).cut.turns);
-    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, 0, null, selection, 4).cut.turns);
+    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, 0, 0, null, selection, 6).cut.turns);
+    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, 0, 0, null, selection, 4).cut.turns);
 }
 
 test "automatic compaction starts at the configured share of usable input" {
@@ -957,7 +991,7 @@ const crowded_turn_size: Size = .{
     .correction = .{ .estimated = 53_494, .measured = 66_650 },
 };
 
-test "a turn in progress that does not fit whole keeps only its newest step" {
+test "a turn in progress whose newest step exceeds the step budget keeps only its newest step" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -965,8 +999,9 @@ test "a turn in progress that does not fit whole keeps only its newest step" {
     try testing.expect(turnTokens(.{ .assistant = active }, selection) > long_turn_size.keptTokens());
     const window = (try choose(arena, &.{}, active, long_turn_size, selection, .{})).?;
     // Its newest step stays word for word; the steps before it are
-    // compacted, though some would fit the kept turns' room, so the
-    // compaction frees as much room as before.
+    // compacted because the newest step alone exceeds the 40% share of the
+    // room after compaction, even though earlier steps would fit the kept
+    // turns' room.
     try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 12 }, window.cut);
     const kept_steps = window.kept[0].assistant.execution.tool_steps;
     try testing.expectEqual(@as(usize, 1), kept_steps.len);
@@ -1043,6 +1078,258 @@ test "only the newest step of a turn in progress gets the room after compaction,
     // The finished turn is past the kept turns' room, so it is compacted
     // whole.
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 2 }, window.cut);
+}
+
+fn uniformToolSteps(arena: Allocator, count: usize, output: []const u8) ![]types.ToolExecutionStep {
+    const steps = try arena.alloc(types.ToolExecutionStep, count);
+    for (steps, 0..) |*step, index| {
+        const id = try arena.print("step-{d}", .{index});
+        const calls = try arena.alloc(types.ToolCall, 1);
+        calls[0] = .{ .id = id, .name = "read_file", .arguments_json = "{}" };
+        const results = try arena.alloc(types.PersistedToolResult, 1);
+        results[0] = .{
+            .tool_call_id = id,
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast(output),
+            .output_bytes = output.len,
+            .stored_output_bytes = output.len,
+        };
+        step.* = .{ .tool_calls = calls, .tool_results = results };
+    }
+    return steps;
+}
+
+fn roomForStepBudget(budget: usize) usize {
+    return @divCeil(budget * 100, 40);
+}
+
+test "compaction step tail keeps multiple recent steps within 40 percent of room on a later active turn" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = text_utils.repeat("step output token ", 150);
+    const steps = try uniformToolSteps(arena, 6, body);
+    const step_cost = executionStepTokens(steps[0], selection);
+    for (steps) |step| try testing.expectEqual(step_cost, executionStepTokens(step, selection));
+    const active = types.AssistantHistoryTurn{
+        .user = .{ .text = @constCast("inspect each file") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+    const base = textTokens(active.user.text) + 8;
+    const whole = turnTokens(.{ .assistant = active }, selection);
+    const history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier request") },
+        .assistant = @constCast("earlier answer"),
+    } }};
+    // Both target and full room can hold 5 of 6 steps, while 40% of room holds
+    // exactly 3 steps plus turn base.
+    const want_three = base + 3 * step_cost;
+    const room = roomForStepBudget(want_three);
+    const target = whole - 1;
+    try testing.expect(percentOf(room, 40) == want_three);
+    try testing.expect(base + 5 * step_cost <= target);
+    try testing.expect(base + 5 * step_cost <= room);
+    const kept_three = try split(arena, &history, active, target, room, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1, .tool_steps = 3 }, kept_three.cut);
+    try testing.expectEqual(want_three, kept_three.kept_used);
+    try testing.expectEqual(@as(usize, 3), kept_three.kept[0].assistant.execution.tool_steps.len);
+    // One fewer token in the 40% share drops the third-newest step.
+    try testing.expect(percentOf(room - 1, 40) == want_three - 1);
+    const kept_two = try split(arena, &history, active, target, room - 1, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1, .tool_steps = 4 }, kept_two.cut);
+    try testing.expectEqual(base + 2 * step_cost, kept_two.kept_used);
+    // Public `choose` applies the same 40% share of `conversationTokens`.
+    const size: Size = .{
+        .compact_at_tokens = room * 2,
+        .usable_tokens = room * 5,
+        .fixed_tokens = 0,
+        .request_tokens = room * 2,
+    };
+    const more_steps = try uniformToolSteps(arena, 9, body);
+    const large_active = types.AssistantHistoryTurn{
+        .user = active.user,
+        .assistant = active.assistant,
+        .execution = .{ .tool_steps = more_steps },
+    };
+    try testing.expect(turnTokens(.{ .assistant = large_active }, selection) > size.keptTokens());
+    const chosen = (try choose(arena, &history, large_active, size, selection, .{})).?;
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1, .tool_steps = 6 }, chosen.cut);
+    try testing.expectEqual(want_three, chosen.kept_used);
+}
+
+test "compaction step tail guards step zero on a lone turn and omits open boost when finished" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = text_utils.repeat("lone turn data ", 120);
+    const steps = try uniformToolSteps(arena, 4, body);
+    const step_cost = executionStepTokens(steps[0], selection);
+    const turn = types.AssistantHistoryTurn{
+        .user = .{ .text = @constCast("work alone") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+    const base = textTokens(turn.user.text) + 8;
+    const huge = base + 20 * step_cost;
+    // Active lone turn: even when every step fits 40% of room, step 0 stays in `older`.
+    const active_all = try split(arena, &.{}, turn, huge, roomForStepBudget(huge), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 1 }, active_all.cut);
+    try testing.expectEqual(base + 3 * step_cost, active_all.kept_used);
+    try testing.expectEqual(@as(usize, 1), active_all.older[0].assistant.execution.tool_steps.len);
+    // Active lone turn with room for 2 steps stops at the 40% share.
+    const active_two = try split(arena, &.{}, turn, huge, roomForStepBudget(base + 2 * step_cost), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 2 }, active_two.cut);
+    try testing.expectEqual(base + 2 * step_cost, active_two.kept_used);
+    // Finished lone turn: keeps the bounded suffix and still stops before step 0.
+    const history = [_]HistoryTurn{.{ .assistant = turn }};
+    const finished_all = try split(arena, &history, null, huge, roomForStepBudget(huge), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 1 }, finished_all.cut);
+    try testing.expectEqual(base + 3 * step_cost, finished_all.kept_used);
+    // Finished lone turn does not receive the open-turn room boost on its newest step.
+    const tight_target = base + step_cost - 1;
+    const wide_room = base + 3 * step_cost;
+    const finished_tight = try split(arena, &history, null, tight_target, wide_room, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, finished_tight.cut);
+    try testing.expectEqual(@as(usize, 0), finished_tight.kept_used);
+    const active_tight = try split(arena, &.{}, turn, tight_target, wide_room, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 3 }, active_tight.cut);
+    // Boundary length of 2 steps still compacts step 0.
+    var pair_turn = turn;
+    pair_turn.execution.tool_steps = steps[0..2];
+    const pair_kept = try split(arena, &.{.{ .assistant = pair_turn }}, null, huge, roomForStepBudget(huge), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 1 }, pair_kept.cut);
+}
+
+test "compaction step tail stops before an earlier step that reaches input capacity" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = try uniformToolSteps(arena, 4, text_utils.repeat("cap check ", 120));
+    const step_cost = executionStepTokens(steps[0], selection);
+    const turn = types.AssistantHistoryTurn{
+        .user = .{ .text = @constCast("stay under capacity") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+    const base = textTokens(turn.user.text) + 8;
+    const three_cost = base + 3 * step_cost;
+    const huge = base + 20 * step_cost;
+    const at_cap = try split(arena, &.{}, turn, huge, roomForStepBudget(huge), three_cost, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 2 }, at_cap.cut);
+    try testing.expectEqual(base + 2 * step_cost, at_cap.kept_used);
+    const above_cap = try split(arena, &.{}, turn, huge, roomForStepBudget(huge), three_cost + 1, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 1 }, above_cap.cut);
+    try testing.expectEqual(three_cost, above_cap.kept_used);
+}
+
+test "compaction step tail accumulates steering and context notes while charging turn base once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = try uniformToolSteps(arena, 4, "short output");
+    var steering = [_]types.PersistedSteering{
+        .{ .text = @constCast(text_utils.repeat("steer0 ", 200)), .after_tool_step_count = 0 },
+        .{ .text = @constCast(text_utils.repeat("steer2 ", 40)), .assistant_prefix = @constCast(text_utils.repeat("prefix2 ", 30)), .after_tool_step_count = 2 },
+        .{ .text = @constCast(text_utils.repeat("steer3 ", 25)), .after_tool_step_count = 3 },
+        .{ .text = @constCast(text_utils.repeat("steer4 ", 15)), .after_tool_step_count = 4 },
+    };
+    var notes = [_]types.PersistedContextNote{
+        .{ .text = @constCast(text_utils.repeat("note0 ", 200)), .after_tool_step_count = 0 },
+        .{ .text = @constCast(text_utils.repeat("note1 ", 100)), .after_tool_step_count = 1 },
+        .{ .text = @constCast(text_utils.repeat("note2 ", 35)), .after_tool_step_count = 2 },
+        .{ .text = @constCast(text_utils.repeat("note3 ", 20)), .after_tool_step_count = 3 },
+    };
+    const replay = types.ProviderReplay{
+        .source = selection,
+        .parts_json = text_utils.repeat("replay ", 200),
+    };
+    const turn = types.AssistantHistoryTurn{
+        .user = .{ .text = @constCast(text_utils.repeat("user prompt ", 80)) },
+        .assistant = @constCast(text_utils.repeat("reply text ", 60)),
+        .provider_replay = replay,
+        .execution = .{ .tool_steps = steps, .steering = &steering, .context_notes = &notes },
+    };
+    const base = textTokens(turn.user.text) + textTokens(turn.assistant) + replay_tokens(replay, selection) + 8;
+    const cost_3 = base + executionStepTokens(steps[3], selection) +
+        textTokens(steering[2].text) + textTokens(steering[3].text) +
+        textTokens(notes[3].text);
+    const cost_2 = cost_3 + executionStepTokens(steps[2], selection) +
+        textTokens(steering[1].text) + textTokens(steering[1].assistant_prefix.?) +
+        textTokens(notes[2].text);
+    const cost_1 = cost_2 + executionStepTokens(steps[1], selection) +
+        textTokens(notes[1].text);
+    // Double-charging `base` on step 2 would exceed `cost_2`.
+    try testing.expect(cost_2 < cost_3 + base);
+    const huge = cost_1 * 4;
+    // One token under `cost_2` keeps only step 3.
+    const only_three = try split(arena, &.{}, turn, huge, roomForStepBudget(cost_2 - 1), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 3, .steering = 2 }, only_three.cut);
+    try testing.expectEqual(cost_3, only_three.kept_used);
+    // Exact `cost_2` keeps steps 2 and 3, steering 1..3, and notes 2..3.
+    const exact_two = try split(arena, &.{}, turn, huge, roomForStepBudget(cost_2), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 2, .steering = 1 }, exact_two.cut);
+    try testing.expectEqual(cost_2, exact_two.kept_used);
+    try testing.expectEqual(@as(usize, 3), exact_two.kept[0].assistant.execution.steering.len);
+    try testing.expectEqual(@as(usize, 2), exact_two.kept[0].assistant.execution.context_notes.len);
+    // One token under `cost_1` rejects step 1 because its note at boundary 1 pushes over budget.
+    const before_one = try split(arena, &.{}, turn, huge, roomForStepBudget(cost_1 - 1), null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 2, .steering = 1 }, before_one.cut);
+    try testing.expectEqual(cost_2, before_one.kept_used);
+}
+
+test "compaction step tail clamps earlier steps to target when below 40 percent of room" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = try uniformToolSteps(arena, 5, text_utils.repeat("clamp data ", 120));
+    const step_cost = executionStepTokens(steps[0], selection);
+    const turn = types.AssistantHistoryTurn{
+        .user = .{ .text = @constCast("clamp earlier steps") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+    const base = textTokens(turn.user.text) + 8;
+    const room = roomForStepBudget(base + 10 * step_cost);
+    const target_two = base + 2 * step_cost;
+    try testing.expect(target_two < percentOf(room, 40));
+    const kept_two = try split(arena, &.{}, turn, target_two, room, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 3 }, kept_two.cut);
+    try testing.expectEqual(target_two, kept_two.kept_used);
+    const kept_one = try split(arena, &.{}, turn, target_two - 1, room, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 4 }, kept_one.cut);
+    try testing.expectEqual(base + step_cost, kept_one.kept_used);
+}
+
+test "compaction step tail allows the newest step up to the larger of target and room" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const steps = try uniformToolSteps(arena, 3, "tiny");
+    const big_body = text_utils.repeat("large newest step ", 400);
+    steps[2].tool_results[0].output = @constCast(big_body);
+    steps[2].tool_results[0].output_bytes = big_body.len;
+    steps[2].tool_results[0].stored_output_bytes = big_body.len;
+    const turn = types.AssistantHistoryTurn{
+        .user = .{ .text = @constCast("keep newest") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+    const base = textTokens(turn.user.text) + 8;
+    const newest_cost = base + executionStepTokens(steps[2], selection);
+    // Allowed up to full `room` even when larger than both `target` and 40% of `room`.
+    try testing.expect(newest_cost > percentOf(newest_cost, 40));
+    const by_room = try split(arena, &.{}, turn, 10, newest_cost, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 2 }, by_room.cut);
+    try testing.expectEqual(newest_cost, by_room.kept_used);
+    const over_room = try split(arena, &.{}, turn, 10, newest_cost - 1, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 3 }, over_room.cut);
+    try testing.expectEqual(@as(usize, 0), over_room.kept_used);
+    // Allowed up to `target` when `target` exceeds `room`, while still rejecting earlier steps.
+    const by_target = try split(arena, &.{}, turn, newest_cost, 100, null, selection);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 0, .tool_steps = 2 }, by_target.cut);
+    try testing.expectEqual(newest_cost, by_target.kept_used);
 }
 
 /// `count` finished turns, each one read whose result is `result_bytes`
