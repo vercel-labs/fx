@@ -167,6 +167,10 @@ pub const ManagedFile = struct {
         try self.impl.file.sync(io_mod.getIo());
     }
 
+    pub fn truncate(self: *ManagedFile, len: u64) !void {
+        try self.impl.file.setLength(io_mod.getIo(), len);
+    }
+
     pub fn readToEnd(
         self: *ManagedFile,
         alloc: Allocator,

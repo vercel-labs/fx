@@ -529,18 +529,28 @@ pub const Engine = struct {
             if (e.event_count > 0) continue;
             const at = e.now();
             if (at >= deadline) return null;
-            var wait = deadline;
-            for (e.slots.items) |slot| {
-                if (slot.backoff_due) |due| wait = @min(wait, due);
-                if (slot.stable_due) |due| wait = @min(wait, due);
-                if (slot.idle_due) |due| wait = @min(wait, due);
-                if (slot.server) |s| {
-                    if (s.dueMs()) |due| wait = @min(wait, due);
-                }
-            }
-            try e.bell.wait(@intCast(@max(0, wait - at)));
+            try e.bell.wait(@intCast(@max(0, e.nextWaitDeadline(deadline) - at)));
             if (e.woken.swap(false, .acq_rel)) return null;
         }
+    }
+
+    /// How long a retired server may linger before `sweep` kills and frees it.
+    const retired_grace_ms: i64 = 3500;
+
+    fn nextWaitDeadline(e: *const Engine, deadline: i64) i64 {
+        var wait = deadline;
+        for (e.slots.items) |slot| {
+            if (slot.backoff_due) |due| wait = @min(wait, due);
+            if (slot.stable_due) |due| wait = @min(wait, due);
+            if (slot.idle_due) |due| wait = @min(wait, due);
+            if (slot.server) |s| {
+                if (s.dueMs()) |due| wait = @min(wait, due);
+            }
+        }
+        for (e.retired.items) |slot| {
+            wait = @min(wait, slot.retired_at + retired_grace_ms + 1);
+        }
+        return wait;
     }
 
     fn onServer(e: *Engine, slot: *Slot, event: server_mod.Event) Error!void {
@@ -723,7 +733,7 @@ pub const Engine = struct {
         while (i < e.retired.items.len) {
             const slot = e.retired.items[i];
             if (slot.server) |s| while (try s.poll()) |_| {};
-            const late = e.now() - slot.retired_at > 3500;
+            const late = e.now() - slot.retired_at > retired_grace_ms;
             const busy = if (slot.server) |s| s.stopping() else false;
             if (e.event_count == 0 and (!busy or late)) {
                 e.destroySlot(slot);
@@ -795,6 +805,12 @@ pub const Engine = struct {
         if (e.event_count == e.events.len) return; // the host stopped reading; the newest are dropped
         e.events[e.event_count] = .{ .server = slot.config.name, .kind = kind };
         e.event_count += 1;
+    }
+
+    /// The next event already queued inside the engine, without polling any
+    /// server or waiting; null when none is queued.
+    pub fn pending(e: *Engine) ?Event {
+        return e.take();
     }
 
     fn take(e: *Engine) ?Event {
@@ -1385,6 +1401,20 @@ test "two calls lost in a row restart an HTTP link, not a stdio one" {
     }
     try std.testing.expectEqual(core.Phase.ready, local.gate.phase);
     try std.testing.expectEqual(@as(u8, 0), local.gate.lost);
+}
+
+test "nextWaitDeadline clamps long idle waits to retired server sweep deadlines" {
+    var e: Engine = undefined;
+    try e.init(std.testing.io, std.testing.allocator, .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+    }, &.{});
+    defer e.deinit();
+    var retired: Slot = undefined;
+    retired.retired_at = 1_000;
+    try e.retired.append(e.gpa, &retired);
+    defer e.retired.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(i64, 1_000 + Engine.retired_grace_ms + 1), e.nextWaitDeadline(61_000));
+    try std.testing.expectEqual(@as(i64, 2_000), e.nextWaitDeadline(2_000));
 }
 
 test "oversized replies do not restart an HTTP link" {

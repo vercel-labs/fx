@@ -419,11 +419,11 @@ if (options.selfCheck) {
     {
       name: "shows the retry status on a resend while waiting for a sign-in",
       target: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, signInStatus(state, now_ms)),",
-      planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state)),",
+      planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state, now_ms)),",
     },
     {
       name: "hands a silent resend's status back to the thinking row, as fx did",
-      target: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else\n            .{},",
+      target: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else if (state.stage != .none and !state.flowing and state.shown != 0)\n            refresh(state, retryingStatus(state, now_ms))\n        else\n            .{},",
       planted: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else if (state.shown != 0 and !state.flowing)\n            .{ .status = show(state, .{ .kind = .clear }) }\n        else\n            .{},",
     },
     {

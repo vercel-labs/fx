@@ -18,6 +18,7 @@ const app_commands = @import("app_commands.zig");
 const authoritative_start_test_controls = @import("authoritative_start_test_controls.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const diagnostics = @import("../workspace/diagnostics.zig");
 const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
@@ -328,6 +329,61 @@ fn writeRouteRecoveryBody(
     if (status.attempt > 0) try writer.print(" · attempt: {d}", .{status.attempt});
     if (status.diagnostic) |diagnostic| {
         try writer.print(" · diagnostic: {s}", .{diagnostic.view()});
+    }
+}
+
+/// Identifies a shown route recovery status without its countdown text or
+/// free-form diagnostic, so 1 s countdown ticks do not spam `/trace` (R3.8, R4.8).
+const RouteRecoveryStatusKey = struct {
+    kind: types.RouteRecoveryStatus.Kind,
+    attempt: usize,
+    failure: @FieldType(types.RouteRecoveryStatus, "failure"),
+    cause: ?types.ModelRecoveryCause,
+    need: @FieldType(types.RouteRecoveryStatus, "need"),
+
+    fn from(status: types.RouteRecoveryStatus) RouteRecoveryStatusKey {
+        return .{
+            .kind = status.kind,
+            .attempt = status.attempt,
+            .failure = status.failure,
+            .cause = status.cause,
+            .need = status.need,
+        };
+    }
+
+    fn fromState(state: *const worker_status.State) ?RouteRecoveryStatusKey {
+        return switch (state.*) {
+            .route_recovery => |*current| from(current.status),
+            .none, .api => null,
+        };
+    }
+
+    fn eql(a: RouteRecoveryStatusKey, b: RouteRecoveryStatusKey) bool {
+        return a.kind == b.kind and a.attempt == b.attempt and a.failure == b.failure and a.cause == b.cause and a.need == b.need;
+    }
+
+    fn causeLabel(self: RouteRecoveryStatusKey) ?[]const u8 {
+        if (self.failure) |failure| return @tagName(failure);
+        if (self.cause) |cause| return @tagName(cause);
+        if (self.need) |need| return @tagName(need);
+        return null;
+    }
+};
+
+fn recordRouteRecoveryStatusEvent(prev_key: ?RouteRecoveryStatusKey, status: types.RouteRecoveryStatus) void {
+    const next_key = RouteRecoveryStatusKey.from(status);
+    if (prev_key) |prev| if (prev.eql(next_key)) return;
+    const kind = @tagName(next_key.kind);
+    if (next_key.causeLabel()) |cause| {
+        if (next_key.attempt > 0) {
+            diagnostics.recordRenderEvent(.status, "{s} attempt={d} cause={s}", .{ kind, next_key.attempt, cause });
+        } else {
+            diagnostics.recordRenderEvent(.status, "{s} cause={s}", .{ kind, cause });
+        }
+    } else if (next_key.attempt > 0) {
+        diagnostics.recordRenderEvent(.status, "{s} attempt={d}", .{ kind, next_key.attempt });
+    } else {
+        diagnostics.recordRenderEvent(.status, "{s}", .{kind});
     }
 }
 
@@ -760,6 +816,78 @@ test "earlier notices wait below the later turns as many as the turn marks' ring
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        fn releasingCancelledHeld(agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "releasing_cancelled_held_assistant")) return false;
+            return agent.releasing_cancelled_held_assistant;
+        }
+
+        fn setReleasingCancelledHeld(agent: *AppAgent, active: bool) void {
+            if (comptime !@hasField(AppAgent, "releasing_cancelled_held_assistant")) return;
+            agent.releasing_cancelled_held_assistant = active;
+        }
+
+        fn cancelledHeldTargetLine(agent: *const AppAgent) u32 {
+            if (comptime @hasField(AppAgent, "cancel_line_entry_id")) {
+                if (agent.cancel_line_entry_id != 0) return agent.cancel_line_entry_id;
+            }
+            if (comptime !@hasField(AppAgent, "cancel_notice")) return 0;
+            const notice = agent.cancel_notice orelse return 0;
+            return if (notice.shown_on == .line) notice.line else 0;
+        }
+
+        fn insertCancelledHeldText(app: *App, agent: *const AppAgent, text: []const u8) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantTextBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            return app.shell.insertAssistantTextBeforePinnedLine(app.alloc, line, text);
+        }
+
+        fn insertCancelledHeldTable(app: *App, agent: *const AppAgent, table: assistant_presentation.TablePayload) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantTableBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            var owned = try table.clone(app.alloc);
+            var handed_off = false;
+            errdefer if (!handed_off) owned.deinit(app.alloc);
+            const inserted = try app.shell.insertAssistantTableBeforePinnedLine(app.alloc, line, owned);
+            if (!inserted) {
+                owned.deinit(app.alloc);
+                handed_off = true;
+                return false;
+            }
+            handed_off = true;
+            return true;
+        }
+
+        fn insertCancelledHeldCodeBlock(app: *App, agent: *const AppAgent, block: assistant_presentation.CodeBlockPayload) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantCodeBlockBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            var owned = try block.clone(app.alloc);
+            var handed_off = false;
+            errdefer if (!handed_off) owned.deinit(app.alloc);
+            const inserted = try app.shell.insertAssistantCodeBlockBeforePinnedLine(app.alloc, line, owned);
+            if (!inserted) {
+                owned.deinit(app.alloc);
+                handed_off = true;
+                return false;
+            }
+            handed_off = true;
+            return true;
+        }
+
+        fn insertCancelledHeldThematicRule(app: *App, agent: *const AppAgent) !bool {
+            if (!releasingCancelledHeld(agent)) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantThematicRuleBeforePinnedLine")) return false;
+            const line = cancelledHeldTargetLine(agent);
+            if (line == 0) return false;
+            return app.shell.insertAssistantThematicRuleBeforePinnedLine(app.alloc, line);
+        }
+
         fn cancelledToolStartAdmission(
             presenter: activity_runtime.LifecyclePresenter,
             id: types.ToolLifecycleId,
@@ -776,7 +904,10 @@ pub fn Runtime(comptime App: type) type {
             batch_events: []const WorkerEvent,
         ) CancelledEventAdmission {
             return switch (event) {
-                .assistant_presentation,
+                .assistant_presentation => |presentation| switch (presentation) {
+                    .cancelled_held_begin, .cancelled_held_end => .admit,
+                    else => .drop,
+                },
                 .open_model_picker,
                 .open_google_api_key_picker,
                 .open_provider_picker,
@@ -1954,7 +2085,14 @@ pub fn Runtime(comptime App: type) type {
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);
                 };
-                if (interrupted_segment) {
+                const admit_cancelled_held = releasingCancelledHeld(agent) and switch (event) {
+                    .assistant_presentation => |presentation| switch (presentation) {
+                        .text, .table, .code_block, .thematic_rule => true,
+                        else => false,
+                    },
+                    else => false,
+                };
+                if (interrupted_segment and !admit_cancelled_held) {
                     switch (cancelledEventAdmission(
                         handlers.tool_lifecycle,
                         event,
@@ -2075,8 +2213,12 @@ pub fn Runtime(comptime App: type) type {
                         }
                         switch (presentation) {
                             .text => |text| {
-                                try handlers.append_text(handlers.ctx, text);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldText(app, agent, text)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    try handlers.append_text(handlers.ctx, text);
+                                    noteStreamedPiece(app, agent);
+                                }
                                 debug_trace.eventf(
                                     "worker",
                                     "assistant_chunk_applied",
@@ -2086,19 +2228,31 @@ pub fn Runtime(comptime App: type) type {
                                 );
                             },
                             .table => |table| {
-                                drain_owns_current = false;
-                                try handlers.append_table(handlers.ctx, table);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldTable(app, agent, table)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    drain_owns_current = false;
+                                    try handlers.append_table(handlers.ctx, table);
+                                    noteStreamedPiece(app, agent);
+                                }
                             },
                             .code_block => |block| {
-                                drain_owns_current = false;
-                                try handlers.append_code_block(handlers.ctx, block);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldCodeBlock(app, agent, block)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    drain_owns_current = false;
+                                    try handlers.append_code_block(handlers.ctx, block);
+                                    noteStreamedPiece(app, agent);
+                                }
                             },
                             .thematic_rule => {
-                                drain_owns_current = false;
-                                try handlers.append_thematic_rule(handlers.ctx);
-                                noteStreamedPiece(app, agent);
+                                if (try insertCancelledHeldThematicRule(app, agent)) {
+                                    noteStreamedPiece(app, agent);
+                                } else {
+                                    drain_owns_current = false;
+                                    try handlers.append_thematic_rule(handlers.ctx);
+                                    noteStreamedPiece(app, agent);
+                                }
                             },
                             .assistant_tail => |tail| {
                                 if (!isSubagent(app, agent)) {
@@ -2144,6 +2298,8 @@ pub fn Runtime(comptime App: type) type {
                                     app.shell.markOperationalText();
                                 }
                             },
+                            .cancelled_held_begin => setReleasingCancelledHeld(agent, true),
+                            .cancelled_held_end => setReleasingCancelledHeld(agent, false),
                             .attempt_restart => |fallback| {
                                 if (!try replaceRestartedAttempt(app)) {
                                     if (handlers.append_restart_notice) |append_notice| {
@@ -2277,21 +2433,31 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        const turn_cancel_requested = if (comptime @hasDecl(@TypeOf(agent.worker), "isTurnCancelRequested"))
+                            agent.worker.isTurnCancelRequested()
+                        else
+                            false;
                         // The TUI shows nothing for how a request ended,
                         // recovered or failed; the error itself arrives on
                         // its own. The status line returns to normal activity.
-                        const was_waiting_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
-                        const was_waiting = app.shell.worker_status_state().waitsForUser();
+                        const status_state = app.shell.worker_status_state();
+                        const was_waiting_for_sign_in = status_state.waitsForSignIn();
+                        const was_waiting = status_state.waitsForUser();
                         // A stale `.need_user` tick queued before the person's
                         // answer must not mark the answer read; the worker's
                         // next non-waiting status (such as `.retrying`) does.
                         if (status.kind != .need_user) {
                             if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         }
+                        const skip_set = turn_cancel_requested and status.kind != .recovered and status.kind != .failed;
                         if (status.kind == .recovered or status.kind == .failed) {
-                            _ = app.shell.worker_status_state().clear_route_recovery();
-                        } else {
-                            app.shell.worker_status_state().set_route_recovery(status.*);
+                            if (status_state.clear_route_recovery()) {
+                                diagnostics.recordRenderEvent(.status, "cleared", .{});
+                            }
+                        } else if (!skip_set) {
+                            const prev_key = RouteRecoveryStatusKey.fromState(status_state);
+                            status_state.set_route_recovery(status.*);
+                            recordRouteRecoveryStatusEvent(prev_key, status.*);
                         }
                         // A request that starts waiting for a sign-in opens it,
                         // once; signing in continues the request. Only the
@@ -2312,8 +2478,10 @@ pub fn Runtime(comptime App: type) type {
                                 if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
                             }
                         }
-                        app.shell.render_requests.request(.footer);
-                        try recordRouteRecoveryNotice(app, status.*);
+                        if (!skip_set) {
+                            app.shell.render_requests.request(.footer);
+                            try recordRouteRecoveryNotice(app, status.*);
+                        }
                         if (comptime agents.hasAgentField(App, "child_run")) {
                             app_agents_runtime.Runtime(App).noteChildFailure(app, agent, status.*);
                             const waiting = app.shell.worker_status_state().waitsForUser();
@@ -2325,6 +2493,7 @@ pub fn Runtime(comptime App: type) type {
                     .clear_route_recovery_status => {
                         if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         if (app.shell.worker_status_state().clear_route_recovery()) {
+                            diagnostics.recordRenderEvent(.status, "cleared", .{});
                             app.shell.render_requests.request(.footer);
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) agent.worker.parent_may_continue.store(false, .seq_cst);
@@ -2335,7 +2504,10 @@ pub fn Runtime(comptime App: type) type {
                     .provider_resolved => {},
                     .api_status_text => |text| {
                         resetStream(app, agent, false);
-                        app.shell.worker_status_state().set_api(text, .danger);
+                        const status_state = app.shell.worker_status_state();
+                        const was_api = status_state.* == .api;
+                        status_state.set_api(text, .danger);
+                        if (!was_api) diagnostics.recordRenderEvent(.status, "api_status", .{});
                         app.shell.render_requests.request(.footer);
                     },
                     .credential_refreshed => |credential| {
@@ -2759,6 +2931,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
+            setReleasingCancelledHeld(agent, false);
+            if (comptime @hasField(AppAgent, "cancel_line_entry_id")) agent.cancel_line_entry_id = 0;
             agent.stream = .{};
             if (comptime @hasDecl(@TypeOf(app.shell), "clearHeldBlockBuffer")) {
                 if (!isSubagent(app, agent)) app.shell.clearHeldBlockBuffer();
@@ -5153,6 +5327,49 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "recovery:") == null);
     try std.testing.expect(app.shell.activityProjection() == .none);
+}
+
+test "core.app_worker_runtime records status render events only when key changes" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    const tick_a: types.RouteRecoveryStatus = .{
+        .kind = .waiting,
+        .attempt = 2,
+        .failure = .offline,
+        .text = testRecoveryText("Offline · retrying in 4s (try 2)"),
+    };
+    var tick_b = tick_a;
+    tick_b.text = testRecoveryText("Offline · retrying in 3s (try 2)");
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &tick_a });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &tick_b });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
+        .kind = .retrying,
+        .attempt = 2,
+    } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .clear_route_recovery_status);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .clear_route_recovery_status);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "secret-token-text") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "other-secret-text") });
+    try tickNoop(&app);
+
+    var events: [16]diagnostics.RenderEvent = undefined;
+    const total = diagnostics.snapshotRenderEvents(&events);
+    var status_details: [8][]const u8 = undefined;
+    var status_count: usize = 0;
+    for (events[0..total]) |*event| {
+        if (event.kind != .status) continue;
+        try std.testing.expect(status_count < status_details.len);
+        status_details[status_count] = event.detail();
+        status_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), status_count);
+    try std.testing.expectEqualStrings("waiting attempt=2 cause=offline", status_details[0]);
+    try std.testing.expectEqualStrings("retrying attempt=2", status_details[1]);
+    try std.testing.expectEqualStrings("cleared", status_details[2]);
+    try std.testing.expectEqualStrings("api_status", status_details[3]);
 }
 
 test "core.app_worker_runtime skips the recovery record for statuses dropped by cancellation" {

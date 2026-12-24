@@ -11,8 +11,7 @@
 (* src/core/agent/runtime/output_limit.zig). Two notes in a row are the    *)
 (* most: the third cut reply in a row ends the turn. The first cut of a    *)
 (* turn raises an output limit fx chose itself for the rest of the turn,   *)
-(* and a note's request reasons at `low` when the request that was cut did *)
-(* not already.                                                            *)
+(* while a note's request keeps the configured effort.                     *)
 (*                                                                         *)
 (* A model's metadata may declare:                                         *)
 (*   declared  its effort levels, in the order the settings list them      *)
@@ -69,10 +68,9 @@ VARIABLES
     notices,     \* effort notices shown in the session
     raised,      \* this turn raised fx's own output limit after a cut
     resent,      \* the request being answered carries a note after a cut
-    lowered,     \* the request being answered reasons at `low` after a cut
     cuts         \* cut replies in a row in this turn
 
-vars == <<def, configured, loaded, phase, sent, notices, raised, resent, lowered, cuts>>
+vars == <<def, configured, loaded, phase, sent, notices, raised, resent, cuts>>
 
 \* output_limit.max_notes_in_a_row
 MaxNotes == 2
@@ -91,7 +89,6 @@ InitWith(d, c) ==
     /\ notices = 0
     /\ raised = FALSE
     /\ resent = FALSE
-    /\ lowered = FALSE
     /\ cuts = 0
 
 Init == \E d \in Definitions, c \in Efforts : InitWith(d, c)
@@ -106,7 +103,6 @@ Reset(d, c) ==
     /\ notices' = 0
     /\ raised' = FALSE
     /\ resent' = FALSE
-    /\ lowered' = FALSE
     /\ cuts' = 0
 
 \* The levels fx offers for the model.
@@ -183,12 +179,11 @@ Send(e, r, again) ==
     /\ notices' = Noticed(again)
     /\ raised' = r
     /\ resent' = again
-    /\ lowered' = (again /\ e = "low" /\ Wire(configured) # "low")
     /\ phase' = "waiting"
 
 Ends ==
     /\ phase' = "idle"
-    /\ UNCHANGED <<sent, notices, raised, resent, lowered>>
+    /\ UNCHANGED <<sent, notices, raised, resent>>
 
 StartTurn ==
     /\ loaded = "ok"
@@ -197,21 +192,14 @@ StartTurn ==
     /\ Send(configured, FALSE, FALSE)
     /\ UNCHANGED <<def, configured, loaded>>
 
-\* `low` is offered and reasons less than the level the request ran at for
-\* the effort `e`.
-LowReasonsLess(e) ==
-    /\ "low" \in Offered
-    /\ Wire(e) = "unset" \/ Position(def.declared, "low") < Position(def.declared, Wire(e))
-
 \* A cut reply: up to two in a row get a note; the third ends the turn.
-\* no_cap: every cut gets one. resend_again: a request already at `low`
-\* after a cut is lowered again.
+\* no_cap: every cut gets one. resend_lowers: a note's request drops to `low`
+\* when the model offers it.
 Cut ==
     LET raise == ~raised /\ ~def.limit
-        lower == (~lowered \/ Bug = "resend_again") /\ LowReasonsLess(configured)
     IN /\ cuts' = cuts + 1
        /\ IF cuts < MaxNotes \/ Bug = "no_cap"
-             THEN Send(IF lower THEN "low" ELSE configured, raised \/ raise, TRUE)
+             THEN Send(IF Bug = "resend_lowers" /\ "low" \in Offered THEN "low" ELSE configured, raised \/ raise, TRUE)
              ELSE Ends
 
 Reply(kind) ==
@@ -242,7 +230,6 @@ TypeOK ==
     /\ notices \in Nat
     /\ raised \in BOOLEAN
     /\ resent \in BOOLEAN
-    /\ lowered \in BOOLEAN
     /\ cuts \in Nat
 
 \* Settings whose fragment names a field fx owns never send a request.
@@ -292,15 +279,8 @@ AtMostTwoNotesInARow ==
     \A i \in DOMAIN sent :
         (i > 2 /\ sent[i].resend /\ sent[i - 1].resend) => ~sent[i - 2].resend
 
-\* A request that reasons at `low` after a cut is never followed by another:
-\* the next note goes back to the configured effort.
-NeverLowTwiceInARow ==
+\* A note's request keeps the effort the configured effort sends on the wire.
+ResendKeepsEffort ==
     \A i \in DOMAIN sent :
-        (i > 1 /\ sent[i].resend /\ sent[i - 1].resend /\ sent[i - 1].effort = "low" /\ Wire(configured) # "low")
-            => sent[i].effort = Wire(configured)
-
-\* A note's request changes the effort only to `low`.
-ResendLowersOnlyToLow ==
-    \A i \in DOMAIN sent :
-        sent[i].resend => sent[i].effort \in {Wire(configured), "low"}
+        sent[i].resend => sent[i].effort = Wire(configured)
 =============================================================================
