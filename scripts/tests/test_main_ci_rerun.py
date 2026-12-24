@@ -798,8 +798,59 @@ class DevGateSupersededTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertEqual(output, "")
-        self.assertEqual(state["recent_calls"], 1)
+        self.assertGreaterEqual(state["recent_calls"], 2)
+        self.assertIn(f"newest seen matching run: run 4999 (#99, in_progress/None, sha {SHA_B}); 2/9 matching in response", done.stdout)
         self.assertIn("run conclusion: cancelled", done.stdout)
+
+    def test_gate_waits_within_grace_window_for_delayed_superseding_run(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[
+                [],
+                [make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")],
+                [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)],
+            ],
+            check_runs_by_suite={9502: {"check_runs": [make_check_run(run_id=5002, job_id=2, conclusion="success")]}},
+            grace_seconds="2.0",
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={SHA_B}\n", output)
+        self.assertEqual(state["recent_calls"], 3)
+        self.assertEqual(done.stdout.count("waiting up to 2s for a superseding pr.yml push run on main"), 1, done.stdout)
+        self.assertIn("switching to newer pr.yml run 5002", done.stdout)
+
+    def test_gate_fails_immediately_when_superseding_grace_is_zero_and_logs_none(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]]},
+            recent_sequence=[[]],
+            grace_seconds="0",
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(output, "")
+        self.assertEqual(state["recent_calls"], 1)
+        self.assertNotIn("waiting up to", done.stdout)
+        self.assertIn("newest seen matching run: none; 0/0 matching in response", done.stdout)
+
+    def test_gate_superseding_grace_recovers_after_transient_error(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[
+                [],
+                "fail",
+                [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)],
+            ],
+            check_runs_by_suite={9502: {"check_runs": [make_check_run(run_id=5002, job_id=2, conclusion="success")]}},
+            grace_seconds="2.0",
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={SHA_B}\n", output)
+        self.assertEqual(state["recent_calls"], 3)
 
     def test_gate_does_not_switch_when_started_attempt_2_or_non_main_ref(self) -> None:
         newer = [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)]]

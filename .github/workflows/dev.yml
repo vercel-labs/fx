@@ -100,10 +100,11 @@ jobs:
 
   # Waits for the newest pr.yml push run on main for this commit and requires
   # its gate job `CI` to pass. If an attempt-1 run on main is cancelled while
-  # pending with 0 `CI` jobs and a newer pr.yml push run on main exists, follows
-  # the newer run instead (preferring an in_progress run, then any other active
-  # run, else the newest completed run). If attempt 1 fails on main, waits
-  # briefly for main-ci-rerun.yml to start attempt 2 (`--failed`) and then waits
+  # pending with 0 `CI` jobs, waits up to `rerun_grace_seconds` for a newer
+  # pr.yml push run on main to appear in the recent runs API and follows it
+  # instead (preferring an in_progress run, then any other active run, else the
+  # newest completed run); logs the newest seen matching run if the wait
+  # expires. If attempt 1 fails on main, waits briefly for main-ci-rerun.yml to start attempt 2 (`--failed`) and then waits
   # for attempt 2 to finish. Outputs `sha` with the verified commit only on pass.
   gate:
     name: Dev gate
@@ -151,7 +152,9 @@ jobs:
           # Allow time for attempt 1 plus an automatic --failed attempt 2 rerun.
           total_timeout_seconds = float(os.environ.get("DEV_GATE_TOTAL_TIMEOUT_SECONDS", str(120 * 60)))
           # Give main-ci-rerun.yml up to 3 minutes after attempt 1 fails on main to
-          # start attempt 2 before treating the failure as final.
+          # start attempt 2 before treating the failure as final, and reuse the
+          # same window for a superseding push run to appear in the recent runs
+          # API after a pending attempt-1 cancellation.
           default_rerun_grace = 3 * 60 if run_ref == "refs/heads/main" else 0
           rerun_grace_seconds = float(os.environ.get("DEV_GATE_RERUN_GRACE_SECONDS", str(default_rerun_grace)))
           max_consecutive_errors = 5
@@ -233,6 +236,7 @@ jobs:
           jobs_consecutive_errors = 0
           last_state: tuple | None = None
           first_attempt_failed_at: dict[int, float] = {}
+          cancelled_pending_at: dict[int, float] = {}
           started_run_ids: set[int] = set()
 
           while True:
@@ -426,6 +430,39 @@ jobs:
                       target_started = time.monotonic()
                       last_state = None
                       continue
+
+                  waited = 0.0
+                  if rerun_grace_seconds > 0:
+                      cancelled_since = cancelled_pending_at.setdefault(run_id, time.monotonic())
+                      waited = time.monotonic() - cancelled_since
+                      if waited < rerun_grace_seconds:
+                          state = ("awaiting_superseding", run_id)
+                          if state != last_state:
+                              print(
+                                  f"pr.yml run {run_id} for {target_sha} was cancelled before starting {gate_job_name}; "
+                                  f"waiting up to {int(rerun_grace_seconds)}s for a superseding pr.yml push run on {branch}: {run_url}",
+                                  flush=True,
+                              )
+                              last_state = state
+                          time.sleep(poll_seconds)
+                          continue
+
+                  valid_recent = [run for run in recent_runs if is_main_push_run(run)]
+                  if valid_recent:
+                      newest_seen = max(valid_recent, key=run_order_key)
+                      seen_summary = (
+                          f"run {newest_seen['id']} (#{newest_seen.get('run_number')}, "
+                          f"{newest_seen.get('status')}/{newest_seen.get('conclusion')}, "
+                          f"sha {newest_seen['head_sha']})"
+                      )
+                  else:
+                      seen_summary = "none"
+                  print(
+                      f"No superseding pr.yml push run on {branch} found after {int(waited)}s "
+                      f"for run {run_id} (newest seen matching run: {seen_summary}; "
+                      f"{len(valid_recent)}/{len(recent_runs)} matching in response)",
+                      flush=True,
+                  )
 
               ci_summary = (
                   f"{latest_ci.get('status')}/{latest_ci.get('conclusion')}"
