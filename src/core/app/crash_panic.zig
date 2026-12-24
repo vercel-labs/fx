@@ -121,8 +121,6 @@ const ImageRange = struct {
     extent: usize,
 };
 
-extern const __ehdr_start: u8;
-
 var cached_image_base: std.atomic.Value(usize) = .init(0);
 var cached_image_extent: std.atomic.Value(usize) = .init(0);
 
@@ -173,7 +171,8 @@ fn computeMachoImageRange() ?ImageRange {
 }
 
 fn computeElfImageRange() ?ImageRange {
-    const base = @intFromPtr(&__ehdr_start);
+    // From auxv, because Zig's incremental ELF linker defines no header symbol.
+    const base = std.process.getBaseAddress();
     const base_bytes: [*]const u8 = @ptrFromInt(base);
     const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
     if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;
