@@ -4,7 +4,7 @@
 // checks after every step that the code is in a state the model allows.
 //
 //   bun tests/tla/drivers/drive.mjs [send|lookup|write|cutoff|leased|queue|handoff] [--walks N] [--seed S] [--backend native|wasm]
-//     [--durability local|world|vercel] [--hooks] [--lease-lag MS] [--release-lag MS]
+//     [--durability local|world|vercel] [--hooks] [--lease-lag MS] [--release-lag MS] [--record-lag MS]
 //
 // The lookup and cutoff graphs run a lookup, which starts before its intent
 // is stored: the driver holds that intent's record, so the call runs while
@@ -89,6 +89,8 @@ const leaseLagMs = Number(option("lease-lag", 0));
 if (!Number.isFinite(leaseLagMs) || leaseLagMs < 0) throw new Error("--lease-lag is a number of milliseconds");
 const releaseLagMs = Number(option("release-lag", 0));
 if (!Number.isFinite(releaseLagMs) || releaseLagMs < 0) throw new Error("--release-lag is a number of milliseconds");
+const recordLagMs = Number(option("record-lag", 0));
+if (!Number.isFinite(recordLagMs) || recordLagMs < 0) throw new Error("--record-lag is a number of milliseconds");
 // Vercel's World is a round trip away: settle, wait for streams, and give up
 // on a step later.
 const remote = durabilityKind === "vercel";
@@ -189,7 +191,7 @@ const pending = new Map();
 const servers = {};
 for (const w of Workers) {
   const server = new Worker(new URL("./session-process.mjs", import.meta.url), {
-    workerData: { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, leaseLagMs, releaseLagMs, streamQuietMs, backend, addon, wasm, hooks },
+    workerData: { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, leaseLagMs, releaseLagMs, recordLagMs, streamQuietMs, backend, addon, wasm, hooks },
     // The hooks fixture turns on with the flag in its own process's argv.
     ...(hooks ? { argv: ["--hooks"] } : {}),
   });
@@ -400,8 +402,20 @@ async function harness() {
       answer(request, name === "Model1"
         ? [{ type: "tool-call", toolCallId: `call-${(modelCalls += 1)}`, toolName: tool, input: { key: "alpha" } }, finish("tool-calls")]
         : [{ type: "text-delta", id: "answer", delta: "done" }, finish("stop")]);
-      if (name === "Model1") await until(() => calls.some((entry) => entry.w === w) || stopped());
-      else await until(async () => stopped() || (await streamLines()).some((line) => line.type === "turn_end" && line.epoch === claimed[w].epoch));
+      if (name === "Model1") {
+        // For a runs-ahead tool, the model expects `ahead`, which holds only
+        // once the tool's intent write reaches `holdWrites` (after any earlier
+        // `earlyStart` progress write settles).
+        await until(
+          () => (calls.some((entry) => entry.w === w) && (!runsAhead || held[w].some((entry) => entry.k === "record"))) || stopped(),
+          runsAhead ? deadlineTimeoutMs : stepTimeoutMs,
+        );
+      } else {
+        await until(
+          async () => stopped() || (await streamLines()).some((line) => line.type === "turn_end" && line.epoch === claimed[w].epoch),
+          deadlineTimeoutMs,
+        );
+      }
     } else if (name === "Intent") {
       // The intent of w's call that ran ahead lands. Where w still heads the
       // chain its call goes on; where it was replaced the write is refused,
