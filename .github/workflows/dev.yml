@@ -757,6 +757,9 @@ jobs:
     name: publish ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Holds the key of the dev builds' own store, which cannot write a stable
+    # release. Only main can use it.
+    environment: release-dev
     # Gates for different commits can end in any order, so publishes go one at
     # a time and each reads the channel the one before it wrote. queue: max
     # keeps every waiting publish, so an older commit's publish cannot replace
@@ -773,7 +776,6 @@ jobs:
       updated: ${{ steps.point-dev.outputs.updated }}
     env:
       RELEASE_SHA: ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
-      BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
     steps:
       # The scripts come from this workflow's commit, and the version from
       # the commit it publishes.
@@ -793,6 +795,8 @@ jobs:
 
       - name: Publish immutable dev artifacts
         if: vars.FX_NEW_CI == 'true'
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -819,6 +823,8 @@ jobs:
 
       - name: Publish immutable web artifacts
         if: vars.FX_NEW_CI == 'true'
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -922,6 +928,8 @@ jobs:
       - name: Point dev channel at this commit
         id: point-dev
         if: vars.FX_NEW_CI == 'true' && steps.forward.outputs.move == 'true'
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
         run: |
           set -euo pipefail
           VERSION=$(git show "${RELEASE_SHA}:src/version.zig" | grep 'pub const version' | head -1 | sed 's/.*"\(.*\)".*/\1/')
