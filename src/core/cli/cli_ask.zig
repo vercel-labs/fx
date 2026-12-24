@@ -14642,6 +14642,7 @@ test "CLI nonterminal modes omit TUI-styled provisional tool progress lines and 
         } });
         try std.testing.expectEqualStrings("Reading a.txt\n", stderr_capture.bytes.items);
         try std.testing.expect(!deps.early_tool_request_notices);
+        try std.testing.expect(!deps.hold_prompt_on_account_change);
     }
 }
 

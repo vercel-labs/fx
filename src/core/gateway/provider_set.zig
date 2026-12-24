@@ -31,6 +31,9 @@ pub const Bundle = struct {
         /// Only then is a subagent model override checked against the catalog
         /// before the child starts; otherwise the override passes through.
         authoritative_model_catalog: bool = false,
+        /// Whether ACP `initialize` defers unreadable or unavailable credential
+        /// storage to `authMethods` instead of aborting with `-32600`.
+        defers_initialize_storage_failure: bool = true,
     };
 
     capabilities: Capabilities = .{},
@@ -202,6 +205,8 @@ test "provider set selects each provider's complete route" {
     try std.testing.expectEqualStrings("vercel", providers.select(.gateway).presentation.?.slug);
     try std.testing.expectEqual(Bundle.AuthStrategy.vercel, providers.select(.gateway).auth_strategy.?);
     try std.testing.expect(!providers.select(.codex).capabilities.fx_search);
+    try std.testing.expect((Bundle.Capabilities{}).defers_initialize_storage_failure);
+    try std.testing.expect(providers.select(.gateway).capabilities.defers_initialize_storage_failure);
     try std.testing.expect(providers.select(.gateway).cli_model_catalog.?.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
     try std.testing.expect(providers.select(.codex).model_catalog.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
     try std.testing.expect(providers.select(.grok).permission_reviewer.?.context.? == @as(*anyopaque, @ptrCast(&grok_tag)));

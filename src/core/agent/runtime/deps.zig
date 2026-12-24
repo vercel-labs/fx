@@ -590,6 +590,12 @@ pub const AgentRuntimeDeps = struct {
     /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
     /// turn after a model pick, sets it.
     same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
+    /// Whether a turn held for sign-in stays waiting until the person presses
+    /// Esc when `fx_login` switches to another account, instead of failing
+    /// closed with `error.FxLoginAccountChanged`. Only interactive terminal
+    /// non-subagent hosts set this; `fx ask`, ACP, SDK, and all subagents
+    /// (including terminal subagents) leave it false.
+    hold_prompt_on_account_change: bool = false,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,

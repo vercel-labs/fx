@@ -11060,6 +11060,7 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).early_tool_request_notices);
     try std.testing.expect(!agentRuntimeDeps(&ctx).pending_tool_headers);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).hold_prompt_on_account_change);
 }
 
 fn turnBytesOfToolCallbacks(ctx: *AcpContext, call: ToolCall, instructions: []const u8) !usize {

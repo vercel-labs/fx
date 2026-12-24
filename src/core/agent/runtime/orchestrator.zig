@@ -9940,11 +9940,13 @@ fn refreshGatewayCredentialForJobPinned(
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
     no_active_google_account: *bool,
+    sign_in_detail: *?[]const u8,
     pin_gateway_team: bool,
 ) !bool {
     no_active_google_account.* = false;
+    sign_in_detail.* = null;
     const refreshed = (if (rejected_token == null)
-        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account)
+        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account, sign_in_detail)
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
@@ -10132,6 +10134,7 @@ fn renewRejectedCredentialForJob(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     sign_in_detail: *?[]const u8,
+    failure_out: ?*?credential_renewal.FailClosedError,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -10141,6 +10144,7 @@ fn renewRejectedCredentialForJob(
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
     sign_in_detail.* = renewal.sign_in_detail;
+    if (failure_out) |out| out.* = renewal.failure;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -10185,6 +10189,7 @@ const ReviewCredentialRefresher = struct {
             self.active_api_key,
             self.owned_api_key,
             &sign_in_detail,
+            null,
             self.trace_ctx,
         );
         if (!resend) return null;
@@ -14322,6 +14327,7 @@ fn processQueuedPromptLoop(
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
+        var account_changed_notice_shown = false;
         var assistant_prefill_recovery_used = false;
         // This step dropped a compaction block its provider refused.
         var refused_block_dropped = false;
@@ -14330,6 +14336,7 @@ fn processQueuedPromptLoop(
         var skip_next_preflight_refresh = false;
         // The last credential check found no Google account active.
         var preflight_no_active_google_account = false;
+        var preflight_fx_login_account_changed = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         // Its size becomes the model's learned context window once a request
         // after the compaction is accepted, which proves the length was the cause.
@@ -14356,6 +14363,7 @@ fn processQueuedPromptLoop(
         // stay fx's own and resend inside the same module send.
         var request_recovery = runtime_request_recovery.RequestRecovery.init(deps, config.cancel_flag, step_ctx);
         request_recovery.continue_flag = config.recovery_continue_flag;
+        const can_hold_on_account_change = deps.hold_prompt_on_account_change and request_recovery.canAskUser() and config.origin == .root;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.model_pick_flag = config.recovery_model_pick_flag;
@@ -14443,6 +14451,7 @@ fn processQueuedPromptLoop(
                 .interrupted => return,
             };
             sign_in_detail = null;
+            preflight_fx_login_account_changed = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -14531,6 +14540,7 @@ fn processQueuedPromptLoop(
                 skip_next_preflight_refresh = false;
             } else {
                 skip_next_preflight_refresh = false;
+                var preflight_sign_in_detail: ?[]const u8 = null;
                 _ = refreshGatewayCredentialForJobPinned(
                     deps,
                     std.heap.c_allocator,
@@ -14542,6 +14552,7 @@ fn processQueuedPromptLoop(
                     &owned_refreshed_api_key,
                     step_ctx,
                     &preflight_no_active_google_account,
+                    &preflight_sign_in_detail,
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
@@ -14554,6 +14565,8 @@ fn processQueuedPromptLoop(
                     },
                     else => return err,
                 };
+                preflight_fx_login_account_changed = credential_renewal.isAccountChangedDetail(preflight_sign_in_detail);
+                if (preflight_fx_login_account_changed and !can_hold_on_account_change) return error.FxLoginAccountChanged;
                 credential_reload_pending = false;
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
@@ -15805,6 +15818,7 @@ fn processQueuedPromptLoop(
                 });
                 if (auth_replay == .refresh_and_replay and hasAuthRotationsRemaining(&request_recovery)) {
                     const rejected_digest = tokenSha256Digest(active_api_key);
+                    var auth_renewal_failure: ?credential_renewal.FailClosedError = null;
                     const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                         deps,
                         std.heap.c_allocator,
@@ -15813,8 +15827,19 @@ fn processQueuedPromptLoop(
                         &active_api_key,
                         &owned_refreshed_api_key,
                         &sign_in_detail,
+                        &auth_renewal_failure,
                         step_ctx,
                     );
+                    if (auth_renewal_failure) |err| {
+                        stream_result.deinit(arena);
+                        stream_result_set = false;
+                        return err;
+                    }
+                    if (!can_hold_on_account_change and credential_renewal.isAccountChangedDetail(sign_in_detail)) {
+                        stream_result.deinit(arena);
+                        stream_result_set = false;
+                        return error.FxLoginAccountChanged;
+                    }
                     if (renewed) {
                         if (config.cancel_flag.load(.seq_cst)) break :send;
                         const refreshed_digest = tokenSha256Digest(active_api_key);
@@ -16407,9 +16432,16 @@ fn processQueuedPromptLoop(
                     // gateway's refusal of the token this chat had.
                     const older_fx_changed_login = kind == .sign_in and
                         if (sign_in_detail) |detail| std.mem.eql(u8, detail, credentials.older_fx_changed_login_message) else false;
+                    const fx_login_account_changed = kind == .sign_in and
+                        (preflight_fx_login_account_changed or credential_renewal.isAccountChangedDetail(sign_in_detail));
                     if (older_fx_changed_login) {
                         if (!auth_reason_shown) try deps.pushWarningNotice(credentials.older_fx_changed_login_message);
                         http_failure_notice_shown = true;
+                        auth_reason_shown = true;
+                    } else if (fx_login_account_changed) {
+                        if (!account_changed_notice_shown) try deps.pushWarningNotice(credential_renewal.fx_login_account_changed_message);
+                        http_failure_notice_shown = true;
+                        account_changed_notice_shown = true;
                         auth_reason_shown = true;
                     } else if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
                         try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
@@ -16424,7 +16456,13 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0)) {
+                    const sign_in_cause: ?[]const u8 = if (older_fx_changed_login)
+                        credentials.older_fx_changed_login_reason
+                    else if (fx_login_account_changed)
+                        credential_renewal.fx_login_account_changed_reason
+                    else
+                        null;
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, sign_in_cause, wait_gen != 0)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
@@ -22118,6 +22156,7 @@ test "ReviewCredentialRefresher guards source and account, reuses newer active k
     var fake = FakeRefresh{};
     var deps: AgentRuntimeDeps = undefined;
     deps.ctx = @ptrCast(&fake);
+    deps.hold_prompt_on_account_change = false;
     deps.refresh_gateway_credential = FakeRefresh.refresh;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -22331,6 +22370,155 @@ test "a toolbox run cancelled during unselected MCP lookup persists an interrupt
             try std.testing.expectError(error.Cancelled, outcome);
             try std.testing.expect(!fixture.cancel_flag.load(.seq_cst));
             try std.testing.expectEqual(@as(usize, 0), fake_deps.history_turns.items.len);
+        }
+    }
+}
+
+test "fx_login account change holds only root interactive prompt with notice until cancelled" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const RefreshHook = struct {
+        var reload_calls: usize = 0;
+        var err_to_return: anyerror = error.FxLoginAccountChanged;
+        var fail_on_if_needed: bool = false;
+        var fail_after_reload_call: usize = 1;
+
+        fn reset(err: anyerror, on_if_needed: bool, after_reload: usize) void {
+            reload_calls = 0;
+            err_to_return = err;
+            fail_on_if_needed = on_if_needed;
+            fail_after_reload_call = after_reload;
+        }
+
+        fn refresh(_: *anyopaque, _: Allocator, _: types.CredentialSource, mode: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+            if (mode == .if_needed) return if (fail_on_if_needed) err_to_return else null;
+            if (mode == .reload) {
+                reload_calls += 1;
+                if (reload_calls >= fail_after_reload_call) return err_to_return;
+            }
+            return null;
+        }
+    };
+
+    // Interactive terminal root prompt stays parked until Esc after sign-in switches account.
+    try std.testing.expect(credential_renewal.fx_login_account_changed_reason.len <= runtime_request_recovery.max_cause_text_bytes);
+    {
+        RefreshHook.reset(error.FxLoginAccountChanged, false, 2);
+        const completions = [_]support.FakeCompletion{
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var fixture = support.PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        fake_deps.continue_on_need_user = &continue_flag;
+        fake_deps.continue_on_need_user_text = "Sign-in expired";
+        fake_deps.cancel_on_need_user = &fixture.cancel_flag;
+        fake_deps.cancel_on_need_user_text = credential_renewal.fx_login_account_changed_reason;
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        fake_deps.workspace_root = config.workspace_root;
+        var job = fixture.job();
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("tok-a1-1");
+        job.account_id = @constCast("acct_a");
+        job.gateway_team = @constCast("team_a");
+        var deps = fake_deps.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.hold_prompt_on_account_change = true;
+        deps.refresh_gateway_credential = RefreshHook.refresh;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+
+        try processAgentPrompt(
+            &agent,
+            &deps,
+            null,
+            support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root),
+            config,
+            job,
+        );
+        try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_api_keys.items.len);
+        for (gateway.request_api_keys.items) |sent_key| {
+            try std.testing.expectEqualStrings("tok-a1-1", sent_key);
+        }
+        var notice_count: usize = 0;
+        for (fake_deps.system_notices.items) |notice| {
+            if (std.mem.eql(u8, notice, credential_renewal.fx_login_account_changed_message)) notice_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), notice_count);
+        var saw_wait_reason = false;
+        for (fake_deps.route_recovery_statuses.items) |status| {
+            if (status.kind == .need_user and status.need == .sign_in and
+                std.mem.startsWith(u8, status.text.slice(), credential_renewal.fx_login_account_changed_reason) and
+                std.mem.startsWith(u8, status.short.slice(), credential_renewal.fx_login_account_changed_reason))
+            {
+                saw_wait_reason = true;
+            }
+        }
+        try std.testing.expect(saw_wait_reason);
+    }
+
+    // Non-terminal hosts, all subagents, and non-account-change fail-closed errors fail immediately.
+    const FailCase = struct {
+        hold: bool,
+        can_ask: bool,
+        origin: @FieldType(Config, "origin"),
+        fail_on_if_needed: bool,
+        err: credential_renewal.FailClosedError,
+        expected_sends: usize,
+    };
+    const fail_cases = [_]FailCase{
+        .{ .hold = false, .can_ask = false, .origin = .root, .fail_on_if_needed = true, .err = error.FxLoginAccountChanged, .expected_sends = 0 },
+        .{ .hold = false, .can_ask = false, .origin = .subagent, .fail_on_if_needed = true, .err = error.FxLoginAccountChanged, .expected_sends = 0 },
+        .{ .hold = false, .can_ask = true, .origin = .subagent, .fail_on_if_needed = true, .err = error.FxLoginAccountChanged, .expected_sends = 0 },
+        .{ .hold = true, .can_ask = true, .origin = .subagent, .fail_on_if_needed = true, .err = error.FxLoginAccountChanged, .expected_sends = 0 },
+        .{ .hold = true, .can_ask = false, .origin = .root, .fail_on_if_needed = true, .err = error.FxLoginAccountChanged, .expected_sends = 0 },
+        .{ .hold = false, .can_ask = true, .origin = .subagent, .fail_on_if_needed = false, .err = error.FxLoginAccountChanged, .expected_sends = 1 },
+        .{ .hold = true, .can_ask = true, .origin = .root, .fail_on_if_needed = true, .err = error.SessionChanged, .expected_sends = 0 },
+        .{ .hold = true, .can_ask = true, .origin = .root, .fail_on_if_needed = false, .err = error.CredentialStorageUnavailable, .expected_sends = 1 },
+    };
+    for (fail_cases) |case| {
+        RefreshHook.reset(case.err, case.fail_on_if_needed, 1);
+        const completions = [_]support.FakeCompletion{
+            .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var fixture = support.PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        config.origin = case.origin;
+        if (case.can_ask) config.recovery_continue_flag = &continue_flag;
+        fake_deps.workspace_root = config.workspace_root;
+        var job = fixture.job();
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("tok-a1-1");
+        job.account_id = @constCast("acct_a");
+        var deps = fake_deps.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.hold_prompt_on_account_change = case.hold;
+        deps.refresh_gateway_credential = RefreshHook.refresh;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+
+        try std.testing.expectError(case.err, processAgentPrompt(
+            &agent,
+            &deps,
+            null,
+            support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root),
+            config,
+            job,
+        ));
+        try std.testing.expectEqual(case.expected_sends, gateway.request_api_keys.items.len);
+        for (fake_deps.route_recovery_statuses.items) |status| {
+            try std.testing.expect(status.kind != .need_user);
         }
     }
 }

@@ -1254,22 +1254,37 @@ pub const turn_account_unproven_message = "fx could not confirm the login's acco
 pub const turn_account_unproven_restored_message = turn_account_unproven_message ++ "\nYour prompt is back in the composer. Send it again to continue.";
 pub const turn_account_unproven_kept_message = turn_account_unproven_message ++ "\nIts completed work is kept. Send a message to continue.";
 
+/// Whether `team_id` or `team_slug` matches `expected_team`.
+pub fn teamMatchesExpected(team_id: ?[]const u8, team_slug: ?[]const u8, expected_team: []const u8) bool {
+    if (team_id) |id| {
+        if (std.mem.eql(u8, expected_team, id)) return true;
+    }
+    if (team_slug) |slug| {
+        if (std.mem.eql(u8, expected_team, slug)) return true;
+    }
+    return false;
+}
+
 fn loadFxLoginCredentialWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     binding: ?*oauth_session.RouteBinding,
 ) !?Credential {
-    return loadFxLoginCredentialForAccountWith(alloc, transport, null, binding);
+    return loadFxLoginCredentialForAccountWith(alloc, transport, null, null, binding);
 }
 
 /// Loads the saved fx login using `binding`, refreshing it when due. When
 /// `expected_account_id` is non-null, a missing or mismatched account fails
 /// with `error.FxLoginAccountChanged` before returning or redeeming a refresh
+/// token. When `expected_team` is non-null, a login whose `team_id` and
+/// `team_slug` are missing or match neither fails with
+/// `error.CredentialAuthorityChanged` before returning or redeeming a refresh
 /// token.
 pub fn loadFxLoginCredentialForAccountWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
     binding: ?*oauth_session.RouteBinding,
 ) !?Credential {
     try requireSourceStorageWith(.fx_login, binding);
@@ -1281,7 +1296,7 @@ pub fn loadFxLoginCredentialForAccountWith(
         // The old record's login, which an older fx changed since this
         // process's chats used it: the refresh checks whose login it is,
         // under its lock, before a chat sends with it.
-        .verify, .changed => return refreshFxLoginCredentialLocked(alloc, transport, .if_needed, expected_account_id, binding),
+        .verify, .changed => return refreshFxLoginCredentialLocked(alloc, transport, .if_needed, expected_account_id, expected_team, binding),
     };
     defer session.deinit(alloc);
 
@@ -1289,9 +1304,12 @@ pub fn loadFxLoginCredentialForAccountWith(
         const actual = session.account_id orelse return error.FxLoginAccountChanged;
         if (!std.mem.eql(u8, expected, actual)) return error.FxLoginAccountChanged;
     }
+    if (expected_team) |expected| {
+        if (!teamMatchesExpected(session.team_id, session.team_slug, expected)) return error.CredentialAuthorityChanged;
+    }
 
     if (session.expired(io_mod.milliTimestamp())) {
-        return refreshFxLoginCredentialLocked(alloc, transport, .if_needed, expected_account_id, binding);
+        return refreshFxLoginCredentialLocked(alloc, transport, .if_needed, expected_account_id, expected_team, binding);
     }
 
     return takeCredentialFromSession(&session, null);
@@ -1333,6 +1351,7 @@ pub fn refreshFxLoginCredentialWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
     rejected_token: ?[]const u8,
     force: bool,
     binding: ?*oauth_session.RouteBinding,
@@ -1343,7 +1362,7 @@ pub fn refreshFxLoginCredentialWith(
         .force
     else
         .if_needed;
-    return refreshFxLoginCredentialLocked(alloc, transport, mode, expected_account_id, binding);
+    return refreshFxLoginCredentialLocked(alloc, transport, mode, expected_account_id, expected_team, binding);
 }
 
 /// Refreshes the saved Codex login after OpenAI rejected `rejected_token`,
@@ -1399,11 +1418,12 @@ fn refreshFxLoginCredentialLocked(
     transport: oauth_transport.Provider,
     mode: FxLoginRefreshMode,
     expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
     binding: ?*oauth_session.RouteBinding,
 ) !?Credential {
     const started = io_mod.awakeMilliTimestamp();
     var step: FxLoginRefreshStep = .storage;
-    return refreshFxLoginCredentialSteps(alloc, transport, mode, expected_account_id, binding, started, &step) catch |err| {
+    return refreshFxLoginCredentialSteps(alloc, transport, mode, expected_account_id, expected_team, binding, started, &step) catch |err| {
         const cancelled = err == error.Cancelled;
         sign_in_trace.record(.refresh, !cancelled, "mode={t} outcome={s} step={t} err={s} ms={d}", .{
             mode,
@@ -1423,6 +1443,7 @@ fn refreshFxLoginCredentialSteps(
     transport: oauth_transport.Provider,
     mode: FxLoginRefreshMode,
     expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
     binding: ?*oauth_session.RouteBinding,
     started: i64,
     step: *FxLoginRefreshStep,
@@ -1452,6 +1473,13 @@ fn refreshFxLoginCredentialSteps(
             step.* = .account;
             sign_in_trace.record(.refresh, true, "mode={t} outcome=account_changed step=account", .{mode});
             return error.FxLoginAccountChanged;
+        }
+    }
+    if (expected_team) |expected| {
+        if (!teamMatchesExpected(session.team_id, session.team_slug, expected)) {
+            step.* = .account;
+            sign_in_trace.record(.refresh, true, "mode={t} outcome=team_changed step=account", .{mode});
+            return error.CredentialAuthorityChanged;
         }
     }
 
@@ -2822,7 +2850,7 @@ fn expectReplaceRejected(fixture: *const SavedLoginFixture, saved: []const u8, r
     const before = try fixture.readSaved();
     defer alloc.free(before);
     var refresh = FxLoginRefreshProbe{ .token_body = rotated_fx_login_body };
-    var credential = (try refreshFxLoginCredentialWith(alloc, refresh.provider(), null, rejected, true, null)) orelse return error.TestUnexpectedResult;
+    var credential = (try refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, rejected, true, null)) orelse return error.TestUnexpectedResult;
     defer credential.deinit(alloc);
     const after = try fixture.readSaved();
     defer alloc.free(after);
@@ -3177,7 +3205,7 @@ test "an invalid fx login refresh retires the rejected session" {
 
     try std.testing.expectError(
         error.InvalidGrant,
-        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
 
@@ -3202,7 +3230,7 @@ test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, wha
         defer sign_in_trace.reset();
         try std.testing.expectError(
             error.OAuthRequestFailed,
-            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
         );
         try std.testing.expectEqual(@as(usize, 2), refresh.calls);
         const kept = try fixture.readSaved();
@@ -3226,7 +3254,7 @@ test "an fx login refresh without a rotated refresh token keeps the saved login"
     // deletes the login if the issuer spent the saved token.
     try std.testing.expectError(
         error.InvalidOAuthResponse,
-        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
     const after = try fixture.readSaved();
@@ -3255,7 +3283,7 @@ test "a successful fx login refresh reply without its token fields keeps the ses
 
         try std.testing.expectError(
             error.InvalidOAuthResponse,
-            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
         );
         try std.testing.expectEqual(@as(usize, 2), refresh.calls);
         const after = try fixture.readSaved();
@@ -3284,7 +3312,7 @@ test "an fx login refresh that rotates the token but gives an unusable lifetime 
 
         try std.testing.expectError(
             error.InvalidOAuthResponse,
-            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
         );
         var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
         defer persisted.deinit(alloc);
@@ -3309,7 +3337,7 @@ test "an fx login refresh keeps the saved login when durable replacement fails" 
     defer sign_in_trace.reset();
     try std.testing.expectError(
         error.CredentialRefreshPersistenceUncertain,
-        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
 
@@ -3334,7 +3362,7 @@ test "an fx login refresh whose first save fails keeps the login with the rotate
     // The kept login can refresh again, so fx says the refresh failed for now.
     try std.testing.expectError(
         error.CredentialRefreshNotSaved,
-        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 0), oauth_session.test_failing_saves);
     var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
@@ -3358,7 +3386,7 @@ test "an fx login refresh whose every save fails says the login was not deleted"
     defer sign_in_trace.reset();
     try std.testing.expectError(
         error.CredentialRefreshPersistenceUncertain,
-        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
     try expectIssuerFailure("step=save err=CredentialRefreshPersistenceUncertain", "login_deleted=false");
@@ -3436,7 +3464,7 @@ test "a cancel while an fx login refresh is on the wire never cuts it off, and t
     var issuer: CancelDuringFxLoginRefresh = .{ .cancel = &cancel };
     var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel };
 
-    var credential = (try refreshFxLoginCredentialWith(alloc, cancellable.provider(), null, null, true, null)).?;
+    var credential = (try refreshFxLoginCredentialWith(alloc, cancellable.provider(), null, null, null, true, null)).?;
     defer credential.deinit(alloc);
     try std.testing.expect(cancel.load(.seq_cst));
     try std.testing.expectEqualStrings("renewed-access", credential.token);
@@ -3500,7 +3528,7 @@ test "a cancel before the fx login issuer sends records outcome=cancelled at bot
     var cancel = std.atomic.Value(bool).init(false);
     var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
     var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
-    try std.testing.expectError(error.Cancelled, refreshFxLoginCredentialWith(alloc, cancellable.provider(), null, null, true, null));
+    try std.testing.expectError(error.Cancelled, refreshFxLoginCredentialWith(alloc, cancellable.provider(), null, null, null, true, null));
 
     var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
     const count = sign_in_trace.snapshot(&events);
@@ -4259,7 +4287,7 @@ test "a refused account check renews once and checks again, also on a plain read
     try learnOldAccount(&issuer, &binding);
     try writeOldFxRecord(&fixture, "team-b-access", "team-b-refresh", "team_b");
     issuer.userinfo_refusals = 1;
-    var credential = (try refreshFxLoginCredentialWith(alloc, issuer.provider(), null, "team-b-access", true, &binding)).?;
+    var credential = (try refreshFxLoginCredentialWith(alloc, issuer.provider(), null, null, "team-b-access", true, &binding)).?;
     defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("rotated-access", credential.token);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
@@ -4487,7 +4515,7 @@ test "fx login refresh preserves prior scope when omitted or empty and retires o
         var home = try AccountLoginHome.install(alloc, &.{}, 1, "openid email offline_access");
         defer home.deinit();
         var refresh = FxLoginRefreshProbe{ .token_body = reply };
-        var credential = (try refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null)).?;
+        var credential = (try refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null)).?;
         defer credential.deinit(alloc);
         var saved = (try oauth_session.load(alloc)).?;
         defer saved.deinit(alloc);
@@ -4507,7 +4535,7 @@ test "fx login refresh preserves prior scope when omitted or empty and retires o
         var home = try AccountLoginHome.install(alloc, &.{}, 1, "openid offline_access");
         defer home.deinit();
         var refresh = FxLoginRefreshProbe{ .token_status = case.status, .token_body = case.body };
-        try std.testing.expectError(case.expected, refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null));
+        try std.testing.expectError(case.expected, refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, null, true, null));
         var saved = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
         defer saved.deinit(alloc);
         try std.testing.expectEqualStrings("acct_test_1", saved.account_id.?);

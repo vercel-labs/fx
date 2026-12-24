@@ -128,6 +128,17 @@ fn credentialMatchesTeam(credential: credentials.Credential, expected_team: []co
     return false;
 }
 
+fn isSubagent(comptime App: type, agent: anytype) bool {
+    const has_child_run = if (comptime agents.hasAgentField(App, "child_run")) agent.child_run != null else false;
+    return (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) or has_child_run;
+}
+
+fn holdPromptOnAccountChange(comptime App: type, agent: anytype) bool {
+    if (comptime !@hasField(App, "auth") or !agents.hasAgentField(App, "worker")) return false;
+    if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) return false;
+    return !isSubagent(App, agent);
+}
+
 fn routeBindingForRefresh(
     comptime App: type,
     app: *App,
@@ -643,6 +654,7 @@ pub fn Bindings(comptime App: type) type {
                     sameFxLoginAccount
                 else
                     null,
+                .hold_prompt_on_account_change = holdPromptOnAccountChange(App, agent),
                 .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
                     agentAskOutOfCredits
                 else
@@ -732,8 +744,7 @@ pub fn Bindings(comptime App: type) type {
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
-            const has_child_run = if (comptime agents.hasAgentField(App, "child_run")) agent.child_run != null else false;
-            const is_subagent = (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false) or has_child_run;
+            const is_subagent = isSubagent(App, agent);
             const binding = try routeBindingForRefresh(App, app, agent, source, is_subagent);
             const bound_key = if (source == .fx_login) try binding.keyAlloc(alloc) else null;
             defer if (bound_key) |key| alloc.free(key);
@@ -5171,4 +5182,67 @@ test "routeBindingForRefresh isolates child runs from app.auth.routeBinding and 
     // Same-provider child run (credential == null) gets its own route_binding and pinned_gateway_team.
     try std.testing.expectEqual(&app.main_agent.child_run.?.route_binding, try routeBindingForRefresh(RefreshFakeApp, &app, &app.main_agent, .fx_login, true));
     try std.testing.expectEqualStrings("team_1", pinnedGatewayTeamForAgent(RefreshFakeApp, &app.main_agent, .fx_login, "acct_1.team_2").?);
+}
+
+test "holdPromptOnAccountChange enables waiting only for interactive terminal non-subagent agents" {
+    const alloc = std.testing.allocator;
+    const subagent_domain = @import("../subagent/domain.zig");
+    const FullApp = struct {
+        auth: struct {} = .{},
+        main_agent: struct {
+            role: agents.Role = .instance,
+            child_run: ?agents.ChildRun = null,
+            worker: struct {
+                pub fn requestRecoveryContinue(_: *@This()) void {}
+            } = .{},
+        } = .{},
+    };
+    const NoAuthApp = struct {
+        main_agent: struct {
+            role: agents.Role = .instance,
+            worker: struct {
+                pub fn requestRecoveryContinue(_: *@This()) void {}
+            } = .{},
+        } = .{},
+    };
+    const NoContinueApp = struct {
+        auth: struct {} = .{},
+        main_agent: struct {
+            role: agents.Role = .instance,
+            worker: struct {} = .{},
+        } = .{},
+    };
+
+    var full: FullApp = .{};
+    try std.testing.expect(holdPromptOnAccountChange(FullApp, &full.main_agent));
+
+    full.main_agent.role = .subagent;
+    try std.testing.expect(!holdPromptOnAccountChange(FullApp, &full.main_agent));
+
+    full.main_agent.role = .instance;
+    const child_id = try alloc.dupe(u8, "child-1");
+    errdefer alloc.free(child_id);
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+    });
+    errdefer {
+        var owned_admission = admission;
+        owned_admission.deinit(alloc);
+    }
+    full.main_agent.child_run = .{
+        .child_id = child_id,
+        .admission = admission,
+        .authority_resolver = undefined,
+    };
+    defer full.main_agent.child_run.?.deinit(alloc);
+    try std.testing.expect(!holdPromptOnAccountChange(FullApp, &full.main_agent));
+
+    var no_auth: NoAuthApp = .{};
+    try std.testing.expect(!holdPromptOnAccountChange(NoAuthApp, &no_auth.main_agent));
+
+    var no_continue: NoContinueApp = .{};
+    try std.testing.expect(!holdPromptOnAccountChange(NoContinueApp, &no_continue.main_agent));
 }

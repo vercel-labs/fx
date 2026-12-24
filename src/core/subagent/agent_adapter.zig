@@ -2557,6 +2557,7 @@ test "subagent pins fx_login route binding and rejects credential authority drif
         .subagent_id = 1,
     };
     defer if (context.refreshed_credential) |*cred| cred.deinit(alloc);
+    try std.testing.expect(!runtimeDeps(&context, null).hold_prompt_on_account_change);
 
     // Non-fx_login leaves route_binding unbound; teamless fx_login fails closed.
     try bindSubagentRoute(&context.route_binding, .chatgpt_subscription, "acct_sub_1", "team_1");

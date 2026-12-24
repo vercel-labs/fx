@@ -38,6 +38,7 @@ const command_auth = if (build_options.libfx) struct {} else @import("../core/au
 const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
+const provider_set = @import("../core/gateway/provider_set.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
@@ -5089,10 +5090,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     {
         if (startup.credential_load_failure) |failure| {
             const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
-            // A damaged Google login, non-Google unreadable storage, account-check
+            // `state.provider` is updated to `startup.provider` below; `failure`
+            // came from resolving `startup.provider`.
+            const capabilities = state.cfg.provider_set.select(startup.provider).capabilities;
+            // A damaged Google login, deferrable unreadable storage, account-check
             // outage, or verification-required fx login leaves the reply able to
             // advertise `authMethods` instead of aborting initialize with -32600.
-            if (!initializeDefersCredentialFailure(classified)) {
+            if (!initializeDefersCredentialFailure(capabilities, classified)) {
                 if (auth_runtime.preparationError(classified)) |err| return err;
             }
         }
@@ -5250,7 +5254,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             // No usable sign-in yet: the reply offers the login, and the
             // first request that needs one names it (`signInRequiredError`).
             routed_credential = prepared catch |err| {
-                if (initializeDefersPreparationError(state.provider, err)) break :routed null;
+                if (initializeDefersPreparationError(state.cfg.provider_set.select(state.provider).capabilities, err)) break :routed null;
                 return err;
             };
             if (routed_credential == null) break :routed null;
@@ -5288,7 +5292,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             // A read that found no usable sign-in leaves this launch signed
             // out, so the reply offers the login.
             if (signInRequiredError(alloc, err, state.provider) == null and
-                !initializeDefersPreparationError(state.provider, err)) return err;
+                !initializeDefersPreparationError(state.cfg.provider_set.select(state.provider).capabilities, err)) return err;
             dropStartupCredential(state);
         };
     }
@@ -5396,10 +5400,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 
 /// Whether `initialize` leaves the server signed out so the reply advertises
 /// `authMethods` instead of aborting with `-32600`.
-fn initializeDefersCredentialFailure(classified: auth_runtime.CredentialFailure) bool {
+fn initializeDefersCredentialFailure(
+    capabilities: provider_set.Bundle.Capabilities,
+    classified: auth_runtime.CredentialFailure,
+) bool {
     if (classified.damaged_google_session) return true;
-    const is_google = classified.source == .google_subscription or classified.source == .gemini_api_key;
-    if (!is_google and classified.reason == .invalid_storage and classified.cause == null) return true;
+    if (capabilities.defers_initialize_storage_failure and classified.reason == .invalid_storage and classified.cause == null) return true;
     if (classified.account_check_unavailable) return true;
     if (classified.reason == .verification_required) return true;
     return false;
@@ -5407,14 +5413,14 @@ fn initializeDefersCredentialFailure(classified: auth_runtime.CredentialFailure)
 
 /// Matching check for errors returned when preparing or settling the startup
 /// credential during `initialize`.
-fn initializeDefersPreparationError(provider: model_provider.ProviderId, err: anyerror) bool {
+fn initializeDefersPreparationError(capabilities: provider_set.Bundle.Capabilities, err: anyerror) bool {
     return switch (err) {
         error.GoogleSignInRequired,
         error.GoogleSessionDamaged,
         error.FxLoginAccountCheckUnavailable,
         error.FxLoginVerificationRequired,
         => true,
-        error.CredentialStorageUnavailable => provider != .google,
+        error.CredentialStorageUnavailable => capabilities.defers_initialize_storage_failure,
         else => false,
     };
 }
@@ -11271,29 +11277,41 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
     try std.testing.expect(signInRequiredError(std.testing.allocator, error.OutOfMemory, .gateway) == null);
 }
 
-test "ACP initialize defers non-Google invalid_storage, account_check_unavailable, and verification_required to authMethods" {
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.fx_login, error.InvalidAuthSession)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.stored_key, error.StoredKeyUnreadable)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.chatgpt_subscription, error.InvalidChatGptAuthSession)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.grok_subscription, error.InvalidGrokAuthSession)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.fx_login, error.UserInfoUnavailable)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.fx_login, error.FxLoginAccountCheckUnavailable)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.fx_login, error.FxLoginVerificationRequired)));
-    try std.testing.expect(initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.google_subscription, error.GoogleSessionDamaged)));
+test "ACP initialize defers storage failures per provider capability, plus damaged session, account_check_unavailable, and verification_required" {
+    const default_caps: provider_set.Bundle.Capabilities = .{};
+    const strict_caps: provider_set.Bundle.Capabilities = .{ .defers_initialize_storage_failure = false };
+    try std.testing.expect(default_caps.defers_initialize_storage_failure);
 
-    try std.testing.expect(!initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.google_subscription, error.GoogleOAuthUnavailable)));
-    try std.testing.expect(!initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.gemini_api_key, error.StoredKeyUnreadable)));
-    try std.testing.expect(!initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.fx_login, error.CredentialRefreshPersistenceUncertain)));
-    try std.testing.expect(!initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.fx_login, error.CredentialAuthorityChanged)));
-    try std.testing.expect(!initializeDefersCredentialFailure(auth_runtime.classifyCredentialFailure(.ai_gateway_api_key, error.GatewayEndpointInvalid)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.InvalidAuthSession)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.stored_key, error.StoredKeyUnreadable)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.chatgpt_subscription, error.InvalidChatGptAuthSession)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.grok_subscription, error.InvalidGrokAuthSession)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.google_subscription, error.GoogleOAuthUnavailable)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.gemini_api_key, error.StoredKeyUnreadable)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.UserInfoUnavailable)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.FxLoginAccountCheckUnavailable)));
+    try std.testing.expect(initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.FxLoginVerificationRequired)));
 
-    try std.testing.expect(initializeDefersPreparationError(.gateway, error.CredentialStorageUnavailable));
-    try std.testing.expect(initializeDefersPreparationError(.codex, error.CredentialStorageUnavailable));
-    try std.testing.expect(initializeDefersPreparationError(.grok, error.CredentialStorageUnavailable));
-    try std.testing.expect(!initializeDefersPreparationError(.google, error.CredentialStorageUnavailable));
-    try std.testing.expect(initializeDefersPreparationError(.gateway, error.FxLoginAccountCheckUnavailable));
-    try std.testing.expect(initializeDefersPreparationError(.gateway, error.FxLoginVerificationRequired));
-    try std.testing.expect(!initializeDefersPreparationError(.gateway, error.CredentialRefreshPersistenceUncertain));
+    try std.testing.expect(!initializeDefersCredentialFailure(strict_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.InvalidAuthSession)));
+    try std.testing.expect(!initializeDefersCredentialFailure(strict_caps, auth_runtime.classifyCredentialFailure(.google_subscription, error.GoogleOAuthUnavailable)));
+    try std.testing.expect(!initializeDefersCredentialFailure(strict_caps, auth_runtime.classifyCredentialFailure(.gemini_api_key, error.StoredKeyUnreadable)));
+    try std.testing.expect(initializeDefersCredentialFailure(strict_caps, auth_runtime.classifyCredentialFailure(.google_subscription, error.GoogleSessionDamaged)));
+    try std.testing.expect(initializeDefersCredentialFailure(strict_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.FxLoginAccountCheckUnavailable)));
+    try std.testing.expect(initializeDefersCredentialFailure(strict_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.FxLoginVerificationRequired)));
+
+    try std.testing.expect(!initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.CredentialRefreshPersistenceUncertain)));
+    try std.testing.expect(!initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.fx_login, error.CredentialAuthorityChanged)));
+    try std.testing.expect(!initializeDefersCredentialFailure(default_caps, auth_runtime.classifyCredentialFailure(.ai_gateway_api_key, error.GatewayEndpointInvalid)));
+
+    try std.testing.expect(initializeDefersPreparationError(default_caps, error.CredentialStorageUnavailable));
+    try std.testing.expect(!initializeDefersPreparationError(strict_caps, error.CredentialStorageUnavailable));
+    try std.testing.expect(initializeDefersPreparationError(strict_caps, error.GoogleSignInRequired));
+    try std.testing.expect(initializeDefersPreparationError(strict_caps, error.GoogleSessionDamaged));
+    try std.testing.expect(initializeDefersPreparationError(default_caps, error.FxLoginAccountCheckUnavailable));
+    try std.testing.expect(initializeDefersPreparationError(default_caps, error.FxLoginVerificationRequired));
+    try std.testing.expect(initializeDefersPreparationError(strict_caps, error.FxLoginAccountCheckUnavailable));
+    try std.testing.expect(initializeDefersPreparationError(strict_caps, error.FxLoginVerificationRequired));
+    try std.testing.expect(!initializeDefersPreparationError(default_caps, error.CredentialRefreshPersistenceUncertain));
 
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;

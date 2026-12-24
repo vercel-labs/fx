@@ -19,13 +19,25 @@ const TraceContext = debug_trace.TraceContext;
 
 /// Errors where the host could not safely verify or persist the sign-in, so a
 /// caller must fail closed instead of sending or reusing a stale credential.
-const FailClosedError = error{
+pub const FailClosedError = error{
     SessionChanged,
     LoginCredentialNotSaved,
     CredentialStorageUnavailable,
     FxLoginAccountChanged,
     OAuthSessionCleanupUncertain,
 };
+
+/// One-line notice shown in the terminal when `fx_login` switched to another
+/// account while a turn is held for sign-in (`error.FxLoginAccountChanged`).
+pub const fx_login_account_changed_message = "Signed in to a different account. A turn cannot change account, so this prompt waits; press Esc to cancel.";
+/// Short reason for `fx_login_account_changed_message` in the sign-in wait
+/// status row (`recovery.signInStatus`).
+pub const fx_login_account_changed_reason = "Signed in to a different account · press Esc to cancel";
+
+pub fn isAccountChangedDetail(detail: ?[]const u8) bool {
+    const text = detail orelse return false;
+    return std.mem.eql(u8, text, fx_login_account_changed_message);
+}
 
 pub const LoadError = Allocator.Error || FailClosedError;
 
@@ -84,7 +96,8 @@ pub fn free(alloc: Allocator, credential: RefreshedGatewayCredential) void {
 /// `load` for the step before a model request: `no_active_google_account`
 /// is set when the host found that the Google account this sign-in holds
 /// signed out and no account is active, so the request must not go out with
-/// that account's token.
+/// that account's token, and `sign_in_detail` records any host-named sign-in
+/// reason such as `fx_login_account_changed_message` when held.
 pub fn loadBeforeRequest(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,
@@ -92,10 +105,11 @@ pub fn loadBeforeRequest(
     mode: CredentialRefreshMode,
     trace_ctx: TraceContext,
     no_active_google_account: *bool,
+    sign_in_detail: *?[]const u8,
 ) LoadError!?RefreshedGatewayCredential {
-    var detail: ?[]const u8 = null;
-    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail);
-    no_active_google_account.* = detail != null and detail.?.ptr == credentials.no_active_google_account_message.ptr;
+    sign_in_detail.* = null;
+    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, sign_in_detail);
+    no_active_google_account.* = sign_in_detail.* != null and sign_in_detail.*.?.ptr == credentials.no_active_google_account_message.ptr;
     return loaded;
 }
 
@@ -149,6 +163,19 @@ fn loadCheckingSignIn(
         if (err == error.GoogleSignInRequired) sign_in_detail.* = credentials.google_sign_in_required_message;
         if (err == error.GoogleNoActiveAccount) sign_in_detail.* = credentials.no_active_google_account_message;
         if (err == error.OldFxLoginChanged) sign_in_detail.* = credentials.older_fx_changed_login_message;
+        if (err == error.FxLoginAccountChanged) {
+            sign_in_detail.* = fx_login_account_changed_message;
+            if (deps.hold_prompt_on_account_change) {
+                debug_trace.eventf(
+                    "gateway",
+                    "credential_refresh_held",
+                    trace_ctx,
+                    "source={s} mode={s} reason=fx_login_account_changed",
+                    .{ @tagName(source), @tagName(mode) },
+                );
+                return null;
+            }
+        }
         if (err == error.Cancelled) {
             debug_trace.eventf(
                 "gateway",
@@ -242,6 +269,7 @@ test "a refresh that finds no Google account active tells the person so, and one
     var marker: u8 = 0;
     var deps: AgentRuntimeDeps = undefined;
     deps.ctx = &marker;
+    deps.hold_prompt_on_account_change = false;
     const sign_in: SignIn = .{ .source = .google_subscription, .account_id = "sub-a" };
 
     deps.refresh_gateway_credential = Refresh.noActive;
@@ -269,6 +297,7 @@ test "a cancelled sign-in refresh traces credential_refresh_cancelled, not crede
     var marker: u8 = 0;
     var deps: AgentRuntimeDeps = undefined;
     deps.ctx = &marker;
+    deps.hold_prompt_on_account_change = false;
     deps.refresh_gateway_credential = RefreshCancelled.refresh;
     try std.testing.expect((try load(&deps, alloc, .{ .source = .fx_login }, .stored, null, .{})) == null);
 
@@ -309,9 +338,11 @@ test "fail-closed refresh errors propagate from loadBeforeRequest and surface on
         var hook: Hook = .{ .err = expected };
         var deps: AgentRuntimeDeps = undefined;
         deps.ctx = &hook;
+        deps.hold_prompt_on_account_change = false;
         deps.refresh_gateway_credential = Hook.refresh;
         var no_google = false;
-        try std.testing.expectError(expected, loadBeforeRequest(&deps, alloc, sign_in, .if_needed, .{}, &no_google));
+        var detail: ?[]const u8 = null;
+        try std.testing.expectError(expected, loadBeforeRequest(&deps, alloc, sign_in, .if_needed, .{}, &no_google, &detail));
 
         const reload_fail = try renewRejected(&deps, alloc, sign_in, "rejected-tok", .{});
         try std.testing.expectEqual(@as(?FailClosedError, expected), reload_fail.failure);
@@ -331,9 +362,85 @@ test "fail-closed refresh errors propagate from loadBeforeRequest and surface on
     var cancelled_hook: Hook = .{ .err = error.Cancelled };
     var cancelled_deps: AgentRuntimeDeps = undefined;
     cancelled_deps.ctx = &cancelled_hook;
+    cancelled_deps.hold_prompt_on_account_change = false;
     cancelled_deps.refresh_gateway_credential = Hook.refresh;
     var no_google = false;
-    try std.testing.expect((try loadBeforeRequest(&cancelled_deps, alloc, sign_in, .if_needed, .{}, &no_google)) == null);
+    var detail: ?[]const u8 = null;
+    try std.testing.expect((try loadBeforeRequest(&cancelled_deps, alloc, sign_in, .if_needed, .{}, &no_google, &detail)) == null);
+    try std.testing.expect(detail == null);
+}
+
+test "hold_prompt_on_account_change keeps FxLoginAccountChanged waiting with detail while other fail-closed errors still propagate" {
+    const alloc = std.testing.allocator;
+    const Hook = struct {
+        err: anyerror,
+        stored_before_force_err: bool = false,
+
+        fn refresh(raw: *anyopaque, a: Allocator, _: types.CredentialSource, mode: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.stored_before_force_err and mode == .reload) {
+                return .{ .token = try a.dupe(u8, "rejected-tok") };
+            }
+            return self.err;
+        }
+    };
+    const sign_in: SignIn = .{ .source = .fx_login, .account_id = "acct_1" };
+
+    // Terminal waiting text is one line, states why it waits, and tells the user Esc cancels it.
+    try std.testing.expect(std.mem.findScalar(u8, fx_login_account_changed_message, '\n') == null);
+    try std.testing.expect(std.mem.find(u8, fx_login_account_changed_message, "different account") != null);
+    try std.testing.expect(std.mem.find(u8, fx_login_account_changed_message, "Esc") != null);
+    try std.testing.expect(std.mem.findScalar(u8, fx_login_account_changed_reason, '\n') == null);
+    try std.testing.expect(std.mem.find(u8, fx_login_account_changed_reason, "different account") != null);
+    try std.testing.expect(std.mem.find(u8, fx_login_account_changed_reason, "Esc") != null);
+    try std.testing.expect(isAccountChangedDetail(fx_login_account_changed_message));
+    try std.testing.expect(!isAccountChangedDetail(null));
+    try std.testing.expect(!isAccountChangedDetail(credentials.older_fx_changed_login_message));
+
+    var account_hook: Hook = .{ .err = error.FxLoginAccountChanged };
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &account_hook;
+    deps.hold_prompt_on_account_change = true;
+    deps.refresh_gateway_credential = Hook.refresh;
+    var no_google = true;
+    var detail: ?[]const u8 = null;
+    try std.testing.expect((try loadBeforeRequest(&deps, alloc, sign_in, .reload, .{}, &no_google, &detail)) == null);
+    try std.testing.expect(!no_google);
+    try std.testing.expectEqualStrings(fx_login_account_changed_message, detail.?);
+    try std.testing.expect((try load(&deps, alloc, sign_in, .stored, "rejected-tok", .{})) == null);
+
+    const reload_held = try renewRejected(&deps, alloc, sign_in, "rejected-tok", .{});
+    try std.testing.expect(reload_held.failure == null);
+    try std.testing.expect(!reload_held.resend);
+    try std.testing.expect(reload_held.stored == null);
+    try std.testing.expect(reload_held.forced == null);
+    try std.testing.expectEqualStrings(fx_login_account_changed_message, reload_held.sign_in_detail.?);
+
+    account_hook.stored_before_force_err = true;
+    const force_held = try renewRejected(&deps, alloc, sign_in, "rejected-tok", .{});
+    defer if (force_held.stored) |stored| free(alloc, stored);
+    try std.testing.expect(force_held.failure == null);
+    try std.testing.expect(!force_held.resend);
+    try std.testing.expect(force_held.forced == null);
+    try std.testing.expectEqualStrings("rejected-tok", force_held.stored.?.token);
+    try std.testing.expectEqualStrings(fx_login_account_changed_message, force_held.sign_in_detail.?);
+
+    const other_errors = [_]FailClosedError{
+        error.SessionChanged,
+        error.LoginCredentialNotSaved,
+        error.CredentialStorageUnavailable,
+        error.OAuthSessionCleanupUncertain,
+    };
+    for (other_errors) |expected| {
+        var hook: Hook = .{ .err = expected };
+        deps.ctx = &hook;
+        try std.testing.expectError(expected, loadBeforeRequest(&deps, alloc, sign_in, .reload, .{}, &no_google, &detail));
+        const renewal = try renewRejected(&deps, alloc, sign_in, "rejected-tok", .{});
+        try std.testing.expectEqual(@as(?FailClosedError, expected), renewal.failure);
+        try std.testing.expect(!renewal.resend);
+        try std.testing.expect(renewal.stored == null);
+        try std.testing.expect(renewal.forced == null);
+    }
 }
 
 test "renewRejected sets resend only when forced token is non-empty and differs from rejected" {
@@ -356,6 +463,7 @@ test "renewRejected sets resend only when forced token is non-empty and differs 
         var hook: Hook = .{ .forced = case.forced };
         var deps: AgentRuntimeDeps = undefined;
         deps.ctx = &hook;
+        deps.hold_prompt_on_account_change = false;
         deps.refresh_gateway_credential = Hook.refresh;
         const renewal = try renewRejected(&deps, alloc, .{ .source = .fx_login }, "rejected-tok", .{});
         defer if (renewal.stored) |stored| free(alloc, stored);

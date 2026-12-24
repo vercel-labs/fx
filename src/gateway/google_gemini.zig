@@ -52,7 +52,10 @@ const plan_allowance_tui_suffix = plan_allowance_shared ++ " \u{00b7} Use a Gemi
 /// most twice, since every resend spends the per-minute burst quota.
 const plan_unavailable_resend_waits_ms = [_]u32{ 2_000, 4_000 };
 
-pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
+pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{
+    .sends_output_limit = false,
+    .defers_initialize_storage_failure = false,
+};
 
 pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
@@ -1204,6 +1207,8 @@ test "Google Gemini constants match Google docs and 3600s stall budget" {
     try std.testing.expectEqual(@as(i64, 3_600), stream_stall_timeout_seconds);
     try std.testing.expectEqual(@as(i64, 3_600_000), bodyStallTimeoutMs(null));
     try std.testing.expect(!bundle_capabilities.sends_output_limit);
+    try std.testing.expect(!bundle_capabilities.defers_initialize_storage_failure);
+    try std.testing.expect((provider_set.Bundle.Capabilities{}).defers_initialize_storage_failure);
     try std.testing.expect(!bundle_capabilities.fx_search);
     try std.testing.expect(!bundle_capabilities.gateway_prompt_caching);
     try std.testing.expect(!bundle_capabilities.vision_fallback);

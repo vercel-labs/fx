@@ -9144,8 +9144,16 @@ test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
 test "isCliInterruptAction skips INT and HUP only for plain CliInterrupt handler and keeps TERM" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const Handlers = struct {
-        fn cli(_: std.posix.SIG) callconv(.c) void {}
-        fn other(_: std.posix.SIG) callconv(.c) void {}
+        var cli_hit: u8 = 0;
+        var other_hit: u8 = 0;
+
+        fn cli(_: std.posix.SIG) callconv(.c) void {
+            @as(*volatile u8, &cli_hit).* = 1;
+        }
+
+        fn other(_: std.posix.SIG) callconv(.c) void {
+            @as(*volatile u8, &other_hit).* = 2;
+        }
     };
     const empty = std.posix.sigemptyset();
     const cli_plain: std.posix.Sigaction = .{ .handler = .{ .handler = Handlers.cli }, .mask = empty, .flags = 0 };
@@ -9153,6 +9161,8 @@ test "isCliInterruptAction skips INT and HUP only for plain CliInterrupt handler
     const other_plain: std.posix.Sigaction = .{ .handler = .{ .handler = Handlers.other }, .mask = empty, .flags = 0 };
     const default_act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = 0 };
     const ignored_act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = empty, .flags = 0 };
+
+    try std.testing.expect(&Handlers.cli != &Handlers.other);
 
     try std.testing.expect(isCliInterruptAction(.INT, cli_plain, Handlers.cli));
     try std.testing.expect(isCliInterruptAction(.HUP, cli_plain, Handlers.cli));

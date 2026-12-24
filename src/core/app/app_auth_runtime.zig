@@ -979,14 +979,17 @@ pub fn Runtime(comptime App: type) type {
             }
             // A sign-out of the selected provider changes the credential a waiting prompt would use.
             if (logout_provider.eql(selected_provider) and try refuseCredentialChange(app, agent, .sign_out)) return;
-            // A sign-out must wait while another agent's turn on that provider is
-            // active. Check before cancelling a parked `.awaiting_auth` prompt so
-            // a refused sign-out never discards it.
-            if (otherAgentActiveOnProvider(app, agent, logout_provider)) {
+            const guard_active_work = logout_provider != .gateway;
+            // A non-gateway sign-out must wait while another agent's turn on that
+            // provider is active. Check before cancelling a parked `.awaiting_auth`
+            // prompt so a refused sign-out never discards it. Gateway sign-out stays
+            // allowed during active turns so mid-turn `/logout` proceeds and stops
+            // cache warming (`tests/e2e/tui-cache-warming-stop.test.ts`).
+            if (guard_active_work and otherAgentActiveOnProvider(app, agent, logout_provider)) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
-            const hold_turn_start = logout_provider.eql(selected_provider) or logout_provider.eql(active_provider);
+            const hold_turn_start = guard_active_work and (logout_provider.eql(selected_provider) or logout_provider.eql(active_provider));
             // A parked `.awaiting_auth` prompt holds the turn-start gate itself; release
             // it once the worker is otherwise idle so `/logout` can proceed.
             if (logout_provider.eql(selected_provider) and promptAwaitsSignIn(agent) and !agent.stream.active and agent.worker.queuedPromptCount() == 0) {
@@ -999,7 +1002,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (hold_turn_start) agent.worker.releaseTurnStartHold();
             // Re-check after acquiring the turn-start hold in case another agent
             // started a turn on the same provider concurrently.
-            if (otherAgentActiveOnProvider(app, agent, logout_provider)) {
+            if (guard_active_work and otherAgentActiveOnProvider(app, agent, logout_provider)) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
@@ -10325,7 +10328,57 @@ test "credentialCheckHolds rejects source, account, and team drift when expected
     try std.testing.expect(!credentialCheckHolds(.gateway, missing_team, .on_screen));
 }
 
-test "gateway logout is blocked by active stream or failed turn-start hold while codex logout stays allowed" {
+test "gateway logout stays allowed while streaming or busy while non-gateway logout refuses" {
+    const LogoutAgent = struct {
+        session: FakeWarmingSession = .{},
+        submission: @import("input_submit_runtime.zig").State = .{},
+        stream: struct { active: bool = false } = .{},
+        worker: struct {
+            queued_prompts: usize = 0,
+            try_hold_turn_start: bool = true,
+            hold_releases: usize = 0,
+
+            pub fn queuedPromptCount(self: @This()) usize {
+                return self.queued_prompts;
+            }
+
+            pub fn tryHoldTurnStart(self: @This()) bool {
+                return self.try_hold_turn_start;
+            }
+
+            pub fn releaseTurnStartHold(self: *@This()) void {
+                self.hold_releases += 1;
+            }
+        } = .{},
+    };
+    const LogoutChild = struct {
+        agent: LogoutAgent = .{},
+    };
+    const LogoutProviderApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        selected_provider: model_provider.ProviderId = .gateway,
+        selected_model: std.ArrayList(u8) = .empty,
+        main_agent: LogoutAgent = .{},
+        child_agents: std.ArrayList(*LogoutChild) = .empty,
+        auth: TestAuth = .{},
+        model_cache: TestModelCache = .{},
+        transcript: std.ArrayList(u8) = .empty,
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+
+        fn deinit(self: *@This()) void {
+            self.selected_model.deinit(self.alloc);
+            self.child_agents.deinit(self.alloc);
+            self.transcript.deinit(self.alloc);
+        }
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.transcript.appendSlice(self.alloc, notice.body);
+            try self.transcript.append(self.alloc, '\n');
+        }
+
+        fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+    };
+
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10334,35 +10387,88 @@ test "gateway logout is blocked by active stream or failed turn-start hold while
     const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
     defer env.deinit(alloc);
 
-    const R = Runtime(TestApp);
-    // Active stream on gateway blocks gateway logout, not codex logout.
+    const R = Runtime(LogoutProviderApp);
+    // Active stream on gateway allows gateway logout and cancels cache warmers without holding turn start.
     {
-        var app: TestApp = .{};
+        var app: LogoutProviderApp = .{};
         defer app.deinit();
         app.main_agent.stream.active = true;
-        try R.runLogoutCommand(&app, (&app).agent(), "vercel");
-        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+        app.auth.logout_changed = true;
+        try R.runLogoutCommand(&app, &app.main_agent, "vercel");
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.logout_reconcile_count);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.session.cancels);
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
     }
+    // Failed tryHoldTurnStart does not block gateway logout.
     {
-        var app: TestApp = .{};
-        defer app.deinit();
-        app.main_agent.stream.active = true;
-        try R.runLogoutCommand(&app, (&app).agent(), "codex");
-        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
-    }
-    // Failed tryHoldTurnStart blocks gateway logout.
-    {
-        var app: TestApp = .{};
+        var app: LogoutProviderApp = .{};
         defer app.deinit();
         app.main_agent.worker.try_hold_turn_start = false;
-        try R.runLogoutCommand(&app, (&app).agent(), "vercel");
-        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+        try R.runLogoutCommand(&app, &app.main_agent, "vercel");
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.logout_reconcile_count);
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+    }
+    // Active child agent on gateway does not block gateway logout and still has its cache warmer cancelled.
+    {
+        var app: LogoutProviderApp = .{};
+        defer app.deinit();
+        var child: LogoutChild = .{ .agent = .{ .stream = .{ .active = true } } };
+        try app.child_agents.append(alloc, &child);
+        app.auth.logout_changed = true;
+        try R.runLogoutCommand(&app, &app.main_agent, "vercel");
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.logout_reconcile_count);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.session.cancels);
+        try std.testing.expectEqual(@as(usize, 1), child.agent.session.cancels);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+    }
+    // Active stream on gateway still allows logging out of a different provider.
+    {
+        var app: LogoutProviderApp = .{};
+        defer app.deinit();
+        app.main_agent.stream.active = true;
+        try R.runLogoutCommand(&app, &app.main_agent, "codex");
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+    }
+    // Non-gateway providers still refuse when active, unable to hold turn start, or busy on another agent.
+    const Case = struct { provider: model_provider.ProviderId, target: []const u8 };
+    for ([_]Case{
+        .{ .provider = .codex, .target = "codex" },
+        .{ .provider = .google, .target = "google" },
+        .{ .provider = .grok, .target = "grok" },
+    }) |case| {
+        {
+            var app: LogoutProviderApp = .{ .selected_provider = case.provider };
+            defer app.deinit();
+            app.main_agent.stream.active = true;
+            try R.runLogoutCommand(&app, &app.main_agent, case.target);
+            try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+        }
+        {
+            var app: LogoutProviderApp = .{ .selected_provider = case.provider };
+            defer app.deinit();
+            app.main_agent.worker.try_hold_turn_start = false;
+            try R.runLogoutCommand(&app, &app.main_agent, case.target);
+            try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+        }
+        {
+            var app: LogoutProviderApp = .{ .selected_provider = case.provider };
+            defer app.deinit();
+            var child: LogoutChild = .{ .agent = .{ .stream = .{ .active = true } } };
+            try app.child_agents.append(alloc, &child);
+            try R.runLogoutCommand(&app, &app.main_agent, case.target);
+            try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+        }
     }
 }
 
-test "gateway logout cancels a parked awaiting_auth prompt holding turn start while keeping stream and non-auth guards" {
+test "gateway logout cancels an idle parked awaiting_auth prompt without blocking on turn-start hold" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10372,7 +10478,7 @@ test "gateway logout cancels a parked awaiting_auth prompt holding turn start wh
     defer env.deinit(alloc);
 
     const R = Runtime(TestApp);
-    // Parked awaiting_auth prompt holds turn start; cancelling retry releases it so logout proceeds.
+    // Parked awaiting_auth prompt on an idle gateway agent is still cancelled on logout without taking the hold.
     {
         var app: TestApp = .{ .release_hold_on_retry_cancel = true };
         defer app.deinit();
@@ -10387,9 +10493,9 @@ test "gateway logout cancels a parked awaiting_auth prompt holding turn start wh
         try std.testing.expect(app.main_agent.submission.pending == null);
         try std.testing.expect(!app.main_agent.submission.retry_after_auth);
         try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
-        try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.hold_releases);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
     }
-    // Active streaming still refuses logout without cancelling the parked prompt.
+    // Active streaming leaves the parked awaiting_auth prompt intact while still allowing gateway logout.
     {
         var app: TestApp = .{ .release_hold_on_retry_cancel = true };
         defer app.deinit();
@@ -10402,10 +10508,10 @@ test "gateway logout cancels a parked awaiting_auth prompt holding turn start wh
         try R.runLogoutCommand(&app, (&app).agent(), "vercel");
         try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
         try std.testing.expect(app.main_agent.submission.pending != null);
-        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
     }
-    // Non-awaiting_auth failed turn-start hold still refuses logout without cancelling retry.
+    // Non-awaiting_auth failed turn-start hold leaves retry intact and does not block gateway logout.
     {
         var app: TestApp = .{ .release_hold_on_retry_cancel = true };
         defer app.deinit();
@@ -10417,7 +10523,7 @@ test "gateway logout cancels a parked awaiting_auth prompt holding turn start wh
         try R.runLogoutCommand(&app, (&app).agent(), "vercel");
         try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
         try std.testing.expect(app.main_agent.submission.pending != null);
-        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
     }
 }

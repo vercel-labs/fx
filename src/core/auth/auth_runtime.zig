@@ -477,10 +477,11 @@ pub fn refreshCredentialForRoute(
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
     const start_generation = currentRequestPathVerificationGeneration();
-    // A Google or fx login checks `expected_account_id` on the record it reads
-    // inside its lock, before any token request, never on a read taken before
-    // the lock (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem).
-    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token, expected_account_id, binding) catch |err| {
+    // A Google or fx login checks `expected_account_id` (and `expected_team`
+    // for `.fx_login`) on the record it reads inside its lock, before any token
+    // request, never only on a read taken before the lock
+    // (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem).
+    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token, expected_account_id, expected_team, binding) catch |err| {
         // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
@@ -531,13 +532,7 @@ pub fn refreshCredentialForRoute(
 }
 
 fn credentialMatchesExpectedTeam(credential: credentials.Credential, expected_team: []const u8) bool {
-    if (credential.team_id) |team_id| {
-        if (std.mem.eql(u8, expected_team, team_id)) return true;
-    }
-    if (credential.team_slug) |team_slug| {
-        if (std.mem.eql(u8, expected_team, team_slug)) return true;
-    }
-    return false;
+    return credentials.teamMatchesExpected(credential.team_id, credential.team_slug, expected_team);
 }
 
 fn accountChangedError(source: credentials.Source) error{ GoogleAccountChanged, GrokAccountChanged, FxLoginAccountChanged, ChatGptAccountChanged } {
@@ -639,6 +634,7 @@ fn loadCredentialForRefresh(
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
     expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
     binding: ?*oauth_session.RouteBinding,
 ) !?credentials.Credential {
     // The key file is all there is: a reload or a stored read reads it
@@ -649,8 +645,8 @@ fn loadCredentialForRefresh(
     };
     return switch (source) {
         .fx_login => switch (mode) {
-            .if_needed, .reload => credentials.loadFxLoginCredentialForAccountWith(alloc, transport, expected_account_id, binding),
-            .force => credentials.refreshFxLoginCredentialWith(alloc, transport, expected_account_id, rejected_token, true, binding),
+            .if_needed, .reload => credentials.loadFxLoginCredentialForAccountWith(alloc, transport, expected_account_id, expected_team, binding),
+            .force => credentials.refreshFxLoginCredentialWith(alloc, transport, expected_account_id, expected_team, rejected_token, true, binding),
             .stored => credentials.loadStoredSourceWith(alloc, source, binding),
         },
         .chatgpt_subscription => switch (mode) {
@@ -10974,6 +10970,124 @@ test "refreshCredentialForRoute accepts expected_team matching team_slug when te
             &binding,
         ),
     );
+}
+
+test "refreshCredentialForRoute rejects mismatched team before rotating and rotates matching team" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var binding: oauth_session.RouteBinding = .init();
+    const session: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("tok_a1"),
+        .refresh_token = @constCast("rt_a1"),
+        .expires_at_ms = stored_login_testing.far_future_ms,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team1"),
+        .account_id = @constCast("acctA"),
+    };
+    try oauth_session.saveNewSessionWith(alloc, session, &binding);
+
+    const Issuer = struct {
+        requests: usize = 0,
+        token_calls: usize = 0,
+
+        fn provider(self: *@This()) oauth_transport.Provider {
+            return .{ .context = self, .execute_fn = execute };
+        }
+
+        fn execute(raw: ?*anyopaque, req_alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.requests += 1;
+            if (request.method == .get and std.mem.endsWith(u8, request.url, "/.well-known/openid-configuration")) {
+                return .{
+                    .disposition = .accepted,
+                    .status = 200,
+                    .body = try req_alloc.dupe(
+                        u8,
+                        "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\"}",
+                    ),
+                };
+            }
+            if (request.method == .post_form and std.mem.endsWith(u8, request.url, "/oauth/token")) {
+                self.token_calls += 1;
+                return .{
+                    .disposition = .accepted,
+                    .status = 200,
+                    .body = try req_alloc.dupe(
+                        u8,
+                        "{\"access_token\":\"tok_a2\",\"refresh_token\":\"rt_a2\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
+                    ),
+                };
+            }
+            return error.UnexpectedOAuthRequest;
+        }
+    };
+
+    var issuer: Issuer = .{};
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+
+    // Tamper the entry's team_id to team2 while the route expects team1.
+    try home.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/logins/acctA.team1.json",
+        .data = "{\"version\":2,\"account_id\":\"acctA\",\"team_id\":\"team2\",\"credential\":\"acctA\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectError(
+        error.CredentialAuthorityChanged,
+        refreshCredentialForRoute(issuer.provider(), alloc, .fx_login, .force, "acctA", "team1", "tok_a1", &binding),
+    );
+    try std.testing.expectEqual(@as(usize, 0), issuer.requests);
+    try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(std.testing.io, ".fx/logins/acctA.team2.json", .{}));
+    {
+        var cred_file = try home.tmp.dir.openFile(io_mod.getIo(), ".fx/credentials/acctA.json", .{});
+        defer cred_file.close(io_mod.getIo());
+        const cred_bytes = try io_mod.readFileToEnd(alloc, &cred_file, 64 * 1024);
+        defer alloc.free(cred_bytes);
+        try std.testing.expect(std.mem.find(u8, cred_bytes, "\"access_token\":\"tok_a1\"") != null);
+        try std.testing.expect(std.mem.find(u8, cred_bytes, "\"refresh_token\":\"rt_a1\"") != null);
+    }
+    {
+        var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+        const count = sign_in_trace.snapshot(&events);
+        var saw_team_changed = false;
+        for (events[0..count]) |event| {
+            if (event.kind == .refresh and event.failed and std.mem.find(u8, event.detail(), "outcome=team_changed step=account") != null) {
+                saw_team_changed = true;
+            }
+        }
+        try std.testing.expect(saw_team_changed);
+    }
+
+    // Missing team metadata on the entry is also rejected without calling the issuer.
+    try home.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/logins/acctA.team1.json",
+        .data = "{\"version\":2,\"account_id\":\"acctA\",\"credential\":\"acctA\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectError(
+        error.CredentialAuthorityChanged,
+        refreshCredentialForRoute(issuer.provider(), alloc, .fx_login, .force, "acctA", "team1", "tok_a1", &binding),
+    );
+    try std.testing.expectEqual(@as(usize, 0), issuer.requests);
+    try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+
+    // Matching team still rotates when the current access token was rejected.
+    try home.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/logins/acctA.team1.json",
+        .data = "{\"version\":2,\"account_id\":\"acctA\",\"team_id\":\"team1\",\"credential\":\"acctA\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var refreshed = (try refreshCredentialForRoute(issuer.provider(), alloc, .fx_login, .force, "acctA", "team1", "tok_a1", &binding)) orelse return error.TestUnexpectedResult;
+    defer refreshed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+    try std.testing.expectEqualStrings("tok_a2", refreshed.token);
 }
 
 test "fallbackTeamSignInAccountId resolves loaded or saved fx login when another source is active" {
