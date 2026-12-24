@@ -338,7 +338,7 @@ calls one internal `preserve_allcc` helper made of fixed moves, so the caller
 passes no length and keeps its registers live across the call.
 `compress-cold-rodata` runs after `merge-similar-cold` with `--codec auto`: it
 packs cold-only strings, non-relocated constants, and (when `__pgso_patch_ptrs`
-is defined) data-pointer tables into chunked `zstd -22` frames (default 64 KiB
+is defined) data-pointer tables into chunked `zstd -22` frames (default 128 KiB
 per chunk via `--max-chunk-bytes`, single-segment with 4-byte content checksums
 verified by `__pgso_zstd_once_ro`) when available, falling back cleanly to
 raw-deflate chunks via `__pgso_inflate_once_ro` if `zstd` is unavailable or fails

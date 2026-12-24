@@ -5851,16 +5851,42 @@ class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
             + "  ret void\n}\n"
         )
 
-        # Explicit --codec zstd respects the default 64 KiB chunk cap (>= 2 chunks for > 64 KiB).
+        # Explicit --codec zstd respects the default 128 KiB chunk cap (single chunk here at ~84 KiB),
+        # and explicit --max-chunk-bytes 65536 splits it into >= 2 chunks.
         src_z = self.assemble("ro_zstd", zstd_stub + common)
         res_z, out_z = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "zstd"])
         self.assertEqual(0, res_z.returncode, res_z.stderr)
         sum_z = json.loads(res_z.stdout)
         self.assertEqual("zstd", sum_z["codec"], sum_z)
-        self.assertGreaterEqual(sum_z["chunks"], 2, sum_z)
+        self.assertEqual(1, sum_z["chunks"], sum_z)
         self.assertGreater(sum_z["raw_bytes"], 65536, sum_z)
+        self.assertLess(sum_z["raw_bytes"], 131072, sum_z)
         self.assertEqual(1, sum_z["data_pointer_tables"], sum_z)
         self.assertGreaterEqual(sum_z["excluded_auto_inflate"], 3, sum_z)
+
+        res_z64, out_z64 = self.run_pass(
+            "compress-cold-rodata",
+            src_z,
+            extra_args=["--codec", "zstd", "--max-chunk-bytes", "65536"],
+        )
+        self.assertEqual(0, res_z64.returncode, res_z64.stderr)
+        self.assertGreaterEqual(json.loads(res_z64.stdout)["chunks"], 2)
+        self.assertIn("pgso.ensure_cold_rodata.1", self.cleaned_ir(out_z64))
+
+        # Default 128 KiB cap splits payloads > 128 KiB into >= 2 chunks.
+        big_c = "mod_charlie_shared_phrase_0123456789_" * 2000
+        src_big = self.assemble(
+            "ro_zstd_big",
+            zstd_stub
+            + common
+            + f'@s_c = internal unnamed_addr constant [{len(big_c) + 1} x i8] c"{big_c}\\00", align 1\n'
+            + "define void @mod_c.fn() minsize {\n  call void @sink(ptr @s_c)\n  ret void\n}\n",
+        )
+        res_big, _ = self.run_pass("compress-cold-rodata", src_big, extra_args=["--codec", "zstd"])
+        self.assertEqual(0, res_big.returncode, res_big.stderr)
+        sum_big = json.loads(res_big.stdout)
+        self.assertGreater(sum_big["raw_bytes"], 131072, sum_big)
+        self.assertGreaterEqual(sum_big["chunks"], 2, sum_big)
 
         cleaned_z = self.cleaned_ir(out_z)
         self.assertIn("@s_in_zstd =", cleaned_z)
@@ -5868,13 +5894,12 @@ class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
         self.assertNotIn("@s_b =", cleaned_z)
         self.assertNotIn("@ptr_tbl =", cleaned_z)
         self.assertIn("call void @__pgso_zstd_once_ro(", cleaned_z)
-        self.assertIn("pgso.ensure_cold_rodata.1", cleaned_z)
         self.assertIn("cold", self._fn_attrs_map(cleaned_z)["__pgso_zstd_once_ro"])
 
-        # Explicit --max-chunk-bytes 0 still allows a single chunk > 64 KiB.
+        # Explicit --max-chunk-bytes 0 still allows a single chunk > 128 KiB.
         res_z1, _ = self.run_pass(
             "compress-cold-rodata",
-            src_z,
+            src_big,
             extra_args=["--codec", "zstd", "--max-chunk-bytes", "0"],
         )
         self.assertEqual(0, res_z1.returncode, res_z1.stderr)

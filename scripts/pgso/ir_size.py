@@ -219,6 +219,7 @@ COMPRESS_MIN_SAVINGS_BYTES = 128
 # chunk keeps worst single-chunk inflation under 0.5 ms while retaining ~93% of
 # 1-blob savings.
 COLD_RODATA_MAX_CHUNK_BYTES = 65536
+COLD_RODATA_ZSTD_MAX_CHUNK_BYTES = 131072
 COLD_RODATA_PTR_CHUNK_HEADROOM = 8192
 COLD_RODATA_MIN_CONST_BYTES = 16
 COLD_RODATA_MAX_ALIGN = 16
@@ -5268,7 +5269,7 @@ def compress_cold_rodata(
     output: pathlib.Path,
     *,
     exclude_functions: pathlib.Path | None = None,
-    max_chunk_bytes: int = COLD_RODATA_MAX_CHUNK_BYTES,
+    max_chunk_bytes: int | None = None,
     codec: str = "deflate",
 ) -> dict:
     """Packs cold-only strings, non-relocated constants, and (when
@@ -5462,11 +5463,23 @@ def compress_cold_rodata(
         page_align = COLD_RODATA_PAGE_ALIGN_ELF
     bss_section = COLD_RODATA_SECTION_DARWIN if is_darwin else COLD_RODATA_SECTION_ELF
 
-    effective_max_chunk = max_chunk_bytes
+    def _chunk_limits(codec_name: str) -> tuple[int, int]:
+        eff = (
+            max_chunk_bytes
+            if max_chunk_bytes is not None
+            else (
+                COLD_RODATA_ZSTD_MAX_CHUNK_BYTES
+                if codec_name == "zstd"
+                else COLD_RODATA_MAX_CHUNK_BYTES
+            )
+        )
+        limit = eff
+        if has_any_relocs and eff > COLD_RODATA_PTR_CHUNK_HEADROOM * 2:
+            limit = eff - COLD_RODATA_PTR_CHUNK_HEADROOM
+        return eff, limit
+
     has_any_relocs = any(c["relocs"] for c in candidates)
-    assign_limit = effective_max_chunk
-    if has_any_relocs and effective_max_chunk > COLD_RODATA_PTR_CHUNK_HEADROOM * 2:
-        assign_limit = effective_max_chunk - COLD_RODATA_PTR_CHUNK_HEADROOM
+    effective_max_chunk, assign_limit = _chunk_limits(active_codec)
     active_chunks = _assign_cold_rodata_chunks(candidates, assign_limit)
 
     # Fixed-point layout: split any pointer chunk whose data + tail-reloc stream
@@ -5511,6 +5524,7 @@ def compress_cold_rodata(
                         raise PassError("zstd compression failed or produced an invalid single-segment frame")
                     active_codec = "deflate"
                     ro_loader = inflate_ro
+                    effective_max_chunk, assign_limit = _chunk_limits("deflate")
                     active_chunks = _assign_cold_rodata_chunks(candidates, assign_limit)
                     fallback_to_deflate = True
                     break
@@ -5858,7 +5872,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_helper_uses=min_helper_uses,
             )
         elif args.command == "compress-cold-rodata":
-            max_chunk = COLD_RODATA_MAX_CHUNK_BYTES if args.max_chunk_bytes is None else args.max_chunk_bytes
+            max_chunk = args.max_chunk_bytes
             codec = "deflate" if args.codec is None else args.codec
             summary = compress_cold_rodata(
                 llvm,
