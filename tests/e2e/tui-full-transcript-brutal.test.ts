@@ -1229,15 +1229,19 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
     }
 
     // fx records a write after the terminal takes it, so the tape can still
-    // lack the last leave the screen already showed.
-    // Each cycle, settled ones too, opens the view once.
+    // lack the last leave the screen already showed. Each cycle, settled ones
+    // too, opens the view once, and the checks around the cycles open it more
+    // times, so the wait counts the opens fx traced: fx traces each one right
+    // after it writes the alternate screen's enter (FXC-4464).
     const viewerCycles = config.cycles + (config.settledCycles ?? 0);
-    const altStats = alternateScreenStats(await writtenBytesHolding(paths.tapePath, "every cycle's alternate screen and its leave", (bytes) => {
+    const opens = readFileSync(paths.tracePath, "utf8").split("depth_transition from=inline to=full ").length - 1;
+    expect(opens).toBeGreaterThan(viewerCycles);
+    const altStats = alternateScreenStats(await writtenBytesHolding(paths.tapePath, `the alternate screen of all ${opens} opens and its leave`, (bytes) => {
       const stats = alternateScreenStats(bytes);
-      return stats.enters >= viewerCycles && stats.depth === 0;
+      return stats.enters >= opens && stats.depth === 0;
     }, TIMEOUT));
     expect(altStats.maximumDepth).toBe(1);
-    expect(altStats.enters).toBeGreaterThanOrEqual(viewerCycles);
+    expect(altStats.enters).toBe(opens);
     expect(altStats.leaves).toBe(altStats.enters);
     expect(altStats.depth).toBe(0);
     expect(readFileSync(paths.stderrPath, "utf8")).toBe("");
