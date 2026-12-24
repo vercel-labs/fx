@@ -17176,7 +17176,7 @@ fn processQueuedPromptLoop(
             var raised: ?u32 = null;
             if (!cut_reply_raise_spent and config.provider_capabilities.sends_output_limit) {
                 cut_reply_raise_spent = true;
-                if (model_capabilities.cutReplyOutputTokens(request_capabilities)) |limit| {
+                if (model_capabilities.cutReplyOutputTokens(request_capabilities, completion.usage.output_tokens)) |limit| {
                     if (sent_output_limit == null or limit > sent_output_limit.?) {
                         cut_reply_output_tokens = limit;
                         raised = limit;
@@ -17189,6 +17189,16 @@ fn processQueuedPromptLoop(
                 try outputLimitNote(arena, sent_output_limit, ran, calls.cut, calls.cut_tool, again)
             else
                 try outputLimitTextNote(arena, sent_output_limit, action == .continue_text, again);
+            const next_effort: types.ReasoningEffort = blk: {
+                if (effort_anchor != null and deps.agent_stream_provider.effortUpdates(gateway_model)) {
+                    if (finalization.effort_update) |update| {
+                        if (model_capabilities.listsEffort(request_capabilities.reasoning_efforts.slice(), update)) {
+                            break :blk update;
+                        }
+                    }
+                }
+                break :blk model_capabilities.effectiveEffort(request_capabilities, job.agent_settings.effort);
+            };
             debug_trace.eventf("agent", "output_limit_cut", step_ctx, "action={s} complete_calls={d} cut_calls={d} text={s} in_a_row={d} max_output_tokens={any} raised_to={any} effort={s}", .{
                 @tagName(action),
                 calls.complete.len,
@@ -17197,7 +17207,7 @@ fn processQueuedPromptLoop(
                 output_limit_cuts,
                 sent_output_limit,
                 raised,
-                job.agent_settings.effort.label(),
+                next_effort.label(),
             });
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
