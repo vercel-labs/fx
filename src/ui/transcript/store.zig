@@ -3135,88 +3135,18 @@ fn cloneToolDetails(
     return result;
 }
 
+noinline fn dupeOptionalSlice(alloc: Allocator, value: ?[]const u8) !?[]u8 {
+    return if (value) |slice| try alloc.dupe(u8, slice) else null;
+}
+
 pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !ToolDetailRecord {
     const tool_name = try alloc.dupe(u8, source.tool_name);
-    errdefer alloc.free(tool_name);
-    const arguments_json = if (source.arguments_json) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (arguments_json) |value| alloc.free(value);
-    const command_display = if (source.command_display) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (command_display) |value| alloc.free(value);
-    const command_action_label = if (source.command_action_label) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (command_action_label) |value| alloc.free(value);
-    const result = if (source.result) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (result) |value| alloc.free(value);
-    const notice = if (source.notice) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (notice) |value| alloc.free(value);
-    const result_handle = if (source.result_handle) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (result_handle) |value| alloc.free(value);
-    const command_artifact_handle = if (source.command_artifact_handle) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (command_artifact_handle) |value| alloc.free(value);
-    const command_output_replay = if (source.command_output_replay) |replay|
-        try types.dupeCommandOutputReplay(alloc, replay)
-    else
-        null;
-    errdefer if (command_output_replay) |replay| {
-        types.freeCommandOutputReplay(alloc, replay);
-    };
-    const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id| .{
-        .turn_id = id.turn_id,
-        .step_id = id.step_id,
-        .call_id = try alloc.dupe(u8, id.call_id),
-    } else null;
-    errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
-    const resolved_path = if (source.resolved_path) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (resolved_path) |value| alloc.free(value);
-    const mcp_server = if (source.mcp_server) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (mcp_server) |value| alloc.free(value);
-    const mcp_tool = if (source.mcp_tool) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (mcp_tool) |value| alloc.free(value);
-    const opened_record = try types.dupeOpenedRecord(alloc, source.opened_record);
-    errdefer types.freeOpenedRecord(alloc, opened_record);
-    const failure_reason = if (source.failure_reason) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (failure_reason) |value| alloc.free(value);
-    const command_session_id = if (source.command_session_id) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (command_session_id) |value| alloc.free(value);
-    const cancelled_summary = if (source.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (cancelled_summary) |value| alloc.free(value);
-    const live_target = if (source.live_target) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (live_target) |value| alloc.free(value);
-
-    return .{
+    var copy: ToolDetailRecord = .{
         .entry_id = source.entry_id,
         .created_at_ms = source.created_at_ms,
         .tool_name = tool_name,
         .captured_command = source.captured_command,
         .activity_kind = source.activity_kind,
-        .arguments_json = arguments_json,
-        .command_display = command_display,
-        .command_action_label = command_action_label,
-        .result = result,
-        .notice = notice,
-        .result_handle = result_handle,
-        .command_artifact_handle = command_artifact_handle,
-        .command_output_replay = command_output_replay,
         .command_process_presentation = source.command_process_presentation,
         .outcome = source.outcome,
         .streaming = source.streaming,
@@ -3227,26 +3157,47 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .compact_sealed_group = source.compact_sealed_group,
         .fallback_disposition = source.fallback_disposition,
         .origin = source.origin,
-        .lifecycle_id = lifecycle_id,
         .presentation_group_id = source.presentation_group_id,
         .command_output_entry_id = source.command_output_entry_id,
         .subagent_report = source.subagent_report,
         .from_monitor = source.from_monitor,
         .check_found_command_ended = source.check_found_command_ended,
-        .resolved_path = resolved_path,
         .subagent_started = source.subagent_started,
-        .opened_record = opened_record,
         .command_placement = source.command_placement,
-        .mcp_server = mcp_server,
-        .mcp_tool = mcp_tool,
-        .failure_reason = failure_reason,
-        .command_session_id = command_session_id,
-        .cancelled_summary = cancelled_summary,
-        .live_target = live_target,
         .stopped_question = source.stopped_question,
         .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,
     };
+    errdefer copy.deinit(alloc);
+
+    copy.arguments_json = try dupeOptionalSlice(alloc, source.arguments_json);
+    copy.command_display = try dupeOptionalSlice(alloc, source.command_display);
+    copy.command_action_label = try dupeOptionalSlice(alloc, source.command_action_label);
+    copy.result = try dupeOptionalSlice(alloc, source.result);
+    copy.notice = try dupeOptionalSlice(alloc, source.notice);
+    copy.result_handle = try dupeOptionalSlice(alloc, source.result_handle);
+    copy.command_artifact_handle = try dupeOptionalSlice(alloc, source.command_artifact_handle);
+    copy.command_output_replay = if (source.command_output_replay) |replay|
+        try types.dupeCommandOutputReplay(alloc, replay)
+    else
+        null;
+    if (source.lifecycle_id) |id| {
+        const call_id = try alloc.dupe(u8, id.call_id);
+        copy.lifecycle_id = .{
+            .turn_id = id.turn_id,
+            .step_id = id.step_id,
+            .call_id = call_id,
+        };
+    }
+    copy.resolved_path = try dupeOptionalSlice(alloc, source.resolved_path);
+    copy.mcp_server = try dupeOptionalSlice(alloc, source.mcp_server);
+    copy.mcp_tool = try dupeOptionalSlice(alloc, source.mcp_tool);
+    copy.opened_record = try types.dupeOpenedRecord(alloc, source.opened_record);
+    copy.failure_reason = try dupeOptionalSlice(alloc, source.failure_reason);
+    copy.command_session_id = try dupeOptionalSlice(alloc, source.command_session_id);
+    copy.cancelled_summary = try dupeOptionalSlice(alloc, source.cancelled_summary);
+    copy.live_target = try dupeOptionalSlice(alloc, source.live_target);
+    return copy;
 }
 
 test "a snapshot copy of a tool detail keeps its subagent report mark and whether a monitor sent it" {

@@ -1014,6 +1014,112 @@ pub fn loadMergedSettingsDetailed(alloc: Allocator, workspace_root: []const u8) 
     return loadMergedSettingsDetailedFor(alloc, io_mod.homeDir(), workspace_root, .resolve);
 }
 
+const DetailedLoadScope = struct {
+    settings: Settings = .{},
+    diagnostics: std.ArrayList(ConfigDiagnostic) = .empty,
+    permission_sources: PermissionSourceViews = .{},
+    additional_directories: ?[][]u8 = null,
+    additional_directory_sources: ?[][]u8 = null,
+
+    noinline fn deinit(self: *DetailedLoadScope, alloc: Allocator) void {
+        if (self.additional_directory_sources) |paths| freeStringSlice(alloc, paths);
+        if (self.additional_directories) |paths| freeStringSlice(alloc, paths);
+        self.permission_sources.deinit(alloc);
+        for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
+        self.diagnostics.deinit(alloc);
+        self.settings.deinit(alloc);
+    }
+};
+
+noinline fn appendDiagnostic(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    layer: ConfigLayer,
+    cause: ConfigDiagnosticCause,
+) Allocator.Error!void {
+    try diagnostics.append(alloc, .{ .layer = layer, .cause = cause });
+}
+
+noinline fn recordUserStoreError(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    prompt_history_store_allowed: *bool,
+    err: anyerror,
+) Allocator.Error!void {
+    prompt_history_store_allowed.* = false;
+    try appendDiagnostic(alloc, diagnostics, .user, diagnosticCauseForUserStoreError(err));
+}
+
+noinline fn recordInvalidUserPrimary(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    prompt_history_store_allowed: *bool,
+    usable_store: *settings_store.Store,
+    cause: ConfigDiagnosticCause,
+) Allocator.Error!void {
+    prompt_history_store_allowed.* = false;
+    try appendDiagnostic(alloc, diagnostics, .user, cause);
+    if (usable_store.newestValidBackupPath(alloc) catch null) |recovery_path| {
+        errdefer alloc.free(recovery_path);
+        try diagnostics.append(alloc, .{
+            .layer = .user,
+            .cause = .manual_backup_available,
+            .recovery_path = recovery_path,
+        });
+    }
+}
+
+noinline fn recordProjectReadError(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    err: anyerror,
+) Allocator.Error!void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    try appendDiagnostic(alloc, diagnostics, .project, switch (err) {
+        error.StreamTooLong => .settings_too_large,
+        error.DurablePathUnsafe => .durable_path_unsafe,
+        else => .malformed_settings,
+    });
+}
+
+noinline fn appendInvalidAdditionalDirectories(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+) Allocator.Error!void {
+    const key = try alloc.dupe(u8, "additional_directories");
+    errdefer alloc.free(key);
+    try diagnostics.append(alloc, .{
+        .layer = .user,
+        .cause = .invalid_additional_directories,
+        .setting_key = key,
+    });
+}
+
+noinline fn appendRefusedEnvDiagnostics(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+    refused: std.EnumSet(types.RefusedEnvOverride),
+) Allocator.Error!void {
+    var refused_overrides = refused.iterator();
+    while (refused_overrides.next()) |override| {
+        try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
+    }
+}
+
+noinline fn appendStartupWarnings(
+    alloc: Allocator,
+    diagnostics: *std.ArrayList(ConfigDiagnostic),
+) !void {
+    if (try net_proxy.ignoredProxyNote(alloc, io_mod.getenv)) |text| {
+        errdefer alloc.free(text);
+        try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
+    }
+    if (try refusedGatewayBaseUrlWarning(alloc)) |text| {
+        errdefer alloc.free(text);
+        try diagnostics.append(alloc, .{ .layer = .user, .cause = .refused_gateway_base_url, .message = text });
+    }
+}
+
 /// `loadMergedSettingsDetailed` with `home_dir`'s profile when given, and the
 /// default provider as `default_provider` says. Caller owns them.
 pub fn loadMergedSettingsDetailedFor(
@@ -1022,28 +1128,17 @@ pub fn loadMergedSettingsDetailedFor(
     workspace_root: []const u8,
     default_provider: DefaultProvider,
 ) !DetailedSettings {
-    var settings = Settings{};
-    errdefer settings.deinit(alloc);
-    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
-    errdefer {
-        for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
-        diagnostics.deinit(alloc);
-    }
+    var scope: DetailedLoadScope = .{};
+    errdefer scope.deinit(alloc);
     var sources = ConfigSources{};
-    var permission_sources = PermissionSourceViews{};
-    errdefer permission_sources.deinit(alloc);
     var prompt_history_store_allowed = home_dir != null;
-    var additional_directories: ?[][]u8 = null;
-    errdefer if (additional_directories) |paths| freeStringSlice(alloc, paths);
-    var additional_directory_sources: ?[][]u8 = null;
-    errdefer if (additional_directory_sources) |paths| freeStringSlice(alloc, paths);
     var layer_uses: LayerUses = .{};
     const detailed_merge_state: DetailedSettingsMergeState = .{
-        .settings = &settings,
+        .settings = &scope.settings,
         .sources = &sources,
         .layer_uses = &layer_uses,
-        .permission_sources = &permission_sources,
-        .diagnostics = &diagnostics,
+        .permission_sources = &scope.permission_sources,
+        .diagnostics = &scope.diagnostics,
         .prompt_history_store_allowed = &prompt_history_store_allowed,
     };
 
@@ -1052,21 +1147,13 @@ pub fn loadMergedSettingsDetailedFor(
 
     if (home_dir) |home| {
         var store: ?settings_store.Store = settings_store.Store.initFromHomeTighteningReadOnly(alloc, home) catch |err| blk: {
-            prompt_history_store_allowed = false;
-            try diagnostics.append(alloc, .{
-                .layer = .user,
-                .cause = diagnosticCauseForUserStoreError(err),
-            });
+            try recordUserStoreError(alloc, &scope.diagnostics, &prompt_history_store_allowed, err);
             break :blk null;
         };
         if (store) |*usable_store| {
             defer usable_store.deinit(alloc);
             var primary = usable_store.loadPrimary(alloc) catch |err| blk: {
-                prompt_history_store_allowed = false;
-                try diagnostics.append(alloc, .{
-                    .layer = .user,
-                    .cause = diagnosticCauseForUserStoreError(err),
-                });
+                try recordUserStoreError(alloc, &scope.diagnostics, &prompt_history_store_allowed, err);
                 break :blk settings_store.PrimaryLoad.absent;
             };
             defer primary.deinit(alloc);
@@ -1075,33 +1162,15 @@ pub fn loadMergedSettingsDetailedFor(
                 .absent => {
                     if (is_active_home) gateway_endpoint.seedFromProfileValue(null);
                 },
-                .invalid => {
-                    prompt_history_store_allowed = false;
-                    try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
-                    if (usable_store.newestValidBackupPath(alloc) catch null) |recovery_path| {
-                        try diagnostics.append(alloc, .{
-                            .layer = .user,
-                            .cause = .manual_backup_available,
-                            .recovery_path = recovery_path,
-                        });
-                    }
-                },
-                .oversized => {
-                    prompt_history_store_allowed = false;
-                    try diagnostics.append(alloc, .{ .layer = .user, .cause = .settings_too_large });
-                    if (usable_store.newestValidBackupPath(alloc) catch null) |recovery_path| {
-                        try diagnostics.append(alloc, .{
-                            .layer = .user,
-                            .cause = .manual_backup_available,
-                            .recovery_path = recovery_path,
-                        });
-                    }
+                .invalid, .oversized => {
+                    const cause: ConfigDiagnosticCause = if (primary == .invalid) .malformed_settings else .settings_too_large;
+                    try recordInvalidUserPrimary(alloc, &scope.diagnostics, &prompt_history_store_allowed, usable_store, cause);
                 },
                 .valid => |bytes| {
                     user_root = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always });
                     if (user_root.?.value != .object) {
                         prompt_history_store_allowed = false;
-                        try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+                        try appendDiagnostic(alloc, &scope.diagnostics, .user, .malformed_settings);
                         user_root.?.deinit();
                         user_root = null;
                     } else if (is_active_home) {
@@ -1110,7 +1179,7 @@ pub fn loadMergedSettingsDetailedFor(
                 },
             }
             if (usable_store.tightened.any()) {
-                try diagnostics.append(alloc, .{ .layer = .user, .cause = .private_state_permissions_tightened });
+                try appendDiagnostic(alloc, &scope.diagnostics, .user, .private_state_permissions_tightened);
             }
         }
     }
@@ -1118,15 +1187,7 @@ pub fn loadMergedSettingsDetailedFor(
     const project_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".fx.json" });
     defer alloc.free(project_path);
     const project_text = readOptionalFile(alloc, project_path) catch |err| blk: {
-        if (err == error.OutOfMemory) return err;
-        try diagnostics.append(alloc, .{
-            .layer = .project,
-            .cause = switch (err) {
-                error.StreamTooLong => .settings_too_large,
-                error.DurablePathUnsafe => .durable_path_unsafe,
-                else => .malformed_settings,
-            },
-        });
+        try recordProjectReadError(alloc, &scope.diagnostics, err);
         break :blk null;
     };
     defer if (project_text) |text| alloc.free(text);
@@ -1135,9 +1196,9 @@ pub fn loadMergedSettingsDetailedFor(
             var parsed = parsed_value;
             defer parsed.deinit();
             if (parsed.value != .object) {
-                try diagnostics.append(alloc, .{ .layer = .project, .cause = .malformed_settings });
+                try appendDiagnostic(alloc, &scope.diagnostics, .project, .malformed_settings);
             } else {
-                try appendIgnoredProjectProfileSettingDiagnostics(alloc, &diagnostics, parsed.value);
+                try appendIgnoredProjectProfileSettingDiagnostics(alloc, &scope.diagnostics, parsed.value);
                 try mergeDetailedSettingsLayer(
                     alloc,
                     &detailed_merge_state,
@@ -1150,23 +1211,16 @@ pub fn loadMergedSettingsDetailedFor(
             }
         } else |err| {
             if (err == error.OutOfMemory) return err;
-            try diagnostics.append(alloc, .{ .layer = .project, .cause = .malformed_settings });
+            try appendDiagnostic(alloc, &scope.diagnostics, .project, .malformed_settings);
         }
     }
 
     if (user_root) |parsed| {
         if (parsed.value.object.contains("additional_directories")) {
-            try diagnostics.append(alloc, .{
-                .layer = .user,
-                .cause = .invalid_additional_directories,
-                .setting_key = try alloc.dupe(u8, "additional_directories"),
-            });
+            try appendInvalidAdditionalDirectories(alloc, &scope.diagnostics);
         }
         if (hasLegacyWorkspacePreferences(parsed.value)) {
-            try diagnostics.append(alloc, .{
-                .layer = .user,
-                .cause = .legacy_workspace_preferences,
-            });
+            try appendDiagnostic(alloc, &scope.diagnostics, .user, .legacy_workspace_preferences);
         }
         try mergeDetailedSettingsLayer(
             alloc,
@@ -1183,10 +1237,10 @@ pub fn loadMergedSettingsDetailedFor(
         const workspaces = parsed.value.object.get("workspaces");
         if (workspaces) |workspaces_value| {
             if (workspaces_value != .object) {
-                try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+                try appendDiagnostic(alloc, &scope.diagnostics, .user, .malformed_settings);
             } else if (workspaces_value.object.get(workspace_root)) |workspace_value| {
                 if (workspace_value != .object) {
-                    try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+                    try appendDiagnostic(alloc, &scope.diagnostics, .user, .malformed_settings);
                 } else {
                     if (workspace_value.object.get("additional_directories")) |value| {
                         const parsed_directories = parseAdditionalDirectories(
@@ -1195,16 +1249,12 @@ pub fn loadMergedSettingsDetailedFor(
                             value,
                         ) catch |err| blk: {
                             if (err == error.OutOfMemory) return err;
-                            try diagnostics.append(alloc, .{
-                                .layer = .user,
-                                .cause = .invalid_additional_directories,
-                                .setting_key = try alloc.dupe(u8, "additional_directories"),
-                            });
+                            try appendInvalidAdditionalDirectories(alloc, &scope.diagnostics);
                             break :blk null;
                         };
                         if (parsed_directories) |directories| {
-                            additional_directories = directories.canonical;
-                            additional_directory_sources = directories.sources;
+                            scope.additional_directories = directories.canonical;
+                            scope.additional_directory_sources = directories.sources;
                         }
                     }
                     try mergeDetailedSettingsLayer(
@@ -1221,13 +1271,13 @@ pub fn loadMergedSettingsDetailedFor(
         }
     }
 
-    if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
+    if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &scope.diagnostics, parsed.value, workspace_root);
 
-    const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
-    try resolve_provider_selection(&settings, default_provider);
+    const profile_provider = if (scope.settings.provider) |named| named.bind(scope.settings.providers orelse .{}) catch null else null;
+    try resolve_provider_selection(&scope.settings, default_provider);
     if (default_provider == .resolve and providerEnvOverride() != null) sources.provider = .process_override;
     if (modelEnvOverride() != null) {
-        const override_provider = model_provider.NameKey.fromProvider(settings.provider orelse .gateway);
+        const override_provider = model_provider.NameKey.fromProvider(scope.settings.provider orelse .gateway);
         sources.models.set(override_provider, .process_override) catch |err| switch (err) {
             error.TooManyModelPreferences => debug_trace.logf(
                 "config",
@@ -1236,7 +1286,7 @@ pub fn loadMergedSettingsDetailedFor(
             ),
         };
     }
-    var refused = try applyEnvSettingOverrides(alloc, &settings);
+    var refused = try applyEnvSettingOverrides(alloc, &scope.settings);
     const ultrafast_mode_env_override: ?bool = switch (ultrafastModeEnvOverride()) {
         .unset => null,
         .value => |enabled| enabled,
@@ -1260,33 +1310,25 @@ pub fn loadMergedSettingsDetailedFor(
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
     }
-    var refused_overrides = refused.iterator();
-    while (refused_overrides.next()) |override| {
-        try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
+    if (refused.count() != 0) {
+        try appendRefusedEnvDiagnostics(alloc, &scope.diagnostics, refused);
     }
     if (comptime !build_options.libfx) {
-        if (try net_proxy.ignoredProxyNote(alloc, io_mod.getenv)) |text| {
-            errdefer alloc.free(text);
-            try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
-        }
-        if (try refusedGatewayBaseUrlWarning(alloc)) |text| {
-            errdefer alloc.free(text);
-            try diagnostics.append(alloc, .{ .layer = .user, .cause = .refused_gateway_base_url, .message = text });
-        }
+        try appendStartupWarnings(alloc, &scope.diagnostics);
     }
 
     return .{
-        .settings = settings,
-        .diagnostics = try diagnostics.toOwnedSlice(alloc),
-        .model_source = sources.models.get(model_provider.NameKey.fromProvider(settings.provider orelse .gateway)),
+        .settings = scope.settings,
+        .diagnostics = try scope.diagnostics.toOwnedSlice(alloc),
+        .model_source = sources.models.get(model_provider.NameKey.fromProvider(scope.settings.provider orelse .gateway)),
         .sources = sources,
         .layer_uses = layer_uses,
         .profile_provider = profile_provider,
         .ultrafast_mode_env_override = ultrafast_mode_env_override,
-        .permission_sources = permission_sources,
+        .permission_sources = scope.permission_sources,
         .prompt_history_store_allowed = prompt_history_store_allowed,
-        .additional_directories = additional_directories,
-        .additional_directory_sources = additional_directory_sources,
+        .additional_directories = scope.additional_directories,
+        .additional_directory_sources = scope.additional_directory_sources,
         .unsupported_isolation = detectUnsupportedIsolation(
             if (user_root) |parsed| parsed.value else null,
             workspace_root,

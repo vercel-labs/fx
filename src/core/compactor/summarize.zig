@@ -616,6 +616,16 @@ fn earlierTokens(earlier: Compacted) usize {
     return text +| (earlier.entries.len +| 1) *| item_label_tokens;
 }
 
+const CompactPartScope = struct {
+    scratch: std.heap.ArenaAllocator,
+    counter: ?*progress.Counter = null,
+
+    noinline fn deinit(self: *CompactPartScope) void {
+        if (self.counter) |counter| counter.endPart();
+        self.scratch.deinit();
+    }
+};
+
 /// Compacts turns that fit one notes request, clipping only its longest
 /// texts when a single turn does not fit. With `fold`, the request also asks
 /// for the summary that stands in for the previous compaction. What it
@@ -626,9 +636,9 @@ fn earlierTokens(earlier: Compacted) usize {
 fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold, carried: *Carried) Error!Compacted {
     const earlier: Compacted = request.earlier orelse .{};
 
-    var scratch_state: std.heap.ArenaAllocator = .init(alloc);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
+    var scope: CompactPartScope = .{ .scratch = .init(alloc) };
+    defer scope.deinit();
+    const scratch = scope.scratch.allocator();
 
     const open_index: ?usize = if (request.last_turn_open) request.turns.len - 1 else null;
     const complete_end = open_index orelse request.turns.len;
@@ -678,8 +688,8 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     if (request.counter) |counter| {
         const first_tool = earlier.tool_count + 1;
         counter.startPart(try scratch.alloc(bool, next_tool - first_tool), first_tool, request.last_part);
+        scope.counter = counter;
     }
-    defer if (request.counter) |counter| counter.endPart();
 
     const plan: Plan = .{
         .earlier = earlier,

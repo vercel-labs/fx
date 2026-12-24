@@ -441,7 +441,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
     // Assembling and sorting a large tree can take longer than the walk, so
     // a stop that comes due meanwhile still ends the scan.
     if (shared.canceledNow()) return error.Canceled;
-    std.mem.sortUnstable(Entry, entries.items, {}, entryLessThan);
+    sortSlice(Entry, entries.items, {}, entryLessThan);
     if (shared.canceledNow()) return error.Canceled;
     var cap_reached = false;
     if (capCut(entries.items, options.candidate_cap)) |len| {
@@ -474,7 +474,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
             skipped_at += 1;
         }
     }
-    std.mem.sortUnstable([]const u8, skipped, {}, pathLessThan);
+    sortSlice([]const u8, skipped, {}, pathLessThan);
 
     // Every allocation comes before `result_arena` is copied into the result:
     // a block the arena adds after the copy would be missing from it and leak.
@@ -1106,7 +1106,7 @@ fn listImmediateFilesBudgeted(
         try names.append(scratch, try scratch.dupe(u8, entry.name));
     }
 
-    std.mem.sortUnstable([]const u8, names.items, {}, pathLessThan);
+    sortSlice([]const u8, names.items, {}, pathLessThan);
     const owned = try arena.alloc([]const u8, names.items.len);
     for (names.items, owned) |name, *slot| {
         slot.* = try arena.dupe(u8, name);
@@ -1124,7 +1124,7 @@ fn assemble(arena: Allocator, scratch: Allocator, shared: *Shared, listings: []c
     // Deeper folders first, so each folder sees its children's visibility.
     const order = try scratch.alloc(usize, listings.len);
     for (order, 0..) |*slot, index| slot.* = index;
-    std.mem.sortUnstable(usize, order, listings, struct {
+    sortSlice(usize, order, listings, struct {
         fn deeper(items: []const *const Listing, a: usize, b: usize) bool {
             return std.mem.count(u8, items[a].rel, "/") > std.mem.count(u8, items[b].rel, "/");
         }
@@ -1181,6 +1181,74 @@ fn entryLessThan(_: void, a: Entry, b: Entry) bool {
         .gt => false,
         .eq => @backingInt(a.kind) < @backingInt(b.kind),
     };
+}
+
+const SortLessFn = *const fn (ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool;
+const zero_sort_ctx: u8 = 0;
+
+/// Type-erased in-place unstable heapsort (`O(n log n)` worst case) so the
+/// indexer stays within its import boundary (`scripts/check_boundaries.py`)
+/// without instantiating `std.sort.pdq` per element type.
+fn sortSlice(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), T, T) bool,
+) void {
+    if (@sizeOf(T) == 0 or items.len < 2) return;
+    const Ctx = @TypeOf(context);
+    const Thunk = struct {
+        fn less(raw_ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool {
+            const ctx: Ctx = if (comptime @sizeOf(Ctx) == 0)
+                (if (Ctx == void) {} else std.mem.zeroes(Ctx))
+            else
+                @as(*const Ctx, @ptrCast(@alignCast(raw_ctx))).*;
+            const a: *const T = @ptrCast(@alignCast(lhs));
+            const b: *const T = @ptrCast(@alignCast(rhs));
+            return lessThanFn(ctx, a.*, b.*);
+        }
+    };
+    const raw_ctx: *const anyopaque = if (comptime @sizeOf(Ctx) == 0) @ptrCast(&zero_sort_ctx) else @ptrCast(&context);
+    heapSortRaw(@ptrCast(items.ptr), items.len, @sizeOf(T), raw_ctx, Thunk.less);
+}
+
+noinline fn heapSortRaw(base: [*]u8, len: usize, elem_size: usize, ctx: *const anyopaque, less: SortLessFn) void {
+    var start = len / 2;
+    while (start > 0) {
+        start -= 1;
+        siftDownRaw(base, start, len, elem_size, ctx, less);
+    }
+    var end = len;
+    while (end > 1) {
+        end -= 1;
+        swapRaw(base, base + end * elem_size, elem_size);
+        siftDownRaw(base, 0, end, elem_size, ctx, less);
+    }
+}
+
+fn siftDownRaw(base: [*]u8, start: usize, end: usize, elem_size: usize, ctx: *const anyopaque, less: SortLessFn) void {
+    var root = start;
+    while (root < end / 2) {
+        var child = root * 2 + 1;
+        if (child + 1 < end and less(ctx, @ptrCast(base + child * elem_size), @ptrCast(base + (child + 1) * elem_size))) {
+            child += 1;
+        }
+        if (!less(ctx, @ptrCast(base + root * elem_size), @ptrCast(base + child * elem_size))) return;
+        swapRaw(base + root * elem_size, base + child * elem_size, elem_size);
+        root = child;
+    }
+}
+
+fn swapRaw(lhs: [*]u8, rhs: [*]u8, elem_size: usize) void {
+    var tmp: [64]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < elem_size) {
+        const n = @min(tmp.len, elem_size - offset);
+        @memcpy(tmp[0..n], lhs[offset..][0..n]);
+        @memcpy(lhs[offset..][0..n], rhs[offset..][0..n]);
+        @memcpy(rhs[offset..][0..n], tmp[0..n]);
+        offset += n;
+    }
 }
 
 /// Length of the sorted prefix that holds the first `cap` files, or null when
