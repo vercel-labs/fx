@@ -764,7 +764,7 @@ pub fn projectToolImageMessages(
     const notice: []const u8 = switch (disposition) {
         .none, .attached => return .{ .messages = messages, .stripped = false },
         .withheld_fallback => "[Tool images were retained but not sent: this model receives image input through the vision tool, not inline. Call vision with the image file's local path to inspect it.]\n",
-        .withheld_dead_end => "[Tool images were retained but not sent: this model does not accept inline images and no vision fallback is available. Ask the user to attach the image directly or switch to a vision-capable model.]\n",
+        .withheld_dead_end => "[Tool images were retained but not sent: this model does not accept inline images and no vision fallback is available. Ask the user to describe the image or switch to a vision-capable model.]\n",
         .withheld_unknown => "[Tool images were retained but not sent: fx could not confirm image input support for this model (the model is not listed in the model catalog, or the catalog is unavailable). This can recover later in the session, so a retry may succeed; otherwise ask the user to attach the image directly.]\n",
     };
     var projected: ?[]types.ChatMessage = null;
@@ -828,6 +828,8 @@ test "projectToolImageMessages names the dead end when no fallback exists" {
     defer freeProjection(alloc, projected);
     try std.testing.expect(projected.stripped);
     try std.testing.expect(std.mem.find(u8, projected.messages[0].content.?, "no vision fallback is available") != null);
+    try std.testing.expect(std.mem.find(u8, projected.messages[0].content.?, "describe the image") != null);
+    try std.testing.expect(std.mem.find(u8, projected.messages[0].content.?, "attach the image directly") == null);
 }
 
 test "projectToolImageMessages leaves image free history untouched" {

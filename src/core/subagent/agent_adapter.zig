@@ -353,7 +353,7 @@ pub fn run(
     routed_config.tool_context.model = admission.model;
     routed_config.tool_context.provider = admission.provider;
     routed_config.tool_context.agent_settings = child_settings;
-    routed_config.tool_context.provider_capabilities = config.provider_set.select(admission.provider).capabilities;
+    routed_config.tool_context.provider_capabilities = childProviderCapabilities(config.provider_set.select(admission.provider).capabilities, admission.tool_names);
     debug_trace.logf(
         "subagent",
         "child turn routed child_id={s} provider={s} model={s} effort={s}",
@@ -526,7 +526,7 @@ pub fn run(
             .gateway_chat_url = config.tool_context.gateway_chat_url,
             .advertised_tool_names = child_tool_names,
             .advertised_functions = child_functions,
-            .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
+            .provider_capabilities = routed_config.tool_context.provider_capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
             .cancel_flag = cancel,
@@ -658,6 +658,14 @@ fn childSees(registry: tool_dispatch.Registry, shown: Shown, name: []const u8) b
     }
 }
 
+pub fn childProviderCapabilities(base: provider_set.Bundle.Capabilities, admitted_tools: []const []const u8) provider_set.Bundle.Capabilities {
+    var capabilities = base;
+    if (!capabilities.vision_fallback) return capabilities;
+    for (admitted_tools) |tool| if (std.mem.eql(u8, tool, "vision")) return capabilities;
+    capabilities.vision_fallback = false;
+    return capabilities;
+}
+
 pub fn childToolNames(
     alloc: Allocator,
     names: []const []const u8,
@@ -686,6 +694,7 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .observer = context.config.tool_context.observer,
         .agent_stream_provider = context.config.tool_context.agent_stream_provider,
         .tool_registry = context.config.tool_context.tool_registry,
+        .tool_hidden_by_rules = toolHiddenByRules,
         .context_registry = context.config.context_registry,
         .context_enabled = context.config.context_enabled,
         .available_model_capabilities = availableModelCapabilities,
@@ -1343,13 +1352,24 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
     }
 }
 
+fn toolHiddenByRules(raw: *anyopaque, tool_name: []const u8) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena.allocator()) orelse context.admission.permission_mode;
+    return permissions.hidesToolInMode(mode, context.admission.rules, tool_name);
+}
+
 /// Saves each reply's usage in the child's own log, as the root saves its
 /// own (D92). The parent's total leaves the child's out.
-fn recordUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
+fn recordUsage(raw: *anyopaque, reply: session_usage.Reply, scope: agent_runtime.AgentRuntimeDeps.UsageScope) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     // The reply was billed whether or not it is saved, so the run's result
-    // counts it first (`usage_ledger.zig`).
-    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, reply.usage);
+    // counts conversation replies first (`usage_ledger.zig`); session-only
+    // side calls (such as vision fallback) stay in the child's log only.
+    if (scope == .conversation) {
+        if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, reply.usage);
+    }
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
     try child.recordUsage(reply);
@@ -2803,4 +2823,53 @@ test "plain subagent run releases cancel marker watch when beginTurn fails" {
     session_adapter.stopCancelMarker();
     try std.testing.expect(!cancel_marker.runningForTest());
     try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
+}
+
+test "agent_adapter.childProviderCapabilities clears vision_fallback and recordUsage gates noteChildUsage by scope" {
+    const session_adapter = @import("../session/session_adapter.zig");
+    const usage_ledger = @import("usage_ledger.zig");
+    const alloc = std.testing.allocator;
+    const base: provider_set.Bundle.Capabilities = .{ .vision_fallback = true, .fx_search = true };
+    const without_vision = childProviderCapabilities(base, &.{"read_file"});
+    try std.testing.expect(!without_vision.vision_fallback);
+    try std.testing.expect(without_vision.fx_search);
+    const with_vision = childProviderCapabilities(base, &.{ "read_file", "vision" });
+    try std.testing.expect(with_vision.vision_fallback);
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+    defer host.deinit();
+    host.trackUsage();
+    try host.noteChildTurnStarted("child-1", "worker");
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "usage-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.child_id = "child-1";
+    var cancel = std.atomic.Value(bool).init(false);
+    var context: Context = .{
+        .config = CancelMarkTest.config(host, &turn, parent.home, &cancel, .{ .context = null, .stream_fn = CancelMarkTest.unexpectedStream }),
+        .turn = &turn,
+        .admission = try domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "m", .effort = .auto, .permission_mode = .auto, .provider = .gateway }),
+        .cancel = &cancel,
+        .subagent_id = 1,
+    };
+    defer context.admission.deinit(alloc);
+
+    try recordUsage(&context, .{ .usage = .{ .input_tokens = 100, .output_tokens = 20 } }, .session_only);
+    const after_side = try host.usageSnapshot(alloc);
+    defer usage_ledger.freeEntries(alloc, after_side);
+    try std.testing.expectEqual(@as(?u64, null), if (after_side.len > 0) after_side[0].usage.input_tokens else null);
+
+    try recordUsage(&context, .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } }, .conversation);
+    const after_conv = try host.usageSnapshot(alloc);
+    defer usage_ledger.freeEntries(alloc, after_conv);
+    try std.testing.expectEqual(@as(u64, 10), after_conv[0].usage.input_tokens.?);
+    try std.testing.expectEqual(@as(?u64, 110), child.usage.?.input_tokens);
+    var state_arena = std.heap.ArenaAllocator.init(alloc);
+    defer state_arena.deinit();
+    const saved_usage = (try child.handle.state(state_arena.allocator())).usage.?;
+    try std.testing.expect(std.mem.find(u8, saved_usage, "\"input_tokens\":110") != null);
 }

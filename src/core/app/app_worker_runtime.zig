@@ -2356,11 +2356,7 @@ pub fn Runtime(comptime App: type) type {
                     .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled.*),
                     .model_call => |record| {
                         if (comptime agents.hasAgentField(App, "routed_model")) agent.routed_model.note(record.*);
-                        if (comptime @hasField(App, "model_cache")) {
-                            if (record.outcome == .completed) {
-                                if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
-                            }
-                        }
+                        observeModelCallServedBy(app, record.*);
                         // After the text the call wrote. The line shows only
                         // in Ctrl+O, so it waits for text still being paced
                         // out instead of showing that text early, as in
@@ -2849,6 +2845,12 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        fn observeModelCallServedBy(app: *App, record: types.ModelCallRecord) void {
+            if (comptime !@hasField(App, "model_cache")) return;
+            if (record.outcome != .completed or !record.purpose.affectsServedBy()) return;
+            if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
+        }
+
         /// A notice of AI Gateway's 403 for a team without an active Token
         /// Pass tells the model cache so. Only the typed flag counts, never
         /// the notice's text, which can quote a profile, hook, or MCP name.
@@ -2993,6 +2995,22 @@ test "core.app_worker_runtime the Token Pass answer comes only from AI Gateway's
     Runtime(TokenPassApp).observeTokenPassDenial(&app, .{ .topic = "", .tone = .warning, .body = "API access denied", .gateway_no_active_token_pass = true });
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.answers);
     try std.testing.expectEqual(token_pass.Answer.no_pass, app.model_cache.last.?);
+}
+
+test "core.app_worker_runtime vision model_call does not call observeServedBy" {
+    const TokenPassApp = struct {
+        model_cache: struct {
+            answers: usize = 0,
+            pub fn observeTokenPassAnswer(self: *@This(), _: @import("../gateway/token_pass.zig").Answer, _: []const u8) void {
+                self.answers += 1;
+            }
+        } = .{},
+    };
+    var app: TokenPassApp = .{};
+    Runtime(TokenPassApp).observeModelCallServedBy(&app, .{ .at_ms = 1, .purpose = .vision, .provider = "gateway", .model = "zai/glm-5.3-flash", .served_by = "token-pass" });
+    try std.testing.expectEqual(@as(usize, 0), app.model_cache.answers);
+    Runtime(TokenPassApp).observeModelCallServedBy(&app, .{ .at_ms = 2, .purpose = .turn, .provider = "gateway", .model = "zai/glm-5.2-fast", .served_by = "token-pass" });
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.answers);
 }
 
 test "core.app_worker_runtime the web search row ends a wide query on a whole character with an ellipsis" {

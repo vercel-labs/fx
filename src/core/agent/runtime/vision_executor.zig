@@ -9,6 +9,8 @@ const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const image_provider = @import("image_provider.zig");
+const model_call_record = @import("model_call_record.zig");
+const text_completion = @import("text_completion.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -47,6 +49,8 @@ pub const Config = struct {
     gateway_routing: model_capabilities.GatewayRouting = .{},
     /// The provider JSON parse tree lives here and is freed before each batch returns.
     scratch_allocator: Allocator = std.heap.c_allocator,
+    model_calls: ?model_call_record.Sink,
+    usage_sink: ?text_completion.UsageSink,
 };
 
 pub fn execute(
@@ -310,6 +314,8 @@ fn runBatchAttempt(
             .model = config.model,
             .retry_count = config.retry_count,
             .gateway_routing = config.gateway_routing,
+            .model_calls = config.model_calls,
+            .usage_sink = config.usage_sink,
             .cancel_flag = cancel_flag,
             .trace_ctx = config.trace_ctx,
             .capture_limit_bytes = @min(
@@ -565,6 +571,8 @@ test "provider JSON parse tree stays out of the turn arena" {
             .trace_ctx = .{},
             .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
             .scratch_allocator = std.testing.allocator,
+            .model_calls = null,
+            .usage_sink = null,
         },
     );
     try std.testing.expect(attempt == .invalid_response);
@@ -600,6 +608,8 @@ test "an image's description request sends the session's provider list only unde
             .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
             .scratch_allocator = std.testing.allocator,
             .gateway_routing = .{ .order = &order, .strict = strict },
+            .model_calls = null,
+            .usage_sink = null,
         });
         try std.testing.expectEqual(if (strict) order.len else 0, fake.order.len);
         try std.testing.expectEqual(strict, fake.strict);

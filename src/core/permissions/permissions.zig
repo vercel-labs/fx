@@ -1222,6 +1222,20 @@ test "a deny keyed by a tool's name hides it, and a shell deny hides monitor too
     try std.testing.expect(!rulesHideTool(.{}, "shell"));
 }
 
+test "permissions.hidesToolInMode ignores deny under yolo and honors only global unoverridden deny" {
+    var global = [_]types.PermissionRule{.{ .permission = @constCast("vision"), .pattern = @constCast("*"), .action = .deny }};
+    try std.testing.expect(!hidesToolInMode(.yolo, .{ .rules = &global }, "vision"));
+    try std.testing.expect(hidesToolInMode(.ask, .{ .rules = &global }, "vision"));
+    try std.testing.expect(hidesToolInMode(.auto, .{ .rules = &global }, "vision"));
+    var scoped = [_]types.PermissionRule{.{ .permission = @constCast("vision"), .pattern = @constCast("*.png"), .action = .deny }};
+    try std.testing.expect(!hidesToolInMode(.ask, .{ .rules = &scoped }, "vision"));
+    var overridden = [_]types.PermissionRule{
+        .{ .permission = @constCast("vision"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("vision"), .pattern = @constCast("a.png"), .action = .allow },
+    };
+    try std.testing.expect(!hidesToolInMode(.auto, .{ .rules = &overridden }, "vision"));
+}
+
 test "the hooks trust file is refused as a file-mutation target, and a file beside it is not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2096,6 +2110,10 @@ pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []c
 pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
     return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
+}
+
+pub fn hidesToolInMode(mode: types.PermissionMode, rules: types.PermissionRuleSet, tool_name: []const u8) bool {
+    return mode != .yolo and rulesHideTool(rules, tool_name);
 }
 
 fn rulesDenyAllTargetsForPermissionAndTool(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8) bool {

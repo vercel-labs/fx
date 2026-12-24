@@ -697,6 +697,7 @@ const LearnedWindowWalk = struct {
 
     fn read(self: *LearnedWindowWalk, agent: *Agent, calls: []const types.ModelCallRecord, route: []const u8) void {
         for (calls) |call| switch (call.purpose) {
+            .vision => {},
             .compaction => if (call.outcome == .completed and self.refused_tokens != null) {
                 self.compacted = true;
             },
@@ -749,6 +750,7 @@ test "a resumed Agent learns the context window its saved calls show a compactio
     const Case = struct { name: []const u8, calls: []const types.ModelCallRecord, learned: ?usize };
     const cases = [_]Case{
         .{ .name = "refused, compacted, then taken", .calls = &fixed, .learned = 150_000 },
+        .{ .name = "refused, vision fallback, then taken with no compaction", .calls = &.{ fixed[0], .{ .at_ms = 2, .provider = "gateway", .model = "private/model", .purpose = .vision }, fixed[2] }, .learned = null },
         .{ .name = "refused, then taken with no compaction", .calls = &.{ fixed[0], fixed[2] }, .learned = null },
         .{ .name = "refused, compacted, not taken yet", .calls = fixed[0..2], .learned = null },
         .{ .name = "a cause a size cannot explain", .calls = &.{

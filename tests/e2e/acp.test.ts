@@ -19248,7 +19248,7 @@ describe("acp: model-independent", () => {
         const rejected = await readResponse(client, 100);
         expect(rejected.error).toEqual({
           code: -32602,
-          message: "Image prompts are unavailable for the selected model",
+          message: "Image prompts are unavailable for the selected model without vision fallback",
         });
         expect(codex.requests).toHaveLength(0);
         expect(gateway.requests).toHaveLength(0);
@@ -22104,7 +22104,7 @@ describe("acp: model-independent", () => {
           cache_read_tokens: 11,
           cache_write_tokens: 12,
           reasoning_tokens: 13,
-          gateway_cost: "0.005",
+          gateway_cost: buildChannel === "dev" ? "0.005" : null,
           generation_id: "gen_01JC7P5XQ2M8VZ000000000202",
         });
         expect(proxy.tried).toEqual([]);

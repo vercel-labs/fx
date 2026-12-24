@@ -7152,7 +7152,7 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
     };
     // A ping is not yet tied to a request, so it counts in the session's
     // totals only.
-    record(deps.ctx, .{ .usage = usage }) catch |err| {
+    record(deps.ctx, .{ .usage = usage }, .conversation) catch |err| {
         debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
     };
 }
@@ -7942,6 +7942,7 @@ const CallRows = struct {
 /// notice once per session, so the same pair is not repeated. Runs before the
 /// record goes to the event queue, which may free it.
 fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
+    if (!record.purpose.affectsServedModel()) return;
     const served = record.served_model orelse return;
     const push = deps.push_session_notice orelse return;
     const text = served_model.notice(std.heap.c_allocator, record.model, served) catch |err| {
@@ -8146,14 +8147,34 @@ const TurnCompactionUsage = struct {
     fn record(context: *anyopaque, receipt: *const session_usage.Receipt) void {
         const self: *TurnCompactionUsage = @ptrCast(@alignCast(context));
         self.agent.observeUsage(receipt.usage);
-        recordReply(self.deps, self.job, receipt);
+        recordReply(self.deps, self.job, receipt, .conversation);
     }
 
     fn recordStopped(context: *anyopaque, receipt: *const session_usage.Receipt) void {
         if (comptime !experiment_build.included) return;
         if (!experiments.on(.provider_usage)) return;
         const self: *TurnCompactionUsage = @ptrCast(@alignCast(context));
-        recordReply(self.deps, self.job, receipt);
+        recordReply(self.deps, self.job, receipt, .conversation);
+    }
+};
+
+/// Records vision fallback receipts to the saved session log only, without
+/// calling `agent.observeUsage` or adding to `fx ask --json` summary totals.
+const TurnVisionUsage = struct {
+    deps: *const AgentRuntimeDeps,
+    job: *const QueuedPrompt,
+
+    fn sink(self: *TurnVisionUsage) runtime_text_completion.UsageSink {
+        return .{
+            .context = self,
+            .record_fn = record,
+            .record_stopped_fn = if (comptime experiment_build.included) record else null,
+        };
+    }
+
+    fn record(context: *anyopaque, receipt: *const session_usage.Receipt) void {
+        const self: *TurnVisionUsage = @ptrCast(@alignCast(context));
+        recordReply(self.deps, self.job, receipt, .session_only);
     }
 };
 
@@ -8173,9 +8194,9 @@ fn streamCompletion(result: runtime_gateway_step.StreamResult) types.ModelComple
 
 /// Records one request of the turn under the provider and account that
 /// billed it. A failed write is traced and never ends the turn.
-fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt: *const session_usage.Receipt) void {
+fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt: *const session_usage.Receipt, scope: AgentRuntimeDeps.UsageScope) void {
     const record = deps.record_usage orelse return;
-    record(deps.ctx, receipt.reply(job.provider.label(), types.billingOf(job.credential_source))) catch |err| {
+    record(deps.ctx, receipt.reply(job.provider.label(), types.billingOf(job.credential_source)), scope) catch |err| {
         debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
     };
 }
@@ -8188,7 +8209,7 @@ fn recordStoppedReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, e
     if (comptime !experiment_build.included) return;
     const receipt = &(evidence.stopped_receipt orelse return);
     if (!experiments.on(.provider_usage)) return;
-    recordReply(deps, job, receipt);
+    recordReply(deps, job, receipt, .conversation);
 }
 
 fn streamCompletionPtr(result: *runtime_gateway_step.StreamResult) ?*types.ModelCompletion {
@@ -11491,8 +11512,7 @@ fn processQueuedPromptInner(
         if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = job.agent_settings.effort, .refused = verdict == .unlisted });
     }
 
-    const vision_fallback_available = config.provider_capabilities.vision_fallback and
-        deps.tool_registry.lookup("vision") != null;
+    const vision_fallback_available = visionFallbackAvailable(deps, config);
     var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
     if (launch_read == null and (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
         job.images.len > 0 or job.authorized_image_catalog.len > 0,
@@ -11954,12 +11974,17 @@ fn buildToolExecutionRootUserContext(
     );
 }
 
+fn visionFallbackAvailable(deps: *const AgentRuntimeDeps, config: Config) bool {
+    return config.provider_capabilities.vision_fallback and
+        deps.tool_registry.lookup("vision") != null and
+        !deps.tool_hidden_by_rules(deps.ctx, "vision");
+}
+
 /// Whether a request's images can go through the vision tool: the provider
-/// offers it, it is registered, and the model takes tools, since the fallback
-/// asks the model to call it.
+/// offers it, it is registered, rules do not hide it, and the model takes
+/// tools, since the fallback asks the model to call it.
 fn visionToolReachable(deps: *const AgentRuntimeDeps, config: Config, capabilities: model_capabilities.Capabilities) bool {
-    return config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
-        !capabilities.refuses_tools;
+    return visionFallbackAvailable(deps, config) and !capabilities.refuses_tools;
 }
 
 /// The vision tool mode the request offers, for the mode the image route chose.
@@ -15493,7 +15518,7 @@ fn processQueuedPromptLoop(
                 }
                 if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
                 agent.observeUsage(completion.usage);
-                recordReply(deps, &job, &completion.receipt());
+                recordReply(deps, &job, &completion.receipt(), .conversation);
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
@@ -19773,6 +19798,8 @@ fn processQueuedPromptLoop(
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
+            var tool_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
+            var turn_vision_usage: TurnVisionUsage = .{ .deps = deps, .job = &job };
             var execution = deps.executeToolCall(.{
                 .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                 .call_allocator = call_allocator,
@@ -19808,6 +19835,8 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
                 .trace_turn_id = step_ctx.turn_id,
                 .trace_step_id = step_ctx.step_id,
+                .model_calls = tool_model_calls.sink(&job.provider),
+                .usage_sink = turn_vision_usage.sink(),
                 .has_trailing_ready_call = hasTrailingReadyCall(
                     prepared_tool_calls,
                     preparation_batch.preparations,
@@ -21678,4 +21707,16 @@ test "waitForUser checks sign_in_renewed immediately after publishing sign-in wa
         if (status.kind == .retrying) saw_retrying = true;
     }
     try std.testing.expect(saw_retrying);
+}
+
+test "noteServedModel ignores vision purpose model_call records" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    noteServedModel(&deps, .{ .at_ms = 1, .purpose = .vision, .provider = "custom", .model = "m", .served_model = "other" });
+    try std.testing.expectEqual(@as(usize, 0), fake.session_notices.items.len);
+    noteServedModel(&deps, .{ .at_ms = 2, .purpose = .turn, .provider = "custom", .model = "m", .served_model = "other" });
+    try std.testing.expectEqual(@as(usize, 1), fake.session_notices.items.len);
 }

@@ -182,7 +182,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
 
         /// `record_usage`: each reply's usage reaches the log as it arrives,
         /// so a killed run keeps it (D92).
-        pub fn replyUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
+        pub fn replyUsage(raw: *anyopaque, reply: session_usage.Reply, _: deps.AgentRuntimeDeps.UsageScope) !void {
             const host = hostOf(raw);
             const mutex = Access.writeMutex(host) orelse return;
             mutex.lockUncancelable(io_mod.getIo());
@@ -246,7 +246,7 @@ test "a host with no session, or with one no store keeps, saves nothing and runs
         var host: TestHost = .{ .has_session = has_session };
         try TestHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
         try std.testing.expect(!try TestHost.Callbacks.requestRecord(&host, .clear));
-        try TestHost.Callbacks.replyUsage(&host, .{ .usage = .{ .input_tokens = 3 } });
+        try TestHost.Callbacks.replyUsage(&host, .{ .usage = .{ .input_tokens = 3 } }, .conversation);
         try TestHost.Callbacks.routeRecoveryStatus(&host, .{ .kind = .waiting, .attempt = 1, .failure = .rate_limited });
         var images = [_]types.ImageAttachment{};
         try TestHost.Callbacks.promptImages(&host, std.testing.allocator, &images);
@@ -286,7 +286,7 @@ test "a saved session keeps the turn's piece and its record, and the hook runs a
         try std.testing.expectEqual(@as(usize, 1), host.pieces_saved);
         try std.testing.expect(try TestHost.Callbacks.requestRecord(&host, .clear));
         try std.testing.expect(try TestHost.Callbacks.requestRecord(&host, .{ .save = .{ .record = second } }));
-        try TestHost.Callbacks.replyUsage(&host, .{ .usage = .{ .input_tokens = 3 } });
+        try TestHost.Callbacks.replyUsage(&host, .{ .usage = .{ .input_tokens = 3 } }, .conversation);
         try TestHost.Callbacks.routeRecoveryStatus(&host, .{ .kind = .waiting, .attempt = 1, .failure = .rate_limited });
         try std.testing.expectEqual(@as(usize, 1), host.pieces_saved);
     }

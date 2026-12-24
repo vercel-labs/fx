@@ -775,6 +775,8 @@ fn runScriptedVision(
         .retry_count = 1,
         .cancel_flag = null,
         .trace_ctx = .{},
+        .model_calls = null,
+        .usage_sink = null,
         .output_limit = .{
             .value = .{ .bytes = output_limit_bytes },
             .source = .command_line,

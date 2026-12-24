@@ -1644,6 +1644,7 @@ pub const SessionRuntime = struct {
     }
 
     fn claimServedModelNotice(self: *SessionRuntime, alloc: Allocator, call: core_types.ModelCallRecord) !void {
+        if (!call.purpose.affectsServedModel()) return;
         const served = call.served_model orelse return;
         const text = try served_model.notice(alloc, call.model, served);
         defer alloc.free(text);
@@ -4502,7 +4503,10 @@ test "SessionRuntime.restore marks the served-model notices its saved model call
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
     defer runtime.deinit(alloc);
 
-    var answered = [_]core_types.ModelCallRecord{.{ .at_ms = 1, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "llama3" }};
+    var answered = [_]core_types.ModelCallRecord{
+        .{ .at_ms = 1, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "llama3" },
+        .{ .at_ms = 4, .elapsed_ms = 1, .purpose = .vision, .provider = "local", .model = "gpt-4o", .served_model = "vision-side" },
+    };
     var interrupted = [_]core_types.ModelCallRecord{.{ .at_ms = 2, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "qwen3" }};
     var cut_out = [_]core_types.ModelCallRecord{.{ .at_ms = 3, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "mistral" }};
     const history = [_]HistoryTurn{
@@ -4527,6 +4531,9 @@ test "SessionRuntime.restore marks the served-model notices its saved model call
     const other = try served_model.notice(alloc, "gpt-4o", "phi4");
     defer alloc.free(other);
     try std.testing.expect(try runtime.claimContextNotice(alloc, other));
+    const vision_notice = try served_model.notice(alloc, "gpt-4o", "vision-side");
+    defer alloc.free(vision_notice);
+    try std.testing.expect(try runtime.claimContextNotice(alloc, vision_notice));
 }
 
 test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable" {

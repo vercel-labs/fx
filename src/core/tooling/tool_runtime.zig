@@ -26,6 +26,8 @@ const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
 const result_commit = @import("result_commit.zig");
 const vision_executor = @import("../agent/runtime/vision_executor.zig");
 const image_provider = @import("../agent/runtime/image_provider.zig");
+const model_call_record = @import("../agent/runtime/model_call_record.zig");
+const text_completion = @import("../agent/runtime/text_completion.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -324,6 +326,10 @@ pub const Context = struct {
     /// The chat whose agent runs the tools, for their trace records
     /// (`diagnostics.openChat`); a subagent's context keeps its instance's.
     trace_chat: u64 = 0,
+    trace_turn_id: u64 = 0,
+    trace_step_id: u64 = 0,
+    model_calls: ?model_call_record.Sink = null,
+    usage_sink: ?text_completion.UsageSink = null,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -557,6 +563,10 @@ pub fn executeToolCallAuthorized(
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
     execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
+    execution_ctx.trace_turn_id = request.trace_turn_id;
+    execution_ctx.trace_step_id = request.trace_step_id;
+    execution_ctx.model_calls = request.model_calls;
+    execution_ctx.usage_sink = request.usage_sink;
 
     const started_at_ms = io_mod.milliTimestamp();
     // The trace lists the call while it runs; its tool record comes when it
@@ -1026,6 +1036,12 @@ fn executeRegisteredTool(
     var vision_provider = VisionProviderState{
         .runtime = ctx,
         .authorized_image_catalog = authorized_image_catalog,
+        .trace_ctx = .{
+            .turn_id = ctx.trace_turn_id,
+            .step_id = ctx.trace_step_id,
+            .subagent_id = ctx.lifecycle_scope.subagent_id orelse 0,
+            .chat = ctx.trace_chat,
+        },
     };
     var mcp_progress_bridge = McpProgressBridge{ .ctx = ctx };
     var mcp_execution_error: ?anyerror = null;
@@ -2726,6 +2742,7 @@ fn typedDispatchContextForCall(
 const VisionProviderState = struct {
     runtime: Context,
     authorized_image_catalog: []const types.ImageAttachment,
+    trace_ctx: debug_trace.TraceContext,
     completion: ?ToolExecutionResult = null,
     execution_error: ?anyerror = null,
 };
@@ -2777,7 +2794,9 @@ fn executeVisionRequest(
         .agent_trace = state.runtime.agent_trace,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
-        .trace_ctx = .{},
+        .trace_ctx = state.trace_ctx,
+        .model_calls = state.runtime.model_calls,
+        .usage_sink = state.runtime.usage_sink,
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
         .gateway_routing = state.runtime.gatewayRouting(),
         // A Token Pass session of a team with Token Pass reads images with a

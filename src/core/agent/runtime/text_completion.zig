@@ -118,7 +118,11 @@ pub const Error = error{ Cancelled, OutOfMemory };
 /// What a request was for, as its call record names it. Only the
 /// compactor reports its requests (`CompactorCaller`).
 fn callPurpose(purpose: observation.ModelPurpose) types.ModelCallPurpose {
-    return if (purpose == .compaction) .compaction else .turn;
+    return switch (purpose) {
+        .compaction => .compaction,
+        .vision => .vision,
+        .agent, .title, .permission_review, .auxiliary => .turn,
+    };
 }
 
 /// Sends `request` and waits for the whole reply. A reply that came back
@@ -403,11 +407,11 @@ pub const UsageSink = struct {
     /// `experimental.provider_usage` is included and enabled.
     record_stopped_fn: ?*const fn (context: *anyopaque, receipt: *const session_usage.Receipt) void = null,
 
-    fn record(self: UsageSink, receipt: *const session_usage.Receipt) void {
+    pub fn record(self: UsageSink, receipt: *const session_usage.Receipt) void {
         self.record_fn(self.context, receipt);
     }
 
-    fn recordStopped(self: UsageSink, receipt: *const session_usage.Receipt) void {
+    pub fn recordStopped(self: UsageSink, receipt: *const session_usage.Receipt) void {
         if (comptime !experiment_build.included) return;
         const callback = self.record_stopped_fn orelse return;
         if (!experiments.on(.provider_usage)) return;
@@ -2178,4 +2182,13 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
             }
         }
     }
+}
+
+test "text_completion.callPurpose maps vision and compaction exhaustively" {
+    try std.testing.expectEqual(types.ModelCallPurpose.vision, callPurpose(.vision));
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, callPurpose(.compaction));
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, callPurpose(.agent));
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, callPurpose(.title));
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, callPurpose(.permission_review));
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, callPurpose(.auxiliary));
 }

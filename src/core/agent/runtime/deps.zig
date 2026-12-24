@@ -280,6 +280,10 @@ pub const PickedSettings = worker_runtime.PickedSettings;
 pub const MissingModelWaitInput = worker_runtime.MissingModelWaitInput;
 
 pub const AgentRuntimeDeps = struct {
+    /// Whether a recorded reply belongs to conversation summary totals or only
+    /// to saved session log totals (such as vision fallback calls).
+    pub const UsageScope = enum { conversation, session_only };
+
     /// One turn in its host's record of cancels (`turn_cancel`).
     pub const TurnCancel = struct {
         marks: *const turn_marks.TurnMarks,
@@ -357,6 +361,9 @@ pub const AgentRuntimeDeps = struct {
     ) anyerror!bool = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
+    /// Whether live permission rules hide `tool_name` in the active permission
+    /// mode (always false under full access / `yolo`).
+    tool_hidden_by_rules: *const fn (ctx: *anyopaque, tool_name: []const u8) bool,
     tool_activity_recorder: ?ToolActivityRecorder = null,
     finalize_turn: *const fn (ctx: *anyopaque, finished: types.TurnFinished) anyerror!void = acknowledgePromptFinalization,
     /// Classifies one observed steering boundary. Continued text is arena-owned
@@ -488,7 +495,7 @@ pub const AgentRuntimeDeps = struct {
     /// provider, billing mode, and request id behind it, as soon as it
     /// arrives, so a saved session keeps the usage of every reply even when
     /// the turn never ends. A failure is traced and never fails the turn.
-    record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply) anyerror!void = null,
+    record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply, scope: UsageScope) anyerror!void = null,
     /// Keeps the conversation's Claude prompt cache warm between requests.
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.

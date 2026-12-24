@@ -245,6 +245,7 @@ pub fn Runtime(comptime App: type) type {
                 error.ConnectionSetupTimedOut => return alloc.dupe(u8, "Connection setup timed out after 30 seconds."),
                 error.TlsInitializationFailed => return alloc.dupe(u8, "Couldn't make a secure connection."),
                 error.ModelImageCapabilityUnavailable => return alloc.dupe(u8, image_attachments.model_image_capability_unavailable_notice),
+                error.SubscriptionNativeImageUnavailable => return alloc.dupe(u8, image_attachments.model_image_unsupported_notice),
                 // The turn's Google account signed out and no account is active.
                 error.GoogleNoActiveAccount => return alloc.dupe(u8, credentials.no_active_google_account_interactive_message),
                 else => {},
@@ -409,6 +410,9 @@ test "formatErrorBody explains unresolved image capability" {
         body,
     );
     try std.testing.expect(std.mem.find(u8, body, "ModelImageCapabilityUnavailable") == null);
+    const unsupported = try Rt.formatErrorBody(alloc, "request failed", error.SubscriptionNativeImageUnavailable);
+    defer alloc.free(unsupported);
+    try std.testing.expectEqualStrings(image_attachments.model_image_unsupported_notice, unsupported);
 }
 
 test "formatErrorBody describes terminal connection setup failures plainly" {

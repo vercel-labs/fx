@@ -533,7 +533,7 @@ describe("vision fallback logging, usage, deny rules, and subagent parity", () =
       cache_read_tokens: 11,
       cache_write_tokens: 12,
       reasoning_tokens: 13,
-      gateway_cost: "0.005",
+      gateway_cost: buildChannel === "dev" ? "0.005" : null,
       generation_id: genId(12),
     });
 
@@ -738,7 +738,7 @@ describe("vision fallback logging, usage, deny rules, and subagent parity", () =
       cache_read_tokens: 11,
       cache_write_tokens: 12,
       reasoning_tokens: 13,
-      gateway_cost: "0.007",
+      gateway_cost: buildChannel === "dev" ? "0.007" : null,
       generation_id: genId(55),
     });
 
