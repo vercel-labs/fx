@@ -17812,4 +17812,124 @@ describe("steering during read-only provider search", () => {
     },
     TIMEOUT * 3,
   );
+
+  for (const [label, badInput] of [["empty string", ""], ["malformed JSON", "{bad"]] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `steering waits when web_search tool-call omits providerExecuted with ${label} input`,
+      async () => {
+        const steering = `STEER_WS_OMIT_${label === "empty string" ? "EMPTY" : "BAD"}`;
+        const finalText = `WS_OMIT_${label === "empty string" ? "EMPTY" : "BAD"}_DONE`;
+        await withSteerSession(
+          {
+            prompt: "Search with downgrade.",
+            steering,
+            finalText,
+            initialEvents: [
+              { type: "tool-input-start", id: "ws_down_1", toolName: "web_search", providerExecuted: true },
+              { type: "tool-input-delta", id: "ws_down_1", delta: '{"query":"hi"}' },
+              { type: "tool-input-end", id: "ws_down_1" },
+              { type: "tool-call", toolCallId: "ws_down_1", toolName: "web_search", input: badInput },
+            ],
+            releaseEvents: [
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ],
+            waitReady: async ({ tracePath, tui }) => {
+              await waitForCondition(() => hasTrace(tracePath, "event type=tool-call"), "downgraded web_search tool-call");
+              await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+            },
+          },
+          async ({ tui, hold, host, stderrPath }) => {
+            await tui.sendText(steering);
+            await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+            expect(hold.cancelled).toBe(false);
+            expect(host.requests).toHaveLength(1);
+
+            hold.release?.();
+            await waitForCondition(() => host.requests.some((req) => req.body.includes(steering)), "post-downgrade steering request");
+            await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+          },
+        );
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits when an orphan tool-input-delta follows an exa_search start",
+    async () => {
+      const steering = "STEER_AFTER_ORPHAN_DELTA";
+      const finalText = "ORPHAN_DELTA_STEER_DONE";
+      await withSteerSession(
+        {
+          prompt: "Search then send orphan delta.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "ex_orphan_1", toolName: "exa_search", providerExecuted: true },
+            { type: "tool-input-delta", id: "unknown_orphan_1", delta: '{"path":"a.txt"}' },
+          ],
+          releaseEvents: [
+            { type: "tool-input-delta", id: "ex_orphan_1", delta: '{"query":"hi"}' },
+            { type: "tool-input-end", id: "ex_orphan_1" },
+            { type: "tool-call", toolCallId: "ex_orphan_1", toolName: "exa_search", input: { query: "hi" }, providerExecuted: true },
+            { type: "tool-result", toolCallId: "ex_orphan_1", toolName: "exa_search", providerExecuted: true, result: { results: [] } },
+            ...STOP_FINISH,
+          ],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(() => hasTrace(tracePath, "event type=tool-input-delta"), "orphan tool-input-delta ingestion");
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.some((req) => req.body.includes("<user_steering>") && req.body.includes(steering)), "post-orphan steered request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits when a startless code_execution tool-result follows an exa_search start",
+    async () => {
+      const steering = "STEER_AFTER_STARTLESS_CODE";
+      const finalText = "STARTLESS_CODE_STEER_DONE";
+      await withSteerSession(
+        {
+          prompt: "Search then send startless code result.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "ex_sl_1", toolName: "exa_search", providerExecuted: true },
+            { type: "tool-result", toolCallId: "ce_sl_1", toolName: "code_execution", providerExecuted: true, result: { stdout: "ok" } },
+          ],
+          releaseEvents: [...STOP_FINISH],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(() => hasTrace(tracePath, "event type=tool-result"), "startless code_execution tool-result ingestion");
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.some((req) => req.body.includes(steering)), "post-startless steering request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
 });
