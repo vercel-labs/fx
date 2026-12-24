@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as tcpConnect, createServer as createTcpServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   ChaosProxy,
   ImpairedPipe,
@@ -256,6 +256,34 @@ describe("net-sandbox engine unit checks", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a scenario whose workspace file is outside the workspace is refused before anything is written", async () => {
+    // The workspace is `<home>/_sb/ws`, and every test home is a folder in /tmp.
+    const dir = mkdtempSync("/tmp/fx-sb-paths-");
+    const outside = join(dir, "outside.txt");
+    const climb = `../../../${basename(dir)}`;
+    writeFileSync(outside, "original");
+    try {
+      for (const rel of [`${climb}/outside.txt`, `sub/../${climb}/outside.txt`, outside, "../ws-sibling.txt", "..", ".", ""]) {
+        const scenario = resolveScenario("wifi-baseline");
+        scenario.client.workspaceFiles = { "note.txt": "ok", [rel]: "overwritten" };
+        await expect(runScenario(scenario), JSON.stringify(rel)).rejects.toThrow("outside the workspace");
+        expect(readFileSync(outside, "utf8"), JSON.stringify(rel)).toBe("original");
+      }
+
+      const file = join(dir, "scenario.json");
+      writeFileSync(
+        file,
+        JSON.stringify({ ...resolveScenario("wifi-baseline"), client: { kind: "ask", workspaceFiles: { [`${climb}/outside.txt`]: "overwritten" } } }),
+      );
+      const refused = runCli(["--scenario-file", file]);
+      expect(refused.exitCode).toBe(2);
+      expect(refused.stderr.toString("utf8")).toContain("outside the workspace");
+      expect(readFileSync(outside, "utf8")).toBe("original");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("net-sandbox end-to-end scenarios against fx", () => {
