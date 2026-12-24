@@ -1720,7 +1720,12 @@ describe("@ file picker", () => {
       const active = await startMockFx(current, [], 1000, {
       });
       await active.sendText(`/workspace add ${sharedRoot}`);
-      await active.waitForText("saved_changed=true runtime_changed=true", TIMEOUT);
+      await active.waitForPane(
+        (pane) => pane.replace(/\s+/g, "").includes(
+          `add${sharedRoot}saved_changed=trueruntime_changed=true`,
+        ),
+        TIMEOUT,
+      );
       await waitForFileText(current.tracePath, "file index generation ready", 2);
 
       await active.sendLiteral("@added-root-unique");
