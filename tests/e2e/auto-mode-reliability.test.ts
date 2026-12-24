@@ -18,6 +18,7 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
 import { runTrace } from "./trace-report";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -395,7 +396,7 @@ describe("lean auto mode reliability", () => {
           // Terminals end with the fx process that started them, so the
           // receiver and every input to it share one run.
           (body) => {
-            const result = JSON.parse(toolResultText(body, "start_receiver"));
+            const result = parseToolResultJson(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
             expect(result.output_delta).toContain("Temporary OpenRouter key");
             handle = result.session_id;
@@ -1100,9 +1101,9 @@ describe("lean auto mode reliability", () => {
         [
           cleanTtyCommandCall("printf 'TTY_REVIEWED_OK\\n'", "reviewed_clean_tty"),
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ session_id: string; state: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { session_id: string; state: string };
+            );
             expect(started.state).toBe("running");
             return fakeGatewayToolCall("wait_reviewed_clean_tty", "shell", {
               request: {
@@ -1113,12 +1114,12 @@ describe("lean auto mode reliability", () => {
             });
           },
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ output_delta: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { output_delta: string };
-            const completed = JSON.parse(
+            );
+            const completed = parseToolResultJson<{ state: string; exit_code: number | null; output_delta: string }>(
               toolResultText(body, "wait_reviewed_clean_tty"),
-            ) as { state: string; exit_code: number | null; output_delta: string };
+            );
             expect(completed.state).toBe("completed");
             expect(completed.exit_code).toBe(0);
             expect(typeof started.output_delta).toBe("string");
@@ -1957,9 +1958,9 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "secret_like_output"),
           (body) => {
-            const commandResult = JSON.parse(
+            const commandResult = parseToolResultJson<{ full_output_handle?: string; exit_code?: number }>(
               toolResultText(body, "secret_like_output"),
-            ) as { full_output_handle?: string; exit_code?: number };
+            );
             expect(commandResult.exit_code).toBe(0);
             outputHandle = commandResult.full_output_handle ?? "";
             expect(outputHandle).toMatch(/^fx-command-replay-.+\.bin$/);
@@ -2502,7 +2503,7 @@ describe("lean auto mode reliability", () => {
       expect(gateway.requests).toHaveLength(3);
       // The wait names its countdown and the resend its try, as the main
       // chat's retries do.
-      expect(result.stderr).toContain("Waiting for safety review · retrying in 1s (try 2)");
+      expect(result.stderr).toContain("Waiting for safety review · in 1s (try 2)");
       expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
@@ -3387,7 +3388,14 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400, gateway_reason: "reviewer refused (HTTP 400)" },
+        {
+          result: "permanent_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 400,
+          gateway_reason: "reviewer refused (HTTP 400)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3504,9 +3512,9 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // The 503's Retry-After keeps the wait on screen for three seconds,
       // a warning that counts down to the next try once a second.
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 1s (try 2)", TIMEOUT);
       // While the review is sent again, its row is live: its bullet blinks
       // once a second, so the row never looks stuck.
       const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
@@ -3538,8 +3546,20 @@ describe("lean auto mode reliability", () => {
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503, gateway_reason: "reviewer busy (HTTP 503)" },
-        { result: "answered", elapsed_ms: expect.any(Number) },
+        {
+          result: "transient_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 503,
+          gateway_reason: "reviewer busy (HTTP 503)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
+        {
+          result: "answered",
+          elapsed_ms: expect.any(Number),
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3577,7 +3597,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
+      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
       // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);

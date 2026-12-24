@@ -18,6 +18,7 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    entry_present,
     make_folder,
     move_file,
     path_error,
@@ -51,13 +52,13 @@ SIZE_CEILING_MIB = 8.750
 CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
 # Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
-STARTUP_SCENARIOS: tuple[str, ...] = ()
 STARTUP_EXCLUDE_SCENARIOS: tuple[str, ...] = (
     "direct-help",
     "direct-version",
     "direct-status",
     "direct-sessions",
 )
+STARTUP_SCENARIOS: tuple[str, ...] = STARTUP_EXCLUDE_SCENARIOS
 
 
 def external_control_strip_argv(
@@ -391,18 +392,38 @@ def _candidate_text_symbols(symbol_text: str) -> dict[str, int]:
 def map_temporal_symbols(
     order_text: str,
     symbol_text: str,
+    *,
+    startup_order_text: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, object]]:
     count = re.findall(r"(?m)^# Ordered (\d+) functions$", order_text)
-    names = tuple(
+    profile_names = tuple(
         line.strip() for line in order_text.splitlines()
         if line.strip() and not line.startswith("#")
     )
     if (
         len(count) != 1
-        or int(count[0]) != len(names)
-        or len(set(names)) != len(names)
+        or not profile_names
+        or len(set(profile_names)) != len(profile_names)
+        or (
+            int(count[0]) != len(profile_names)
+            if startup_order_text is None
+            else int(count[0]) < len(profile_names)
+        )
     ):
         raise PgsoError("invalid temporal function order")
+    if startup_order_text is not None:
+        startup_names = [
+            line.strip() for line in startup_order_text.splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        if not startup_names or len(set(startup_names)) != len(startup_names):
+            raise PgsoError("invalid temporal function order")
+        seen_names: set[str] = set(startup_names)
+        names = tuple(startup_names) + tuple(
+            name for name in profile_names if name not in seen_names
+        )
+    else:
+        names = profile_names
     symbols = _candidate_text_symbols(symbol_text)
     ordered: list[str] = []
     addresses: set[int] = set()
@@ -714,6 +735,13 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         remove_file(runtime_object, "candidate compiler runtime object", missing_ok=True)
 
 
+def _read_optional_startup_order(paths: PipelinePaths) -> str | None:
+    if entry_present(paths.startup_order):
+        _require_nonempty_file(paths.startup_order, "startup function order")
+        return read_text(paths.startup_order, "startup function order")
+    return None
+
+
 def _link_with_runtime(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -748,8 +776,11 @@ def _link_with_runtime(
     )
     if symbols.stdout_truncated:
         raise PgsoError("candidate object symbols exceeded the bounded capture limit")
+    startup_order_text = _read_optional_startup_order(paths)
     ordered, mapping = map_temporal_symbols(
-        read_text(order_path, "candidate profile order"), symbols.stdout,
+        read_text(order_path, "candidate profile order"),
+        symbols.stdout,
+        startup_order_text=startup_order_text,
     )
     ordered, outlined_layout = order_outlined_ir_helpers(
         ordered,

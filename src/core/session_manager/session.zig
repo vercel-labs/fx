@@ -847,11 +847,11 @@ pub const Session = struct {
         const tmp_name = ".pending.".* ++ std.fmt.bytesToHex(suffix, .lower) ++ ".tmp".*;
         const name: []const u8 = &tmp_name;
         const file = s.createReadOnlyFile(dir, name) catch |io_err| return storage.ioFault(io_err);
-        var file_open = true;
-        defer if (file_open) s.closeFile(file);
         var renamed = false;
         // Best-effort cleanup of the pending temp file on failure.
         defer if (!renamed) s.deleteFile(dir, name) catch {};
+        var file_open = true;
+        defer if (file_open) s.closeFile(file);
         const hash = switch (source) {
             .bytes => |bytes| blk: {
                 s.writeAt(file, bytes, 0) catch |io_err| return storage.ioFault(io_err);
@@ -859,10 +859,16 @@ pub const Session = struct {
             },
             .file => |from| try copyBlobFrom(env, file, from.file, from.len),
         };
+        if (known == null) if (s.stat(dir, &hash)) |_| {
+            // The temp copy is discarded unpublished; close without counting it
+            // as an unsynced durable write, then the defer deletes it (R3.1).
+            s.closeDerived(file);
+            file_open = false;
+            return hash;
+        } else |_| {};
         s.sync(file) catch |io_err| return storage.ioFault(io_err);
         s.closeFile(file);
         file_open = false;
-        if (known == null) if (s.stat(dir, &hash)) |_| return hash else |_| {};
         s.rename(dir, name, dir, &hash) catch |io_err| return storage.ioFault(io_err);
         renamed = true;
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
@@ -5912,6 +5918,45 @@ const session_tests = struct {
     /// `refs` must outlive the event: the caller owns the array.
     fn itemWith(refs: []const []const u8) fold.Event {
         return .{ .item = .{ .type = "tool_result", .data = "{\"tool\":\"read\"}", .blobs = refs } };
+    }
+
+    test "putBlobFile deduplicates before syncing and removes its temporary file" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        defer closeAndDestroy(s) catch {};
+        _ = try s.append(&.{.turn_started});
+
+        var spool_dir = testing.tmpDir(.{});
+        defer spool_dir.cleanup();
+        const body = "duplicate-blob-from-spool";
+        try spool_dir.dir.writeFile(io, .{ .sub_path = "spool", .data = body });
+        var spool = try spool_dir.dir.openFile(io, "spool", .{});
+        defer spool.close(io);
+
+        const first = try s.putBlobFile(spool, body.len);
+        if (hooks) t.fault.fail_next_sync = true;
+        const second = try s.putBlobFile(spool, body.len);
+        if (hooks) {
+            // `fail_next_sync` remains armed because dedup returned before `s.sync`.
+            try testing.expect(t.fault.fail_next_sync);
+            t.fault.fail_next_sync = false;
+            try testing.expectEqual(@as(usize, 0), t.fault.closed_unsynced);
+        }
+        try testing.expectEqualSlices(u8, &first, &second);
+
+        var session_dir = try t.tmp.dir.openDir(io, s.id(), .{});
+        defer session_dir.close(io);
+        var blobs = try session_dir.openDir(io, "blobs", .{ .iterate = true });
+        defer blobs.close(io);
+        var it = blobs.iterate();
+        var count: usize = 0;
+        while (try it.next(io)) |entry| {
+            try testing.expectEqualStrings(&first, entry.name);
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), count);
     }
 
     test "blobs: stored once, checked on read, required before a line refers to them" {

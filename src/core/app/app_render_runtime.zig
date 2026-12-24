@@ -561,6 +561,14 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             trigger: VisualEpochResetTrigger,
         ) !bool {
+            return resetVisualEpochBefore(app, trigger, null);
+        }
+
+        pub fn resetVisualEpochBefore(
+            app: *App,
+            trigger: VisualEpochResetTrigger,
+            hide_before_entry_id: ?u32,
+        ) !bool {
             const welcome = try ui_render.welcomeMessage(app.alloc);
             defer app.alloc.free(welcome);
 
@@ -582,9 +590,18 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(failure)},
                 );
             };
-            app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            const keep_live_stream_pacer = trigger == .native_clear_probe and
+                hide_before_entry_id != null and
+                (if (comptime agents.hasAgentField(App, "stream")) agents.screenAgentOf(app).stream.active else false);
+            if (!keep_live_stream_pacer) {
+                app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            }
 
-            try app.shell.resetVisualEpoch(app.alloc, welcome);
+            if (hide_before_entry_id) |floor_id| {
+                try app.shell.resetVisualEpochBefore(app.alloc, welcome, floor_id);
+            } else {
+                try app.shell.resetVisualEpoch(app.alloc, welcome);
+            }
             if (unpainted_save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
             }
@@ -1544,6 +1561,8 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
+            app.shell.releaseHistoryFillHold();
+
             // Process exit ends all live streaming; freeze any already-shown
             // provisional tail and release finality-held rows into scrollback
             // before handing the terminal back (UI-7.1, R1.8).
@@ -1552,7 +1571,6 @@ pub fn Runtime(comptime App: type) type {
             }
             app.shell.notebook.transcript_release.policy = .append_only;
             app.shell.notebook.transcript_release.assistant_tail_writable = false;
-
             app.shell.render_requests.input_awaits_frame = false;
             if (!app.shell.render_requests.hasPending()) {
                 app.shell.render_requests.request(.transcript);
@@ -2573,6 +2591,13 @@ pub fn Runtime(comptime App: type) type {
                 paste_events_enabled,
             );
             const keep_terminal_background = keepsTerminalBackground(app);
+            if (comptime @hasDecl(App, "maybeProbeNativeClearBeforeFrame")) {
+                app.maybeProbeNativeClearBeforeFrame(
+                    render_reconciliation.alternate_screen_owns_rendering,
+                    footer_frame.paint.reset_terminal,
+                    footer_ctx.stream.active,
+                );
+            }
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2651,7 +2676,7 @@ pub fn Runtime(comptime App: type) type {
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
                     }
                 }
             }
@@ -2676,7 +2701,7 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.has_committed_frame = true;
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
                     }
                 }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
@@ -4253,7 +4278,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.on = true,
-            .probe => probe.begin(1),
+            .probe => probe.begin(.{ .expected_row = 1 }),
         }
 
         try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
