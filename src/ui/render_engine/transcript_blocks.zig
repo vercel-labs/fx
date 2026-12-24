@@ -2208,8 +2208,10 @@ fn appendCodePanelLine(
     panel_width: usize,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
+    if (panel_width == 0) return;
     const indent = leadingCodeIndent(line);
-    const indent_width = display_width.visibleWidth(indent);
+    const indent_width = display_width.codeIndentWidth(indent);
+    const keep_indent = display_width.continuationPrefixFits(indent_width, indent.len, panel_width);
     var remaining = line;
     var continuation = false;
     var style: CodeStyle = .{};
@@ -2220,8 +2222,10 @@ fn appendCodePanelLine(
         return;
     }
     while (remaining.len > 0) {
-        const continuation_indent = if (continuation and indent_width < panel_width) indent else "";
-        const available_width = panel_width - display_width.visibleWidth(continuation_indent);
+        const use_indent = continuation and keep_indent;
+        const continuation_indent = if (use_indent) indent else "";
+        const continuation_width = if (use_indent) indent_width else 0;
+        const available_width = panel_width - continuation_width;
         var prefix = try display_width.countedPrefixByWidthIgnoringAnsi(remaining, available_width, build_checkpoint.work(checkpoint));
         if (try countedFirstCodeGlyph(prefix, checkpoint) == null) {
             const rune = (try countedFirstCodeGlyph(remaining, checkpoint)) orelse {
@@ -2238,7 +2242,7 @@ fn appendCodePanelLine(
                 // The `?` takes the character's marks with it (`unitOnRow`),
                 // and the bytes it drops count as work too.
                 const next = display_width.marksRunEnd(remaining, rune.start + rune.len);
-                try build_checkpoint.consume(checkpoint, next);
+                try build_checkpoint.consume(checkpoint, continuation_indent.len +| next);
                 remaining = remaining[next..];
                 continuation = true;
                 continue;
@@ -2248,7 +2252,7 @@ fn appendCodePanelLine(
         const row_style = style;
         style.apply(prefix);
         try appendCodeRow(alloc, out, continuation_indent, row_style, prefix, style);
-        try build_checkpoint.consume(checkpoint, prefix.len);
+        try build_checkpoint.consume(checkpoint, continuation_indent.len +| prefix.len);
         remaining = remaining[prefix.len..];
         continuation = true;
     }
@@ -2285,57 +2289,7 @@ fn renderUnboxedCode(
     var start: usize = 0;
     while (start < code.len) {
         const end = std.mem.findScalarPos(u8, code, start, '\n') orelse code.len;
-        const line = code[start..end];
-        const indent = leadingCodeIndent(line);
-        const indent_width = display_width.visibleWidth(indent);
-        var remaining = line;
-        var continuation = false;
-        var style: CodeStyle = .{};
-        if (remaining.len == 0) {
-            try out.append(alloc, '\n');
-            // Its row is work too.
-            try build_checkpoint.consume(checkpoint, 1);
-        } else while (remaining.len > 0) {
-            const continuation_indent = if (continuation and indent_width < cols) indent else "";
-            const available_width = @as(usize, cols) - display_width.visibleWidth(continuation_indent);
-            var prefix = try display_width.countedPrefixByWidthIgnoringAnsi(remaining, available_width, build_checkpoint.work(checkpoint));
-            if (try countedFirstCodeGlyph(prefix, checkpoint) == null) {
-                const rune = (try countedFirstCodeGlyph(remaining, checkpoint)) orelse {
-                    style.apply(remaining);
-                    // Reading the escapes is work too.
-                    try build_checkpoint.consume(checkpoint, remaining.len);
-                    break;
-                };
-                if (rune.width > available_width) {
-                    var fallback_style = style;
-                    fallback_style.apply(remaining[0..rune.start]);
-                    try out.appendSlice(alloc, continuation_indent);
-                    if (fallback_style.foreground) |foreground| try out.appendSlice(alloc, foreground);
-                    try out.append(alloc, '?');
-                    if (fallback_style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
-                    style = fallback_style;
-                    // The `?` takes the character's marks with it (`unitOnRow`),
-                    // and the bytes it drops count as work too.
-                    const next = display_width.marksRunEnd(remaining, rune.start + rune.len);
-                    try build_checkpoint.consume(checkpoint, next);
-                    remaining = remaining[next..];
-                    try out.append(alloc, '\n');
-                    continuation = true;
-                    continue;
-                }
-                prefix = remaining[0 .. rune.start + rune.len];
-            }
-            const row_style = style;
-            style.apply(prefix);
-            try out.appendSlice(alloc, continuation_indent);
-            if (row_style.foreground) |foreground| try out.appendSlice(alloc, foreground);
-            try out.appendSlice(alloc, prefix);
-            if (style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
-            try out.append(alloc, '\n');
-            try build_checkpoint.consume(checkpoint, prefix.len);
-            remaining = remaining[prefix.len..];
-            continuation = true;
-        }
+        try appendCodePanelLine(alloc, out, code[start..end], cols, checkpoint);
         if (end == code.len) break;
         start = end + 1;
     }
@@ -9064,6 +9018,118 @@ test "a code block row that draws a character as ? drops its marks" {
             const text = std.mem.trimStart(u8, row, " ");
             try std.testing.expect(!std.mem.startsWith(u8, text, "\u{301}"));
         }
+    }
+}
+
+test "bounded code tab and blockquote code panel and unboxed wrapping stay bounded" {
+    const alloc = std.testing.allocator;
+    // 1 tab at panel_width=18 leaves 10 columns on continuation rows (18 - 8).
+    {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        try line.append(alloc, '\t');
+        try line.appendNTimes(alloc, 'a', 36);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try appendCodePanelLine(alloc, &out, line.items, 18, null);
+        var rows = std.mem.splitScalar(u8, out.items, '\n');
+        _ = rows.next();
+        const second = rows.next() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("\taaaaaaaaaa", second);
+    }
+
+    // 9 tabs + 5 spaces (width 77) and 77 spaces at panel_width=78 drop continuation indent.
+    {
+        var mixed: std.ArrayList(u8) = .empty;
+        defer mixed.deinit(alloc);
+        try mixed.appendNTimes(alloc, '\t', 9);
+        try mixed.appendNTimes(alloc, ' ', 5);
+        try mixed.appendNTimes(alloc, 'a', 300);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try appendCodePanelLine(alloc, &out, mixed.items, 78, null);
+        try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, out.items, "\t"));
+
+        var spaces: std.ArrayList(u8) = .empty;
+        defer spaces.deinit(alloc);
+        try spaces.appendNTimes(alloc, ' ', 77);
+        try spaces.appendNTimes(alloc, 'a', 300);
+        out.clearRetainingCapacity();
+        try appendCodePanelLine(alloc, &out, spaces.items, 78, null);
+        try std.testing.expect(out.items.len < 600);
+    }
+
+    // panel_width=0 and unboxed cols=0 emit nothing; empty unboxed stays empty.
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try appendCodePanelLine(alloc, &out, "abc", 0, null);
+        try std.testing.expectEqual(@as(usize, 0), out.items.len);
+        try renderUnboxedCode(alloc, "\tabc\n", 0, &out, null);
+        try std.testing.expectEqual(@as(usize, 0), out.items.len);
+        try renderUnboxedCode(alloc, "", 5, &out, null);
+        try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    }
+
+    // Narrow cols=0,1,2 and unboxed cols=5 never repeat overflowing tab indent.
+    {
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(alloc);
+        try code.appendNTimes(alloc, '\t', 4);
+        try code.appendSlice(alloc, "  ");
+        try code.appendNTimes(alloc, 'a', 100);
+        for ([_]u16{ 0, 1, 2 }) |cols| {
+            const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = "", .code = code.items }, cols);
+            defer alloc.free(rendered);
+            if (cols == 0) {
+                try std.testing.expectEqual(@as(usize, 0), rendered.len);
+            } else {
+                try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, rendered, "\t"));
+                try std.testing.expectEqual(@as(usize, 100), std.mem.count(u8, rendered, "a"));
+            }
+        }
+        var unboxed: std.ArrayList(u8) = .empty;
+        defer unboxed.deinit(alloc);
+        try renderUnboxedCode(alloc, code.items, 5, &unboxed, null);
+        try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, unboxed.items, "\t"));
+        try std.testing.expectEqual(@as(usize, 100), std.mem.count(u8, unboxed.items, "a"));
+    }
+
+    // Tab + CJK + combining mark + ZWSP at panel_width=9 (1 col left on continuation).
+    {
+        const line = "\t123456789\u{65e5}\u{301}\u{200b}xy";
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try appendCodePanelLine(alloc, &out, line, 9, null);
+        try std.testing.expect(std.mem.find(u8, out.items, "\t?\n") != null);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "\u{301}"));
+        try std.testing.expect(std.mem.find(u8, out.items, "\tx\n") != null);
+        try std.testing.expect(std.mem.find(u8, out.items, "\ty\n") != null);
+        try std.testing.expect(out.items.len < 64);
+    }
+
+    // Checkpoint accounts for emitted continuation_indent bytes, not just prefix.len.
+    {
+        const PollCounter = struct {
+            polls: usize = 0,
+            fn pending(ctx: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.polls += 1;
+                return false;
+            }
+        };
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        // 60 spaces at panel_width=72 leaves 12 cols (1+60 <= 6*12 = 72).
+        try line.appendNTimes(alloc, ' ', 60);
+        try line.appendNTimes(alloc, 'a', build_checkpoint.work_quota);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        var counter = PollCounter{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&counter, PollCounter.pending);
+        try appendCodePanelLine(alloc, &out, line.items, 72, &checkpoint);
+        // ~341 continuation rows * 72B ~ 24KB consumed (vs ~4KB if indent were omitted).
+        try std.testing.expect(counter.polls >= 5);
     }
 }
 

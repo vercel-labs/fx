@@ -1487,8 +1487,15 @@ fn appendAssistantContinuation(
 /// the row has room for both. A row too narrow for them draws the gutter
 /// alone, and its text starts right after it.
 fn drawsContinuationPrefix(prefix: AssistantContinuation, cols: u16, base_gutter: u16, first_width: usize) bool {
-    const total_indent = @as(usize, base_gutter) + continuationWidth(prefix);
-    return total_indent < cols and first_width <= @as(usize, cols) - total_indent;
+    const row_width = @as(usize, cols) -| base_gutter;
+    const prefix_width = continuationWidth(prefix);
+    const dim_vertical_rule_bytes = ansi.dim_open.len + ansi.vertical_rule_prefix.len + ansi.dim_close.len;
+    const prefix_bytes = switch (prefix) {
+        .list_indent, .prose_indent => |indent| indent,
+        .blockquote => |blockquote| blockquote.indent +| blockquote.depth *| dim_vertical_rule_bytes +| blockquote.list,
+    };
+    return display_width.continuationPrefixFits(prefix_width, prefix_bytes, row_width) and
+        first_width <= row_width - prefix_width;
 }
 
 /// The columns before the text of a continuation row whose first cell is
@@ -3365,6 +3372,99 @@ test "wrapAssistantText keeps a list item's marker in a quote on its first row a
         const out = try wrapAssistantText(alloc, case.text, case.cols);
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
+test "bounded code tab and blockquote assistant wrap gates continuation prefixes" {
+    const alloc = std.testing.allocator;
+    const dim_rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    // wrap38 at cols=80, gutter=2 drops repeated rails on continuation rows.
+    {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..38) |_| try input.appendSlice(alloc, dim_rail);
+        try input.appendNTimes(alloc, 'a', 300);
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, input.items, 80, null);
+        defer alloc.free(out);
+        try std.testing.expectEqual(@as(usize, 38), std.mem.count(u8, out, ansi.vertical_rule_prefix));
+        try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, out, "a"));
+    }
+
+    // depth=16 at cols=35, gutter=2 drops repeated rails.
+    {
+        var input: std.ArrayList(u8) = .empty;
+        defer input.deinit(alloc);
+        for (0..16) |_| try input.appendSlice(alloc, dim_rail);
+        try input.appendNTimes(alloc, 'a', 200);
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, input.items, 35, null);
+        defer alloc.free(out);
+        try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, out, ansi.vertical_rule_prefix));
+    }
+
+    // prose_indent and list_indent with 77-col prefix at cols=80, gutter=2 drop continuation indent.
+    {
+        var prose: std.ArrayList(u8) = .empty;
+        defer prose.deinit(alloc);
+        try prose.appendNTimes(alloc, ' ', 77);
+        try prose.appendNTimes(alloc, 'a', 200);
+        const wrapped_prose = try wrapTranscriptAssistantTextInterruptible(alloc, prose.items, 80, null);
+        defer alloc.free(wrapped_prose);
+        try std.testing.expect(wrapped_prose.len < 800);
+
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(alloc);
+        try list.appendNTimes(alloc, ' ', 75);
+        try list.appendSlice(alloc, "\x1b[2m\xe2\x80\xa2 \x1b[22m");
+        try list.appendNTimes(alloc, 'a', 200);
+        const wrapped_list = try wrapTranscriptAssistantTextInterruptible(alloc, list.items, 80, null);
+        defer alloc.free(wrapped_list);
+        try std.testing.expect(wrapped_list.len < 800);
+    }
+
+    // cols=0,1,2 and cols <= base_gutter are safe and do not draw continuation prefixes.
+    for ([_]u16{ 0, 1, 2 }) |cols| {
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, dim_rail ++ "abcdef", cols, null);
+        defer alloc.free(out);
+        if (cols == 0) try std.testing.expectEqual(@as(usize, 0), out.len);
+        try std.testing.expect(!drawsContinuationPrefix(.{ .blockquote = .{ .indent = 0, .depth = 1 } }, cols, 2, 1));
+    }
+
+    // Wrap break decisions stay independent of quote_open SGR byte length.
+    {
+        var plain_in: std.ArrayList(u8) = .empty;
+        defer plain_in.deinit(alloc);
+        var rgb_in: std.ArrayList(u8) = .empty;
+        defer rgb_in.deinit(alloc);
+        const rgb_open = "\x1b[38;2;240;120;60m";
+        const rgb_rail = rgb_open ++ "\xe2\x94\x82 \x1b[39m";
+        for (0..16) |_| {
+            try plain_in.appendSlice(alloc, dim_rail);
+            try rgb_in.appendSlice(alloc, rgb_rail);
+        }
+        try plain_in.appendNTimes(alloc, 'a', 200);
+        try rgb_in.appendNTimes(alloc, 'a', 200);
+
+        for ([_]u16{ 35, 80 }) |cols| {
+            const plain_out = try wrapTranscriptAssistantTextInterruptible(alloc, plain_in.items, cols, null);
+            defer alloc.free(plain_out);
+            var theme = shared_theme.fx_dark;
+            theme.quote_open = rgb_open;
+            shared_theme.activate(theme);
+            defer shared_theme.activate(shared_theme.fx_dark);
+            const rgb_out = try wrapTranscriptAssistantTextInterruptible(alloc, rgb_in.items, cols, null);
+            defer alloc.free(rgb_out);
+            try std.testing.expectEqual(
+                std.mem.count(u8, plain_out, ansi.vertical_rule_prefix),
+                std.mem.count(u8, rgb_out, ansi.vertical_rule_prefix),
+            );
+            try std.testing.expectEqual(
+                std.mem.count(u8, plain_out, "\n"),
+                std.mem.count(u8, rgb_out, "\n"),
+            );
+            if (cols == 80) {
+                try std.testing.expect(std.mem.count(u8, rgb_out, ansi.vertical_rule_prefix) > 16);
+            }
+        }
     }
 }
 

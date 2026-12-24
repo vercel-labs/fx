@@ -170,6 +170,7 @@ test {
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
     _ = @import("ui/input/terminal_action_decoder.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
+    _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");

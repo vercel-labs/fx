@@ -534,6 +534,97 @@ test "markdown document rows each close the styles and links they open" {
     try std.testing.expect(links > 1);
 }
 
+test "bounded code tab and blockquote markdown document bounds and preserves text" {
+    const alloc = std.testing.allocator;
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(alloc);
+    try doc.appendSlice(alloc, "```\n");
+    try doc.appendNTimes(alloc, '\t', 50);
+    try doc.appendSlice(alloc, "   ");
+    try doc.appendNTimes(alloc, 'a', 200);
+    try doc.appendSlice(alloc, "CODE_END\n```\n\n");
+    for (0..20) |_| try doc.appendSlice(alloc, "> ");
+    try doc.appendSlice(alloc, "Q_HEAD middle Q_TAIL\n\n");
+    for (0..16) |_| try doc.appendSlice(alloc, "> ");
+    try doc.appendSlice(alloc, "x\n");
+    for (0..80) |_| try doc.appendSlice(alloc, "a\n");
+    try doc.appendSlice(alloc, "LAZY_END\n");
+
+    for ([_]u16{ 0, 1, 2, 7, 20, 80 }) |cols| {
+        const rows = try renderRows(alloc, doc.items, cols, .{});
+        defer alloc.free(rows);
+        if (cols == 0) {
+            try std.testing.expectEqual(@as(usize, 0), rows.len);
+            continue;
+        }
+        try std.testing.expect(rows.len <= 10 * doc.items.len + 16 * 1024);
+        _ = try expectRowsFit(rows, cols);
+        try std.testing.expectEqual(@as(usize, 50), std.mem.count(u8, rows, "\t"));
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(alloc);
+        var i: usize = 0;
+        while (i < rows.len) {
+            if (rows[i] == 0x1b) {
+                i = @max(display_width.ansiSequenceEnd(rows, i), i + 1);
+                continue;
+            }
+            if (rows[i] != ' ' and rows[i] != '\n' and rows[i] != '\t') {
+                try plain.append(alloc, rows[i]);
+            }
+            i += 1;
+        }
+        for ([_][]const u8{ "CODE_END", ">>>>Q_HEADmiddleQ_TAIL", "LAZY_END" }) |needle| {
+            try std.testing.expect(std.mem.find(u8, plain.items, needle) != null);
+        }
+    }
+}
+
+const max_fuzz_markdown_bytes: usize = 4096;
+
+test "markdown code blocks and blockquotes stay bounded in width and bytes on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzMarkdownCodeBlockquoteBounds, .{
+        .corpus = &(fuzz_seed.slicesThen(.{
+            "",
+            "```\n\tabcdefghijkl\n```\n",
+            "```\n\t\t\t   1234567890\n```\n",
+            "> quote\nlazy\nlazy\n",
+        }, &.{
+            &.{fuzz_seed.value(u16, 0)},
+            &.{fuzz_seed.value(u16, 1)},
+            &.{fuzz_seed.value(u16, 2)},
+            &.{fuzz_seed.value(u16, 7)},
+            &.{fuzz_seed.value(u16, 80)},
+        }) ++ @import("fuzz_corpus").markdown_code_blockquote_bounds.*),
+    });
+}
+
+test "every saved input of the markdown_code_blockquote_bounds fuzz target starts with a length within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").markdown_code_blockquote_bounds, max_fuzz_markdown_bytes);
+}
+
+fn fuzzMarkdownCodeBlockquoteBounds(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_fuzz_markdown_bytes]u8 = undefined;
+    const len = smith.slice(&input);
+    const markdown = input[0..len];
+    const cols = smith.valueRangeAtMost(u16, 0, 120);
+    // Temporarily skip `|` until the separate markdown-table bounding PR merges, then drop this skip to cover tables too.
+    if (std.mem.findScalar(u8, markdown, '|') != null) return;
+    // Skip links until the separate OSC 8 link-reopen bounding follow-up lands.
+    if (std.mem.find(u8, markdown, "://") != null or std.mem.find(u8, markdown, "mailto:") != null) return;
+
+    const alloc = std.testing.allocator;
+    const rows = try renderRows(alloc, markdown, cols, .{});
+    defer alloc.free(rows);
+    if (cols == 0) {
+        try std.testing.expectEqual(@as(usize, 0), rows.len);
+        return;
+    }
+    _ = try expectRowsFit(rows, cols);
+    // Covers cols=1 syntax-highlight SGR reopens plus 4x terminal-safe escaping and 120-col thematic rules while catching superlinear blowups.
+    try std.testing.expect(rows.len <= 160 * markdown.len + 64 * 1024);
+}
+
 /// Whether the row `line` leaves bold or a link open at its end. Links are
 /// read by the one OSC 8 parser (R1.8): this read an opener with empty
 /// parameters as a close, a close with parameters as an opener, and an OSC 8
