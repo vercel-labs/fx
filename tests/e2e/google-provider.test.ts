@@ -582,8 +582,14 @@ describe("Google provider (Gemini API key)", () => {
       const f = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }));
       const result = await runFx(["ask", "--provider", "google", "--no-save", ...args, "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
       expect(result.code).toBe(1);
-      expect(f.requests[0]!.body.model).toBe("gemini-helium");
       expect(result.stderr).toContain("Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen,");
+      // fx sends an image only to a model the account's list has.
+      if (args.includes("--image")) {
+        expect(result.stderr).toContain("This account's model list does not have gemini-helium.");
+        expect(f.requests).toHaveLength(0);
+      } else {
+        expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium"]);
+      }
     }
   }, TIMEOUT);
 

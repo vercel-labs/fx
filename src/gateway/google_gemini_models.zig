@@ -196,23 +196,21 @@ pub fn fixedEfforts(model_id: []const u8) []const types.ReasoningEffort {
 
 /// What fx knows of a table model that the account's live list leaves out. The
 /// request then goes to Google, whose answer says that the account cannot use
-/// the model, instead of failing first on its level or image.
-/// It names no context window, so the first request still loads the list.
+/// the model, instead of failing first on its level. Only the levels are here:
+/// the first request still loads the list, and no image goes to a model the list
+/// has not confirmed (ImageRoute.tla L5).
 pub fn unlistedCapabilities(model_id: []const u8) model_capabilities.Capabilities {
     if (findModel(model_id) == null) return .{};
     return .{
         .supports_reasoning = true,
         .reasoning_efforts = .fromSlice(fixedEfforts(model_id)),
-        .supports_tool_use = true,
-        .supports_vision = true,
-        .image_input_support = .native,
     };
 }
 
-test "a table model the live list leaves out keeps its levels and images, and stays unlisted" {
+test "a table model the live list leaves out keeps its levels, and stays unlisted" {
     const helium = unlistedCapabilities(helium_id);
     try std.testing.expectEqual(@as(usize, 5), helium.reasoning_efforts.len);
-    try std.testing.expect(helium.supports_vision and helium.image_input_support == .native);
+    try std.testing.expect(helium.image_input_support == .unknown);
     try std.testing.expect(!helium.catalog_listed and helium.context_window == null);
     try std.testing.expectEqual(@as(usize, 0), unlistedCapabilities("gemini-3.8-flash").reasoning_efforts.len);
 }

@@ -10408,20 +10408,29 @@ fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, 
     return alloc.dupe(u8, fallback);
 }
 
-/// The detail of a refusal that names the request's model as missing, with a
-/// model this account lists and how to switch to it, or how to find one when
-/// it lists none of the provider's `fallback_models`. Null when the refusal has
-/// another cause. Allocated in `arena`.
+/// The detail of a refusal that names the request's model as missing, with how
+/// to switch. Null when the refusal has another cause, or the provider names no
+/// `fallback_models`. Allocated in `arena`.
 fn missingModelAdvice(arena: Allocator, deps: *const AgentRuntimeDeps, failure: agent_stream_provider.Failure, model: []const u8) Allocator.Error!?[]u8 {
     const detail = failure.detail orelse return null;
+    if (!gateway_error_format.namesModelNotFound(arena, failureStatus(failure), detail, model)) return null;
+    const advice = try modelSwitchAdvice(arena, deps, model) orelse return null;
+    return try arena.print("{s} {s}", .{ detail, advice });
+}
+
+/// Which model to use in place of `model`, the first of the provider's
+/// `fallback_models` that the account lists, or how to find one. Null when the
+/// provider names none. Allocated in `arena`, or static.
+fn modelSwitchAdvice(arena: Allocator, deps: *const AgentRuntimeDeps, model: []const u8) Allocator.Error!?[]const u8 {
     const fallbacks = deps.agent_stream_provider.fallback_models;
-    if (fallbacks.len == 0 or !gateway_error_format.namesModelNotFound(arena, failureStatus(failure), detail, model)) return null;
+    if (fallbacks.len == 0) return null;
     for (fallbacks) |fallback| {
+        // Google can list a model and still refuse it.
         if (std.mem.eql(u8, fallback, model)) continue;
         if (!deps.available_model_capabilities(deps.ctx, fallback).catalog_listed) continue;
-        return try arena.print("{s} Use {s} instead: type /model {s}, or start fx with --model {s}.", .{ detail, fallback, fallback, fallback });
+        return try arena.print("Use {s} instead: type /model {s}, or start fx with --model {s}.", .{ fallback, fallback, fallback });
     }
-    return try arena.print("{s} Type /model to pick a model this account has, or run fx models to see them.", .{detail});
+    return "Type /model to pick a model this account has, or run fx models to see them.";
 }
 
 /// The text that ends a turn whose request the provider refused: the model it
@@ -14436,6 +14445,10 @@ fn processQueuedPromptLoop(
                     if (try catalogUnreachableImageLine(attempt_arena, failure, model_catalog.serviceName(job.provider))) |line| {
                         try deps.push_text(deps.ctx, .{ .turn_failure = line });
                         try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
+                    } else if (failure == null and !request_capabilities.catalog_listed) {
+                        if (try modelSwitchAdvice(attempt_arena, deps, gateway_model)) |advice| {
+                            try deps.push_text(deps.ctx, .{ .turn_failure = try attempt_arena.print("This account's model list does not have {f}. {s}\n", .{ text_utils.terminalSafe(gateway_model), advice }) });
+                        }
                     }
                     return error.ModelImageCapabilityUnavailable;
                 },
