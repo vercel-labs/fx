@@ -567,6 +567,24 @@ describe("Google provider (Gemini API key)", () => {
     });
     const other = await runFx(["ask", "--provider", "google", "--no-save", "hello"], { cwd: carbon.workspace, env: carbon.env, timeoutMs: TIMEOUT });
     expect(other.stderr).toContain("Use gemini-4-carbon instead: type /model gemini-4-carbon,");
+
+    // One that lists only a model fx does not know still reads how to find it.
+    const unknown = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }), {
+      modelList: { models: [{ name: "models/gemini-9-test", supportedGenerationMethods: ["generateContent"] }] },
+    });
+    const look = await runFx(["ask", "--provider", "google", "--no-save", "hello"], { cwd: unknown.workspace, env: unknown.env, timeoutMs: TIMEOUT });
+    expect(look.stderr).toContain("Type /model to pick a model this account has, or run fx models to see them.");
+  }, TIMEOUT);
+
+  test("an account without gemini-helium reads the same advice when the message names an effort or holds an image", async () => {
+    const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+    for (const args of [["--effort", "minimal"], ["--image", image], ["--effort", "xhigh", "--image", image]]) {
+      const f = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }));
+      const result = await runFx(["ask", "--provider", "google", "--no-save", ...args, "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+      expect(result.code).toBe(1);
+      expect(f.requests[0]!.body.model).toBe("gemini-helium");
+      expect(result.stderr).toContain("Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen,");
+    }
   }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable())("TUI an account without gemini-helium goes on with the same message once the person switches", async () => {

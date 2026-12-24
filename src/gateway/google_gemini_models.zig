@@ -12,6 +12,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
@@ -37,7 +38,7 @@ pub const title_model = flash_lite_id;
 pub const default_model = helium_id;
 /// What fx names when an account cannot use its model, the first one the
 /// account lists: Hydrogen also works on the free tier.
-pub const fallback_models = [_][]const u8{ hydrogen_id, neon_id, carbon_id, flash_lite_id };
+pub const fallback_models = [_][]const u8{ hydrogen_id, neon_id, carbon_id, flash_lite_id, flash_lite_alias, api_key_reviewer_model };
 
 /// Puts `default_model` first and the rest of the lineup after it, so every
 /// pick of a list's first model on the Google route gets the default.
@@ -191,6 +192,30 @@ const model_efforts = blk: {
 /// `thinkingLevel` refuses every named level there. No catalog changes them.
 pub fn fixedEfforts(model_id: []const u8) []const types.ReasoningEffort {
     return model_efforts[modelIndex(model_id) orelse return &.{}];
+}
+
+/// What fx knows of a table model that the account's live list leaves out. The
+/// request then goes to Google, whose answer says that the account cannot use
+/// the model, instead of failing first on its level or image.
+pub fn unlistedCapabilities(model_id: []const u8) model_capabilities.Capabilities {
+    if (findModel(model_id) == null) return .{};
+    return .{
+        .supports_reasoning = true,
+        .reasoning_efforts = .fromSlice(fixedEfforts(model_id)),
+        .supports_tool_use = true,
+        .supports_vision = true,
+        .image_input_support = .native,
+        .context_window = context_window_tokens,
+        .max_output_tokens = max_output_tokens,
+    };
+}
+
+test "a table model the live list leaves out keeps its levels and images, and stays unlisted" {
+    const helium = unlistedCapabilities(helium_id);
+    try std.testing.expectEqual(@as(usize, 5), helium.reasoning_efforts.len);
+    try std.testing.expect(helium.supports_vision and helium.image_input_support == .native);
+    try std.testing.expect(!helium.catalog_listed);
+    try std.testing.expectEqual(@as(usize, 0), unlistedCapabilities("gemini-3.8-flash").reasoning_efforts.len);
 }
 
 fn findModel(model_id: []const u8) ?Model {

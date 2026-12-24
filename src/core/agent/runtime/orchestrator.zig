@@ -10409,9 +10409,9 @@ fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, 
 }
 
 /// The detail of a refusal that names the request's model as missing, with a
-/// model this account lists and how to switch to it. Null when the refusal has
-/// another cause, or the account lists none of the provider's
-/// `fallback_models`. Allocated in `arena`.
+/// model this account lists and how to switch to it, or how to find one when
+/// it lists none of the provider's `fallback_models`. Null when the refusal has
+/// another cause. Allocated in `arena`.
 fn missingModelAdvice(arena: Allocator, deps: *const AgentRuntimeDeps, failure: agent_stream_provider.Failure, model: []const u8) Allocator.Error!?[]u8 {
     const detail = failure.detail orelse return null;
     const fallbacks = deps.agent_stream_provider.fallback_models;
@@ -10421,7 +10421,7 @@ fn missingModelAdvice(arena: Allocator, deps: *const AgentRuntimeDeps, failure: 
         if (!deps.available_model_capabilities(deps.ctx, fallback).catalog_listed) continue;
         return try arena.print("{s} Use {s} instead: type /model {s}, or start fx with --model {s}.", .{ detail, fallback, fallback, fallback });
     }
-    return null;
+    return try arena.print("{s} Type /model to pick a model this account has, or run fx models to see them.", .{detail});
 }
 
 /// The text that ends a turn whose request the provider refused: the model it
