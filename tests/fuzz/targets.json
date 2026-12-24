@@ -274,6 +274,7 @@
     {"name": "read_file_clip_format", "module": "fx", "test": "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes", "iterations": 200000},
     {"name": "encode_terminal_safe_whitespace", "module": "fx", "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes", "iterations": 200000},
     {"name": "clip_line_around_match", "module": "fx", "test": "clipLineAroundMatch stays bounded and preserves valid UTF-8 boundaries on fuzzed bytes", "iterations": 200000},
-    {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000}
+    {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
+    {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000}
   ]
 }
