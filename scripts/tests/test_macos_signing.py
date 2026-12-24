@@ -1026,16 +1026,26 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
         sign_release = workflow_job(release, "sign-macos")
-        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64, build-macos-x86_64, package-linux]"))
+        self.assertTrue(
+            has_line(
+                sign_release,
+                "needs: [check-version, build-macos-arm64, build-macos-arm64-fast, build-macos-x86_64, package-linux]",
+            )
+        )
         self.assertTrue(has_line(sign_release, "environment: apple-signing"))
         self.assertIn(
             'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"',
             sign_release,
         )
         self.assertIn(
-            "needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]",
+            "needs: [check-version, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]",
             release,
         )
+        for fast_job in ("build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"):
+            fast_body = workflow_job(release, fast_job)
+            self.assertNotIn("environment:", fast_body)
+            for secret_name in SECRET_NAMES:
+                self.assertNotIn(secret_name, fast_body)
         workflow_call = trigger_blocks(pgso)["workflow_call"]
         aggregate = workflow_job(pgso, "aggregate")
         self.assertIn(
@@ -1135,7 +1145,10 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 )
 
         package = self.release_job("package-linux")
-        self.assertIn("needs: [check-version, build-linux-aarch64, build-linux-x86_64]", package)
+        self.assertIn(
+            "needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]",
+            package,
+        )
         self.assertIn("runs-on: ${{ matrix.runner }}", package)
         for name, runner, arch, build in (
             ("linux-aarch64", "ubuntu-24.04-arm", "aarch64", "build-linux-aarch64"),
@@ -1146,7 +1159,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                     f"          - name: {name}\n"
                     f"            runner: {runner}\n"
                     f"            arch: {arch}\n"
-                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id }}}}\n",
+                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id || needs.{build}-fast.outputs.artifact-id }}}}\n",
                     package,
                 )
         self.assertIn('test "$(uname -m)" = "$ARCH"', package)
@@ -1289,7 +1302,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]\n", self.release)
+        self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]\n", self.release)
 
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
@@ -1366,7 +1379,12 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         positions = [step_index(self.sign, name) for name in order]
         self.assertEqual(sorted(positions), positions)
         stop = workflow_step(self.sign, "      - name: Stop when the arm64 candidate did not qualify\n")
-        self.assertTrue(has_line(stop, "if: needs.build-macos-arm64.result != 'success'"))
+        self.assertTrue(
+            has_line(
+                stop,
+                "if: (needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result != 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-macos-arm64-fast.result != 'success')",
+            )
+        )
         self.assertTrue(has_line(stop, "exit 1"))
         self.assertNotIn("continue-on-error", stop)
 
@@ -1561,9 +1579,6 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
     )
     RELEASE_NEEDS = [
         "check-version",
-        "build-linux-aarch64",
-        "build-linux-x86_64",
-        "build-macos-arm64",
         "build-macos-x86_64",
         "package-linux",
         "sign-macos",

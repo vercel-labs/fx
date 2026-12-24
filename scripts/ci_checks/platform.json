@@ -7,6 +7,7 @@
         "src/acp/input_watch.zig",
         "src/builtins/hooks/herdr.zig",
         "src/builtins/tools.zig",
+        "src/ci_test_runner.zig",
         "src/core/agent/runtime/closer.zig",
         "src/core/app/app_commands.zig",
         "src/core/app/app_control_runtime.zig",

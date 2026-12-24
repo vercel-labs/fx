@@ -13,14 +13,16 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import pathlib
 import re
 import struct
 import sys
 import tarfile
+import tempfile
 from collections.abc import Mapping, Sequence
 
-from scripts import check_stable, zig_text
+from scripts import check_stable, child_process, zig_text
 from scripts.pgso import corpus as pgso_corpus
 from scripts.pgso import distributed, model, platforms, qualify, toolchain
 from scripts.pgso.runner import entry_text, json_result, show
@@ -31,6 +33,8 @@ DEFAULT_VERSION_FILE = REPO_ROOT / "src" / "version.zig"
 
 PGSO_TARGETS = ("aarch64-linux", "x86_64-linux", "aarch64-macos")
 ALL_RELEASE_TARGETS = (*PGSO_TARGETS, "x86_64-macos")
+RELEASE_MODES = ("full", "fast")
+FAST_REQUIRED_EVIDENCE = ("identity", "runtime", "artifacts", "profile", "corpus")
 
 ARCHIVE_TO_TARGET = {
     "fx-linux-aarch64.tar.gz": "aarch64-linux",
@@ -478,8 +482,80 @@ def _check_optional_guard_sections(evidence: Mapping[str, object], label: str) -
     return errors
 
 
-def verify_manifest(
-    manifest: Mapping[str, object],
+_SUPPLEMENT_SHA_FIELDS = (
+    "bitcode_sha256",
+    "benchmark_profile_sha256",
+    "candidate_profile_sha256",
+    "mapped_profile_sha256",
+    "control_sha256",
+    "candidate_sha256",
+    "supplement_sha256",
+)
+_SUPPLEMENT_POSITIVE_INT_FIELDS = (
+    "merged_raw_profiles",
+    "mapped_compatible_functions",
+    "mapped_counter_total",
+    "normalized_counter_total",
+)
+_SUPPLEMENT_VALID_MODES = frozenset({"speed", "optimized_away"})
+
+
+def _check_profile_supplements(profile: object, label: str) -> list[str]:
+    if not isinstance(profile, dict):
+        return [f"{label}: evidence.profile is missing"]
+    supplements = profile.get("supplements")
+    if not isinstance(supplements, dict):
+        return [f"{label}: evidence.profile.supplements is missing"]
+    plans_by_selector = {plan.selector: plan for plan in qualify.BENCHMARK_PLANS}
+    expected = set(plans_by_selector)
+    actual = set(supplements)
+    if actual != expected:
+        return [
+            f"{label}: profile supplements {sorted(actual)} != expected {sorted(expected)}"
+        ]
+    errors: list[str] = []
+    for selector in sorted(expected):
+        plan = plans_by_selector[selector]
+        entry = supplements.get(selector)
+        if not isinstance(entry, dict):
+            errors.append(f"{label}: profile supplement {selector!r} must be an object")
+            continue
+        if entry.get("profile_module") != plan.profile_module:
+            errors.append(
+                f"{label}: profile supplement {selector!r} profile_module "
+                f"{entry.get('profile_module')!r} != {plan.profile_module!r}"
+            )
+        for sha_field in _SUPPLEMENT_SHA_FIELDS:
+            val = entry.get(sha_field)
+            if not isinstance(val, str) or _HEX64.fullmatch(val) is None:
+                errors.append(f"{label}: profile supplement {selector!r} invalid {sha_field}: {val!r}")
+        for int_field in _SUPPLEMENT_POSITIVE_INT_FIELDS:
+            val = entry.get(int_field)
+            if type(val) is not int or val <= 0:
+                errors.append(f"{label}: profile supplement {selector!r} {int_field} must be a positive int, got {val!r}")
+        for mode_field in ("functions", "benchmark_functions"):
+            modes = entry.get(mode_field)
+            if not isinstance(modes, dict) or not modes:
+                errors.append(f"{label}: profile supplement {selector!r} {mode_field} must be a non-empty mapping")
+            else:
+                bad = [
+                    f"{k}={v!r}"
+                    for k, v in modes.items()
+                    if not isinstance(k, str) or not k or v not in _SUPPLEMENT_VALID_MODES
+                ]
+                if bad:
+                    errors.append(
+                        f"{label}: profile supplement {selector!r} {mode_field} has invalid entries: {', '.join(bad[:5])}"
+                    )
+        for list_field in ("supplement_function_names", "supplement_source_function_names"):
+            names = entry.get(list_field)
+            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+                errors.append(f"{label}: profile supplement {selector!r} {list_field} must be a non-empty list of strings")
+    return errors
+
+
+def _verify_identity_and_artifacts(
+    evidence: Mapping[str, object],
     *,
     target: str,
     commit_sha: str,
@@ -487,33 +563,7 @@ def verify_manifest(
     corpus_sha256: str | None,
     label: str,
 ) -> tuple[str | None, int | None, list[str]]:
-    """Validate a PGSO aggregate manifest and return (candidate_sha256, size_bytes, errors)."""
     errors: list[str] = []
-    if target not in PGSO_TARGETS:
-        return None, None, [f"{label}: unsupported PGSO target {target!r}"]
-
-    if not _is_exact_int(manifest.get("schema_version"), 1):
-        errors.append(f"{label}: unsupported schema_version {manifest.get('schema_version')!r}")
-    if manifest.get("command") not in ("distributed", "all"):
-        errors.append(f"{label}: unsupported command {manifest.get('command')!r}")
-    if manifest.get("status") != "passed":
-        errors.append(f"{label}: manifest status is {manifest.get('status')!r}, expected 'passed'")
-    if manifest.get("stage") != "complete":
-        errors.append(f"{label}: manifest stage is {manifest.get('stage')!r}, expected 'complete'")
-    if manifest.get("eligible") is not True:
-        errors.append(f"{label}: manifest eligible is {manifest.get('eligible')!r}, expected true")
-    if manifest.get("error") is not None:
-        errors.append(f"{label}: manifest records error {manifest.get('error')!r}")
-
-    evidence = manifest.get("evidence")
-    if not isinstance(evidence, dict):
-        errors.append(f"{label}: manifest evidence is missing")
-        return None, None, errors
-
-    missing_keys = [key for key in qualify.REQUIRED_EVIDENCE if key not in evidence]
-    if missing_keys:
-        errors.append(f"{label}: manifest missing required evidence keys: {', '.join(missing_keys)}")
-
     identity = evidence.get("identity")
     if not isinstance(identity, dict):
         errors.append(f"{label}: evidence.identity is missing")
@@ -569,6 +619,67 @@ def verify_manifest(
                 errors.extend(_check_manifest_size(size_obj, cand_size, target, label))
             else:
                 errors.append(f"{label}: invalid candidate size metadata {size_obj!r}")
+    return cand_sha, cand_size, errors
+
+
+def verify_manifest(
+    manifest: Mapping[str, object],
+    *,
+    target: str,
+    commit_sha: str,
+    version: str,
+    corpus_sha256: str | None,
+    label: str,
+    mode: str = "full",
+) -> tuple[str | None, int | None, list[str]]:
+    """Validate a PGSO manifest and return (candidate_sha256, size_bytes, errors)."""
+    if mode not in RELEASE_MODES:
+        return None, None, [f"{label}: unsupported release mode {mode!r}"]
+    errors: list[str] = []
+    if target not in PGSO_TARGETS:
+        return None, None, [f"{label}: unsupported PGSO target {target!r}"]
+
+    if not _is_exact_int(manifest.get("schema_version"), 1):
+        errors.append(f"{label}: unsupported schema_version {manifest.get('schema_version')!r}")
+    if manifest.get("status") != "passed":
+        errors.append(f"{label}: manifest status is {manifest.get('status')!r}, expected 'passed'")
+    if manifest.get("stage") != "complete":
+        errors.append(f"{label}: manifest stage is {manifest.get('stage')!r}, expected 'complete'")
+    if manifest.get("error") is not None:
+        errors.append(f"{label}: manifest records error {manifest.get('error')!r}")
+
+    if mode == "full":
+        if manifest.get("command") not in ("distributed", "all"):
+            errors.append(f"{label}: unsupported command {manifest.get('command')!r}")
+        if manifest.get("eligible") is not True:
+            errors.append(f"{label}: manifest eligible is {manifest.get('eligible')!r}, expected true")
+    else:
+        if manifest.get("command") != "fast-train":
+            errors.append(f"{label}: fast release requires command 'fast-train', got {manifest.get('command')!r}")
+        if manifest.get("fast_release") is not True:
+            errors.append(f"{label}: fast release manifest fast_release is {manifest.get('fast_release')!r}, expected true")
+        if manifest.get("eligible") is not False:
+            errors.append(f"{label}: fast release manifest eligible must be false, got {manifest.get('eligible')!r}")
+
+    evidence = manifest.get("evidence")
+    if not isinstance(evidence, dict):
+        errors.append(f"{label}: manifest evidence is missing")
+        return None, None, errors
+
+    required_keys = qualify.REQUIRED_EVIDENCE if mode == "full" else FAST_REQUIRED_EVIDENCE
+    missing_keys = [key for key in required_keys if key not in evidence]
+    if missing_keys:
+        errors.append(f"{label}: manifest missing required evidence keys: {', '.join(missing_keys)}")
+
+    cand_sha, cand_size, ia_errors = _verify_identity_and_artifacts(
+        evidence,
+        target=target,
+        commit_sha=commit_sha,
+        version=version,
+        corpus_sha256=corpus_sha256,
+        label=label,
+    )
+    errors.extend(ia_errors)
 
     corpus_ev = evidence.get("corpus")
     if not isinstance(corpus_ev, dict):
@@ -581,10 +692,14 @@ def verify_manifest(
         errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label))
         errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label))
 
-    startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
-    heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
-    errors.extend(_check_measurements_section(evidence.get("startup"), "startup", startup_names, label))
-    errors.extend(_check_measurements_section(evidence.get("heavy_workloads"), "heavy_workloads", heavy_names, label))
+    if mode == "full":
+        startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
+        heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
+        errors.extend(_check_measurements_section(evidence.get("startup"), "startup", startup_names, label))
+        errors.extend(_check_measurements_section(evidence.get("heavy_workloads"), "heavy_workloads", heavy_names, label))
+    else:
+        errors.extend(_check_profile_supplements(evidence.get("profile"), label))
+
     errors.extend(_check_optional_guard_sections(evidence, label))
     return cand_sha, cand_size, errors
 
@@ -597,6 +712,7 @@ def check_candidate(
     commit_sha: str,
     version: str,
     corpus_path: pathlib.Path | None = DEFAULT_CORPUS,
+    mode: str = "full",
 ) -> dict[str, object]:
     commit = require_commit_sha(commit_sha)
     semver = normalize_version(version)
@@ -613,6 +729,7 @@ def check_candidate(
         version=semver,
         corpus_sha256=corpus_sha,
         label=target,
+        mode=mode,
     )
     actual_sha = _sha256_bytes(data)
     actual_size = len(data)
@@ -627,12 +744,192 @@ def check_candidate(
         raise ReleaseGuardError("; ".join(errors))
     return {
         "status": "passed",
+        "mode": mode,
         "target": target,
         "commit_sha": commit,
         "version": semver,
         "sha256": actual_sha,
         "size_bytes": actual_size,
     }
+
+
+def _sanitized_fast_env(home: pathlib.Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("FX_GOOGLE_OAUTH_CLIENT_SECRET", None)
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    env["HOME"] = str(home)
+    env["FX_HOME"] = str(home / ".fx")
+    env["FX_AUTO_UPGRADE"] = "0"
+    env["FX_SOUND"] = "0"
+    env["FX_DISABLE_KEYCHAIN"] = "1"
+    env["FX_GATEWAY_BASE_URL"] = "http://127.0.0.1:1"
+    return env
+
+
+def fast_verify(
+    *,
+    train_dir: pathlib.Path,
+    output_dir: pathlib.Path,
+    target: str,
+    commit_sha: str,
+    version: str,
+    corpus_path: pathlib.Path = DEFAULT_CORPUS,
+    bun: pathlib.Path | str = "bun",
+) -> dict[str, object]:
+    """Verify a `scripts.pgso train` candidate for fast release and stage its
+    immutable evidence directory (`candidate/fx` + `manifest.json`)."""
+    if target not in PGSO_TARGETS:
+        raise ReleaseGuardError(f"unsupported PGSO target {target!r}")
+    commit = require_commit_sha(commit_sha)
+    semver = normalize_version(version)
+    corpus = pgso_corpus.load_corpus(corpus_path, repo_root=REPO_ROOT)
+
+    manifest_path = train_dir / "manifest.json"
+    train_manifest = _load_json(manifest_path, f"{target} train manifest")
+    candidate_src = train_dir / "candidate" / "fx"
+    if not model.checked_is_file(candidate_src):
+        raise ReleaseGuardError(f"{target}: trained candidate binary does not exist: {candidate_src}")
+
+    errors: list[str] = []
+    if not _is_exact_int(train_manifest.get("schema_version"), 1):
+        errors.append(f"{target}: unsupported train manifest schema_version {train_manifest.get('schema_version')!r}")
+    if train_manifest.get("command") != "train":
+        errors.append(f"{target}: expected command 'train', got {train_manifest.get('command')!r}")
+    if train_manifest.get("status") != "passed":
+        errors.append(f"{target}: train manifest status is {train_manifest.get('status')!r}, expected 'passed'")
+    if train_manifest.get("stage") != "train-complete":
+        errors.append(f"{target}: train manifest stage is {train_manifest.get('stage')!r}, expected 'train-complete'")
+    if train_manifest.get("error") is not None:
+        errors.append(f"{target}: train manifest records error {train_manifest.get('error')!r}")
+
+    evidence = train_manifest.get("evidence")
+    if not isinstance(evidence, dict):
+        raise ReleaseGuardError(f"{target}: train manifest evidence is missing")
+
+    cand_sha, cand_size, ia_errors = _verify_identity_and_artifacts(
+        evidence,
+        target=target,
+        commit_sha=commit,
+        version=semver,
+        corpus_sha256=corpus.manifest_sha256,
+        label=target,
+    )
+    errors.extend(ia_errors)
+    errors.extend(_check_profile_supplements(evidence.get("profile"), target))
+    training_corpus = evidence.get("training_corpus")
+    errors.extend(_check_scenario_section(training_corpus, "training", target))
+    if isinstance(training_corpus, dict) and training_corpus.get("passed") != len(corpus.scenarios):
+        errors.append(
+            f"{target}: training corpus passed {training_corpus.get('passed')!r} != expected {len(corpus.scenarios)}"
+        )
+
+    data = candidate_src.read_bytes()
+    actual_sha = _sha256_bytes(data)
+    actual_size = len(data)
+    if cand_sha is not None and actual_sha != cand_sha:
+        errors.append(f"{target}: candidate SHA-256 {actual_sha} != train manifest {cand_sha}")
+    if cand_size is not None and actual_size != cand_size:
+        errors.append(f"{target}: candidate size {actual_size} B != train manifest {cand_size} B")
+    errors.extend(check_pgso_ceiling(actual_size, target, target, require_headroom=True))
+    errors.extend(check_binary_format(data, target, target))
+    if errors:
+        raise ReleaseGuardError("; ".join(errors))
+
+    if model.present(output_dir):
+        if not output_dir.is_dir() or any(output_dir.iterdir()):
+            raise ReleaseGuardError(f"{target}: fast-verify output directory must be fresh/empty: {output_dir}")
+    model.make_folder(output_dir, "fast release evidence folder")
+
+    # Never let FX_GOOGLE_OAUTH_CLIENT_SECRET reach any runtime check or corpus process.
+    saved_secret = os.environ.pop("FX_GOOGLE_OAUTH_CLIENT_SECRET", None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="fx-fast-verify-") as tmp:
+            home = pathlib.Path(tmp) / "home"
+            home.mkdir(mode=0o700)
+            env = _sanitized_fast_env(home)
+
+            ver_run = child_process.run([candidate_src, "--version"], cwd=home, env=env, text=True, timeout_s=15)
+            if ver_run.returncode != 0 or ver_run.stderr:
+                raise ReleaseGuardError(f"{target}: --version failed (exit {ver_run.returncode}): {ver_run.stderr}")
+            if ver_run.stdout != f"{semver}\n":
+                raise ReleaseGuardError(
+                    f"{target}: --version reported {ver_run.stdout!r}, expected exact {f'{semver}\\n'!r}"
+                )
+
+            help_run = child_process.run([candidate_src, "help"], cwd=home, env=env, text=True, timeout_s=15)
+            if help_run.returncode != 0 or help_run.stderr or not help_run.stdout.strip():
+                raise ReleaseGuardError(f"{target}: help failed (exit {help_run.returncode}): {help_run.stderr}")
+
+            stable_home = pathlib.Path(tmp) / "stable-home"
+            stable_home.mkdir(mode=0o700)
+            try:
+                check_stable.check_commands(candidate_src.resolve(), stable_home)
+            except ValueError as error:
+                raise ReleaseGuardError(f"{target}: check_stable failed: {error}") from error
+
+            rerun_dir = pathlib.Path(tmp) / "corpus-rerun"
+            training_only = dataclasses.replace(corpus, verification_scenarios=())
+            control_src = train_dir / "control" / "bin" / "fx"
+            control_bin = control_src if model.checked_is_file(control_src) else None
+            rerun_result = pgso_corpus.run_behavior_corpus(
+                training_only,
+                candidate_src.resolve(),
+                rerun_dir,
+                bun=bun,
+                control_binary=control_bin.resolve() if control_bin is not None else None,
+            )
+            if rerun_result.passed != len(corpus.scenarios) or rerun_result.failed != 0 or rerun_result.skipped != 0:
+                raise ReleaseGuardError(
+                    f"{target}: fast corpus rerun failed "
+                    f"(passed={rerun_result.passed}, failed={rerun_result.failed}, skipped={rerun_result.skipped}, "
+                    f"expected={len(corpus.scenarios)})"
+                )
+    finally:
+        if saved_secret is not None:
+            os.environ["FX_GOOGLE_OAUTH_CLIENT_SECRET"] = saved_secret
+
+    staged_bin = output_dir / "candidate" / "fx"
+    model.make_folder(staged_bin.parent, "fast release candidate folder")
+    model.copy_executable(candidate_src, staged_bin, "trained candidate", "fast release candidate")
+    if model.sha256_file(staged_bin) != actual_sha:
+        raise ReleaseGuardError(f"{target}: staged candidate SHA-256 mismatch after copy")
+
+    fast_evidence = dict(evidence)
+    fast_evidence["corpus"] = {
+        "manifest_path": str(corpus.manifest_path),
+        "manifest_sha256": corpus.manifest_sha256,
+        "intentional_exclusions": corpus.intentional_exclusions,
+        "training": training_corpus,
+        "candidate": dataclasses.asdict(rerun_result),
+    }
+    fast_manifest = {
+        "schema_version": 1,
+        "command": "fast-train",
+        "status": "passed",
+        "stage": "complete",
+        "fast_release": True,
+        "eligible": False,
+        "error": None,
+        "configuration": train_manifest.get("configuration"),
+        "stages": train_manifest.get("stages"),
+        "evidence": fast_evidence,
+    }
+    staged_manifest = output_dir / "manifest.json"
+    model.write_text_replacing(
+        staged_manifest,
+        json.dumps(fast_manifest, indent=2, sort_keys=True) + "\n",
+        "fast release manifest",
+    )
+    return check_candidate(
+        manifest_path=staged_manifest,
+        binary_path=staged_bin,
+        target=target,
+        commit_sha=commit,
+        version=semver,
+        corpus_path=corpus_path,
+        mode="fast",
+    )
 
 
 def check_binary_only(
@@ -833,7 +1130,10 @@ def check_release(
     corpus_path: pathlib.Path | None = DEFAULT_CORPUS,
     proofs_dir: pathlib.Path | None = None,
     intel_sha256: str | None = None,
+    mode: str = "full",
 ) -> dict[str, object]:
+    if mode not in RELEASE_MODES:
+        raise ReleaseGuardError(f"unsupported release mode {mode!r}")
     commit = require_commit_sha(commit_sha)
     semver = normalize_version(version)
     corpus_sha = model.read_sha256(corpus_path, "corpus manifest") if corpus_path is not None else None
@@ -908,6 +1208,7 @@ def check_release(
                         version=semver,
                         corpus_sha256=corpus_sha,
                         label=target,
+                        mode=mode,
                     )
                     errors.extend(m_errors)
                     if target in ("aarch64-linux", "x86_64-linux"):
@@ -998,7 +1299,19 @@ def _parser() -> argparse.ArgumentParser:
     cand.add_argument("--version", default=None)
     cand.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
     cand.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    cand.add_argument("--mode", choices=RELEASE_MODES, default="full")
     cand.add_argument("--json", action="store_true")
+
+    fast = sub.add_parser("fast-verify", help="verify a scripts.pgso train candidate and stage fast-release evidence")
+    fast.add_argument("--train-dir", required=True, type=pathlib.Path)
+    fast.add_argument("--output-dir", required=True, type=pathlib.Path)
+    fast.add_argument("--target", required=True, choices=PGSO_TARGETS)
+    fast.add_argument("--commit", required=True)
+    fast.add_argument("--version", default=None)
+    fast.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
+    fast.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    fast.add_argument("--bun", default="bun")
+    fast.add_argument("--json", action="store_true")
 
     binary = sub.add_parser("check-binary", help="verify binary format, markers, and PGSO ceiling without executing it")
     binary.add_argument("--binary", required=True, type=pathlib.Path)
@@ -1023,6 +1336,7 @@ def _parser() -> argparse.ArgumentParser:
     rel.add_argument("--version", default=None)
     rel.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
     rel.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    rel.add_argument("--mode", choices=RELEASE_MODES, default="full")
     rel.add_argument("--json", action="store_true")
 
     return parser
@@ -1039,13 +1353,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 commit_sha=arguments.commit,
                 version=_resolve_version(arguments),
                 corpus_path=arguments.corpus,
+                mode=arguments.mode,
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
             else:
                 show(
                     sys.stdout,
-                    f"release_guard: {result['target']} candidate verified "
+                    f"release_guard: {result['target']} candidate verified ({result['mode']}) "
+                    f"({result['size_bytes']:,} B, sha256={str(result['sha256'])[:12]})\n",
+                )
+        elif arguments.command == "fast-verify":
+            result = fast_verify(
+                train_dir=arguments.train_dir,
+                output_dir=arguments.output_dir,
+                target=arguments.target,
+                commit_sha=arguments.commit,
+                version=_resolve_version(arguments),
+                corpus_path=arguments.corpus,
+                bun=arguments.bun,
+            )
+            if arguments.json:
+                show(sys.stdout, json_result(result, indent=2, sort_keys=True))
+            else:
+                show(
+                    sys.stdout,
+                    f"release_guard: {result['target']} fast-release candidate verified "
                     f"({result['size_bytes']:,} B, sha256={str(result['sha256'])[:12]})\n",
                 )
         elif arguments.command == "check-binary":
@@ -1081,6 +1414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 commit_sha=arguments.commit,
                 version=_resolve_version(arguments),
                 corpus_path=arguments.corpus,
+                mode=arguments.mode,
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
