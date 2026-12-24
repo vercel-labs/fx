@@ -21532,7 +21532,7 @@ test "provider compaction fit check discards block when active prompt or JSON es
         @memcpy(block_text[0..case.marker.len], case.marker);
         @memset(block_text[case.marker.len..], case.ch);
         try std.testing.expect(token_estimate.textTokens(block_text) < 20_000);
-        const parts_json = try std.fmt.allocPrint(alloc, "[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+        const parts_json = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
         defer alloc.free(parts_json);
         const completions = [_]FakeCompletion{
             .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
@@ -21592,7 +21592,7 @@ test "provider compaction fit check discards escaped block shorter in raw bytes 
     defer alloc.free(block_text);
     @memcpy(block_text[0..marker.len], marker);
     @memset(block_text[marker.len..], '\n');
-    const parts_json = try std.fmt.allocPrint(alloc, "[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+    const parts_json = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
     defer alloc.free(parts_json);
     const completions = [_]FakeCompletion{
         .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
