@@ -8769,6 +8769,90 @@ test "parallel availability fallback records the rejected call once" {
     try std.testing.expectEqualStrings("web_search", deps.rejected_names.items[0]);
 }
 
+test "identical failure escalation: serial validation failures stay plain while availability failures escalate" {
+    const alloc = std.testing.allocator;
+    const expected_validation = "web_fetch arguments failed registered-tool validation";
+    const expected_suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const v1 = [_]ToolCall{toolCall("v1", "web_fetch", "{\"url\":1}")};
+    const v2 = [_]ToolCall{toolCall("v2", "web_fetch", "{\"url\":1}")};
+    const a1 = [_]ToolCall{toolCall("a1", "web_search", "{\"query\":\"q\"}")};
+    const a2 = [_]ToolCall{toolCall("a2", "web_search", "{\"query\":\"q\"}")};
+    for ([_]bool{ false, true }) |context_enabled| {
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &v1 },
+            .{ .tool_calls = &v2 },
+            .{ .tool_calls = &a1 },
+            .{ .tool_calls = &a2 },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = EmptyApplicableContext.registry;
+        hooks.validation_failure_names = &.{"web_fetch"};
+        hooks.availability_failure_names = &.{"web_search"};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqualStrings(expected_validation, savedResultFor(&hooks, "v1").?.output);
+        try std.testing.expectEqualStrings(expected_validation, savedResultFor(&hooks, "v2").?.output);
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, savedResultFor(&hooks, "a1").?.output);
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message ++ expected_suffix, savedResultFor(&hooks, "a2").?.output);
+    }
+}
+
+test "identical failure escalation: parallel validation failures stay plain while availability failures escalate" {
+    const alloc = std.testing.allocator;
+    const expected_validation = "web_fetch arguments failed registered-tool validation";
+    const expected_suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const step1 = [_]ToolCall{
+        toolCall("ok_1", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("val_1", "web_fetch", "{\"url\":1}"),
+        toolCall("avail_1", "web_search", "{\"query\":\"q\"}"),
+    };
+    const step2 = [_]ToolCall{
+        toolCall("ok_2", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("val_2", "web_fetch", "{\"url\":1}"),
+        toolCall("avail_2", "web_search", "{\"query\":\"q\"}"),
+    };
+    const step3 = [_]ToolCall{
+        toolCall("ok_3", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("val_3", "web_fetch", "{\"url\":1}"),
+    };
+    for ([_]bool{ false, true }) |context_enabled| {
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &step1 },
+            .{ .tool_calls = &step2 },
+            .{ .tool_calls = &step3 },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try std.testing.expectEqual(@as(usize, 3), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &step1));
+        try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &step3));
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = EmptyApplicableContext.registry;
+        hooks.validation_failure_names = &.{"web_fetch"};
+        hooks.availability_failure_names = &.{"web_search"};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 3), hooks.executed_names.items.len);
+        for (hooks.executed_names.items) |name| try std.testing.expectEqualStrings("read_file", name);
+        for ([_][]const u8{ "val_1", "val_2", "val_3" }) |id| {
+            try std.testing.expectEqualStrings(expected_validation, savedResultFor(&hooks, id).?.output);
+        }
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, savedResultFor(&hooks, "avail_1").?.output);
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message ++ expected_suffix, savedResultFor(&hooks, "avail_2").?.output);
+    }
+}
+
 test "processQueuedPrompt interrupted active call preserves prior completed execution" {
     const alloc = std.testing.allocator;
     const completed_calls = [_]ToolCall{
@@ -9215,6 +9299,7 @@ test "parallel result assembly emits context notices in call order" {
         &attempts,
         &.{ false, false },
         &.{ false, false },
+        &.{ false, false },
         1,
         &.{},
         .{},
@@ -9223,6 +9308,96 @@ test "parallel result assembly emits context notices in call order" {
     try std.testing.expectEqual(@as(usize, 2), deps.context_notices.items.len);
     try std.testing.expectEqualStrings("first context notice", deps.context_notices.items[0]);
     try std.testing.expectEqualStrings("second context notice", deps.context_notices.items[1]);
+}
+
+test "identical failure escalation: parallel denials and live-authority rejections preserve streak without escalating" {
+    const alloc = std.testing.allocator;
+    const State = struct {
+        gen: u64 = 1,
+        reval_denials: usize = 0,
+        fn mode(_: *anyopaque, _: std.mem.Allocator) !types.PermissionMode {
+            return .auto;
+        }
+        fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return makeParallelTestAuthority(self.gen, .auto, .allow);
+        }
+        fn request(raw: *anyopaque, _: std.mem.Allocator, call: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: types.PermissionMode, _: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, reval: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, call.id, "i1") or std.mem.eql(u8, call.id, "i2")) {
+                self.gen += 1;
+                return .{ .decision = .policy_denied };
+            }
+            if (reval != null) {
+                self.reval_denials += 1;
+                return .{ .decision = .policy_denied };
+            }
+            return .{ .decision = .once, .execution_authority = .ordinary };
+        }
+    };
+    const step1 = [_]ToolCall{
+        toolCall("b1", "read_file", "{\"path\":\"bar\"}"),
+        toolCall("i1", "read_file", "{\"path\":\"init\"}"),
+    };
+    const step2 = [_]ToolCall{
+        toolCall("b2", "read_file", "{\"path\":\"bar\"}"),
+        toolCall("i2", "read_file", "{\"path\":\"init\"}"),
+    };
+    var state: State = .{};
+    var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &step1 }, .{ .tool_calls = &step2 }, .{ .content = "done" } });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.live_tool_authority = .{ .context = &state, .resolve_fn = State.resolve, .permission_mode_fn = State.mode };
+    hooks.permission_request_override = .{ .context = &state, .request_fn = State.request };
+    var fixture = PromptFixture{};
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expectEqual(@as(usize, 2), state.reval_denials);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try expectBodyNotContains(&gateway, 2, "already failed");
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var esc: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    defer esc.deinit(alloc);
+    const target = toolCall("t0", "read_file", "{\"path\":\"x\"}");
+    try std.testing.expectEqual(@as(u32, 1), try esc.observe(alloc, target, true, "boom"));
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed: std.ArrayList([]u8) = .empty;
+    var batch: runtime_tool_batch.StepBatchState = .{ .identical_failure_escalation = &esc };
+    var provisional: runtime_tool_presentation.ProvisionalToolStatuses = .{};
+    defer provisional.deinit(alloc);
+    const raw_hooks = hooks.deps();
+    const calls = [_]ToolCall{ target, target };
+    const precomputed = [_]?runtime_tool_contracts.ToolExecutionResult{
+        .{ .status = .failure, .failure_kind = .denied, .model_output = "denied" },
+        .{ .status = .failure, .failure_kind = .denied, .model_output = types.deferred_tool_result_output },
+    };
+    _ = try runtime_tool_batch.assembleParallelToolResults(
+        arena,
+        &raw_hooks,
+        fixture.config(),
+        fixture.settings.max_tool_result_bytes,
+        &suffix,
+        &completed,
+        &batch,
+        &provisional,
+        alloc,
+        &calls,
+        &precomputed,
+        &.{ null, null },
+        &.{},
+        &.{ false, false },
+        &.{ false, false },
+        &.{ false, false },
+        1,
+        &.{},
+        .{},
+    );
+    try std.testing.expectEqual(@as(usize, 0), batch.step_total_count);
+    try std.testing.expectEqual(@as(usize, 0), batch.step_error_count);
+    try std.testing.expectEqual(@as(u32, 2), try esc.observe(alloc, target, true, "boom"));
 }
 
 test "a question's result is the user's answer, also when toolbox ran it" {

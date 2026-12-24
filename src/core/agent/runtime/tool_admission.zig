@@ -2,6 +2,8 @@ const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const host_target = @import("../../hosts/target.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
@@ -39,6 +41,7 @@ const RetryIdentity = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
 const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
+const max_identical_failure_entries: usize = 256;
 pub const max_rejected_argument_bytes: usize = file_mutation_contract.max_preparation_bytes;
 const max_rejected_placeholder_bytes: usize = 1024;
 const max_rejected_placeholder_path_json_bytes: usize = 512;
@@ -198,7 +201,7 @@ fn permissionActionId(call: ToolCall) PermissionActionId {
 /// (`tests/tla/shell_command/FailureStreak.tla` Identity "parsed").
 /// Arguments that do not parse, or nest deeper than JSON output may, count
 /// by their exact bytes. Permissions and history keep the call as sent.
-fn retryIdentity(alloc: Allocator, domain: []const u8, call: ToolCall) Allocator.Error!RetryIdentity {
+noinline fn retryIdentity(alloc: Allocator, domain: []const u8, call: ToolCall) Allocator.Error!RetryIdentity {
     var buffer: [256]u8 = undefined;
     var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buffer);
     if (try hashParsedCall(alloc, &hashing.writer, domain, call)) return hashing.hasher.finalResult();
@@ -211,15 +214,19 @@ fn retryIdentity(alloc: Allocator, domain: []const u8, call: ToolCall) Allocator
     return raw.finalResult();
 }
 
+noinline fn parseShallowJson(alloc: Allocator, text: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
+    if (json_depth.exceedsDepth(text, json_depth.stringify_max_depth)) return null;
+    return std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// Writes `call` to `out` with its arguments' keys sorted, and returns false
 /// when its arguments are not JSON fx parses, so the caller counts them by
 /// their bytes instead.
 fn hashParsedCall(alloc: Allocator, out: *std.Io.Writer, domain: []const u8, call: ToolCall) Allocator.Error!bool {
-    if (json_depth.exceedsDepth(call.arguments_json, json_depth.stringify_max_depth)) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
+    var parsed = (try parseShallowJson(alloc, call.arguments_json)) orelse return false;
     defer parsed.deinit();
     writeParsedCall(parsed.arena.allocator(), out, domain, call.name, parsed.value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -244,7 +251,7 @@ fn writeParsedCall(
     try out.flush();
 }
 
-fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
+noinline fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
     switch (value) {
         .object => |object| {
             const keys = try arena.dupe([]const u8, object.keys());
@@ -428,6 +435,7 @@ pub const ShellExecutionFailureRetryState = struct {
 pub const IdenticalFailureEscalationState = struct {
     const FailureCount = struct {
         digest: [32]u8,
+        error_digest: [32]u8,
         count: u32,
     };
 
@@ -438,29 +446,107 @@ pub const IdenticalFailureEscalationState = struct {
         self.* = .{};
     }
 
-    /// Records a failed execution and returns how many times this call has
-    /// failed this turn, including the current one. Successes and
-    /// provider-supplied results return 0: they never escalate and never
-    /// disturb an existing count.
-    pub fn observe(
+    /// Records a call outcome and returns how many consecutive times this call
+    /// has failed this turn with the same normalized error output. A success
+    /// (`!failed`) removes any tracked entry and returns 0; a different error
+    /// resets the count to 1. Provider-supplied results return 0 untouched.
+    pub noinline fn observe(
         self: *IdenticalFailureEscalationState,
         alloc: Allocator,
         call: ToolCall,
         failed: bool,
+        error_output: []const u8,
     ) Allocator.Error!u32 {
         if (call.provider_result != null) return 0;
-        if (!failed) return 0;
+        if (!failed and self.counts.items.len == 0) return 0;
         const digest = try retryIdentity(alloc, "fx.identical-failure.v2\x00", call);
-        for (self.counts.items) |*item| {
-            if (std.mem.eql(u8, item.digest[0..], digest[0..])) {
-                item.count += 1;
-                return item.count;
-            }
+        const match_index: ?usize = for (self.counts.items, 0..) |item, index| {
+            if (std.mem.eql(u8, &item.digest, &digest)) break index;
+        } else null;
+        if (!failed) {
+            if (match_index) |index| self.removeAt(index);
+            return 0;
         }
-        try self.counts.append(alloc, .{ .digest = digest, .count = 1 });
+        const error_digest = try failureErrorDigest(alloc, call.name, error_output);
+        if (match_index) |index| {
+            const item = &self.counts.items[index];
+            if (std.mem.eql(u8, &item.error_digest, &error_digest)) {
+                item.count +|= 1;
+            } else {
+                item.error_digest = error_digest;
+                item.count = 1;
+            }
+            return item.count;
+        }
+        if (self.counts.items.len == max_identical_failure_entries) {
+            self.removeAt(0);
+        } else {
+            try self.counts.ensureUnusedCapacity(alloc, 1);
+        }
+        self.counts.appendAssumeCapacity(.{ .digest = digest, .error_digest = error_digest, .count = 1 });
         return 1;
     }
+
+    noinline fn removeAt(self: *IdenticalFailureEscalationState, index: usize) void {
+        _ = self.counts.orderedRemove(index);
+    }
 };
+
+const shell_semantic_error_fields = [_][]const u8{
+    "error",          "exit_code", "output_delta", "output_incomplete",
+    "retry_guidance", "signal",    "state",        "termination_indeterminate",
+};
+
+noinline fn failureErrorDigest(alloc: Allocator, tool_name: []const u8, error_output: []const u8) Allocator.Error![32]u8 {
+    if (comptime !host_target.is_wasm and build_options.builtin_tools) {
+        if (std.mem.eql(u8, tool_name, "shell")) {
+            var buffer: [256]u8 = undefined;
+            var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buffer);
+            if (try hashShellErrorJsonAllowlist(alloc, &hashing.writer, error_output)) {
+                return hashing.hasher.finalResult();
+            }
+        }
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(error_output, &digest, .{});
+    return digest;
+}
+
+/// Hashes only stable semantic fields of a `shell` JSON error object (omitting
+/// volatile fields such as `duration_ms`, `session_id`, and handles).
+noinline fn hashShellErrorJsonAllowlist(alloc: Allocator, out: *std.Io.Writer, error_output: []const u8) Allocator.Error!bool {
+    const trimmed = std.mem.trimStart(u8, error_output, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return false;
+    var parsed = (try parseShallowJson(alloc, trimmed)) orelse return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    return writeShellErrorAllowlist(parsed.arena.allocator(), out, parsed.value.object) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A hashing writer never fails to write; fall back to raw bytes if it did.
+        error.WriteFailed => return false,
+    };
+}
+
+fn writeShellErrorAllowlist(
+    arena: Allocator,
+    out: *std.Io.Writer,
+    object: std.json.ObjectMap,
+) (Allocator.Error || std.Io.Writer.Error)!bool {
+    try out.writeAll("fx.identical-failure-shell.v1\x00");
+    var matched = false;
+    for (shell_semantic_error_fields) |field| {
+        const value = object.get(field) orelse continue;
+        if (value == .null) continue;
+        matched = true;
+        try out.writeAll(field);
+        try out.writeByte('=');
+        try writeSortedJson(arena, out, value);
+        try out.writeByte(0);
+    }
+    if (!matched) return false;
+    try out.flush();
+    return true;
+}
 
 /// Appends escalation guidance to a repeated identical failure's
 /// model-visible output. Guidance only: the tool already ran, and the model
@@ -782,29 +868,33 @@ test "identical failure escalation counts exact repeats within one turn" {
     var state: IdenticalFailureEscalationState = .{};
     defer state.deinit(alloc);
 
+    const err_a = "edit_file failed: old_string not found in file";
     // The first failure never escalates.
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, edit_call, true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, edit_call, true, err_a));
     // The second and third identical failures escalate with a running count.
-    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, edit_retry, true));
-    try std.testing.expectEqual(@as(u32, 3), try state.observe(alloc, edit_call, true));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, edit_retry, true, err_a));
+    try std.testing.expectEqual(@as(u32, 3), try state.observe(alloc, edit_call, true, err_a));
     // Changed arguments are an independent action.
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, changed_args, true));
-    // Successes never escalate and never reset an existing count.
-    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, edit_call, false));
-    try std.testing.expectEqual(@as(u32, 4), try state.observe(alloc, edit_call, true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, changed_args, true, err_a));
+    // A success clears the existing entry for that call without affecting other calls.
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, edit_call, false, ""));
+    try std.testing.expectEqual(@as(usize, 1), state.counts.items.len);
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, edit_call, true, err_a));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, changed_args, true, err_a));
     // Provider-supplied results are not fx-executed and never count.
     const provider_call: ToolCall = .{
         .id = "edit-4",
         .name = "edit_file",
         .arguments_json = edit_call.arguments_json,
-        .provider_result = "edit_file failed: old_string not found in file",
+        .provider_result = err_a,
     };
-    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, provider_call, true));
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, provider_call, true, err_a));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, edit_call, true, err_a));
 
     // A fresh state (the next turn) starts from zero: no cross-turn leak.
     var next_turn: IdenticalFailureEscalationState = .{};
     defer next_turn.deinit(alloc);
-    try std.testing.expectEqual(@as(u32, 1), try next_turn.observe(alloc, edit_call, true));
+    try std.testing.expectEqual(@as(u32, 1), try next_turn.observe(alloc, edit_call, true, err_a));
 }
 
 test "a shell call with its fields in another order keeps the same failure streak" {
@@ -833,21 +923,239 @@ test "the identical failure count reads arguments as parsed JSON" {
             return .{ .id = "c", .name = name, .arguments_json = arguments };
         }
     }.of;
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true, "boom"));
     // Keys sorted at every level, spacing and escapes read, are the same call.
-    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", "{\"range\":{\"b\":[1,2],\"a\":1}, \"path\":\"\\u0078\"}"), true));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", "{\"range\":{\"b\":[1,2],\"a\":1}, \"path\":\"\\u0078\"}"), true, "boom"));
     // An array's order, a value, and the tool name still tell calls apart.
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[2,1]}}"), true));
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"y\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true));
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("grep_files", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[2,1]}}"), true, "boom"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"y\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true, "boom"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("grep_files", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true, "boom"));
     // Arguments that are not JSON count by their bytes.
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":"), true));
-    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", "{\"path\":"), true));
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{ \"path\":"), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":"), true, "boom"));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", "{\"path\":"), true, "boom"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{ \"path\":"), true, "boom"));
     // So do arguments nested past the JSON output depth.
     const deep = "{\"a\":" ++ text_utils.repeat("[", json_depth.stringify_max_depth) ++ text_utils.repeat("]", json_depth.stringify_max_depth) ++ "}";
-    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", deep), true));
-    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", deep), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", deep), true, "boom"));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", deep), true, "boom"));
+}
+
+test "identical failure escalation: different error resets, success clears, saturates, and empty success allocates nothing" {
+    const alloc = std.testing.allocator;
+    const call: ToolCall = .{ .id = "c", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+
+    // Fast-return on empty tracker never allocates or parses arguments.
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(std.testing.failing_allocator, call, false, ""));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call, true, "err-1"));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call, true, "err-1"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call, true, "err-2"));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call, true, "err-2"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call, true, "err-1"));
+    state.counts.items[0].count = std.math.maxInt(u32);
+    try std.testing.expectEqual(std.math.maxInt(u32), try state.observe(alloc, call, true, "err-1"));
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, call, false, ""));
+    try std.testing.expectEqual(@as(usize, 0), state.counts.items.len);
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call, true, "err-1"));
+}
+
+test "identical failure escalation: shell JSON allowlist ignores volatile fields and respects semantic changes" {
+    const alloc = std.testing.allocator;
+    const sh: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
+    const rf: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+
+    const a = "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":5,\"session_id\":\"s1\",\"full_output_handle\":\"a.bin\",\"pid\":10,\"timestamp\":\"2026-01-01T00:00:00Z\",\"output_delta\":\"boom\\n\"}";
+    const b = "{\"output_delta\":\"boom\\n\",\"duration_ms\":987,\"running_ms\":987,\"quiet_ms\":500,\"session_id\":\"s2\",\"full_output_handle\":\"b.bin\",\"pid\":99,\"exit_code\":1,\"state\":\"completed\",\"signal\":null}";
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, a));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, sh, true, b));
+    // Every semantic field change resets the streak to 1.
+    const variants = [_][]const u8{
+        "{\"state\":\"completed\",\"exit_code\":2,\"duration_ms\":5,\"output_delta\":\"boom\\n\"}",
+        "{\"state\":\"completed\",\"exit_code\":2,\"duration_ms\":5,\"output_delta\":\"other\\n\"}",
+        "{\"state\":\"stopped\",\"exit_code\":2,\"duration_ms\":5,\"output_delta\":\"other\\n\"}",
+        "{\"state\":\"stopped\",\"exit_code\":2,\"signal\":15,\"output_delta\":\"other\\n\"}",
+        "{\"state\":\"stopped\",\"exit_code\":2,\"signal\":15,\"error\":\"TimeoutExpired\",\"output_delta\":\"other\\n\"}",
+        "{\"state\":\"stopped\",\"exit_code\":2,\"signal\":15,\"error\":\"TimeoutExpired\",\"output_incomplete\":true,\"output_delta\":\"other\\n\"}",
+        "{\"state\":\"stopped\",\"exit_code\":2,\"signal\":15,\"error\":\"TimeoutExpired\",\"output_incomplete\":true,\"termination_indeterminate\":true,\"output_delta\":\"other\\n\"}",
+        "{\"state\":\"stopped\",\"exit_code\":2,\"signal\":15,\"error\":\"TimeoutExpired\",\"output_incomplete\":true,\"termination_indeterminate\":true,\"retry_guidance\":\"fix\",\"output_delta\":\"other\\n\"}",
+    };
+    for (variants) |variant| {
+        try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, variant));
+    }
+    // Non-shell tools always hash raw bytes.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, rf, true, a));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, rf, true, b));
+    // Volatile-only JSON and malformed JSON fall back to raw bytes.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, "{\"duration_ms\":1}"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, "{\"duration_ms\":2}"));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, "{\"state\":\"completed\""));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, sh, true, "{\"state\":\"completed\""));
+}
+
+test "identical failure escalation: FIFO cap evicts oldest entry at 256" {
+    const alloc = std.testing.allocator;
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+    var arg_buf: [32]u8 = undefined;
+    for (0..max_identical_failure_entries) |i| {
+        const args = try std.mem.print(&arg_buf, "{{\"k\":{d}}}", .{i});
+        try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = args }, true, "err"));
+    }
+    try std.testing.expectEqual(max_identical_failure_entries, state.counts.items.len);
+    // Entry 0 is still present before the 257th distinct call.
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":0}" }, true, "err"));
+    // Inserting entry 256 evicts oldest entry 0.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":256}" }, true, "err"));
+    try std.testing.expectEqual(max_identical_failure_entries, state.counts.items.len);
+    // Re-observing entry 0 returns 1 (was evicted) and evicts entry 1; entry 2 stays.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":0}" }, true, "err"));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":2}" }, true, "err"));
+    // Success removes entry 2, freeing a slot so entry 257 does not evict entry 3.
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":2}" }, false, ""));
+    try std.testing.expectEqual(max_identical_failure_entries - 1, state.counts.items.len);
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":257}" }, true, "err"));
+    try std.testing.expectEqual(max_identical_failure_entries, state.counts.items.len);
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, .{ .id = "c", .name = "read_file", .arguments_json = "{\"k\":3}" }, true, "err"));
+}
+
+test "identical failure escalation: observe frees allocations on allocation failure" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            var state: IdenticalFailureEscalationState = .{};
+            defer state.deinit(alloc);
+            const sh: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
+            _ = try state.observe(alloc, sh, true, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":5,\"output_delta\":\"err\"}");
+            _ = try state.observe(alloc, sh, false, "");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+const identical_failure_escalation_observe_buffer_bytes: usize = 1024;
+
+test "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input" {
+    try std.testing.fuzz({}, fuzzIdenticalFailureEscalationObserve, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x00\x00\x00\x01\x01\x00\x00\x00\x02",
+            "\x03\x00\x00\x00{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":1,\"output_delta\":\"x\"}",
+        }) ++ @import("fuzz_corpus").identical_failure_escalation_observe.*),
+    });
+}
+
+test "every saved input of the identical_failure_escalation_observe fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").identical_failure_escalation_observe,
+        identical_failure_escalation_observe_buffer_bytes,
+    );
+}
+
+fn fuzzIdenticalFailureEscalationObserve(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buf: [identical_failure_escalation_observe_buffer_bytes]u8 = undefined;
+    const bytes = buf[0..smith.slice(&buf)];
+
+    const RefEntry = struct { key: u16, err: u8, count: u32 };
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+    var ref: std.ArrayList(RefEntry) = .empty;
+    defer ref.deinit(alloc);
+
+    const errors = [_][]const u8{
+        "err-a",
+        "err-b",
+        "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":1,\"output_delta\":\"same\"}",
+        "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":999,\"session_id\":\"s\",\"output_delta\":\"same\"}",
+    };
+    const is_shell = bytes.len > 0 and (bytes[0] & 1) != 0;
+    const tool_name: []const u8 = if (is_shell) "shell" else "read_file";
+    var arg_buf: [24]u8 = undefined;
+    var i: usize = 0;
+    var step: usize = 0;
+    while (i + 1 < bytes.len and step < 300) : ({
+        i += 2;
+        step += 1;
+    }) {
+        const op = bytes[i];
+        const key: u16 = @as(u16, op & 0x03) * 80 + bytes[i + 1];
+        const args = try std.mem.print(&arg_buf, "{{\"k\":{d}}}", .{key});
+        const call: ToolCall = .{ .id = "c", .name = tool_name, .arguments_json = args };
+        switch (op >> 6) {
+            0 => {
+                // Failure with one of 4 error payloads (2 and 3 collapse for shell only).
+                const err_idx = (op >> 4) & 3;
+                const canon_err: u8 = if (is_shell and err_idx == 3) 2 else err_idx;
+                const got = try state.observe(alloc, call, true, errors[err_idx]);
+                var expected: u32 = 0;
+                for (ref.items) |*entry| {
+                    if (entry.key == key) {
+                        if (entry.err == canon_err) entry.count +|= 1 else {
+                            entry.err = canon_err;
+                            entry.count = 1;
+                        }
+                        expected = entry.count;
+                        break;
+                    }
+                }
+                if (expected == 0) {
+                    if (ref.items.len == max_identical_failure_entries) _ = ref.orderedRemove(0);
+                    try ref.append(alloc, .{ .key = key, .err = canon_err, .count = 1 });
+                    expected = 1;
+                }
+                try std.testing.expectEqual(expected, got);
+            },
+            1 => {
+                // Success removes tracked entry.
+                try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, call, false, ""));
+                for (ref.items, 0..) |entry, idx| {
+                    if (entry.key == key) {
+                        _ = ref.orderedRemove(idx);
+                        break;
+                    }
+                }
+            },
+            2 => {
+                // Provider-supplied call leaves state untouched.
+                var provider_call = call;
+                provider_call.provider_result = "external";
+                try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, provider_call, true, "external"));
+            },
+            else => {
+                // Denial/deferral skips observe and leaves state untouched.
+            },
+        }
+        try std.testing.expectEqual(ref.items.len, state.counts.items.len);
+        try std.testing.expect(state.counts.items.len <= max_identical_failure_entries);
+    }
+
+    // Exercise raw arbitrary bytes through the shell JSON allowlist and confirm
+    // volatile fields never change the digest of a valid semantic snapshot.
+    var raw_state: IdenticalFailureEscalationState = .{};
+    defer raw_state.deinit(alloc);
+    const sh: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"x\"}" };
+    _ = try raw_state.observe(alloc, sh, true, bytes);
+    try std.testing.expect(raw_state.counts.items.len <= 1);
+    const d1: u32 = if (bytes.len >= 1) bytes[0] else 1;
+    const d2: u32 = if (bytes.len >= 2) @as(u32, bytes[1]) + 1000 else 2000;
+    const code: u8 = if (bytes.len >= 3) bytes[2] else 1;
+    var j1: std.Io.Writer.Allocating = .init(alloc);
+    defer j1.deinit();
+    var j2: std.Io.Writer.Allocating = .init(alloc);
+    defer j2.deinit();
+    const valid_delta: []const u8 = if (std.unicode.utf8ValidateSlice(bytes)) bytes else "fallback";
+    try j1.writer.print("{{\"state\":\"completed\",\"exit_code\":{d},\"duration_ms\":{d},\"session_id\":\"a\",\"output_delta\":", .{ code, d1 });
+    try text_utils.writeJsonCompact(valid_delta, &j1.writer);
+    try j1.writer.writeByte('}');
+    try j2.writer.print("{{\"duration_ms\":{d},\"pid\":{d},\"output_delta\":", .{ d2, d1 +% d2 });
+    try text_utils.writeJsonCompact(valid_delta, &j2.writer);
+    try j2.writer.print(",\"exit_code\":{d},\"state\":\"completed\"}}", .{code});
+    var jitter_state: IdenticalFailureEscalationState = .{};
+    defer jitter_state.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 1), try jitter_state.observe(alloc, sh, true, j1.written()));
+    try std.testing.expectEqual(@as(u32, 2), try jitter_state.observe(alloc, sh, true, j2.written()));
 }
 
 test "the retry identity frees what it parsed when an allocation fails" {
