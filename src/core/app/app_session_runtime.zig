@@ -3805,6 +3805,10 @@ pub fn Runtime(comptime App: type) type {
         /// kept draft that the box has not taken yet stays with it, after
         /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+            flushDraftForExitBefore(app, agent, null);
+        }
+
+        pub fn flushDraftForExitBefore(app: *App, agent: *AppAgent, handover_ms: ?i64) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
@@ -3823,7 +3827,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer last.deinit(app.alloc);
-            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.flushForExitBefore(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp(), handover_ms);
             withdrawHeldInputs(agent, v2, .kept);
         }
 
@@ -6512,6 +6516,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.session_picker_load.requestStop();
             agent.session_persistence.session_picker_open.cancel("shutdown");
             agent.session_persistence.title_generation.requestStop();
+            agent.session_persistence.draft.requestStop();
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
             }

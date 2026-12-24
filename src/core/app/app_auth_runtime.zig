@@ -34,6 +34,7 @@ const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
 const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -633,6 +634,7 @@ pub fn Runtime(comptime App: type) type {
             if (provider_changed) {
                 app.auth.cancelPromptCredentialRefresh();
                 app.model_cache.resetForProviderChange();
+                app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "provider");
             }
             if (comptime host_target.is_wasm) return;
             if (hostManagesAuth(app)) return;
@@ -648,7 +650,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             switch (selection) {
-                .selected => app.model_cache.reset(),
+                .selected => {
+                    app.model_cache.reset();
+                    app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_selected");
+                },
                 .unchanged => {},
                 .missing => try app.writeDomainNotice(.{
                     .topic = "auth",
@@ -1364,7 +1369,12 @@ pub fn Runtime(comptime App: type) type {
             // is the only way one can be remembered; clearing otherwise is a
             // no-op against a store that holds nothing.
             if (app.auth.credentialSource() == .fx_login) forgetCredentialSource(app);
-            applyCredentialChange(app, try app.auth.reconcileAfterFxLoginLogout(app.alloc));
+            errdefer if (result.session_deleted) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "logout");
+            const changed = try app.auth.reconcileAfterFxLoginLogout(app.alloc);
+            applyCredentialChange(app, changed);
+            if (!changed and result.session_deleted) {
+                app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "logout");
+            }
             try writeAuthNotice(app, if (result.local_durability_failed)
                 .{
                     .topic = "auth",
@@ -1928,6 +1938,7 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                     rememberCredentialSource(app, .gemini_api_key);
                     if (keySaveSwitchesTo(app, agent, saved, .google)) {
+                        if (saved.changed) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_changed");
                         try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
                     } else {
                         applyCredentialChange(app, saved.changed);
@@ -1971,7 +1982,9 @@ pub fn Runtime(comptime App: type) type {
             if (try refuseCredentialChange(app, agent, .source_choice)) return;
             forgetCredentialSource(app);
             app.auth.closePicker(app.alloc);
-            applyCredentialChange(app, try app.auth.reselectByPrecedence(app.alloc));
+            const changed = try app.auth.reselectByPrecedence(app.alloc);
+            applyCredentialChange(app, changed);
+            if (!changed) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_changed");
             try app.writeDomainNotice(.{
                 .topic = "auth",
                 .tone = .neutral,
@@ -2843,12 +2856,14 @@ pub fn Runtime(comptime App: type) type {
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
                 if (agent != &app.main_agent) {
                     try provider_runtime.replaceSelectionFor(app, agent, target, model);
+                    app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "provider");
                     endWaitForSwitch(app, agent, target);
                     return;
                 }
             }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
+            app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "provider");
             endWaitForSwitch(app, agent, target);
         }
 
@@ -3389,7 +3404,8 @@ pub fn Runtime(comptime App: type) type {
             if (index >= selection.teams.items.len) return false;
             const team = selection.teams.items[index];
             // Read before the choice reloads the credential.
-            const body = try teamChoiceText(app.alloc, team, teamInUse(app, team));
+            const same_team = teamInUse(app, team);
+            const body = try teamChoiceText(app.alloc, team, same_team);
             defer app.alloc.free(body);
             // `closePicker` frees the team list, so each text below is built
             // from `team` before the picker closes.
@@ -3437,6 +3453,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             };
             defer selected_team.deinit(app.alloc);
+            if (!same_team) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "team");
 
             const catalog_has_marks = validation.accepted.has_token_pass_marks;
             const credits_snapshot = if (prepared) |task| task.credits else null;
@@ -3471,7 +3488,19 @@ pub fn Runtime(comptime App: type) type {
             const team_model: ?[]const u8 = if (pass_change != .keep) tokenPassChangeTarget(pass_change, "") else validation.accepted.model;
             if (comptime provider_runtime.supported(App)) {
                 if (team_model) |selected_model| {
+                    const model_changed = !std.mem.eql(u8, provider_runtime.model(app), selected_model);
                     try provider_runtime.replaceModel(app, selected_model);
+                    if (same_team and model_changed) {
+                        if (comptime agents.hasAgentField(App, "session") and @hasDecl(@FieldType(AppAgent, "session"), "invalidateCacheWarming")) {
+                            const target = if (comptime @hasField(App, "screen_owner")) app.screen_owner orelse &app.main_agent else agent;
+                            if (target != &app.main_agent) {
+                                target.session.invalidateCacheWarming("model", false);
+                                if (app_agents_runtime.Runtime(App).firstOpen(app)) app.main_agent.session.invalidateCacheWarming("model", false);
+                            } else if (app_agents_runtime.Runtime(App).firstOpen(app)) {
+                                target.session.invalidateCacheWarming("model", false);
+                            }
+                        }
+                    }
                     if (comptime @hasDecl(App, "persistRuntimePreferences")) {
                         var persistence = app.persistRuntimePreferences(agent, .{
                             .provider = .gateway,
@@ -3719,6 +3748,7 @@ pub fn Runtime(comptime App: type) type {
             change: auth_transition.CredentialChange,
         ) void {
             if (change == .none) return;
+            if (change == .authority) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_authority");
             if (app.auth.modelCatalogAccess().authorizationCredential() == null) return;
             if (change == .authority) app.model_cache.reset();
             if (comptime @hasDecl(App, "startModelCacheWarmup")) {
@@ -4320,6 +4350,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn applyCredentialChange(app: *App, changed: bool) void {
             if (!changed) return;
+            app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_changed");
             if (comptime @hasDecl(@TypeOf(app.auth), "cancelPromptCredentialRefresh")) {
                 app.auth.cancelPromptCredentialRefresh();
             }
@@ -5870,6 +5901,8 @@ const TestAuth = struct {
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
     logout_changed: bool = false,
+    reselect_changed: bool = true,
+    selected_credential: ?credentials.Credential = null,
     logout_reconcile_error: ?anyerror = null,
     refresh_change: auth_transition.CredentialChange = .none,
     refresh_error: ?anyerror = null,
@@ -6247,7 +6280,7 @@ const TestAuth = struct {
 
     fn reselectByPrecedence(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.reselect_count += 1;
-        return true;
+        return self.reselect_changed;
     }
 
     fn closePicker(self: *TestAuth, _: std.mem.Allocator) void {
@@ -6347,9 +6380,20 @@ const TestUrlOpener = struct {
     }
 };
 
+const FakeWarmingSession = struct {
+    invalidations: usize = 0,
+    cancels: usize = 0,
+
+    pub fn invalidateCacheWarming(self: *FakeWarmingSession, _: []const u8, cancel_in_flight: bool) void {
+        self.invalidations += 1;
+        if (cancel_in_flight) self.cancels += 1;
+    }
+};
+
 const TestApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: struct {
+        session: FakeWarmingSession = .{},
         submission: @import("input_submit_runtime.zig").State = .{},
         stream: struct { active: bool = false } = .{},
         worker: struct {
@@ -8553,6 +8597,13 @@ test "gemini API key save switches to Google and persists preference despite dam
         provider_selection: provider_runtime.Runtime,
         workspace_root: []const u8,
         main_agent: struct {
+            session: struct {
+                cancels: usize = 0,
+
+                pub fn invalidateCacheWarming(self: *@This(), _: []const u8, cancel_in_flight: bool) void {
+                    if (cancel_in_flight) self.cancels += 1;
+                }
+            } = .{},
             submission: @import("input_submit_runtime.zig").State = .{},
             stream: struct { active: bool = false } = .{},
             worker: struct {
@@ -8643,6 +8694,7 @@ test "gemini API key save switches to Google and persists preference despite dam
         .changed = true,
         .switch_provider = true,
     } });
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.session.cancels);
     var waited_ms: usize = 0;
     while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
         if (task.done.load(.acquire)) break;
@@ -8740,6 +8792,7 @@ const ConfiguredSwitchApp = struct {
     auth: auth_runtime.Runtime = .{},
     provider_selection: provider_runtime.Runtime,
     main_agent: struct {
+        session: FakeWarmingSession = .{},
         submission: @import("input_submit_runtime.zig").State = .{},
         stream: struct { active: bool = false } = .{},
         worker: struct {
@@ -9308,4 +9361,235 @@ test "a configured switch after the connection was removed from settings names t
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Still using Vercel AI Gateway.") != null);
     try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+}
+
+test "cache warming stop: app auth runtime cancels warming on auth and route changes" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    const R = Runtime(TestApp);
+
+    // Logout with changed credential cancels warming.
+    app.auth.logout_changed = true;
+    try R.applyLogoutResult(&app, .{ .session_deleted = true });
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.session.cancels);
+
+    // Logout where session was deleted even though active fallback (e.g. env key) did not change still cancels warming.
+    app.auth.logout_changed = false;
+    try R.applyLogoutResult(&app, .{ .session_deleted = true });
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.session.cancels);
+
+    // No-op logout without deletion or change does not cancel warming.
+    try R.applyLogoutResult(&app, .{ .session_deleted = false });
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.session.cancels);
+
+    // Credential refresh: secret_only keeps warming; authority cancels even when catalog access is null.
+    app.auth.catalog_ready = false;
+    R.applyCredentialRefreshChange(&app, .none);
+    R.applyCredentialRefreshChange(&app, .secret_only);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.session.cancels);
+    R.applyCredentialRefreshChange(&app, .authority);
+    try std.testing.expectEqual(@as(usize, 3), app.main_agent.session.cancels);
+
+    // applySourceChoice cancels warming when source changes.
+    app.auth.select_result = true;
+    try std.testing.expectEqual(R.SourceChoice.switched, try R.applySourceChoice(&app, app.agent(), .stored_key));
+    try std.testing.expectEqual(@as(usize, 4), app.main_agent.session.cancels);
+    app.auth.select_result = false;
+    try std.testing.expectEqual(R.SourceChoice.switched, try R.applySourceChoice(&app, app.agent(), .stored_key));
+    try std.testing.expectEqual(@as(usize, 4), app.main_agent.session.cancels);
+
+    // finishTeamChoice cancels right after selection.select even when selectCredentialSource later fails.
+    app.auth.gateway_team_slug = "other-team";
+    app.auth.gateway_ready = true;
+    app.auth.select_result = null;
+    try std.testing.expect(!try R.finishTeamChoice(&app, app.agent(), 0, .{ .accepted = .{} }, null, false, false));
+    try std.testing.expectEqual(@as(usize, 5), app.main_agent.session.cancels);
+
+    // finishTeamChoice with the same team does not cancel on team identity alone.
+    app.auth.gateway_team_slug = "vercel-labs";
+    app.auth.selected_credential = .{
+        .token = @constCast("tok"),
+        .source = .fx_login,
+        .team_id = @constCast("team_labs"),
+    };
+    app.auth.select_result = false;
+    try std.testing.expect(try R.finishTeamChoice(&app, app.agent(), 0, .{ .accepted = .{} }, null, false, false));
+    try std.testing.expectEqual(@as(usize, 5), app.main_agent.session.cancels);
+
+    // /logout vercel routes to logoutFxLogin and cancels warming when auth changed.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    const env = try StartupCredentialTestEnv.install(std.testing.allocator, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(std.testing.allocator);
+    app.auth.logout_changed = true;
+    try R.runLogoutCommand(&app, app.agent(), "vercel");
+    try std.testing.expectEqual(@as(usize, 6), app.main_agent.session.cancels);
+
+    // restoreSessionCredential cancels on provider change and on .selected.
+    const RestoreApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8,
+        selected_provider: model_provider.ProviderId = .gateway,
+        main_agent: struct { session: FakeWarmingSession = .{} } = .{},
+        auth: struct {
+            result: auth_runtime.ProviderCredentialSelection = .unchanged,
+            fn credentialSource(_: *const @This()) ?credentials.Source {
+                return null;
+            }
+            fn cancelPromptCredentialRefresh(_: *@This()) void {}
+            fn selectForProvider(self: *@This(), _: std.mem.Allocator, _: model_provider.ProviderId, _: ?credentials.Source) !auth_runtime.ProviderCredentialSelection {
+                return self.result;
+            }
+        } = .{},
+        model_cache: TestModelCache = .{},
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+    };
+    var rapp: RestoreApp = .{ .workspace_root = home };
+    try Runtime(RestoreApp).restoreSessionCredential(&rapp, .gateway);
+    try std.testing.expectEqual(@as(usize, 0), rapp.main_agent.session.cancels);
+    try Runtime(RestoreApp).restoreSessionCredential(&rapp, .codex);
+    try std.testing.expectEqual(@as(usize, 1), rapp.main_agent.session.cancels);
+    rapp.auth.result = .selected;
+    try Runtime(RestoreApp).restoreSessionCredential(&rapp, .gateway);
+    try std.testing.expectEqual(@as(usize, 2), rapp.main_agent.session.cancels);
+}
+
+test "cache warming stop: adoptProviderSwitch and finishProviderSwitch cancel warming" {
+    const alloc = std.testing.allocator;
+    var papp = ProviderSwitchFakeApp.init(alloc);
+    defer {
+        papp.main_agent.session.deinit(alloc);
+        papp.child_agent.session.deinit(alloc);
+        papp.deinit();
+    }
+    try papp.provider_selection.replaceSelection(.gateway, "anthropic/claude-opus-5.5");
+    try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&papp, &papp.child_agent, .codex, "openai/gpt-5");
+    try std.testing.expectEqual(@as(u64, 1), papp.main_agent.session.warmingEpoch());
+    try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&papp, &papp.main_agent, .codex, "openai/gpt-5");
+    try std.testing.expectEqual(@as(u64, 2), papp.main_agent.session.warmingEpoch());
+
+    // Async finishProviderSwitch (ConfiguredSwitchApp) cancels warming when applied.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+    var capp = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer capp.deinit();
+    try capp.provider_selection.replaceSelection(.codex, "codex-mini");
+    var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    try catalog.append(alloc, .{ .id = try alloc.dupe(u8, "anthropic/claude-opus-5.5"), .model_type = try alloc.dupe(u8, "language") });
+    var task: auth_runtime.ProviderPreparation = .{
+        .alloc = alloc,
+        .input = .{
+            .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+            .catalog_provider = .{ .fetch_fn = emptyConfiguredSwitchCatalog },
+            .models_path = "/models",
+        },
+        .transport = @import("../auth/oauth_transport.zig").unavailable_provider,
+        .secret_store = host.unavailable_secret_store,
+        .host_managed = false,
+        .credential = .{ .token = try alloc.dupe(u8, "gateway-test-key"), .source = .ai_gateway_api_key },
+        .catalog = .{ .catalog = catalog },
+    };
+    defer if (task.credential) |*credential| credential.deinit(alloc);
+    defer if (task.catalog) |*result| switch (result.*) {
+        .catalog => |*entries| model_catalog.freeModelCatalog(alloc, entries),
+        .failure => {},
+    };
+    try std.testing.expect(try Runtime(ConfiguredSwitchApp).finishProviderSwitch(&capp, capp.agent(), &task));
+    try std.testing.expectEqual(@as(usize, 1), capp.main_agent.session.cancels);
+
+    // finishTeamChoice with same team and a changed model soft-disarms without canceling.
+    const SameTeamApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        selected_model: std.ArrayList(u8) = .empty,
+        selected_provider: model_provider.ProviderId = .gateway,
+        main_agent: struct {
+            session: FakeWarmingSession = .{},
+            submission: @import("input_submit_runtime.zig").State = .{},
+            worker: struct {} = .{},
+        } = .{},
+        auth: TestAuth = .{},
+        model_cache: TestModelCache = .{},
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        transcript: std.ArrayList(u8) = .empty,
+        prompt_resumes: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            self.selected_model.deinit(self.alloc);
+            self.transcript.deinit(self.alloc);
+        }
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+    };
+    var sapp: SameTeamApp = .{};
+    defer sapp.deinit();
+    try sapp.selected_model.appendSlice(alloc, "anthropic/claude-opus-5.5");
+    sapp.auth.gateway_team_slug = "vercel-labs";
+    sapp.auth.selected_credential = .{
+        .token = @constCast("tok"),
+        .source = .fx_login,
+        .team_id = @constCast("team_labs"),
+    };
+    sapp.auth.gateway_ready = true;
+    sapp.auth.select_result = false;
+    try std.testing.expect(try Runtime(SameTeamApp).finishTeamChoice(
+        &sapp,
+        &sapp.main_agent,
+        0,
+        .{ .accepted = .{ .model = @constCast("anthropic/claude-sonnet-5.5") } },
+        null,
+        false,
+        false,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), sapp.main_agent.session.invalidations);
+    try std.testing.expectEqual(@as(usize, 0), sapp.main_agent.session.cancels);
+
+    // Same team with unchanged model does not invalidate.
+    try std.testing.expect(try Runtime(SameTeamApp).finishTeamChoice(
+        &sapp,
+        &sapp.main_agent,
+        0,
+        .{ .accepted = .{ .model = @constCast("anthropic/claude-sonnet-5.5") } },
+        null,
+        false,
+        false,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), sapp.main_agent.session.invalidations);
+
+    // Different team with activate_gateway=true cancels immediately after selection.select.
+    sapp.auth.gateway_team_slug = "other-team";
+    sapp.auth.selected_credential = .{
+        .token = @constCast("tok"),
+        .source = .fx_login,
+        .team_id = @constCast("team_other"),
+    };
+    sapp.auth.select_result = null;
+    try std.testing.expect(!try Runtime(SameTeamApp).finishTeamChoice(
+        &sapp,
+        &sapp.main_agent,
+        0,
+        .{ .accepted = .{} },
+        null,
+        true,
+        false,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), sapp.main_agent.session.cancels);
+
+    // applyAutomaticCredential cancels even when reselectByPrecedence keeps the same source kind.
+    var auto_app: TestApp = .{};
+    defer auto_app.deinit();
+    auto_app.auth.reselect_changed = false;
+    try Runtime(TestApp).applyAutomaticCredential(&auto_app, auto_app.agent());
+    try std.testing.expectEqual(@as(usize, 1), auto_app.main_agent.session.cancels);
+
+    // applyLogoutResult cancels via errdefer when reconcile fails after deleting the session.
+    auto_app.auth.logout_reconcile_error = error.OutOfMemory;
+    try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).applyLogoutResult(&auto_app, .{ .session_deleted = true }));
+    try std.testing.expectEqual(@as(usize, 2), auto_app.main_agent.session.cancels);
 }

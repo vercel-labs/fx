@@ -4097,6 +4097,23 @@ pub fn Runtime(comptime App: type) type {
             return app.instances.first_open;
         }
 
+        /// Cancels and advances the warming epoch on the first instance (when
+        /// open) and every child agent (subagents and launched instances)
+        /// without freeing any warmer (`RULES.md` R1.8, R2.1).
+        pub fn cancelAllCacheWarmers(app: *App, why: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session")) return;
+            if (comptime @hasField(App, "main_agent") and @hasDecl(@FieldType(@FieldType(App, "main_agent"), "session"), "invalidateCacheWarming")) {
+                if (firstOpen(app)) app.main_agent.session.invalidateCacheWarming(why, true);
+            }
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (comptime @hasDecl(@FieldType(@TypeOf(child.agent), "session"), "invalidateCacheWarming")) {
+                        child.agent.session.invalidateCacheWarming(why, true);
+                    }
+                }
+            }
+        }
+
         /// The first instance still open: `main_agent` until it closes, then
         /// the earliest launched one still running. Everything that
         /// means "the first instance" asks here. Null only once every
@@ -7043,4 +7060,45 @@ test "postDelivery and postAndWait set delivery_posted before waking and consume
     try std.testing.expectError(error.Cancelled, postAndWait(&handoffs, &post, &cancel));
     try std.testing.expectEqual(@as(u32, 0), Wake.count.load(.acquire));
     try std.testing.expect(!handoffs.takeDeliveryPosted());
+}
+
+test "cache warming stop: cancelAllCacheWarmers visits open main, subagents, and launched instances" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+    };
+    var app: FakeApp = .{};
+    defer app.main_agent.session.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+
+    const sub = try alloc.create(ChildAgent);
+    defer {
+        sub.agent.session.deinit(alloc);
+        alloc.destroy(sub);
+    }
+    sub.* = .{ .id = @constCast("sub-1"), .agent = .{ .role = .subagent } };
+
+    const inst = try alloc.create(ChildAgent);
+    defer {
+        inst.agent.session.deinit(alloc);
+        alloc.destroy(inst);
+    }
+    inst.* = .{ .id = @constCast("inst-1"), .agent = .{ .role = .instance } };
+
+    try app.child_agents.append(alloc, sub);
+    try app.child_agents.append(alloc, inst);
+
+    Runtime(FakeApp).cancelAllCacheWarmers(&app, "logout");
+    try std.testing.expectEqual(@as(u64, 1), app.main_agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 1), sub.agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 1), inst.agent.session.warmingEpoch());
+
+    // Once the first instance closes, cancelAllCacheWarmers skips main_agent.
+    app.instances.first_open = false;
+    Runtime(FakeApp).cancelAllCacheWarmers(&app, "logout");
+    try std.testing.expectEqual(@as(u64, 1), app.main_agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 2), sub.agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 2), inst.agent.session.warmingEpoch());
 }
