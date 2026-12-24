@@ -420,8 +420,8 @@ const LIVE_TURN_STATUS_ROW =
 const LIVE_WAIT_ROW = /^(?:•\s+|\s*)Working \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
-  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$)|(?:Connecting|Sending|Waiting for reply) \(\d+(?:s|m(?: \d+s)?|h(?: \d+m)?)\)(?:\s+·(?:\s+try\b|[ \t]*$)|[ \t]*$))/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · in(?:\s+\d+|[ \t]*$)|Gateway refused the login ·(?: in(?:\s+\d+|[ \t]*$)|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
@@ -430,11 +430,12 @@ const MAX_STATUS_ROW_LINES = 3;
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 // Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· retrying in \d+/,
+  /· in \d+/,
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
   /· retrying \(try \d+\)/,
+  /· try \d+/,
 ];
-// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+// A single-row retrying clip drops its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
@@ -1674,22 +1675,32 @@ export class TmuxSession {
   }
 
   // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. The confirm press
-  // is retried once when a runner stall let the arm expire between presses
-  // (the hint reappearing means the second press re-armed instead of firing).
+  // confirming press within the one-second window cancels. Poll for the armed
+  // hint to clear before retrying so a slow repaint never emits a spurious
+  // third Escape whose 0x1b byte can pair with a following key (such as the
+  // slash in /quit) as a Meta sequence. When a runner stall let the arm expire
+  // and the second press re-armed, retry once inside the new 1000ms window and
+  // wait for the hint to clear before returning.
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
-    await this.sendKeys("Escape");
-    await this.waitForText("esc again to interrupt", hintTimeoutMs);
-    await sleep(150);
-    await this.sendKeys("Escape");
-    await sleep(250);
-    const pane = await this.capturePane();
-    if (
+    const hasInterruptHint = (pane: string): boolean =>
       pane.includes("esc again to interrupt") ||
       pane.includes("esc esc interrupt") ||
-      pane.includes("esc esc to interrupt")
-    ) {
+      pane.includes("esc esc to interrupt");
+    const confirmSettleMs = 600;
+    const pollMs = 40;
+    await this.sendKeys("Escape");
+    await this.waitForPane(hasInterruptHint, hintTimeoutMs);
+    await sleep(150);
+    const confirmSentAt = Date.now();
+    await this.sendKeys("Escape");
+    let pane = await this.capturePane();
+    while (hasInterruptHint(pane) && Date.now() - confirmSentAt < confirmSettleMs) {
+      await sleep(pollMs);
+      pane = await this.capturePane();
+    }
+    if (hasInterruptHint(pane)) {
       await this.sendKeys("Escape");
+      await this.waitForPane((current) => !hasInterruptHint(current), hintTimeoutMs);
     }
   }
 

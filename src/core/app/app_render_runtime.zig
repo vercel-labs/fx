@@ -10,6 +10,7 @@ const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const response_language = @import("../agent/runtime/response_language.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -560,6 +561,14 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             trigger: VisualEpochResetTrigger,
         ) !bool {
+            return resetVisualEpochBefore(app, trigger, null);
+        }
+
+        pub fn resetVisualEpochBefore(
+            app: *App,
+            trigger: VisualEpochResetTrigger,
+            hide_before_entry_id: ?u32,
+        ) !bool {
             const welcome = try ui_render.welcomeMessage(app.alloc);
             defer app.alloc.free(welcome);
 
@@ -581,9 +590,18 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(failure)},
                 );
             };
-            app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            const keep_live_stream_pacer = trigger == .native_clear_probe and
+                hide_before_entry_id != null and
+                (if (comptime agents.hasAgentField(App, "stream")) agents.screenAgentOf(app).stream.active else false);
+            if (!keep_live_stream_pacer) {
+                app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            }
 
-            try app.shell.resetVisualEpoch(app.alloc, welcome);
+            if (hide_before_entry_id) |floor_id| {
+                try app.shell.resetVisualEpochBefore(app.alloc, welcome, floor_id);
+            } else {
+                try app.shell.resetVisualEpoch(app.alloc, welcome);
+            }
             if (unpainted_save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
             }
@@ -698,7 +716,7 @@ pub fn Runtime(comptime App: type) type {
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
                     if (app.terminal.requestThemeBackground()) |_| {
-                        monitor.noteDa1Sent();
+                        monitor.noteDa1SentWithProbes(app.terminal_input_runtime.terminal_cursor_probe.probes_started);
                     } else |err| {
                         debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
                         monitor.noteDa1WriteUncertain();
@@ -1442,6 +1460,25 @@ pub fn Runtime(comptime App: type) type {
         const max_exit_transcript_replay_frames: usize = 64;
         const max_exit_transcript_replay_ms: i64 = 1_000;
 
+        /// Resolves any assistant text still held by the response-language gate
+        /// when the process exits (`/exit`, `/quit`, `SIGTERM`, `SIGHUP`, etc.):
+        /// accepted or undecidable text commits once through the live markdown
+        /// renderer (preserving control escaping) so the exit replay loop below
+        /// prints it before the resume hint; rejected wrong-language text is
+        /// dropped cleanly.
+        fn releaseHeldLanguageTextForExit(app: *App) bool {
+            if (comptime !@hasDecl(App, "screenAgent") or !@hasDecl(App, "pacerEmit")) return false;
+            const agent = app.screenAgent();
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "takeHeldLanguageText")) return false;
+            const held = agent.worker.takeHeldLanguageText(app.alloc) orelse return false;
+            defer app.alloc.free(held.text);
+            if (held.text.len == 0) return false;
+            const actual = response_language.evidence(held.text).script;
+            if (held.expected != null and actual != null and actual.? != held.expected.?) return false;
+            app_session_runtime.Runtime(App).writeAssistantHistoryMarkdown(app, held.text) catch return false;
+            return true;
+        }
+
         /// Writes any transcript rows still owed to the primary screen or
         /// scrollback before process exit takes owed notices, hands the
         /// terminal back, and prints the resume hint (UI-7.1, R1.8). Leaves
@@ -1492,7 +1529,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
-                if (!froze_held_block and !app.shell.fullTranscriptOwesPrimaryRows()) return;
+                // Composable exit release for response-language-held assistant text:
+                // run before the owed-rows guard so Ctrl+O closes and replays if
+                // held prose or a frozen held block is the only owed primary work.
+                const released_held_language = releaseHeldLanguageTextForExit(app);
+                if (!froze_held_block and !released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
                 // Best effort: if closing the alternate screen fails on exit,
                 // `shutdownInteractiveShellForProcessExit` still restores modes.
                 app_lifecycle.closeFullTranscript(
@@ -1503,14 +1544,24 @@ pub fn Runtime(comptime App: type) type {
                 ) catch return;
             } else if (app.terminal.alternate_screen_owner != .none) {
                 return;
-            } else if (app.shell.terminal_reset_pending or
-                (!froze_held_block and
-                    !app.shell.flow_unwritten and
-                    !app.shell.historyCatchupPending() and
-                    app.shell.tail_block_previews.pausedBlock() == null))
-            {
-                return;
+            } else {
+                // Composable exit release for response-language-held assistant text:
+                // decides held text using the same rule as cancel (accepted/undecidable
+                // renders and commits once, escaped, before the exit frame replay;
+                // rejected wrong-language text is dropped).
+                const released_held_language = releaseHeldLanguageTextForExit(app);
+                if (app.shell.terminal_reset_pending or
+                    (!froze_held_block and
+                        !released_held_language and
+                        !app.shell.flow_unwritten and
+                        !app.shell.historyCatchupPending() and
+                        app.shell.tail_block_previews.pausedBlock() == null))
+                {
+                    return;
+                }
             }
+
+            app.shell.releaseHistoryFillHold();
 
             // Process exit ends all live streaming; freeze any already-shown
             // provisional tail and release finality-held rows into scrollback
@@ -1520,7 +1571,6 @@ pub fn Runtime(comptime App: type) type {
             }
             app.shell.notebook.transcript_release.policy = .append_only;
             app.shell.notebook.transcript_release.assistant_tail_writable = false;
-
             app.shell.render_requests.input_awaits_frame = false;
             if (!app.shell.render_requests.hasPending()) {
                 app.shell.render_requests.request(.transcript);
@@ -2541,6 +2591,13 @@ pub fn Runtime(comptime App: type) type {
                 paste_events_enabled,
             );
             const keep_terminal_background = keepsTerminalBackground(app);
+            if (comptime @hasDecl(App, "maybeProbeNativeClearBeforeFrame")) {
+                app.maybeProbeNativeClearBeforeFrame(
+                    render_reconciliation.alternate_screen_owns_rendering,
+                    footer_frame.paint.reset_terminal,
+                    footer_ctx.stream.active,
+                );
+            }
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2617,6 +2674,11 @@ pub fn Runtime(comptime App: type) type {
                     render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
                 // The full transcript commits here, not in `commitSurfaceFooterFrame`.
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+                    }
+                }
             }
             if (result.is_committed()) {
                 if (comptime @hasField(App, "terminal_input_runtime")) {
@@ -2629,7 +2691,7 @@ pub fn Runtime(comptime App: type) type {
                         &app.shell,
                     ),
                 }
-            } else if (paste_events_transition == .disable and result.bytes_written > 0) {
+            } else if ((paste_events_transition == .disable or paste_events_transition == .fence_only) and result.bytes_written > 0) {
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 }
@@ -2637,6 +2699,11 @@ pub fn Runtime(comptime App: type) type {
             if (result.is_committed() and presentation_commits_transcript) {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+                    }
+                }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
                 // The transcript this frame committed, the screen agent's, holds every notice written to it before.
                 if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
@@ -2794,12 +2861,21 @@ pub fn Runtime(comptime App: type) type {
 
             var wrapped_bytes: std.ArrayList(u8) = .empty;
             defer wrapped_bytes.deinit(app.alloc);
-            const screen_bytes: []const u8 = if (paste_events_transition == .disable or
+            const ui_terminal = @import("../../ui/terminal/terminal.zig");
+            const fence_prefix_len: usize = switch (paste_events_transition) {
+                .disable => ui_terminal.paste_events_disable_with_fence_sequence.len,
+                .fence_only => ui_terminal.theme_response_fence_query.len,
+                .none, .enable => 0,
+            };
+            const attaches_fence = fence_prefix_len > 0;
+            const screen_bytes: []const u8 = if (attaches_fence or
                 (orphan_hint.len > 0 and app.shell.layout.rows > 0))
             blk: {
-                const ui_terminal = @import("../../ui/terminal/terminal.zig");
                 if (paste_events_transition == .disable) {
                     wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                } else if (paste_events_transition == .fence_only) {
+                    wrapped_bytes.appendSlice(app.alloc, ui_terminal.theme_response_fence_query) catch |err|
                         return failApprovalScreen(app, agent, request.id, err);
                 }
                 wrapped_bytes.appendSlice(app.alloc, screen.bytes) catch |err|
@@ -2823,7 +2899,7 @@ pub fn Runtime(comptime App: type) type {
             // larger than one write still reaches it whole. The request
             // stays open: a busy terminal never decides it (R3.8).
             const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err| {
-                if (paste_events_transition == .disable) {
+                if (attaches_fence) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
                         app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                     }
@@ -2831,9 +2907,18 @@ pub fn Runtime(comptime App: type) type {
                 return failApprovalScreen(app, agent, request.id, err);
             };
             if (painted == .cut) {
-                if (paste_events_transition == .disable) {
+                // Wire-accurate DA1 accounting on WouldBlock (`RULES.md` R4.1):
+                // - If the entire fence prefix crossed the PTY before the cut
+                //   (`last_screen_write_accepted_bytes >= fence_prefix_len`),
+                //   commit it now so the ledger stays exact and later resumed
+                //   or resized paints do not send a duplicate DA1.
+                // - If fewer than `fence_prefix_len` bytes crossed (including
+                //   0 bytes on a full PTY, or a split before the final `'c'`),
+                //   no DA1 reached the terminal: keep the transition pending so
+                //   the next complete paint re-sends it cleanly.
+                if (attaches_fence and app.shell.last_screen_write_accepted_bytes >= fence_prefix_len) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
-                        app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                        app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
                     }
                 }
                 return .{
@@ -4193,7 +4278,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.on = true,
-            .probe => try probe.begin(alloc, 1, 'x'),
+            .probe => probe.begin(.{ .expected_row = 1 }),
         }
 
         try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
@@ -4203,7 +4288,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
 
         switch (hold) {
             .paste => app.input_runtime.paste.on = false,
-            .probe => _ = probe.settle(),
+            .probe => probe.settle(),
         }
         // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
         // what the switch held first, and then the read.
@@ -11443,6 +11528,61 @@ test "the waiting row runs on a switch's clock only while no prompt waits, so th
     app.main_agent.stream.active = false;
     app.auth.started_ms = null;
     try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+}
+
+test "flushOwedTranscriptForExit still replays primary rows after closing Ctrl+O sets terminal_reset_pending" {
+    const FakeExitApp = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        flush_calls: usize = 0,
+        terminal: shell_runtime.TerminalState = .{},
+        shell: transcript_runtime.TranscriptRuntime = .{},
+
+        fn flushFrame(self: *@This()) !void {
+            self.flush_calls += 1;
+            self.shell.terminal_reset_pending = false;
+            self.shell.flow_unwritten = false;
+            self.shell.transcript_band_dirty = false;
+            self.shell.render_requests = .{};
+        }
+    };
+
+    const layout: types.Layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+    const R = Runtime(FakeExitApp);
+    // 1. Exiting from Ctrl+O when primary rows are owed must close Ctrl+O and still flush primary rows
+    // even though closeFullTranscript sets terminal_reset_pending = true.
+    {
+        var app: FakeExitApp = .{ .alloc = std.testing.allocator };
+        defer app.shell.deinit(std.testing.allocator);
+        app.shell.has_committed_frame = true;
+        app.shell.layout = layout;
+        app.shell.full_transcript.depth = .full;
+        app.shell.flow_unwritten = true;
+        app.shell.transcript_band_dirty = true;
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 1), app.flush_calls);
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expect(!app.shell.flow_unwritten);
+    }
+    // 2. On primary screen (not closing Ctrl+O), terminal_reset_pending still skips the exit replay.
+    {
+        var app: FakeExitApp = .{ .alloc = std.testing.allocator };
+        defer app.shell.deinit(std.testing.allocator);
+        app.shell.has_committed_frame = true;
+        app.shell.layout = layout;
+        app.shell.flow_unwritten = true;
+        app.shell.terminal_reset_pending = true;
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 0), app.flush_calls);
+    }
 }
 
 test "tiny terminal scrollback: flushOwedTranscriptForExit freezes provisional tail and flushes held rows on 30x8" {

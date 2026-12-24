@@ -891,6 +891,18 @@ pub const ProvisionalToolStatuses = struct {
         try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran");
     }
 
+    /// Settles the row of every streamed start: the reply went on past its end
+    /// with a message nobody sent, so none of its calls runs.
+    pub fn finishImitatedStarts(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+    ) !void {
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, &.{}, "Dropped before {s} ran");
+    }
+
     fn finishUnmatchedStarts(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,

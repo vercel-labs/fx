@@ -3,13 +3,37 @@
   "groups": {
     "macos": {
       "covers": [
+        "src/acp/catalog_update.zig",
         "src/acp/input_watch.zig",
+        "src/builtins/hooks/herdr.zig",
+        "src/builtins/tools.zig",
+        "src/ci_test_runner.zig",
+        "src/core/agent/runtime/closer.zig",
+        "src/core/app/app_commands.zig",
+        "src/core/app/app_control_runtime.zig",
+        "src/core/app/app_entry_runtime.zig",
+        "src/core/app/app_lifecycle.zig",
+        "src/core/app/composer_clipboard.zig",
+        "src/core/app/crash_panic.zig",
+        "src/core/app/trace_report.zig",
+        "src/core/auth/auth_runtime.zig",
+        "src/core/auth/browser_callback.zig",
+        "src/core/auth/chatgpt_oauth.zig",
         "src/core/auth/credentials.zig",
+        "src/core/auth/gemini_api_key.zig",
+        "src/core/auth/google_oauth.zig",
         "src/core/auth/google_session.zig",
+        "src/core/auth/grok_oauth.zig",
         "src/core/auth/login_flow.zig",
         "src/core/auth/oauth_session.zig",
         "src/core/auth/pending_revocation.zig",
         "src/core/auth/store.zig",
+        "src/core/cli/cli_ask.zig",
+        "src/core/cli/cli_surface.zig",
+        "src/core/cli/decision_exit_fuzz.zig",
+        "src/core/cli/decision_line.zig",
+        "src/core/cli/doctor_probes.zig",
+        "src/core/cli/hook_verbs.zig",
         "src/core/config/startup_state.zig",
         "src/core/execution/command_runner.zig",
         "src/core/execution/darwin_pidinfo.zig",
@@ -17,13 +41,20 @@
         "src/core/execution/process_identity.zig",
         "src/core/execution/process_tree.zig",
         "src/core/execution/router.zig",
+        "src/core/flight_recorder/lab.zig",
         "src/core/flight_recorder/segment.zig",
         "src/core/flight_recorder/test_support.zig",
         "src/core/gateway_endpoint/key_file.zig",
         "src/core/github/git_context.zig",
+        "src/core/hooks_host/exit_signals.zig",
+        "src/core/hooks_host/live_groups.zig",
+        "src/core/hooks_host/process.zig",
+        "src/core/hooks_host/runtime.zig",
+        "src/core/hooks_host/test_signal.zig",
         "src/core/hosts/host.zig",
         "src/core/hosts/native.zig",
         "src/core/hosts/native_keychain.zig",
+        "src/core/hosts/native_keychain_reply_tests.zig",
         "src/core/hosts/native_secret_store.zig",
         "src/core/hosts/url_opener.zig",
         "src/core/images/clipboard_read.zig",
@@ -31,47 +62,82 @@
         "src/core/images/image_commands.zig",
         "src/core/images/tool_image_display.zig",
         "src/core/indexer/bounded_read.zig",
+        "src/core/intercom/contacts.zig",
+        "src/core/mcp_host/credentials.zig",
+        "src/core/mcp_host/login.zig",
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
+        "src/core/mcp_host/owner_client.zig",
+        "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/verbs.zig",
+        "src/core/net_steps/net_steps.zig",
+        "src/core/network_watch/network_watch.zig",
         "src/core/notifications/sound.zig",
         "src/core/permissions/direct_command.zig",
         "src/core/permissions/session_permission_state.zig",
         "src/core/rex_rename/gate.zig",
+        "src/core/rex_rename/rex_cli.zig",
         "src/core/rex_rule/gate.zig",
+        "src/core/rex_rule/rex_cli.zig",
+        "src/core/runner/runner_main.zig",
+        "src/core/runner/vercel/bring_back.zig",
+        "src/core/runner/vercel/credentials.zig",
         "src/core/runner/vercel/stream.zig",
+        "src/core/session/command_replay_store.zig",
+        "src/core/session/session_layout.zig",
+        "src/core/session_manager/log.zig",
         "src/core/session_manager/storage.zig",
+        "src/core/shared/child_wait.zig",
         "src/core/shared/darwin_process_spawn.zig",
+        "src/core/shared/http_pool.zig",
         "src/core/shared/io.zig",
         "src/core/shared/job_stop.zig",
         "src/core/shared/local_address.zig",
+        "src/core/shared/local_time.zig",
         "src/core/shared/net_connect.zig",
         "src/core/shared/os_errors.zig",
         "src/core/shared/pgso_inflate.zig",
         "src/core/shared/poll_once.zig",
+        "src/core/shared/process_group.zig",
+        "src/core/shared/select_watch.zig",
         "src/core/shared/self_exe.zig",
+        "src/core/shared/signal_disposition.zig",
+        "src/core/shared/terminal_env.zig",
         "src/core/shared/terminal_hangup.zig",
         "src/core/shared/termux.zig",
         "src/core/shared/test_pty.zig",
+        "src/core/shared/testing_listener.zig",
+        "src/core/shared/testing_signal_storm.zig",
         "src/core/shell_command/command_effect.zig",
+        "src/core/shell_command/safe_git.zig",
         "src/core/skills/skill_runtime.zig",
         "src/core/terminal/client.zig",
         "src/core/terminal/identity.zig",
         "src/core/terminal/native_session.zig",
         "src/core/terminal/shell_resolver.zig",
+        "src/core/terminal/shell_snapshot.zig",
+        "src/core/tool_bridge/bridge.zig",
         "src/core/tool_bridge/capability.zig",
         "src/core/tool_bridge/sweep.zig",
         "src/core/tooling/command_policy.zig",
         "src/core/tooling/tool_result_errors.zig",
         "src/core/upgrade/upgrade_helpers.zig",
+        "src/core/workspace/capture_store.zig",
         "src/core/workspace/change_tracker.zig",
         "src/core/workspace/pathing.zig",
         "src/gateway/client.zig",
+        "src/mcp/io/http.zig",
+        "src/mcp/io/process.zig",
         "src/tools/shell/process_provider.zig",
         "src/tools/shell/shell.zig",
+        "src/tools/web/http_fetch.zig",
+        "src/ui/ask_presentation.zig",
         "src/ui/resize_runtime.zig",
         "src/ui/shell_runtime.zig",
-        "src/ui/terminal/terminal.zig"
+        "src/ui/terminal/late_answers.zig",
+        "src/ui/terminal/terminal.zig",
+        "src/ui/terminal/theme_monitor.zig",
+        "src/ui/transcript/io.zig"
       ],
       "own": [
         "scripts/binary_size.py",
@@ -113,6 +179,7 @@
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
         "tests/e2e/sessions.test.ts",
+        "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
         "tests/e2e/tui-command-permissions.test.ts",
         "tests/e2e/tui-full-transcript-brutal.test.ts",
@@ -139,13 +206,11 @@
         "ci:macos"
       ],
       "jobs": [
+        "macos-unit-build",
         "macos-unit",
         "macos-build",
         "macos-store-lock"
       ],
-      "measure": {
-        "e2e": "tests/e2e/macos-platform-tests.json"
-      },
       "why": "macOS arm64 unit tests, build, and Keychain store lock driver."
     },
     "macos-e2e": {
@@ -166,8 +231,10 @@
         "src/napi_fetch_state.zig"
       ],
       "own": [
+        "sdk/node.cjs",
         "sdk/node.js",
-        "sdk/tests/test-node-napi.mjs"
+        "sdk/package.json",
+        "sdk/tests/"
       ],
       "labels": [
         "macos",
@@ -176,12 +243,6 @@
       "jobs": [
         "macos-sdk-native"
       ],
-      "measure": {
-        "libfx": [
-          "npm run --prefix sdk test:node-napi"
-        ]
-      },
-      "seconds": 60,
       "why": "macOS arm64 native libfx Node-API addon build and load test."
     },
     "tsan": {
@@ -1228,6 +1289,19 @@
         "zig-test": "gateway_event_class"
       },
       "why": "Fuzz target gateway_event_class covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_initial_prompt_tokens": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_initial_prompt_tokens/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_initial_prompt_tokens"
+      },
+      "why": "Fuzz target gateway_initial_prompt_tokens covering src/gateway/client.zig."
     },
     "fuzz:gateway_json_decode": {
       "covers": [

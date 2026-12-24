@@ -8,7 +8,28 @@ pub fn capabilitiesForModel(model: []const u8) model_capabilities.Capabilities {
         capabilities.parallel_tool_calls = true;
     }
     capabilities.context_window = contextWindowSize(model);
+    capabilities.full_window_long_decode = isLongDecodeFullWindowModel(model);
     return capabilities;
+}
+
+/// Temporary allowlist until AI Gateway exposes a separate long-decode limit or
+/// clamps `maxOutputTokens` instead of rejecting requests. AI Gateway lists
+/// `max_tokens` equal to `context_window` for these verified Gemini 4 models
+/// because outputs past 65,536 tokens use long decode; explicit catalog limits
+/// below `context_window` pass through unchanged.
+const gateway_long_decode_output_models = [_][]const u8{
+    "google/gemini-4-neon",
+    "google/gemini-4-neon-fast",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-carbon",
+    "google/gemini-4-argon",
+};
+
+fn isLongDecodeFullWindowModel(model: []const u8) bool {
+    for (gateway_long_decode_output_models) |candidate| {
+        if (std.mem.eql(u8, model, candidate)) return true;
+    }
+    return false;
 }
 
 /// The cache markers fx sends for `model`. AI Gateway's automatic caching
@@ -69,11 +90,13 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
 /// Astra drops the reasoning of every reply sent after its block: measured
 /// live in December 2026, its next request reported `inputTransformations`
 /// `removed` with `prefix_mismatch` and counted none of that reasoning, where
-/// GPT-6.1 Sol and Claude kept it. So Astra's block takes everything and only
-/// the running turn's first message follows it
+/// GPT-6.1 Sol and Claude kept it. Strip at most one trailing `-fast` suffix
+/// so Astra's fast variant shares the same rule: its block takes everything
+/// and only the running turn's first message follows it
 /// (`tests/tla/compaction/ProviderCompaction.tla` WholeCompaction).
 pub fn keepsTurnsAfterBlock(model: []const u8) bool {
-    return !std.mem.eql(u8, model, "openai/gpt-6.3-astra");
+    const base = std.mem.cutSuffix(u8, model, "-fast") orelse model;
+    return !std.mem.eql(u8, base, "openai/gpt-6.3-astra");
 }
 
 /// A reply `model` wrote keeps its reasoning only after the exact messages it
@@ -82,7 +105,8 @@ pub fn keepsTurnsAfterBlock(model: []const u8) bool {
 /// route wrote, so every route's stream asks this for every form a route
 /// names a model in: with or without the `anthropic/` or `openai/` prefix,
 /// and in Anthropic's own `claude-opus-4-6` form, with a date or another
-/// suffix after it or not. fx's own summary keeps no such reply after it.
+/// suffix after it or not. fx's own summary keeps such a reply without its
+/// reasoning.
 pub fn bindsReasoningAnyForm(model: []const u8) bool {
     const bare = withoutVendor(model);
     if (std.mem.startsWith(u8, bare, "claude-")) {
@@ -260,9 +284,28 @@ fn leadingVersion(rest: []const u8) ?ModelVersion {
 const test_later_gpt = "openai/gpt-4000000000";
 const test_long_minor_gpt = "openai/gpt-5.4000000000";
 
-test "only GPT-6.3 Astra keeps no turn after its own compaction block" {
-    try std.testing.expect(!keepsTurnsAfterBlock("openai/gpt-6.3-astra"));
-    for ([_][]const u8{ "openai/gpt-6.1-sol", "openai/gpt-6-luna", "openai/gpt-6.2-astra", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5.5" }) |model| {
+test "only GPT-6.3 Astra and its fast variant keep no turn after their own compaction block" {
+    for ([_][]const u8{ "openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!keepsTurnsAfterBlock(model));
+    }
+    for ([_][]const u8{
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6-luna",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-astra-fast",
+        "openai/gpt-6.3-astra-fast-fast",
+        "openai/gpt-6.3-astra-mini",
+        "openai/gpt-6.3-astra-pro",
+        "openai/gpt-6.3-astra-20270101",
+        "openai/gpt-6.3-astra-ultrafast",
+        "openai/gpt-6.3-astra-FAST",
+        "gpt-6.3-astra-fast",
+        "-fast",
+        "",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-5.5",
+    }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(keepsTurnsAfterBlock(model));
     }
@@ -306,7 +349,7 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
 /// its examples use gpt-6.3-astra). GPT-6 and later write a block in fx's
 /// recorded fixtures (`tests/e2e/fixtures/provider-compaction/`). Whether
 /// GPT-5.x does is unverified, so it keeps fx's summary.
-const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction };
+const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction, keeps_turns_after_block: bool = true };
 const published_paths = [_]PublishedPath{
     .{ .id = "anthropic/claude-fable-5.2", .compaction = .anthropic },
     .{ .id = "anthropic/claude-fable-5.2-fast", .compaction = .anthropic },
@@ -327,8 +370,8 @@ const published_paths = [_]PublishedPath{
     .{ .id = "anthropic/claude-haiku-4.5", .compaction = null },
     .{ .id = "anthropic/claude-opus-4.5", .compaction = null },
     .{ .id = "anthropic/claude-sonnet-4.5", .compaction = null },
-    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai },
-    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai, .keeps_turns_after_block = false },
+    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai, .keeps_turns_after_block = false },
     .{ .id = "openai/gpt-6.2-astra", .compaction = .openai },
     .{ .id = "openai/gpt-6.2-astra-fast", .compaction = .openai },
     .{ .id = "openai/gpt-6.2-sol", .compaction = .openai },
@@ -396,6 +439,18 @@ test "every Claude and GPT model in the AI Gateway catalog compacts through its 
         // fx's own summary keeps no turn of a model whose provider compacts,
         // and keeps the newest turns of any other.
         try std.testing.expectEqual(entry.compaction != null, bindsReasoningAnyForm(entry.id));
+        try std.testing.expectEqual(entry.keeps_turns_after_block, keepsTurnsAfterBlock(entry.id));
+        if (std.mem.cutSuffix(u8, entry.id, "-fast")) |base_id| {
+            var found_base = false;
+            for (published_paths) |base_entry| {
+                if (std.mem.eql(u8, base_entry.id, base_id)) {
+                    try std.testing.expectEqual(keepsTurnsAfterBlock(base_entry.id), keepsTurnsAfterBlock(entry.id));
+                    found_base = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found_base);
+        }
     }
     // A published model whose id names no version reads as none, so it keeps
     // fx's summary until the policy names it: Anthropic lists Claude Mythos
@@ -738,6 +793,51 @@ test "Vercel fallback policy owns vendor model heuristics" {
     try std.testing.expect(!capabilitiesForModel("moonshotai/kimi-k3-fast").supports_fast_mode);
     try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-opus-4.8"));
     try std.testing.expectEqual(@as(?bool, true), capabilitiesForModel("xai/grok-4").parallel_tool_calls);
+}
+
+test "Vercel fallback policy marks only verified Gemini 4 models for full-window long decode" {
+    for (gateway_long_decode_output_models) |model| {
+        const fallback = capabilitiesForModel(model);
+        try std.testing.expect(fallback.full_window_long_decode);
+        try std.testing.expectEqual(@as(?u32, 1_000_000), fallback.context_window);
+
+        // Full-window catalog entry (with or without explicit context_window) gets 125,000 while keeping raw max_output_tokens.
+        for ([_]?u32{ 1_000_000, null }) |catalog_window| {
+            const merged = model_capabilities.mergeCapabilities(fallback, .{
+                .context_window = catalog_window,
+                .max_output_tokens = 1_000_000,
+            });
+            try std.testing.expectEqual(@as(?u32, 1_000_000), merged.max_output_tokens);
+            try std.testing.expectEqual(@as(?u32, 125_000), model_capabilities.requestOutputTokens(merged));
+        }
+
+        // Explicit catalog limit below context_window passes through unchanged.
+        const explicit = model_capabilities.mergeCapabilities(fallback, .{
+            .context_window = 1_000_000,
+            .max_output_tokens = 60_000,
+        });
+        try std.testing.expectEqual(@as(?u32, 60_000), model_capabilities.requestOutputTokens(explicit));
+    }
+
+    for ([_][]const u8{
+        "",
+        "amazon/nova-2-lite",
+        "stepfun/step-5-preview",
+        "deepseek/deepseek-v4-pro",
+        "google/gemini-3.5-flash",
+        "gemini-4-neon",
+        "google/gemini-4-neon-unknown",
+        "google/gemini-4-neon ",
+        "GOOGLE/GEMINI-4-NEON",
+    }) |model| {
+        const fallback = capabilitiesForModel(model);
+        try std.testing.expect(!fallback.full_window_long_decode);
+        const merged = model_capabilities.mergeCapabilities(fallback, .{
+            .context_window = 1_000_000,
+            .max_output_tokens = 1_000_000,
+        });
+        try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(merged));
+    }
 }
 
 test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word of the id" {
