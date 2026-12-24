@@ -660,6 +660,7 @@ pub const GatewayJsonResult = union(enum) {
 
 pub const StreamCallback = agent_stream_provider.StreamCallback;
 pub const ToolStartCallback = agent_stream_provider.ToolStartCallback;
+pub const StreamToolStartCallback = agent_stream_provider.StreamToolStartCallback;
 pub const ToolInputProgressCallback = agent_stream_provider.ToolInputProgressCallback;
 pub const ProviderToolResultCallback = agent_stream_provider.ProviderToolResultCallback;
 pub const ReasoningStartCallback = agent_stream_provider.ReasoningStartCallback;
@@ -2732,6 +2733,9 @@ pub const StreamRequest = struct {
     /// Optional separate callback for standalone `tool-call` notices that had
     /// no prior `tool-input-start`. Falls back to `on_tool_start` when null.
     on_early_tool_start: ?ToolStartCallback = null,
+    /// Optional atomic replacement for `on_tool_start`/`on_early_tool_start`
+    /// carrying `early_request` and wire `providerExecuted` provenance.
+    on_stream_tool_start: ?StreamToolStartCallback = null,
     on_tool_input_chunk: ?StreamCallback = null,
     on_tool_input_progress: ?ToolInputProgressCallback = null,
     on_provider_tool_result: ?ProviderToolResultCallback = null,
@@ -3478,6 +3482,7 @@ fn streamGatewayCompletionCoreWithOptions(
             on_content_chunk,
             on_tool_start,
             request.on_early_tool_start,
+            request.on_stream_tool_start,
             request.on_reasoning_chunk,
             request.on_reasoning_start,
             request.on_tool_input_chunk,
@@ -5740,10 +5745,17 @@ const SseCallIds = struct {
 /// Whether the provider runs this call, by the rule the `tool-call` branch
 /// of `consumeSseStreamTraced` uses.
 fn providerRunsCall(root: std.json.Value, expected_provider_tool_name: ?[]const u8) bool {
+    return providerExecutedFlag(root, expected_provider_tool_name) == true;
+}
+
+/// Wire provenance for a streamed tool event: explicit/malformed non-`true`
+/// values return `false` (fail-closed); omitted values return `true` only when
+/// `toolName` matches `expected_provider_tool_name`, else `null`.
+fn providerExecutedFlag(root: std.json.Value, expected_provider_tool_name: ?[]const u8) ?bool {
     if (root.object.get("providerExecuted")) |value| return value == .bool and value.bool;
-    const expected = expected_provider_tool_name orelse return false;
-    const name = root.object.get("toolName") orelse return false;
-    return name == .string and std.mem.eql(u8, name.string, expected);
+    const expected = expected_provider_tool_name orelse return null;
+    const name = root.object.get("toolName") orelse return null;
+    return if (name == .string and std.mem.eql(u8, name.string, expected)) true else null;
 }
 
 const ProviderResultState = enum {
@@ -6938,6 +6950,7 @@ pub fn consumeGatewaySseStream(
     callback_ctx: *anyopaque,
     on_content_chunk: StreamCallback,
     on_tool_start: ?ToolStartCallback,
+    on_stream_tool_start: ?StreamToolStartCallback,
     on_reasoning_chunk: ?StreamCallback,
     on_reasoning_start: ?ReasoningStartCallback,
     on_provider_tool_result: ?ProviderToolResultCallback,
@@ -6948,12 +6961,14 @@ pub fn consumeGatewaySseStream(
     key: ?[]const u8,
     requested_model: ?[]const u8,
 ) !types.ModelCompletion {
-    return consumeSseStreamTraced(
+    return consumeSseStreamTracedWithEarly(
         alloc,
         reader,
         callback_ctx,
         on_content_chunk,
         on_tool_start,
+        null,
+        on_stream_tool_start,
         on_reasoning_chunk,
         on_reasoning_start,
         null,
@@ -7053,6 +7068,7 @@ fn consumeSseStreamTraced(
         on_content_chunk,
         on_tool_start,
         null,
+        null,
         on_reasoning_chunk,
         on_reasoning_start,
         on_tool_input_chunk,
@@ -7076,6 +7092,7 @@ fn consumeSseStreamTracedWithEarly(
     on_content_chunk: StreamCallback,
     on_tool_start: ?ToolStartCallback,
     on_early_tool_start: ?ToolStartCallback,
+    on_stream_tool_start: ?StreamToolStartCallback,
     on_reasoning_chunk: ?StreamCallback,
     on_reasoning_start: ?ReasoningStartCallback,
     on_tool_input_chunk: ?StreamCallback,
@@ -7291,7 +7308,9 @@ fn consumeSseStreamTracedWithEarly(
                 record.deinit(alloc);
                 return err;
             };
-            if (name.len > 0) {
+            if (on_stream_tool_start) |cb| {
+                cb(callback_ctx, id, name, null, null, false, providerExecutedFlag(root, expected_provider_tool_name));
+            } else if (name.len > 0) {
                 if (on_tool_start) |cb| cb(callback_ctx, id, name, null, null);
             }
         } else if (std.mem.eql(u8, event_type, "tool-input-delta") or
@@ -7460,6 +7479,11 @@ fn consumeSseStreamTracedWithEarly(
                 }
             }
 
+            const provider_executed: ?bool = if (acc.provenance == .provider_executed)
+                true
+            else
+                providerExecutedFlag(root, null);
+
             if (stream_index) |index| {
                 const record = &scope.streamed_tool_inputs.items[index];
                 if (!std.mem.eql(u8, record.id.items, acc.id.items)) {
@@ -7471,10 +7495,16 @@ fn consumeSseStreamTracedWithEarly(
                     acc.argument_integrity == .valid and
                     acc.arguments.items.len > 0)
                 {
-                    if (on_tool_start) |cb| {
+                    const label = extractFirstJsonStringValue(acc.arguments.items);
+                    if (on_stream_tool_start) |cb| {
                         record.label_sent = true;
-                        cb(callback_ctx, record.id.items, record.name.items, extractFirstJsonStringValue(acc.arguments.items), acc.arguments.items);
+                        cb(callback_ctx, record.id.items, record.name.items, label, acc.arguments.items, false, provider_executed);
+                    } else if (on_tool_start) |cb| {
+                        record.label_sent = true;
+                        cb(callback_ctx, record.id.items, record.name.items, label, acc.arguments.items);
                     }
+                } else if (provider_executed == false or !final_name_compatible) {
+                    if (on_stream_tool_start) |cb| cb(callback_ctx, record.id.items, "", null, null, false, false);
                 }
                 try scope.call_ids.?.restoreCallSentAgain(alloc, &acc);
             } else {
@@ -7490,11 +7520,13 @@ fn consumeSseStreamTracedWithEarly(
                     acc.name.items.len > 0 and
                     !duplicate_final_id)
                 {
-                    if (on_early_tool_start orelse on_tool_start) |cb| {
-                        const has_valid_args = final_input_state == .valid and
-                            acc.argument_integrity == .valid and
-                            acc.arguments.items.len > 0;
-                        const arguments_json = if (has_valid_args) acc.arguments.items else null;
+                    const has_valid_args = final_input_state == .valid and
+                        acc.argument_integrity == .valid and
+                        acc.arguments.items.len > 0;
+                    const arguments_json = if (has_valid_args) acc.arguments.items else null;
+                    if (on_stream_tool_start) |cb| {
+                        cb(callback_ctx, acc.id.items, acc.name.items, null, arguments_json, on_early_tool_start != null, provider_executed);
+                    } else if (on_early_tool_start orelse on_tool_start) |cb| {
                         cb(callback_ctx, acc.id.items, acc.name.items, null, arguments_json);
                     }
                 }
@@ -8036,7 +8068,7 @@ test "a reply to an alias keeps the model the gateway routed it to, and every ot
         const Noop = struct {
             fn chunk(_: *anyopaque, _: []const u8) void {}
         };
-        var completion = try consumeGatewaySseStream(alloc, &reader, undefined, Noop.chunk, null, null, null, null, &cancel_flag, null, .{}, null, case.requested);
+        var completion = try consumeGatewaySseStream(alloc, &reader, undefined, Noop.chunk, null, null, null, null, null, &cancel_flag, null, .{}, null, case.requested);
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
         try std.testing.expectEqualStrings("hi", completion.content.?);
@@ -10098,7 +10130,7 @@ test "Gateway separates provider message items in assistant text" {
         var reader = std.Io.Reader.fixed(payload.written());
         var cancelled = std.atomic.Value(bool).init(false);
         const first_len = "Hi! What would you like help with?".len;
-        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, &cancelled, first_len + 1, .{}, null, null);
+        var completion = try consumeGatewaySseStream(alloc, &reader, &chunks, Chunks.record, null, null, null, null, null, &cancelled, first_len + 1, .{}, null, null);
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqualStrings("Hi! What would you like help with?\n", completion.content.?);
         try std.testing.expectEqualStrings(cases[0].expected, chunks.text.items);
@@ -11713,6 +11745,7 @@ test "consumeSseStream final-only calls pass no raw first-string label and empty
             null,
             null,
             null,
+            null,
             &cancel_flag,
             null,
             null,
@@ -11726,6 +11759,80 @@ test "consumeSseStream final-only calls pass no raw first-string label and empty
         try std.testing.expectEqual(@as(usize, 2), split.streamed);
         try std.testing.expectEqual(@as(usize, 1), split.early);
     }
+}
+
+test "on_stream_tool_start delivers atomic providerExecuted provenance, empty names, and downgrades" {
+    const alloc = std.testing.allocator;
+    const Entry = struct { id: []const u8, name: []const u8, early: bool, pe: ?bool };
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        entries: std.ArrayList(Entry) = .empty,
+        fn deinit(self: *@This()) void {
+            for (self.entries.items) |e| {
+                self.alloc.free(e.id);
+                self.alloc.free(e.name);
+            }
+            self.entries.deinit(self.alloc);
+        }
+        fn onContent(_: *anyopaque, _: []const u8) void {}
+        fn noopTool(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8, _: ?[]const u8) void {}
+        fn onStream(raw: *anyopaque, id: []const u8, name: []const u8, _: ?[]const u8, _: ?[]const u8, early: bool, pe: ?bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const owned_id = self.alloc.dupe(u8, id) catch @panic("oom");
+            const owned_name = self.alloc.dupe(u8, name) catch @panic("oom");
+            self.entries.append(self.alloc, .{ .id = owned_id, .name = owned_name, .early = early, .pe = pe }) catch @panic("oom");
+        }
+    };
+    const payload =
+        "data: {\"type\":\"tool-input-start\",\"id\":\"empty_1\",\"toolName\":\"\",\"providerExecuted\":true}\n\n" ++
+        "data: {\"type\":\"tool-input-start\",\"id\":\"bad_1\",\"toolName\":\"web_search\",\"providerExecuted\":\"yes\"}\n\n" ++
+        "data: {\"type\":\"tool-input-start\",\"id\":\"omit_1\",\"toolName\":\"exa_search\"}\n\n" ++
+        "data: {\"type\":\"tool-input-start\",\"id\":\"down_1\",\"toolName\":\"web_search\",\"providerExecuted\":true}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"down_1\",\"toolName\":\"web_search\",\"providerExecuted\":false}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"solo_1\",\"toolName\":\"web_search\",\"input\":{\"query\":\"q\"},\"providerExecuted\":true}\n\n" ++
+        test_tool_calls_finish;
+    var cap = Capture{ .alloc = alloc };
+    defer cap.deinit();
+    var reader = std.Io.Reader.fixed(payload);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStreamTracedWithEarly(
+        alloc,
+        &reader,
+        &cap,
+        Capture.onContent,
+        Capture.noopTool,
+        Capture.noopTool,
+        Capture.onStream,
+        null,
+        null,
+        null,
+        null,
+        null,
+        &cancel_flag,
+        null,
+        null,
+        null,
+        null,
+        .{},
+        null,
+        null,
+    );
+    defer deinitGatewayCompletion(alloc, &completion);
+    try std.testing.expectEqual(@as(usize, 6), cap.entries.items.len);
+    try std.testing.expectEqualStrings("", cap.entries.items[0].name);
+    try std.testing.expectEqual(@as(?bool, true), cap.entries.items[0].pe);
+    try std.testing.expectEqualStrings("web_search", cap.entries.items[1].name);
+    try std.testing.expectEqual(@as(?bool, false), cap.entries.items[1].pe);
+    try std.testing.expectEqualStrings("exa_search", cap.entries.items[2].name);
+    try std.testing.expectEqual(@as(?bool, null), cap.entries.items[2].pe);
+    try std.testing.expectEqual(@as(?bool, true), cap.entries.items[3].pe);
+    // Downgrade on tool-call without args emits empty name + false without duplicating the tool row.
+    try std.testing.expectEqualStrings("", cap.entries.items[4].name);
+    try std.testing.expectEqual(@as(?bool, false), cap.entries.items[4].pe);
+    // Standalone tool-call carries early_request=true and providerExecuted=true atomically.
+    try std.testing.expectEqualStrings("solo_1", cap.entries.items[5].id);
+    try std.testing.expect(cap.entries.items[5].early);
+    try std.testing.expectEqual(@as(?bool, true), cap.entries.items[5].pe);
 }
 
 test "an AI Gateway call id an earlier step, this turn, or the wire already uses gets an fx id" {

@@ -449,6 +449,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// provider web search), never when fx executes the tool locally.
         /// Only the transcript's compact rows read it.
         provider_executed: bool = false,
+        /// Whether this provisional start keeps steering waiting until a tool boundary.
+        blocks_steering: bool = true,
         /// Reserved step ordinal so later known provisional rows keep exact
         /// model order beside earlier non-provisional calls.
         step_order: ?ToolStepOrder = null,
@@ -550,6 +552,8 @@ pub const TurnPhaseUpdate = struct {
     turn_id: u64,
     step_id: u64,
     phase: TurnPhase,
+    /// Whether a `.running` phase holds steering until the step's tool boundary.
+    blocks_steering: bool = true,
 };
 
 pub const HeldBlockProgress = struct {

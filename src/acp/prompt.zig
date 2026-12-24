@@ -6419,7 +6419,8 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
             // call of the step runs here, whatever the step.
             .working => server.noteSteeringToolsPhaseEnded(ctx.state, update.step_id),
             .thinking, .generating => server.noteSteeringPhase(ctx.state, update.step_id, .reply),
-            .running, .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
+            .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
+            .running => server.noteSteeringPhase(ctx.state, update.step_id, if (update.blocks_steering) .tools else .reply),
         },
         else => {},
     }
@@ -6500,7 +6501,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| {
             // A tool call the model announced is no reply a steer cuts short.
-            if (ctx.state.cfg.minimalKernel()) server.noteSteeringToolsPhase(ctx.state);
+            if (ctx.state.cfg.minimalKernel() and provisional.blocks_steering) server.noteSteeringToolsPhase(ctx.state);
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -6513,7 +6514,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             });
         },
         .authoritative_started => |started| {
-            if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, started.id.call_id, true);
+            // Startless streamed provider-search results open their row here; do not latch `.tools` for them.
+            if (ctx.state.cfg.minimalKernel() and !tool_presentation.isProviderSearchAlias(started.tool_name)) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
             defer arena_state.deinit();
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
@@ -7538,6 +7540,57 @@ test "a libfx boundary that hands the turn off keeps the person's cancel" {
 
     _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
     try std.testing.expect(session.cancel_flag.load(.seq_cst));
+}
+
+test "libfx steering restores reply phase after boundary reset and skips non-blocking provisional and startless search rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Simulate WASM boundary clearing `step` to null, then non-blocking `.running` restoring `.reply`.
+    session.steering.noteBoundary();
+    try std.testing.expectEqual(@as(?u64, null), session.steering.step);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 3, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, 3), session.steering.step);
+    try std.testing.expect(session.steering.claimHostInterrupt(1, &session.cancel_flag));
+    _ = session.steering.takeInterrupt(&session.cancel_flag);
+    session.cancel_flag.store(false, .seq_cst);
+
+    // Non-blocking provisional web_search and startless authoritative_started exa_search leave `.reply`.
+    try pushToolLifecycle(&ctx, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "ws_1" },
+        .tool_name = "web_search",
+        .activity_kind = .read,
+        .provider_executed = true,
+        .blocks_steering = false,
+    } });
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "ex_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "exa_search",
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(session.steering.claimHostInterrupt(1, &session.cancel_flag));
+    _ = session.steering.takeInterrupt(&session.cancel_flag);
+    session.cancel_flag.store(false, .seq_cst);
+
+    // Blocking provisional local web_search latches `.tools`.
+    try pushToolLifecycle(&ctx, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "ws_local" },
+        .tool_name = "web_search",
+        .activity_kind = .read,
+        .provider_executed = true,
+        .blocks_steering = true,
+    } });
+    try std.testing.expect(!session.steering.claimHostInterrupt(1, &session.cancel_flag));
 }
 
 test "an MCP identity lookup that runs out of memory fails the pending tool card" {
