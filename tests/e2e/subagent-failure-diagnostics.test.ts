@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { createServer, type AddressInfo, type Server } from "node:net";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
@@ -19,6 +19,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
 } from "./tmux-helpers";
 
 const MODEL = "fixture/subagent-failures";
@@ -43,7 +44,7 @@ type ChildLogRecord = {
   child?: string;
   work_id?: string;
   outcome?: string;
-  data?: { agent?: string; name?: string; failure?: string; report?: boolean; by?: string };
+  data?: { agent?: string; name?: string; failure?: string; report?: boolean; recovered?: boolean; by?: string };
 };
 
 class WatchProxy {
@@ -1202,4 +1203,742 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       TIMEOUT,
     );
   }
+
+  test(
+    "outside fuzz (fixed seed 0x7527f00d): fake gateway sends random split subagent failures, retries, and malformed saved records without crash, hang, lost text, or secret leak",
+    async () => {
+      const SEED = 0x7527f00d;
+      const MIN_CHUNK_BYTES = 1;
+      const MAX_CHUNK_BYTES = 13;
+      const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
+      const SK_SECRET = "sk-proj-" + "FailFuzzSecret9876543210abcdef";
+      const BEARER_SECRET = "Bearer " + "fail-fuzz-bearer-123456";
+      const SECRET_NEEDLES = ["FailFuzzSecret", "fail-fuzz-bearer-123456"] as const;
+      const UTF8_TOKENS = ["café", "日本語", "naïve-Ω", "e\u0301-λ"] as const;
+      const HTTP_REASONS: Record<number, string> = {
+        200: "OK",
+        400: "Bad Request",
+        401: "Unauthorized",
+        402: "Payment Required",
+        404: "Not Found",
+        500: "Internal Server Error",
+        503: "Service Unavailable",
+      };
+      const PANIC_PATTERN =
+        /\b(panic:|reached unreachable code|integer overflow|index out of bounds|Segmentation fault|AddressSanitizer|ThreadSanitizer)\b/i;
+
+      const mulberry32 = (seed: number): (() => number) => {
+        let state = seed >>> 0;
+        return () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const pick = <T,>(rng: () => number, items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+      const shuffle = <T,>(rng: () => number, items: readonly T[]): T[] => {
+        const copy = [...items];
+        for (let i = copy.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = copy[i]!;
+          copy[i] = copy[j]!;
+          copy[j] = tmp;
+        }
+        return copy;
+      };
+
+      type RawHttpReply = {
+        status: number;
+        headers?: Record<string, string>;
+        body: Buffer;
+        fragment?: boolean;
+      };
+      const sseBody = (events: object[]): Buffer =>
+        Buffer.from(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`, "utf8");
+      const sseReply = (events: object[]): RawHttpReply => ({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+        body: sseBody(events),
+        fragment: true,
+      });
+      const sseTextReply = (text: string): RawHttpReply =>
+        sseReply([
+          { type: "text-delta", id: "answer_1", delta: text },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+          },
+        ]);
+      const sseToolCallReply = (id: string, name: string, input: object): RawHttpReply =>
+        sseReply([
+          { type: "tool-call", toolCallId: id, toolName: name, input },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      const jsonReply = (
+        status: number,
+        value: unknown,
+        headers: Record<string, string> = {},
+        fragment = false,
+      ): RawHttpReply => ({
+        status,
+        headers: { "Content-Type": "application/json", ...headers },
+        body: Buffer.from(JSON.stringify(value), "utf8"),
+        fragment,
+      });
+
+      const decodeChunkedBody = (buf: Buffer): { complete: boolean; body: Buffer; error?: string } => {
+        const parts: Buffer[] = [];
+        let offset = 0;
+        while (offset < buf.length) {
+          const lineEnd = buf.indexOf("\r\n", offset);
+          if (lineEnd < 0) return { complete: false, body: Buffer.alloc(0) };
+          const sizeText = buf.subarray(offset, lineEnd).toString("ascii").split(";")[0]!.trim();
+          const size = Number.parseInt(sizeText, 16);
+          if (!Number.isFinite(size) || size < 0) {
+            return { complete: false, body: Buffer.alloc(0), error: `invalid chunk size: ${sizeText}` };
+          }
+          offset = lineEnd + 2;
+          if (size === 0) {
+            if (offset + 2 <= buf.length && buf[offset] === 0x0d && buf[offset + 1] === 0x0a) {
+              return { complete: true, body: Buffer.concat(parts) };
+            }
+            if (buf.indexOf("\r\n\r\n", offset) < 0) return { complete: false, body: Buffer.alloc(0) };
+            return { complete: true, body: Buffer.concat(parts) };
+          }
+          if (offset + size + 2 > buf.length) return { complete: false, body: Buffer.alloc(0) };
+          parts.push(buf.subarray(offset, offset + size));
+          offset += size + 2;
+        }
+        return { complete: false, body: Buffer.alloc(0) };
+      };
+
+      const startFragmentedGateway = async (
+        trialSeed: number,
+        onChat: (req: GatewayRequest) => RawHttpReply | Promise<RawHttpReply>,
+      ) => {
+        const sockets = new Set<Socket>();
+        const timers = new Set<ReturnType<typeof setTimeout>>();
+        const callbackErrors: string[] = [];
+        let closed = false;
+        let utf8ContinuationSplits = 0;
+        let fragmentCount = 0;
+        let parentSeq = 0;
+        let childSeq = 0;
+        let otherSeq = 0;
+
+        const safeWrite = (socket: Socket, data: Buffer | string): boolean => {
+          if (closed || socket.destroyed || !socket.writable) return false;
+          try {
+            socket.write(data);
+            return true;
+          } catch (err) {
+            callbackErrors.push(`socket write: ${String(err)}`);
+            return false;
+          }
+        };
+
+        const sendReply = (socket: Socket, reply: RawHttpReply, reqRng: () => number): void => {
+          if (closed || socket.destroyed || !socket.writable) return;
+          const reason = HTTP_REASONS[reply.status] ?? "Status";
+          const headerLines = [
+            `HTTP/1.1 ${reply.status} ${reason}`,
+            `Content-Length: ${reply.body.length}`,
+            "Connection: close",
+            ...Object.entries(reply.headers ?? {}).map(([k, v]) => `${k}: ${v}`),
+          ];
+          const head = Buffer.from(`${headerLines.join("\r\n")}\r\n\r\n`, "ascii");
+          if (!reply.fragment || reply.body.length === 0) {
+            if (safeWrite(socket, reply.body.length > 0 ? Buffer.concat([head, reply.body]) : head)) {
+              try {
+                socket.end();
+              } catch (err) {
+                callbackErrors.push(`socket end: ${String(err)}`);
+              }
+            }
+            return;
+          }
+          if (!safeWrite(socket, head)) return;
+          let offset = 0;
+          const step = (): void => {
+            try {
+              if (closed || socket.destroyed || !socket.writable) return;
+              if (offset >= reply.body.length) {
+                socket.end();
+                return;
+              }
+              const span = MAX_CHUNK_BYTES - MIN_CHUNK_BYTES + 1;
+              const size = Math.min(MIN_CHUNK_BYTES + Math.floor(reqRng() * span), reply.body.length - offset);
+              const slice = reply.body.subarray(offset, offset + size);
+              offset += size;
+              fragmentCount += 1;
+              if (offset < reply.body.length && (reply.body[offset]! & 0xc0) === 0x80) {
+                utf8ContinuationSplits += 1;
+              }
+              if (!safeWrite(socket, slice)) return;
+              if (offset >= reply.body.length) {
+                socket.end();
+                return;
+              }
+              const timer = setTimeout(() => {
+                timers.delete(timer);
+                step();
+              }, reqRng() < 0.2 ? 1 : 0);
+              timers.add(timer);
+            } catch (err) {
+              callbackErrors.push(`fragment step: ${String(err)}`);
+            }
+          };
+          step();
+        };
+
+        const server = createServer((socket) => {
+          try {
+            sockets.add(socket);
+            socket.setNoDelay(true);
+            socket.on("close", () => sockets.delete(socket));
+            socket.on("error", (err: NodeJS.ErrnoException) => {
+              if (
+                closed ||
+                err.code === "EPIPE" ||
+                err.code === "ECONNRESET" ||
+                err.code === "ERR_STREAM_DESTROYED"
+              ) {
+                return;
+              }
+              callbackErrors.push(`socket error: ${err.code ?? ""} ${err.message}`);
+            });
+
+            let raw = Buffer.alloc(0);
+            let handled = false;
+            let sentContinue = false;
+            socket.on("data", (chunk: Buffer) => {
+              try {
+                if (closed || handled) return;
+                if (raw.length + chunk.length > MAX_REQUEST_BYTES) {
+                  callbackErrors.push("request exceeded max bytes");
+                  socket.destroy();
+                  return;
+                }
+                raw = Buffer.concat([raw, chunk]);
+                const headerEnd = raw.indexOf("\r\n\r\n");
+                if (headerEnd < 0) return;
+                const headText = raw.subarray(0, headerEnd).toString("latin1");
+                const lines = headText.split("\r\n");
+                const requestLine = (lines[0] ?? "").split(" ");
+                const method = requestLine[0] ?? "";
+                const target = requestLine[1] ?? "/";
+                const pathname = target.split("?")[0] ?? "/";
+                const headers = new Map<string, string>();
+                for (let i = 1; i < lines.length; i += 1) {
+                  const colon = lines[i]!.indexOf(":");
+                  if (colon <= 0) continue;
+                  headers.set(lines[i]!.slice(0, colon).trim().toLowerCase(), lines[i]!.slice(colon + 1).trim());
+                }
+                if (!sentContinue && headers.get("expect")?.toLowerCase() === "100-continue") {
+                  sentContinue = true;
+                  safeWrite(socket, "HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                const bodySlice = raw.subarray(headerEnd + 4);
+                let bodyBuf: Buffer;
+                if (headers.get("transfer-encoding")?.toLowerCase().includes("chunked")) {
+                  const decoded = decodeChunkedBody(bodySlice);
+                  if (decoded.error) {
+                    callbackErrors.push(decoded.error);
+                    handled = true;
+                    sendReply(socket, jsonReply(400, { error: { message: decoded.error } }), mulberry32(trialSeed));
+                    return;
+                  }
+                  if (!decoded.complete) return;
+                  bodyBuf = decoded.body;
+                } else {
+                  const contentLength = Number.parseInt(headers.get("content-length") ?? "0", 10);
+                  if (!Number.isFinite(contentLength) || contentLength < 0) {
+                    callbackErrors.push("invalid content-length");
+                    socket.destroy();
+                    return;
+                  }
+                  if (bodySlice.length < contentLength) return;
+                  bodyBuf = bodySlice.subarray(0, contentLength);
+                }
+
+                handled = true;
+                const dispatch = async (): Promise<void> => {
+                  try {
+                    if (method === "GET" && pathname === "/coding-agent/v1/models") {
+                      otherSeq += 1;
+                      sendReply(
+                        socket,
+                        jsonReply(200, { data: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }),
+                        mulberry32((trialSeed ^ Math.imul(0x20000 + otherSeq, 0x9e3779b1)) >>> 0),
+                      );
+                      return;
+                    }
+                    if (method !== "POST") {
+                      otherSeq += 1;
+                      sendReply(
+                        socket,
+                        { status: 404, headers: { "Content-Type": "text/plain" }, body: Buffer.from("not found") },
+                        mulberry32((trialSeed ^ Math.imul(0x20000 + otherSeq, 0x9e3779b1)) >>> 0),
+                      );
+                      return;
+                    }
+                    const rawBody = bodyBuf.toString("utf8");
+                    if (rawBody.includes('"permission_decision"')) {
+                      otherSeq += 1;
+                      sendReply(
+                        socket,
+                        sseToolCallReply("perm_fuzz", "permission_decision", {
+                          risk: "low",
+                          decision: "clear",
+                          rationale: "fuzz fixture",
+                        }),
+                        mulberry32((trialSeed ^ Math.imul(0x30000 + otherSeq, 0x9e3779b1)) >>> 0),
+                      );
+                      return;
+                    }
+                    if (rawBody.includes(TITLE_GENERATION_MARKER)) {
+                      otherSeq += 1;
+                      sendReply(
+                        socket,
+                        sseTextReply("Fuzz Title"),
+                        mulberry32((trialSeed ^ Math.imul(0x40000 + otherSeq, 0x9e3779b1)) >>> 0),
+                      );
+                      return;
+                    }
+                    const parsed = JSON.parse(rawBody) as GatewayRequest;
+                    const seqKey = isAnySubagent(parsed) ? 0x10000 + (childSeq += 1) : (parentSeq += 1);
+                    const reqRng = mulberry32((trialSeed ^ Math.imul(seqKey, 0x9e3779b1)) >>> 0);
+                    const reply = await onChat(parsed);
+                    sendReply(socket, reply, reqRng);
+                  } catch (err) {
+                    callbackErrors.push(`dispatch: ${String(err)}`);
+                    sendReply(socket, jsonReply(500, { error: { message: "fixture error" } }), mulberry32(trialSeed));
+                  }
+                };
+                void dispatch();
+              } catch (err) {
+                callbackErrors.push(`socket data: ${String(err)}`);
+              }
+            });
+          } catch (err) {
+            callbackErrors.push(`connection: ${String(err)}`);
+          }
+        });
+        server.on("error", (err) => callbackErrors.push(`server error: ${err.message}`));
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        server.unref();
+        const port = (server.address() as AddressInfo).port;
+        return {
+          baseUrl: `http://127.0.0.1:${port}`,
+          chatUrl: `http://127.0.0.1:${port}/v4/ai/language-model`,
+          callbackErrors,
+          utf8ContinuationSplits: () => utf8ContinuationSplits,
+          fragmentCount: () => fragmentCount,
+          stop: (): Promise<void> => {
+            if (closed) return Promise.resolve();
+            closed = true;
+            for (const timer of timers) clearTimeout(timer);
+            timers.clear();
+            for (const socket of sockets) socket.destroy();
+            sockets.clear();
+            return new Promise<void>((resolve) => {
+              try {
+                server.close(() => resolve());
+              } catch {
+                resolve();
+              }
+            });
+          },
+        };
+      };
+
+      const collectFiles = (dir: string): string[] => {
+        const out: string[] = [];
+        if (!existsSync(dir)) return out;
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) out.push(...collectFiles(full));
+          else if (entry.isFile()) out.push(full);
+        }
+        return out;
+      };
+
+      const assertNoSecrets = (text: string, label: string): void => {
+        for (const needle of SECRET_NEEDLES) {
+          expect(text, `${label}: leaked ${needle}`).not.toContain(needle);
+        }
+      };
+
+      const assertNoSecretsInFiles = (
+        roots: string[],
+        label: string,
+        patchedLog?: { path: string; marker: string },
+      ): void => {
+        for (const root of roots) {
+          for (const file of collectFiles(root)) {
+            const content = readFileSync(file, "utf8");
+            if (patchedLog && file === patchedLog.path) {
+              for (const [idx, line] of content.split("\n").entries()) {
+                if (!line.trim()) continue;
+                let scrubbed = line;
+                try {
+                  const rec = JSON.parse(line) as {
+                    kind?: string;
+                    data?: { failure?: string };
+                    state?: { children?: Array<{ finish_data?: { failure?: string } }> };
+                  };
+                  if (rec.kind === "child_finished" && String(rec.data?.failure ?? "").includes(patchedLog.marker)) {
+                    rec.data = { ...rec.data, failure: "<patched>" };
+                    scrubbed = JSON.stringify(rec);
+                  } else if (rec.kind === "snapshot" && Array.isArray(rec.state?.children)) {
+                    // session_manager snapshots raw child finish_data verbatim; check every other field.
+                    rec.state.children = rec.state.children.map((child) =>
+                      String(child.finish_data?.failure ?? "").includes(patchedLog.marker)
+                        ? { ...child, finish_data: { ...child.finish_data, failure: "<patched>" } }
+                        : child,
+                    );
+                    scrubbed = JSON.stringify(rec);
+                  }
+                } catch {
+                  // Fall through and scan the raw line.
+                }
+                assertNoSecrets(scrubbed, `${label} ${file}:${idx + 1}`);
+              }
+              continue;
+            }
+            assertNoSecrets(content, `${label} ${file}`);
+          }
+        }
+      };
+
+      const assertCleanProcess = (res: Awaited<ReturnType<typeof runFx>>, label: string): void => {
+        expect(res.timedOut, `${label}: timed out\n${res.stderr}`).toBe(false);
+        expect(res.signal, `${label}: signal ${res.signal}\n${res.stderr}`).toBeNull();
+        expect(res.code, `${label}: exit ${res.code}\n${res.stderr}`).toBe(0);
+        expect(`${res.stdout}\n${res.stderr}`, `${label}: panic/unreachable`).not.toMatch(PANIC_PATTERN);
+        assertNoSecrets(res.stdout, `${label} stdout`);
+        assertNoSecrets(res.stderr, `${label} stderr`);
+      };
+
+      const rootRng = mulberry32(SEED);
+      const httpStatuses = shuffle(rootRng, [401, 402, 400] as const);
+      const retryAfterValues = shuffle(rootRng, ["0", "1"] as const);
+      const stopKinds = shuffle(rootRng, ["empty_reply", "malformed_tool_call", "step_limit"] as const);
+      const badRecoveredValues = shuffle(rootRng, ["yes", 123] as const);
+      type TrialSpec =
+        | { kind: "persist_fail"; status: number }
+        | { kind: "retry_recover"; retryAfter: string }
+        | { kind: "clean" }
+        | { kind: "non_provider_stop"; stopKind: "empty_reply" | "malformed_tool_call" | "step_limit" }
+        | { kind: "patched_resume"; status: number; badRecovered: "yes" | 123 };
+
+      const trials = shuffle<TrialSpec>(rootRng, [
+        { kind: "persist_fail", status: httpStatuses[0]! },
+        { kind: "persist_fail", status: httpStatuses[1]! },
+        { kind: "retry_recover", retryAfter: retryAfterValues[0]! },
+        { kind: "retry_recover", retryAfter: retryAfterValues[1]! },
+        { kind: "clean" },
+        { kind: "non_provider_stop", stopKind: stopKinds[0]! },
+        { kind: "non_provider_stop", stopKind: stopKinds[1]! },
+        { kind: "non_provider_stop", stopKind: stopKinds[2]! },
+        { kind: "patched_resume", status: httpStatuses[2]!, badRecovered: badRecoveredValues[0]! },
+        { kind: "patched_resume", status: httpStatuses[0]!, badRecovered: badRecoveredValues[1]! },
+      ]);
+
+      let totalUtf8ContinuationSplits = 0;
+      let totalFragments = 0;
+
+      for (let trial = 0; trial < trials.length; trial += 1) {
+        const spec = trials[trial]!;
+        const trialSeed = (SEED ^ Math.imul(trial + 1, 0x85ebca6b)) >>> 0;
+        const trialRng = mulberry32(trialSeed);
+        const tag = `trial=${trial} kind=${spec.kind}`;
+        const utf8A = pick(trialRng, UTF8_TOKENS);
+        const utf8B = pick(trialRng, UTF8_TOKENS);
+        const secretPair = trialRng() < 0.5 ? [SK_SECRET, BEARER_SECRET] : [BEARER_SECRET, SK_SECRET];
+        const sentinel = `FAIL_FUZZ_KEEP_${trial}`;
+        const utf8Payload = `${utf8A}-${sentinel}-${utf8B}`;
+        const dangerMarker = `fuzzdanger${trial}`;
+        const patchedMarker = `fuzzpatched${trial}`;
+
+        const home = realpathSync(createIsolatedTestHome());
+        const fxHome = join(home, ".fx");
+        const workspace = join(home, "workspace");
+        mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+        mkdirSync(workspace, { recursive: true, mode: 0o700 });
+        const settings: Record<string, unknown> = {
+          model: MODEL,
+          auto_upgrade: false,
+          ...(spec.kind === "non_provider_stop" && spec.stopKind === "step_limit" ? { max_agent_steps: 3 } : {}),
+        };
+        writeFileSync(join(fxHome, "settings.json"), `${JSON.stringify(settings)}\n`, { mode: 0o600 });
+        if (spec.kind === "non_provider_stop" && spec.stopKind === "step_limit") {
+          writeFileSync(join(workspace, "item.txt"), "ok\n");
+        }
+
+        const abort = new AbortController();
+        let proxy: WatchProxy | null = null;
+        let gateway: Awaited<ReturnType<typeof startFragmentedGateway>> | null = null;
+
+        let childTries = 0;
+        let report: SubagentReport | null = null;
+        let liveStatus = "";
+        let resumeStatus = "";
+        const liveUpdates: string[] = [];
+        const resumeUpdates: string[] = [];
+        const resumePrompt = `FUZZ_RESUME_CHECK_${trial}`;
+
+        try {
+          proxy = await WatchProxy.start();
+          gateway = await startFragmentedGateway(trialSeed, async (req) => {
+            if (isSubagent(req, "worker")) {
+              childTries += 1;
+              switch (spec.kind) {
+                case "persist_fail": {
+                  await waitForCondition(
+                    () => {
+                      if (!existsSync(join(fxHome, "sessions", "v2"))) return false;
+                      try {
+                        return committedRootTurns(home) >= 1;
+                      } catch {
+                        return false;
+                      }
+                    },
+                    10_000,
+                    15,
+                    abort.signal,
+                  );
+                  const msg = `fuzz ${utf8A} \u001b[31m${dangerMarker}\u001b[0m ${secretPair[0]}\r\n- forged ${secretPair[1]} tail`;
+                  return jsonReply(spec.status, { error: { message: msg } }, {}, true);
+                }
+                case "retry_recover":
+                  if (childTries === 1) {
+                    return jsonReply(
+                      503,
+                      { error: { message: `transient ${utf8A} 503` } },
+                      { "Retry-After": spec.retryAfter },
+                      true,
+                    );
+                  }
+                  return sseTextReply(utf8Payload);
+                case "clean":
+                  return sseTextReply(utf8Payload);
+                case "non_provider_stop":
+                  if (spec.stopKind === "step_limit") {
+                    return sseToolCallReply(`step_read_${childTries}`, "read_file", { path: "item.txt" });
+                  }
+                  if (spec.stopKind === "empty_reply") {
+                    return sseReply([{ type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" } }]);
+                  }
+                  return sseReply([{ type: "finish", finishReason: { unified: "error", raw: "MALFORMED_FUNCTION_CALL" } }]);
+                case "patched_resume":
+                  return jsonReply(spec.status, { error: { message: `initial failure ${trial}` } }, {}, true);
+              }
+            }
+
+            const latest = userTexts(req).at(-1) ?? "";
+            if (latest.includes(resumePrompt)) {
+              resumeUpdates.push(...extractContextUpdates(req));
+              if (hasToolResult(req, "status_resume")) {
+                resumeStatus = parseToolResultText(toolResultOutput(req, "status_resume"));
+                return sseTextReply(`FUZZ_RESUME_DONE_${trial}`);
+              }
+              return sseToolCallReply("status_resume", "subagent", { request: { action: "status" } });
+            }
+            if (hasToolResult(req, "status_live")) {
+              liveStatus = parseToolResultText(toolResultOutput(req, "status_live"));
+              return sseTextReply(`FUZZ_LIVE_DONE_${trial}`);
+            }
+            const rep = latestReport(req);
+            if (rep?.agent === "worker") {
+              report = rep;
+              if (spec.kind === "persist_fail") {
+                liveUpdates.push(...extractContextUpdates(req));
+                return sseToolCallReply("status_live", "subagent", { request: { action: "status" } });
+              }
+              return sseTextReply(`FUZZ_REPORT_DONE_${trial}`);
+            }
+            if (hasToolResult(req, "start_worker")) {
+              return sseTextReply(`FUZZ_DELEGATED_${trial}`);
+            }
+            return sseToolCallReply("start_worker", "subagent", {
+              request: { action: "message", agent: "worker", message: `FUZZ_TASK_${trial} ${utf8B}` },
+            });
+          });
+
+          const env: Record<string, string | undefined> = {
+            HOME: home,
+            FX_HOME: fxHome,
+            TMPDIR: home,
+            AI_GATEWAY_API_KEY: GATEWAY_KEY,
+            VERCEL_OIDC_TOKEN: undefined,
+            VERCEL_TOKEN: undefined,
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_HERDR: "0",
+            FX_E2E_DISABLE_DOTENV: "1",
+            FX_MODEL: MODEL,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+            HTTPS_PROXY: proxy.url,
+            HTTP_PROXY: proxy.url,
+            https_proxy: undefined,
+            http_proxy: undefined,
+            ALL_PROXY: undefined,
+            all_proxy: undefined,
+            NO_PROXY: undefined,
+            no_proxy: undefined,
+          };
+
+          const first = await runFx(["ask", "--json", "--full-access", `Run outside fuzz ${trial}.`], {
+            cwd: workspace,
+            env,
+            timeoutMs: TIMEOUT,
+          });
+          expect(proxy.tried, `${tag}: WatchProxy hits`).toEqual([]);
+          expect(gateway.callbackErrors, `${tag}: gateway callback errors`).toEqual([]);
+          assertCleanProcess(first, tag);
+          const sessionId = JSON.parse(first.stdout).session_id as string;
+          expect(typeof sessionId, tag).toBe("string");
+          const finished = finishesForAgent(home, sessionId, "worker").at(-1);
+
+          switch (spec.kind) {
+            case "persist_fail": {
+              expect(childTries, tag).toBe(1);
+              expect(finished?.outcome, tag).toBe("failed");
+              expect(String(finished?.data?.failure ?? ""), tag).toContain(`HTTP ${spec.status}`);
+              expect(liveStatus, tag).toContain("worker");
+              expect(liveStatus, tag).toContain("last work failed (");
+              expect(liveStatus, tag).toContain(`HTTP ${spec.status}`);
+              expect(liveStatus, tag).not.toMatch(/[\u0000-\u001f\u007f]/);
+              expect(liveStatus, tag).not.toContain("\u001b");
+              expect(liveStatus, tag).not.toContain("\r");
+              expect(liveStatus, tag).not.toContain("\n- forged");
+              assertNoSecrets(liveStatus, `${tag} status`);
+
+              // R4.4: teamNote stays a fixed summary and omits untrusted failure text.
+              const rosterText = liveUpdates.filter((u) => u.includes("worker")).join("\n");
+              expect(rosterText, tag).toContain("worker: idle, last work failed.");
+              expect(rosterText, tag).not.toContain(`HTTP ${spec.status}`);
+              expect(rosterText, tag).not.toContain(dangerMarker);
+              expect(rosterText, tag).not.toContain("forged");
+              expect(rosterText, tag).not.toContain("\u001b");
+              expect(rosterText, tag).not.toContain("\r");
+              expect(rosterText, tag).not.toContain("\n- forged");
+              assertNoSecrets(rosterText, `${tag} teamNote`);
+
+              expect(report, tag).not.toBeNull();
+              expect(report!.outcome, tag).toBe("failed");
+              assertNoSecrets(String(report!.output ?? ""), `${tag} report.output`);
+              expect(String(report!.output ?? ""), tag).not.toContain("\u001b");
+              expectSummaryNext(report!.next, "worker");
+              assertNoSecretsInFiles([fxHome, workspace], tag);
+              break;
+            }
+            case "retry_recover": {
+              expect(childTries, tag).toBe(2);
+              expect(report, tag).not.toBeNull();
+              expect(report!.outcome, tag).toBe("completed");
+              expect(String(report!.output ?? ""), tag).toContain(sentinel);
+              expect(String(report!.output ?? ""), tag).toContain(utf8Payload);
+              expect(finished?.outcome, tag).toBe("ok");
+              expect(finished?.data?.recovered, tag).toBe(true);
+              expectSummaryNext(report!.next, "worker");
+              assertNoSecretsInFiles([fxHome, workspace], tag);
+              break;
+            }
+            case "clean": {
+              expect(childTries, tag).toBe(1);
+              expect(report, tag).not.toBeNull();
+              expect(report!.outcome, tag).toBe("completed");
+              expect(String(report!.output ?? ""), tag).toContain(sentinel);
+              expect(String(report!.output ?? ""), tag).toContain(utf8Payload);
+              expect(report!.next, tag).toBe(`worker ${GENERIC_NEXT_SUFFIX}`);
+              expect(finished?.outcome, tag).toBe("ok");
+              expect(finished?.data?.recovered, tag).toBeUndefined();
+              assertNoSecretsInFiles([fxHome, workspace], tag);
+              break;
+            }
+            case "non_provider_stop": {
+              expect(childTries, tag).toBeGreaterThanOrEqual(2);
+              expect(finished?.outcome, tag).toBe("failed");
+              expect(String(finished?.data?.failure ?? ""), tag).toContain(spec.stopKind);
+              expect(report, tag).not.toBeNull();
+              expect(report!.outcome, tag).toBe("failed");
+              expect(String(report!.output ?? "").split("\n")[0] ?? "", tag).toContain(spec.stopKind);
+              expectSummaryNext(report!.next, "worker");
+              assertNoSecretsInFiles([fxHome, workspace], tag);
+              break;
+            }
+            case "patched_resume": {
+              expect(finished?.outcome, tag).toBe("failed");
+              assertNoSecretsInFiles([fxHome, workspace], `${tag}:before-patch`);
+              const rawFailure = `HTTP ${spec.status} ${patchedMarker} ${utf8A} ${secretPair[0]} ${secretPair[1]} \u001b[31m${dangerMarker}\u001b[0m\r\n- fake`;
+              let patched = false;
+              rebuildLog(home, sessionId, (line) => {
+                if (line.kind !== "child_finished") return line;
+                const parsed = typeof line.data === "string" ? JSON.parse(line.data) : { ...(line.data ?? {}) };
+                parsed.failure = rawFailure;
+                parsed.recovered = spec.badRecovered;
+                patched = true;
+                return { ...line, data: typeof line.data === "string" ? JSON.stringify(parsed) : parsed };
+              });
+              expect(patched, tag).toBe(true);
+
+              const resumed = await runFx(["ask", "--json", "--full-access", "--resume", sessionId, resumePrompt], {
+                cwd: workspace,
+                env,
+                timeoutMs: TIMEOUT,
+              });
+              expect(proxy.tried, `${tag}:resume WatchProxy hits`).toEqual([]);
+              expect(gateway.callbackErrors, `${tag}:resume gateway callback errors`).toEqual([]);
+              assertCleanProcess(resumed, `${tag}:resume`);
+
+              // childFromFolded rejects FinishData when `recovered` is not a boolean,
+              // leaving the malformed child out of the active roster fail-closed.
+              expect(resumeStatus, tag).toBe("No subagents yet.");
+              expect(resumeStatus, tag).not.toMatch(/[\u0000-\u001f\u007f]/);
+              assertNoSecrets(resumeStatus, `${tag}:resume status`);
+
+              const allResumeUpdates = resumeUpdates.join("\n");
+              expect(allResumeUpdates, tag).not.toContain(`HTTP ${spec.status}`);
+              expect(allResumeUpdates, tag).not.toContain(patchedMarker);
+              expect(allResumeUpdates, tag).not.toContain(dangerMarker);
+              expect(allResumeUpdates, tag).not.toContain("fake");
+              expect(allResumeUpdates, tag).not.toContain("\u001b");
+              expect(allResumeUpdates, tag).not.toContain("\r");
+              expect(allResumeUpdates, tag).not.toContain("\n- fake");
+              assertNoSecrets(allResumeUpdates, `${tag}:resume context updates`);
+
+              const parentLogPath = join(fxHome, "sessions", "v2", sessionId, "log.jsonl");
+              assertNoSecretsInFiles([fxHome, workspace], `${tag}:resume`, {
+                path: parentLogPath,
+                marker: patchedMarker,
+              });
+              break;
+            }
+          }
+
+          totalUtf8ContinuationSplits += gateway.utf8ContinuationSplits();
+          totalFragments += gateway.fragmentCount();
+        } finally {
+          abort.abort();
+          await gateway?.stop();
+          proxy?.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      expect(totalFragments).toBeGreaterThan(100);
+      expect(totalUtf8ContinuationSplits).toBeGreaterThan(0);
+    },
+    TIMEOUT * 3,
+  );
 });
