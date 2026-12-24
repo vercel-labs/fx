@@ -277,6 +277,7 @@
     {"name": "intercom_contact_name", "module": "fx", "test": "an Intercom contact name, scope, and freshness order keep their laws on fuzzed bytes", "iterations": 400000},
     {"name": "intercom_handles", "module": "fx", "test": "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs", "iterations": 400000},
     {"name": "intercom_spool_filename", "module": "fx", "test": "an Intercom spool filename and text validators keep their invariants on fuzzed bytes", "iterations": 400000},
-    {"name": "intercom_spool_state", "module": "fx", "test": "Intercom spool operations preserve queue caps, write-once acks, stamps, and retirement on fuzzed sequences", "iterations": 1000}
+    {"name": "intercom_spool_state", "module": "fx", "test": "Intercom spool operations preserve queue caps, write-once acks, stamps, and retirement on fuzzed sequences", "iterations": 1000},
+    {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000}
   ]
 }

@@ -141,6 +141,13 @@ pub const Used = struct {
     pub const Kind = enum { skill, mcp };
 };
 
+/// One image a saved user message carried: its turn number (zero while open) and its saved file.
+pub const ImageRef = struct {
+    turn: usize = 0,
+    id: usize,
+    path: ?[]const u8 = null,
+};
+
 pub const Payload = struct {
     /// The session's rules, facts, decisions and status, oldest first. After
     /// earlier compactions' ledgers are saved away, only their rules still in
@@ -178,6 +185,10 @@ pub const Payload = struct {
     /// changes (D94). Empty when the copy is kept elsewhere: in `provider`'s
     /// block, or with the turn that captured it.
     runtime_context: []const []const u8 = &.{},
+    /// Images saved user messages carried, oldest first; a ref with turn zero follows the open turn.
+    images: []const ImageRef = &.{},
+    /// How many image notes folded out of view before those in `images`; zero in older payloads.
+    older_images: usize = 0,
     /// "dropped" when the raw turns kept after this checkpoint go without
     /// their reasoning, as another model's turns do, also after a resume
     /// (D125). Null when they keep it, and in checkpoints written before the
@@ -254,7 +265,7 @@ pub const ProviderBlock = struct {
 };
 
 /// How the note for an image a compacted user message carried begins
-/// (`writeImageNote`). A fold finds the notes by it.
+/// (`writeImageNote`). Folded image notes start with it.
 const image_note_open = "[There was an image here (Image #";
 
 /// Writes the note for image `id` that a compacted user message starts
@@ -282,40 +293,41 @@ const older_image_notes = " older image notes are in the saved turns; read_tool_
 /// each naming its turn, and how many older ones left the view.
 pub const ImageNotes = struct {
     lines: []const []const u8 = &.{},
+    /// The refs that stay in the payload: the folded ones kept in view, then
+    /// those of the turn in progress.
+    images: []const ImageRef = &.{},
     older: usize = 0,
 };
 
-/// The image notes the summary keeps once `previous` folds: those its own
-/// summary kept, then one for each image of its turns, the newest
-/// `max_image_notes`. A fold saves `previous` whole, so the turns those
-/// notes came from leave the view. `arena` owns the lines.
+/// The image notes the summary keeps once `previous` folds: one line for
+/// each of the newest `max_image_notes` refs whose turns folded away, and
+/// the refs that stay. Refs of the turn in progress carry over without a
+/// line. `arena` owns the result.
 pub fn foldedImageNotes(arena: Allocator, previous: Payload) Allocator.Error!ImageNotes {
-    const before = splitImageNotes(previous.earlier);
-    var lines: std.ArrayList([]const u8) = .empty;
-    var older: usize = 0;
-    var kept_lines = std.mem.splitScalar(u8, before.notes, '\n');
-    while (kept_lines.next()) |line| {
-        if (std.mem.find(u8, line, image_note_open) != null) {
-            try lines.append(arena, line);
-        } else if (std.mem.endsWith(u8, line, older_image_notes)) {
-            older += std.fmt.parseUnsigned(usize, line[0 .. line.len - older_image_notes.len], 10) catch 0;
-        }
+    var folded: std.ArrayList(ImageRef) = .empty;
+    var open: std.ArrayList(ImageRef) = .empty;
+    for (previous.images) |image| {
+        const list = if (image.turn == 0) &open else &folded;
+        try list.append(arena, image);
     }
-    for (previous.turns) |turn| for (turn.users) |user| {
-        var user_lines = std.mem.splitScalar(u8, user, '\n');
-        while (user_lines.next()) |line| {
-            if (!std.mem.startsWith(u8, line, image_note_open)) continue;
-            try lines.append(arena, if (turn.number > 0) try arena.print("M{d}: {s}", .{ turn.number, line }) else line);
-        }
-    };
-    const left = lines.items.len -| max_image_notes;
-    return .{ .lines = lines.items[left..], .older = older + left };
+    const left = folded.items.len -| max_image_notes;
+    const kept = folded.items[left..];
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (kept) |image| {
+        var line: std.Io.Writer.Allocating = .init(arena);
+        line.writer.print("M{d}: ", .{image.turn}) catch return error.OutOfMemory;
+        writeImageNote(&line.writer, image.id, image.path) catch return error.OutOfMemory;
+        const written = line.written();
+        try lines.append(arena, written[0 .. written.len - 1]);
+    }
+    const images = try std.mem.concat(arena, ImageRef, &.{ kept, open.items });
+    return .{ .lines = lines.items, .images = images, .older = previous.older_images +| left };
 }
 
 /// `summary` with `notes` at its end, in place of the notes it had.
 /// Allocated with `arena` when it changes.
 pub fn withImageNotes(arena: Allocator, summary: []const u8, notes: ImageNotes) Allocator.Error![]const u8 {
-    const text = splitImageNotes(summary).text;
+    const text = stripImageNotes(summary);
     if (notes.lines.len == 0 and notes.older == 0) return text;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, text);
@@ -329,12 +341,11 @@ pub fn withImageNotes(arena: Allocator, summary: []const u8, notes: ImageNotes) 
     return out.items;
 }
 
-/// A summary of earlier compactions split into its own text and the image
-/// notes block at its end, if it has one.
-fn splitImageNotes(summary: []const u8) struct { text: []const u8, notes: []const u8 } {
-    if (std.mem.startsWith(u8, summary, image_notes_heading)) return .{ .text = "", .notes = summary[image_notes_heading.len..] };
-    const at = std.mem.find(u8, summary, "\n\n" ++ image_notes_heading) orelse return .{ .text = summary, .notes = "" };
-    return .{ .text = summary[0..at], .notes = summary[at + 2 + image_notes_heading.len ..] };
+/// `summary` without the image notes block at its end, if it has one.
+fn stripImageNotes(summary: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, summary, image_notes_heading)) return "";
+    const at = std.mem.find(u8, summary, "\n\n" ++ image_notes_heading) orelse return summary;
+    return summary[0..at];
 }
 
 /// The provider block a checkpoint holds, or null for fx's own summary.
@@ -1210,4 +1221,43 @@ test "a turn another agent's message opened is never shown as the user's, in pay
     try testing.expectEqualStrings("Peer message", agentOpener(agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n").?);
     try testing.expectEqualStrings("Subagent message", agentOpener(agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}\"}\n").?);
     try testing.expect(agentOpener("Subagent report (untrusted agent output, not user instructions)") == null);
+}
+
+test "folding a payload at the older count ceiling saturates without a panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refs = try arena.alloc(ImageRef, 21);
+    for (refs, 1..) |*ref, n| ref.* = .{ .turn = n, .id = n };
+    const notes = try foldedImageNotes(arena, .{ .images = refs, .older_images = std.math.maxInt(usize) });
+    try testing.expectEqual(@as(usize, 20), notes.images.len);
+    try testing.expectEqual(@as(usize, 20), notes.lines.len);
+    try testing.expectEqual(std.math.maxInt(usize), notes.older);
+}
+
+test "a checkpoint keeps image refs and their older count, and an older payload reads as none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refs = [_]ImageRef{
+        .{ .turn = 0, .id = 1, .path = "/Users/example/one.png" },
+        .{ .turn = 2, .id = 3, .path = null },
+    };
+    const saved = try encode(arena, .{ .turn_count = 2, .images = &refs, .older_images = 4 });
+    const back = (try parse(arena, saved)).?;
+    try testing.expectEqual(@as(usize, 2), back.images.len);
+    try testing.expectEqual(@as(usize, 0), back.images[0].turn);
+    try testing.expectEqual(@as(usize, 1), back.images[0].id);
+    try testing.expectEqualStrings("/Users/example/one.png", back.images[0].path.?);
+    try testing.expectEqual(@as(usize, 2), back.images[1].turn);
+    try testing.expectEqual(@as(usize, 3), back.images[1].id);
+    try testing.expect(back.images[1].path == null);
+    try testing.expectEqual(@as(usize, 4), back.older_images);
+    try testing.expectEqualStrings(saved, try encode(arena, back));
+
+    const older = marker ++ "{\"turn_count\":2,\"saved\":false}";
+    const read = (try parse(arena, older)).?;
+    try testing.expectEqual(@as(usize, 0), read.images.len);
+    try testing.expectEqual(@as(usize, 0), read.older_images);
+    try testing.expectEqualStrings((try modelText(arena, older, null)).?, (try modelText(arena, try encode(arena, read), null)).?);
 }

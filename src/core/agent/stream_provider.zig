@@ -36,6 +36,8 @@ pub const ToolStartCallback = *const fn (
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
+    /// A piece of the reply's text. An empty one says that a text part starts,
+    /// where the provider marks it.
     content_delta: []const u8,
     reasoning_delta: []const u8,
     tool_started: struct {
