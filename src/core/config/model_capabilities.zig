@@ -315,25 +315,42 @@ test "empty length retry limit stays inside a known context window" {
 /// The output limit for the rest of a turn after a reply was cut off, or null
 /// to keep the limit the request had. Only an unset limit goes up, when the
 /// provider's own default ran out; a catalog limit or fx's full-window bound
-/// already starts at the safe ceiling and stays.
-pub fn cutReplyOutputTokens(capabilities: Capabilities) ?u32 {
+/// already starts at the safe ceiling and stays. When the cut reply already
+/// produced more output tokens than the fallback, leave the limit unset so a
+/// retry never caps output below what the provider already returned
+/// (`tests/tla/agent_runtime/OutputLimit.tla` NeverLowerBelowObserved).
+pub fn cutReplyOutputTokens(capabilities: Capabilities, observed_output_tokens: ?u64) ?u32 {
     if (capabilities.max_output_tokens != null) return null;
-    return emptyLengthRetryOutputTokens(capabilities);
+    const limit = emptyLengthRetryOutputTokens(capabilities) orelse return null;
+    if (observed_output_tokens) |observed| {
+        if (observed > @as(u64, limit)) return null;
+    }
+    return limit;
 }
 
 test "a cut reply raises only an unset limit" {
-    const cases = [_]struct { capabilities: Capabilities, expected: ?u32 }{
+    const cases = [_]struct { capabilities: Capabilities, observed: ?u64 = null, expected: ?u32 }{
         .{ .capabilities = .{}, .expected = 65_536 },
         .{ .capabilities = .{ .context_window = 1_000_000 }, .expected = 65_536 },
         .{ .capabilities = .{ .context_window = 400_000 }, .expected = 50_000 },
+        .{ .capabilities = .{ .context_window = 7 }, .expected = null },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 0, .expected = 32_000 },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 1_000, .expected = 32_000 },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 32_000, .expected = 32_000 },
+        .{ .capabilities = .{ .context_window = 256_000 }, .observed = 32_001, .expected = null },
+        .{ .capabilities = .{ .catalog_listed = true, .context_window = 1_000_000 }, .observed = 65_536, .expected = 65_536 },
+        .{ .capabilities = .{ .catalog_listed = true, .context_window = 1_000_000 }, .observed = 65_537, .expected = null },
+        .{ .capabilities = .{ .catalog_listed = true, .context_window = 1_000_000 }, .observed = 90_000, .expected = null },
+        .{ .capabilities = .{}, .observed = @as(u64, std.math.maxInt(u32)) + 1, .expected = null },
+        .{ .capabilities = .{}, .observed = std.math.maxInt(u64), .expected = null },
         .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = null },
         .{ .capabilities = .{ .context_window = 400_000, .max_output_tokens = 400_000 }, .expected = null },
         .{ .capabilities = .{ .context_window = 131_072, .max_output_tokens = 131_072 }, .expected = null },
-        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 64_000 }, .expected = null },
-        .{ .capabilities = .{ .max_output_tokens = 8_192 }, .expected = null },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 64_000 }, .observed = 1_000, .expected = null },
+        .{ .capabilities = .{ .max_output_tokens = 8_192 }, .observed = 50_000, .expected = null },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.expected, cutReplyOutputTokens(case.capabilities));
+        try std.testing.expectEqual(case.expected, cutReplyOutputTokens(case.capabilities, case.observed));
     }
 }
 
@@ -374,9 +391,9 @@ test "full-window output fallback allows 65536 tokens while staying inside one e
     try std.testing.expectEqual(@as(?u32, 32_768), requestOutputTokens(.{ .context_window = 262_144, .max_output_tokens = 262_144 }));
     try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{}));
     try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
-    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{}));
-    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000 }));
-    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{}, null));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000 }, null));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, null));
 }
 
 test "request output limit raises full-window bound to 125000 only with full_window_long_decode at or above 1M" {
@@ -412,8 +429,8 @@ test "request output limit raises full-window bound to 125000 only with full_win
         try std.testing.expectEqual(case.expected, requestOutputTokens(case.capabilities));
     }
     // Cut-reply retries without an advertised limit remain bounded at 65,536.
-    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000, .full_window_long_decode = true }));
-    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000, .full_window_long_decode = true }, null));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, null));
 }
 
 /// Whether a model's levels can refuse `effort`. The default effort names no

@@ -515,6 +515,15 @@ fn finish(alloc: Allocator, request: Request, sent: Sent) !Outcome {
             usage.reasoning_tokens,
         },
     );
+    if (completion.finish_reason != .stop) {
+        const detail = if (completion.finish_reason) |reason| reason.label() else "missing";
+        debug_trace.logf(
+            "session",
+            "event=title_generation result=unavailable reason=unsanitizable finish_reason={s}",
+            .{detail},
+        );
+        return .{ .unavailable = .{ .reason = .unsanitizable, .detail = detail } };
+    }
     const content = completion.content orelse return .{ .unavailable = .{ .reason = .empty_content } };
     const sanitized = try sanitizeGeneratedTitle(alloc, content);
     if (sanitized == null) {
@@ -1127,6 +1136,56 @@ test "run treats unsanitizable output as unavailable" {
             return error.TestExpectedUnavailable;
         },
         .unavailable => |failure| try std.testing.expectEqual(FailureReason.unsanitizable, failure.reason),
+    }
+}
+
+test "run rejects completions whose finish_reason is not stop" {
+    const reasons = [_]?types.ProviderFinishReason{
+        .length,
+        .content_filter,
+        .tool_calls,
+        .provider_error,
+        .other,
+        null,
+    };
+    const expected_details = [_][]const u8{
+        "length",
+        "content-filter",
+        "tool-calls",
+        "error",
+        "other",
+        "missing",
+    };
+    for (reasons, expected_details) |reason, expected_detail| {
+        const Holder = struct {
+            fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+                const ptr: *const ?types.ProviderFinishReason = @ptrCast(@alignCast(raw.?));
+                try request.admission.admit();
+                return .{ .completed = .{ .completion = .{
+                    .content = "Partial Title",
+                    .finish_reason = ptr.*,
+                }, .ownership = .borrowed } };
+            }
+        };
+        var current = reason;
+        var cancelled = std.atomic.Value(bool).init(false);
+        const outcome = try run(std.testing.allocator, .{
+            .stream_provider = .{ .context = &current, .stream_fn = Holder.stream },
+            .model = "test/title",
+            .api_key = "key",
+            .prompt_excerpt = "fix the renderer",
+            .cancel_flag = &cancelled,
+        });
+        switch (outcome) {
+            .generated => |title| {
+                std.testing.allocator.free(title);
+                return error.TestExpectedUnavailable;
+            },
+            .unavailable => |failure| {
+                try std.testing.expectEqual(FailureReason.unsanitizable, failure.reason);
+                try std.testing.expectEqualStrings(expected_detail, failure.detail);
+            },
+        }
     }
 }
 

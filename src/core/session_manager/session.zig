@@ -518,7 +518,10 @@ pub const Session = struct {
                 try session.checkBlobRefs(live, bodies);
                 try session.writeBodies(live, bodies, ts, .host);
                 try session.maybeSnapshot(live, bodies, ts);
-                if (needsSync(bodies)) sync_through.* = session.state.last_seq;
+                // `writeBodies` already folded `bodies`, so `open_turn` reflects them:
+                // in-turn `set.usage` rides the next durability point, while
+                // between-turn `set.usage` syncs at once (D126).
+                if (needsSync(bodies) or (session.state.open_turn == null and hasUsageSet(bodies))) sync_through.* = session.state.last_seq;
             },
             .failed, .closed => unreachable,
         }
@@ -1518,21 +1521,29 @@ fn hasTurnStart(bodies: []const schema.Body) bool {
 fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
         // A cancel mark is synced before fx says the turn is cancelled (D108).
-        .turn_committed, .turn_interrupted, .turn_cancelling, .child_spawned, .child_finished => return true,
-        // Usage stays a durability point ("Durable State And Schema"; the
-        // usage-recovery marker and `Wiring.tla` `UsageNeverSilent` left in D85).
+        // `compacted` is synced directly rather than riding a later `set.usage` (D126).
+        .turn_committed, .turn_interrupted, .turn_cancelling, .compacted, .child_spawned, .child_finished => return true,
         // fx removes the side folder only once the move is durable (D47).
         // Compactor records need no sync of their own: the compaction line
         // that cites them comes later in the log, which keeps a prefix (D50).
+        // In-turn `set.usage` stays unsynced; between-turn `set.usage` syncs
+        // in `appendLocked` once `open_turn == null` (D126).
         .set => |s| switch (s.key) {
-            .permissions, .usage, .moved_files => return true,
-            .prefs, .title, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
+            .permissions, .moved_files => return true,
+            .prefs, .title, .usage, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
         },
         // Accepted input records stay unsynced on the input path; a process crash keeps written bytes,
         // and the turn syncs them before its request leaves (`syncWritten`).
         .input_accepted, .input_delivered, .input_withdrawn => {},
         else => {},
     };
+    return false;
+}
+
+fn hasUsageSet(bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (body == .set and body.set.key == .usage) return true;
+    }
     return false;
 }
 
@@ -5600,20 +5611,566 @@ const session_tests = struct {
         }
     };
 
-    test "set usage returns after its own sync; set prefs does not sync" {
+    fn syncedSeqForTest(s: *Session) u64 {
+        s.sync_mutex.lockUncancelable(io);
+        defer s.sync_mutex.unlock(io);
+        return s.synced_seq;
+    }
+
+    test "in-turn set usage skips sync; between-turn set usage, compacted, and close sync (D126)" {
+        try testing.expect(!session_mod.needsSync(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":1}" } }}));
+        try testing.expect(session_mod.needsSync(&.{.{ .compacted = .{ .turn = 1, .data = "{}" } }}));
+
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
         _ = try s.append(&.{.turn_started});
         const usage_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":1}" } }});
+        try testing.expect(syncedSeqForTest(s) < usage_seq);
         const prefs_seq = try s.append(&.{.{ .set = .{ .key = .prefs, .value = "{}" } }});
-        s.sync_mutex.lockUncancelable(io);
-        const synced = s.synced_seq;
-        s.sync_mutex.unlock(io);
-        try testing.expect(synced >= usage_seq);
-        try testing.expect(synced < prefs_seq);
-        try closeAndDestroy(s);
+        try testing.expect(syncedSeqForTest(s) < prefs_seq);
+        const perm_seq = try s.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"allow\":[]}" } }});
+        try testing.expect(syncedSeqForTest(s) >= perm_seq);
+        const compacted_seq = try s.append(&.{.{ .compacted = "{}" }});
+        try testing.expect(syncedSeqForTest(s) >= compacted_seq);
+        _ = try s.append(&.{.turn_committed});
+
+        const between_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":2}" } }});
+        try testing.expect(syncedSeqForTest(s) >= between_seq);
+
+        // Live batch that opens a turn alongside `set.usage` folds `open_turn != null` first.
+        const live_start_seq = try s.append(&.{ .turn_started, .{ .set = .{ .key = .usage, .value = "{\"n\":3}" } } });
+        try testing.expect(syncedSeqForTest(s) < live_start_seq);
+
+        try s.close();
+        defer s.destroy();
+        try testing.expect(syncedSeqForTest(s) >= live_start_seq);
+    }
+
+    fn lastSeqForTest(s: *Session) u64 {
+        s.mutex.lockUncancelable(io);
+        defer s.mutex.unlock(io);
+        return s.state.last_seq;
+    }
+
+    fn readLogBytes(t: *TestEnv, id: []const u8) ![]u8 {
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        return t.tmp.dir.readFileAlloc(io, path, gpa, .limited(4 << 20));
+    }
+
+    fn byteEndOfSeq(bytes: []const u8, seq: u64) !u64 {
+        if (seq == 0) return 0;
+        var at: usize = 0;
+        var count: u64 = 0;
+        while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| {
+            const line_end = nl + 1;
+            const header = try log_mod.checkLine(bytes[at..line_end]);
+            count += 1;
+            try testing.expectEqual(count, header.seq);
+            if (count == seq) return @intCast(line_end);
+            at = line_end;
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    fn completeLinesAt(bytes: []const u8, cut: u64) u64 {
+        const prefix = bytes[0..@intCast(cut)];
+        var at: usize = 0;
+        var count: u64 = 0;
+        while (std.mem.findScalarPos(u8, prefix, at, '\n')) |nl| {
+            at = nl + 1;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn truncateLogForTest(t: *TestEnv, id: []const u8, cut: u64) !void {
+        const dir = try t.env.s.openDir(t.env.root, id);
+        defer t.env.s.closeDir(dir);
+        const file = try t.env.s.openFile(dir, "log.jsonl", .read_write);
+        defer t.env.s.closeFile(file);
+        try t.env.s.setLength(file, cut);
+    }
+
+    const FuzzItem = struct {
+        seq: u64,
+        committed: bool = false,
+        kind: []const u8,
+        data: []const u8,
+    };
+
+    const FuzzUsage = struct {
+        seq: u64,
+        value: []const u8,
+    };
+
+    fn usageAtOrBefore(usages: []const FuzzUsage, max_seq: u64) ?[]const u8 {
+        var i = usages.len;
+        while (i > 0) {
+            i -= 1;
+            if (usages[i].seq <= max_seq) return usages[i].value;
+        }
+        return null;
+    }
+
+    fn expectOptEqualStrings(expected: ?[]const u8, actual: ?[]const u8) !void {
+        if (expected) |want| {
+            const got = actual orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(want, got);
+        } else {
+            try testing.expect(actual == null);
+        }
+    }
+
+    fn expectRecordedThrough(
+        page_entries: []const session_mod.Entry,
+        items: []const FuzzItem,
+        usages: []const FuzzUsage,
+        max_seq: u64,
+    ) !void {
+        try testing.expect(page_entries.len >= @as(usize, @intCast(max_seq)));
+        for (page_entries, 0..) |entry, i| {
+            try testing.expectEqual(@as(u64, @intCast(i + 1)), entry.seq);
+        }
+        for (items) |rec| {
+            if (rec.seq > max_seq) continue;
+            const entry = page_entries[@intCast(rec.seq - 1)];
+            try testing.expectEqual(@as(?schema.Kind, .item), entry.kind);
+            const body = entry.body orelse return error.TestUnexpectedResult;
+            try testing.expect(body == .item);
+            try testing.expectEqualStrings(rec.kind, body.item.type);
+            try testing.expectEqualStrings(rec.data, body.item.data);
+        }
+        for (usages) |rec| {
+            if (rec.seq > max_seq) continue;
+            const entry = page_entries[@intCast(rec.seq - 1)];
+            try testing.expectEqual(@as(?schema.Kind, .set), entry.kind);
+            const body = entry.body orelse return error.TestUnexpectedResult;
+            try testing.expect(body == .set);
+            try testing.expectEqual(schema.SetKey.usage, body.set.key);
+            try testing.expectEqualStrings(rec.value, body.set.value);
+        }
+    }
+
+    fn runUsageSyncFuzzSession(random: std.Random, session_idx: usize) !void {
+        var t: TestEnv = undefined;
+        t.init(.{
+            .snapshot_every_bytes = if (session_idx % 2 == 0) 512 else session_mod.default_snapshot_every_bytes,
+            .message_types = &.{ "user", "assistant" },
+        });
+        defer t.deinit();
+
+        var hist_arena = std.heap.ArenaAllocator.init(gpa);
+        defer hist_arena.deinit();
+        const ha = hist_arena.allocator();
+
+        var items: std.ArrayList(FuzzItem) = .empty;
+        defer items.deinit(gpa);
+        var usages: std.ArrayList(FuzzUsage) = .empty;
+        defer usages.deinit(gpa);
+
+        const s = try newRoot(&t);
+        var owned: ?*Session = s;
+        defer if (owned) |live| crash(&t, live);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+
+        var usage_counter: u64 = 0;
+        var msg_counter: u64 = 0;
+        var work_counter: u64 = 0;
+        var turn_items_start: usize = 0;
+        var cancelling = false;
+        var synced_cancelling = false;
+        var open_work: ?[]const u8 = null;
+
+        // Exercise pre-publish held `set.usage` (D2), publish-batch `turn_started + set.usage`,
+        // and plain `turn_started` before entering the randomized live loop.
+        switch (session_idx % 4) {
+            0 => {
+                usage_counter += 1;
+                const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                const held_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = val } }});
+                try testing.expectEqual(@as(u64, 2), held_seq);
+                try testing.expectEqual(@as(u64, 0), syncedSeqForTest(s));
+                try usages.append(gpa, .{ .seq = held_seq, .value = val });
+                const pub_seq = try s.append(&.{.turn_started});
+                try testing.expect(syncedSeqForTest(s) >= 3);
+                try testing.expect(pub_seq >= 3);
+            },
+            1 => {
+                usage_counter += 1;
+                const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                const pub_seq = try s.append(&.{ .turn_started, .{ .set = .{ .key = .usage, .value = val } } });
+                // Publish syncs every line it frames, including the first turn's `set.usage`.
+                try testing.expect(syncedSeqForTest(s) >= 3);
+                try testing.expect(pub_seq >= 3);
+                try usages.append(gpa, .{ .seq = 3, .value = val });
+            },
+            else => {
+                const pub_seq = try s.append(&.{.turn_started});
+                try testing.expect(syncedSeqForTest(s) >= 2);
+                try testing.expect(pub_seq >= 2);
+            },
+        }
+        var open_turn = true;
+
+        const op_count = 20 + random.uintAtMost(usize, 20);
+        for (0..op_count) |_| {
+            const before_last = lastSeqForTest(s);
+            const before_synced = syncedSeqForTest(s);
+            if (open_turn) {
+                switch (random.uintLessThan(u8, 24)) {
+                    0...7 => {
+                        const role: []const u8 = if (random.boolean()) "user" else "assistant";
+                        msg_counter += 1;
+                        const data = try ha.print("{{\"m\":{d},\"r\":\"{s}\"}}", .{ msg_counter, role });
+                        const seq = try s.append(&.{.{ .item = .{ .type = role, .data = data } }});
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try testing.expect(syncedSeqForTest(s) < seq);
+                        try items.append(gpa, .{ .seq = before_last + 1, .kind = role, .data = data });
+                    },
+                    8...12 => {
+                        usage_counter += 1;
+                        const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                        const usage_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = val } }});
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try testing.expect(syncedSeqForTest(s) < usage_seq);
+                        try usages.append(gpa, .{ .seq = before_last + 1, .value = val });
+                    },
+                    13, 14 => {
+                        const seq = try s.append(&.{.{ .set = .{ .key = .prefs, .value = "{\"k\":1}" } }});
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try testing.expect(syncedSeqForTest(s) < seq);
+                    },
+                    15 => {
+                        const seq = try s.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"allow\":[]}" } }});
+                        try testing.expect(syncedSeqForTest(s) >= seq);
+                    },
+                    16 => {
+                        const seq = try s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}" } }});
+                        try testing.expect(syncedSeqForTest(s) >= seq);
+                    },
+                    17 => {
+                        const seq = try s.append(&.{.{ .compacted = "{}" }});
+                        try testing.expect(syncedSeqForTest(s) >= seq);
+                    },
+                    18 => {
+                        try s.syncWritten();
+                        try testing.expect(syncedSeqForTest(s) >= before_last);
+                    },
+                    19 => {
+                        // Mirrors `Session.markClosing` in `src/core/session/session_adapter.zig`:
+                        // append the closing marker item, then flush via `syncWritten`.
+                        const seq = try s.append(&.{.{ .item = .{ .type = "turn_closing", .data = "{}" } }});
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try s.syncWritten();
+                        try testing.expect(syncedSeqForTest(s) >= seq);
+                    },
+                    20 => {
+                        if (!cancelling) {
+                            const seq = try s.append(&.{.turn_cancelling});
+                            try testing.expect(syncedSeqForTest(s) >= seq);
+                            cancelling = true;
+                            synced_cancelling = true;
+                        } else {
+                            usage_counter += 1;
+                            const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                            const usage_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = val } }});
+                            try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                            try testing.expect(syncedSeqForTest(s) < usage_seq);
+                            try usages.append(gpa, .{ .seq = before_last + 1, .value = val });
+                        }
+                    },
+                    21 => {
+                        if (open_work) |work_id| {
+                            const seq = try s.append(&.{.{ .child_finished = .{ .child = "kid", .work_id = work_id, .outcome = .ok } }});
+                            try testing.expect(syncedSeqForTest(s) >= seq);
+                            open_work = null;
+                        } else {
+                            work_counter += 1;
+                            const work_id = try ha.print("w{d}", .{work_counter});
+                            const seq = try s.append(&.{.{ .child_spawned = .{ .child = "kid", .work_id = work_id } }});
+                            try testing.expect(syncedSeqForTest(s) >= seq);
+                            open_work = work_id;
+                        }
+                    },
+                    22 => {
+                        if (random.boolean()) {
+                            usage_counter += 1;
+                            const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                            const seq = try s.append(&.{ .{ .set = .{ .key = .usage, .value = val } }, .turn_committed });
+                            try testing.expect(syncedSeqForTest(s) >= seq);
+                            try usages.append(gpa, .{ .seq = before_last + 1, .value = val });
+                        } else {
+                            const seq = try s.append(&.{.turn_committed});
+                            try testing.expect(syncedSeqForTest(s) >= seq);
+                        }
+                        for (items.items[turn_items_start..]) |*rec| rec.committed = true;
+                        turn_items_start = items.items.len;
+                        open_turn = false;
+                        cancelling = false;
+                        synced_cancelling = false;
+                    },
+                    else => {
+                        const reason: schema.Reason = if (random.boolean()) .cancel else .failed;
+                        const seq = try s.append(&.{.{ .turn_interrupted = reason }});
+                        try testing.expect(syncedSeqForTest(s) >= seq);
+                        turn_items_start = items.items.len;
+                        open_turn = false;
+                        cancelling = false;
+                        synced_cancelling = false;
+                    },
+                }
+            } else {
+                switch (random.uintLessThan(u8, 10)) {
+                    0...2 => {
+                        const seq = try s.append(&.{.turn_started});
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try testing.expect(syncedSeqForTest(s) < seq);
+                        open_turn = true;
+                        cancelling = false;
+                    },
+                    3, 4 => {
+                        // Live batch opening a turn with `set.usage` folds `open_turn != null` first.
+                        usage_counter += 1;
+                        const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                        const seq = try s.append(&.{ .turn_started, .{ .set = .{ .key = .usage, .value = val } } });
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try testing.expect(syncedSeqForTest(s) < seq);
+                        try usages.append(gpa, .{ .seq = before_last + 2, .value = val });
+                        open_turn = true;
+                        cancelling = false;
+                    },
+                    5, 6 => {
+                        usage_counter += 1;
+                        const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                        const usage_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = val } }});
+                        try testing.expect(syncedSeqForTest(s) >= usage_seq);
+                        try usages.append(gpa, .{ .seq = before_last + 1, .value = val });
+                    },
+                    7 => {
+                        const seq = try s.append(&.{.{ .set = .{ .key = .prefs, .value = "{\"k\":2}" } }});
+                        try testing.expectEqual(before_synced, syncedSeqForTest(s));
+                        try testing.expect(syncedSeqForTest(s) < seq);
+                    },
+                    8 => {
+                        const seq = if (random.boolean())
+                            try s.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"allow\":[]}" } }})
+                        else
+                            try s.append(&.{.{ .set = .{ .key = .moved_files, .value = "{}" } }});
+                        try testing.expect(syncedSeqForTest(s) >= seq);
+                    },
+                    else => switch (random.uintLessThan(u8, 3)) {
+                        0 => {
+                            const seq = try s.append(&.{.{ .compacted = "{}" }});
+                            try testing.expect(syncedSeqForTest(s) >= seq);
+                        },
+                        1 => {
+                            try s.syncWritten();
+                            try testing.expect(syncedSeqForTest(s) >= before_last);
+                        },
+                        else => {
+                            if (open_work) |work_id| {
+                                const seq = try s.append(&.{.{ .child_finished = .{ .child = "kid", .work_id = work_id, .outcome = .cancelled } }});
+                                try testing.expect(syncedSeqForTest(s) >= seq);
+                                open_work = null;
+                            } else {
+                                work_counter += 1;
+                                const work_id = try ha.print("w{d}", .{work_counter});
+                                const seq = try s.append(&.{.{ .child_spawned = .{ .child = "kid", .work_id = work_id } }});
+                                try testing.expect(syncedSeqForTest(s) >= seq);
+                                open_work = work_id;
+                            }
+                        },
+                    },
+                }
+            }
+        }
+
+        switch (session_idx % 3) {
+            0 => {
+                const expected_usage = usageAtOrBefore(usages.items, std.math.maxInt(u64));
+                owned = null;
+                {
+                    defer s.destroy();
+                    try s.close();
+                    try testing.expectEqual(lastSeqForTest(s), syncedSeqForTest(s));
+                }
+                const r = try resumeRoot(&t, id);
+                defer closeAndDestroy(r) catch {};
+                var state = try r.stateCopy(gpa);
+                defer state.deinit(gpa);
+                try expectOptEqualStrings(expected_usage, state.usage);
+                try expectFullFold(&t, id, &state);
+                var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+                defer page.deinit();
+                try testing.expect(!page.damaged);
+                try expectRecordedThrough(page.entries, items.items, usages.items, lastSeqForTest(r));
+                const verified = try session_mod.verifySession(&t.env, id, .{});
+                try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+                try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+            },
+            1 => {
+                // Simulated SIGKILL on the same host: no `close()`, no truncation (page cache keeps written bytes).
+                const written_seq = lastSeqForTest(s);
+                const synced_seq = syncedSeqForTest(s);
+                for (items.items) |rec| if (rec.committed) try testing.expect(rec.seq <= synced_seq);
+                const expected_usage = usageAtOrBefore(usages.items, written_seq);
+                const before_bytes = try readLogBytes(&t, id);
+                defer gpa.free(before_bytes);
+                owned = null;
+                crash(&t, s);
+
+                const r = try resumeRoot(&t, id);
+                defer closeAndDestroy(r) catch {};
+                const after_bytes = try readLogBytes(&t, id);
+                defer gpa.free(after_bytes);
+                try testing.expect(after_bytes.len >= before_bytes.len);
+                try testing.expectEqualSlices(u8, before_bytes, after_bytes[0..before_bytes.len]);
+                try testing.expectEqual(@as(usize, 0), t.recorder.count(.torn_tail_cut));
+
+                var state = try r.stateCopy(gpa);
+                defer state.deinit(gpa);
+                try testing.expectEqual(@as(?u64, null), state.open_turn);
+                if (synced_cancelling) try testing.expectEqual(@as(?schema.Reason, .cancel), if (state.last_interrupted) |li| li.reason else null);
+                try expectOptEqualStrings(expected_usage, state.usage);
+                try expectFullFold(&t, id, &state);
+
+                var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+                defer page.deinit();
+                try testing.expect(!page.damaged);
+                try expectRecordedThrough(page.entries, items.items, usages.items, written_seq);
+                const verified = try session_mod.verifySession(&t.env, id, .{});
+                try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+                try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+            },
+            else => {
+                // Simulated power loss: guarantee a non-empty unsynced tail, crash without `close()`,
+                // then truncate `log.jsonl` at boundary and random byte offsets >= `synced_byte_len`.
+                if (syncedSeqForTest(s) == lastSeqForTest(s)) {
+                    if (!open_turn) {
+                        const prev = lastSeqForTest(s);
+                        const before_sync = syncedSeqForTest(s);
+                        const seq = try s.append(&.{.turn_started});
+                        try testing.expectEqual(before_sync, syncedSeqForTest(s));
+                        try testing.expect(seq >= prev + 1);
+                    }
+                    msg_counter += 1;
+                    const data = try ha.print("{{\"m\":{d},\"r\":\"assistant\"}}", .{msg_counter});
+                    const item_base = lastSeqForTest(s);
+                    const item_seq = try s.append(&.{.{ .item = .{ .type = "assistant", .data = data } }});
+                    try testing.expect(syncedSeqForTest(s) < item_seq);
+                    try items.append(gpa, .{ .seq = item_base + 1, .kind = "assistant", .data = data });
+
+                    usage_counter += 1;
+                    const val = try ha.print("{{\"n\":{d}}}", .{usage_counter});
+                    const usage_base = lastSeqForTest(s);
+                    const usage_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = val } }});
+                    try testing.expect(syncedSeqForTest(s) < usage_seq);
+                    try usages.append(gpa, .{ .seq = usage_base + 1, .value = val });
+                }
+
+                const synced_seq = syncedSeqForTest(s);
+                for (items.items) |rec| if (rec.committed) try testing.expect(rec.seq <= synced_seq);
+                const before_bytes = try readLogBytes(&t, id);
+                defer gpa.free(before_bytes);
+                const synced_byte_len = try byteEndOfSeq(before_bytes, synced_seq);
+                const file_len: u64 = @intCast(before_bytes.len);
+                try testing.expect(file_len > synced_byte_len);
+
+                const cut: u64 = switch (session_idx / 3) {
+                    0 => synced_byte_len,
+                    1 => synced_byte_len + 1,
+                    2 => file_len - 1,
+                    else => synced_byte_len + random.uintAtMost(u64, file_len - synced_byte_len),
+                };
+                const kept_seq = completeLinesAt(before_bytes, cut);
+                try testing.expect(kept_seq >= synced_seq);
+                const expected_torn: usize = if (cut == 0 or before_bytes[@intCast(cut - 1)] == '\n') 0 else 1;
+                const expected_usage = usageAtOrBefore(usages.items, kept_seq);
+
+                owned = null;
+                crash(&t, s);
+                try truncateLogForTest(&t, id, cut);
+
+                const r = try resumeRoot(&t, id);
+                defer closeAndDestroy(r) catch {};
+                const after_bytes = try readLogBytes(&t, id);
+                defer gpa.free(after_bytes);
+                const synced_len_usize: usize = @intCast(synced_byte_len);
+                try testing.expect(after_bytes.len >= synced_len_usize);
+                try testing.expectEqualSlices(u8, before_bytes[0..synced_len_usize], after_bytes[0..synced_len_usize]);
+                try testing.expectEqual(expected_torn, t.recorder.count(.torn_tail_cut));
+
+                var state = try r.stateCopy(gpa);
+                defer state.deinit(gpa);
+                try testing.expectEqual(@as(?u64, null), state.open_turn);
+                if (synced_cancelling) try testing.expectEqual(@as(?schema.Reason, .cancel), if (state.last_interrupted) |li| li.reason else null);
+                try expectOptEqualStrings(expected_usage, state.usage);
+                try expectFullFold(&t, id, &state);
+
+                var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+                defer page.deinit();
+                try testing.expect(!page.damaged);
+                try expectRecordedThrough(page.entries, items.items, usages.items, kept_seq);
+                const verified = try session_mod.verifySession(&t.env, id, .{});
+                try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+                try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+            },
+        }
+    }
+
+    test "fuzz: in-turn set usage durability and crash truncation preserve synced prefix (D126)" {
+        var prng = std.Random.DefaultPrng.init(0x7340_c0de_2026);
+        const random = prng.random();
+        const non_sync_keys = [_]schema.SetKey{
+            .title,
+            .workspace,
+            .language,
+            .client_prompt,
+            .tool_identities,
+            .compaction_records,
+            .v1_source,
+        };
+        for (0..512) |_| {
+            const len = 1 + random.uintLessThan(usize, 4);
+            var bodies: [4]schema.Body = undefined;
+            var want_sync = false;
+            var want_usage = false;
+            for (bodies[0..len]) |*slot| {
+                const pick = random.uintLessThan(u8, 14);
+                slot.* = switch (pick) {
+                    0 => .{ .turn_started = .{ .turn = 1 } },
+                    1 => .{ .item = .{ .turn = 1, .type = "user", .data = "{}" } },
+                    2 => .{ .set = .{ .key = .usage, .value = "{}" } },
+                    3 => .{ .set = .{ .key = .prefs, .value = "{}" } },
+                    4 => .{ .set = .{ .key = non_sync_keys[random.uintLessThan(usize, non_sync_keys.len)], .value = "\"v\"" } },
+                    5 => .{ .set = .{ .key = .permissions, .value = "{}" } },
+                    6 => .{ .set = .{ .key = .moved_files, .value = "{}" } },
+                    7 => .{ .compacted = .{ .turn = 1, .data = "{}" } },
+                    8 => .{ .turn_committed = .{ .turn = 1 } },
+                    9 => .{ .turn_interrupted = .{ .turn = 1, .reason = .cancel } },
+                    10 => .{ .turn_cancelling = .{ .turn = 1 } },
+                    11 => .{ .child_spawned = .{ .child = "kid", .work_id = "w1" } },
+                    12 => .{ .child_finished = .{ .child = "kid", .work_id = "w1", .outcome = .ok } },
+                    else => .{ .input_accepted = .{ .id = 1, .text = "hi" } },
+                };
+                if (pick == 2) want_usage = true;
+                if (pick >= 5 and pick <= 12) want_sync = true;
+            }
+            try testing.expectEqual(want_sync, session_mod.needsSync(bodies[0..len]));
+            try testing.expectEqual(want_usage, session_mod.hasUsageSet(bodies[0..len]));
+        }
+
+        // Plain `fsync` costs ~1 ms on APFS, so 24 sessions (20 to 40 ops each,
+        // ~380 fsyncs total across clean close, SIGKILL, and truncated tail)
+        // keeps each `test-session-manager` run under 500 ms.
+        const session_count = 24;
+        for (0..session_count) |session_idx| {
+            try runUsageSyncFuzzSession(random, session_idx);
+        }
     }
 
     test "threads appending at once get contiguous seqs in file order" {

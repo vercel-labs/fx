@@ -83,6 +83,11 @@ pub const Decoder = struct {
     csi_buf: [32]u8 = undefined,
     csi_len: u8 = 0,
     csi_overflow: bool = false,
+    /// True while feeding bytes deferred from a timed-out private `cursor_probe`
+    /// prefix so composer-side quiet expiry tracks provenance separately from an
+    /// unrelated stalled private CSI (`RULES.md` R4.1).
+    receiving_private_cursor_probe_deferred: bool = false,
+    csi_from_private_cursor_probe: bool = false,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
@@ -126,6 +131,11 @@ pub const Decoder = struct {
         /// decision surface preserves unterminated private-CSI provenance for any
         /// later decision surface (`RULES.md` R4.1).
         ended_without_final: bool = false,
+        ended_without_final_from_cursor_probe: bool = false,
+
+        pub fn hasEndedWithoutFinal(self: OrphanCsi) bool {
+            return self.ended_without_final or self.ended_without_final_from_cursor_probe;
+        }
     };
 
     const OrphanControlString = struct {
@@ -670,6 +680,9 @@ pub const Decoder = struct {
             if (prior_stage == 0) {
                 self.csi_len = 0;
                 self.csi_overflow = false;
+                self.csi_from_private_cursor_probe = self.receiving_private_cursor_probe_deferred;
+            } else if (!self.receiving_private_cursor_probe_deferred) {
+                self.csi_from_private_cursor_probe = false;
             }
             if (prior_stage != 0 or self.stage != 0) {
                 if (self.csi_len < self.csi_buf.len) {
@@ -1213,6 +1226,7 @@ pub const Decoder = struct {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             const is_private_csi = !self.csi_overflow and self.csi_len >= 3 and
                 std.mem.startsWith(u8, self.csi_buf[0..self.csi_len], "\x1b[?");
+            const from_cursor_probe = self.csi_from_private_cursor_probe;
             self.reset();
             if (enter_orphan_csi) {
                 self.orphan_csi = .{ .active = true, .paste_next = null };
@@ -1221,7 +1235,11 @@ pub const Decoder = struct {
                 // Retain abandoned private-CSI provenance across composer-side
                 // expiry so a later decision surface adopts fail-closed orphan
                 // CSI before delayed status digits can select an option (R4.1).
-                self.orphan_csi.ended_without_final = true;
+                if (from_cursor_probe) {
+                    self.orphan_csi.ended_without_final_from_cursor_probe = true;
+                } else {
+                    self.orphan_csi.ended_without_final = true;
+                }
             }
             ingress.discarded = .all;
             return ingress;
@@ -1274,6 +1292,7 @@ pub const Decoder = struct {
             const incomplete_csi = escape_parser.isIncompleteCsiStage(self.stage);
             const is_private_csi = !self.csi_overflow and self.csi_len >= 3 and
                 std.mem.startsWith(u8, self.csi_buf[0..self.csi_len], "\x1b[?");
+            const from_cursor_probe = self.csi_from_private_cursor_probe;
             const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
             self.reset();
             if (enter_orphan_csi and incomplete_csi) {
@@ -1286,7 +1305,11 @@ pub const Decoder = struct {
                 // Retain abandoned private-CSI provenance across composer-side
                 // expiry so a later decision surface adopts fail-closed orphan
                 // CSI before delayed status digits can select an option (R4.1).
-                self.orphan_csi.ended_without_final = true;
+                if (from_cursor_probe) {
+                    self.orphan_csi.ended_without_final_from_cursor_probe = true;
+                } else {
+                    self.orphan_csi.ended_without_final = true;
+                }
             } else if (late_at) |at| {
                 self.late_marker = LateMarker.open(at, now_ms, no_idle);
             }
@@ -1571,6 +1594,7 @@ pub const Decoder = struct {
         self.csi_buf[0] = 0x1b;
         self.csi_len = 1;
         self.csi_overflow = false;
+        self.csi_from_private_cursor_probe = self.receiving_private_cursor_probe_deferred;
         self.mouse.reset();
         self.started_ms = now_ms;
         self.escape_arrival_ms = now_ms;
@@ -1591,6 +1615,7 @@ pub const Decoder = struct {
         self.paste_marker_no_idle_timeout = false;
         self.aborted_csi_pending = false;
         self.csi_held_across_gap = false;
+        self.csi_from_private_cursor_probe = false;
         self.csi_prev_byte = 0;
     }
 
