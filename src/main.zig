@@ -2038,9 +2038,9 @@ const App = struct {
     }
 
     pub fn suspendToJobControl(self: *App) !void {
-        try self.flushBeforeBlockingExternalWork();
         self.suspendNativeClearProbeForJobControl();
         defer self.resumeNativeClearProbeAfterJobControl();
+        try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
         // them again on resume.
         self.terminalTitle().clear();
@@ -2054,9 +2054,66 @@ const App = struct {
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
     }
 
+    const suspend_probe_drain_timeout_ms: i64 = 250;
+
     fn suspendNativeClearProbeForJobControl(self: *App) void {
+        const now_ms = io_mod.milliTimestamp();
         if (self.terminal_input_runtime.native_clear_probe.suspendForJobControl()) {
-            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(io_mod.milliTimestamp());
+            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
+        } else if (self.terminal_input_runtime.terminal_cursor_probe.mode == .waiting) {
+            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
+        }
+        self.drainInFlightCursorProbeBeforeSuspend();
+    }
+
+    /// Consumes any in-flight cursor-probe reply while raw mode is still active
+    /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
+    /// after `SIGTSTP` (`RULES.md` R1.6, R2.1, R3.8). Reads one byte at a time
+    /// so draining stops on the reply's final byte without eating shell
+    /// type-ahead behind it.
+    fn drainInFlightCursorProbeBeforeSuspend(self: *App) void {
+        if (comptime host_target.is_wasm) return;
+        if (!self.terminal.raw_enabled) return;
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        if (!probe.interceptsInput()) return;
+
+        const deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), suspend_probe_drain_timeout_ms);
+        var dropped_non_probe: usize = 0;
+        while (probe.interceptsInput()) {
+            const now_ms = io_mod.milliTimestamp();
+            const remaining_i64: i64 = @max(@as(i64, 0), deadline_ms - now_ms);
+            const remaining_ms: i32 = @intCast(@min(remaining_i64, std.math.maxInt(i32)));
+            const poll = self.terminal.pollInput(remaining_ms) catch break;
+            if (poll.closed()) break;
+            if (!poll.readable) {
+                if (remaining_ms == 0) break;
+                continue;
+            }
+            var byte: [1]u8 = undefined;
+            const n = self.terminal.read(&byte) catch |err| switch (err) {
+                error.WouldBlock => {
+                    if (remaining_ms == 0) break;
+                    continue;
+                },
+                else => break,
+            };
+            if (n == 0) break;
+            switch (self.feedCursorProbeByte(byte[0])) {
+                .pending, .position, .late_response => {},
+                .forward => |forwarded| {
+                    dropped_non_probe += forwarded.slice().len;
+                },
+            }
+        }
+        if (dropped_non_probe > 0) {
+            debug_trace.logf(
+                "native_clear",
+                "event=suspend_probe_drain_non_probe_bytes dropped={d} reason=job_control_suspend",
+                .{dropped_non_probe},
+            );
+        }
+        if (!probe.interceptsInput()) {
+            self.terminal_input_runtime.native_clear_probe.finishLateResponse();
         }
     }
 
@@ -9463,6 +9520,60 @@ test "native clear probe waits for an open reply after a stop only as long as th
         for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
         try std.testing.expect(app.shell.terminal_reset_pending);
     }
+}
+
+test "job-control suspend drains in-flight CPR replies without blocking new probes after resume or eating shell type-ahead" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-suspend-drain", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = stdin_pipe[0];
+    app.terminal.raw_enabled = true;
+    defer app.terminal.raw_enabled = false;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    const wire = "\x1b[19;1R\x1b[19;2Rfg\n";
+    try std.testing.expectEqual(@as(isize, wire.len), std.c.write(stdin_pipe[1], wire.ptr, wire.len));
+
+    app.suspendNativeClearProbeForJobControl();
+    // In-flight CPR reply was consumed before SIGTSTP; trailing shell type-ahead remains.
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+
+    // Pre-suspend frame flush must not start a brand-new probe while suspended.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+
+    var rest: [16]u8 = undefined;
+    const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("fg\n", rest[0..@intCast(rest_n)]);
+
+    // After resume, clear detection is immediately armed again.
+    app.resumeNativeClearProbeAfterJobControl();
+    app.maybeProbeNativeClearBeforeFrame(false, false, false);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {

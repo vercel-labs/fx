@@ -57,6 +57,7 @@ pub const Runtime = struct {
     focus_in_stage: u8 = 0,
     is_disabled: bool = false,
     late_response_pending: bool = false,
+    job_control_suspended: bool = false,
 
     pub fn deinit(_: *Runtime, _: Allocator) void {}
 
@@ -82,6 +83,7 @@ pub const Runtime = struct {
     /// pre-frame probe.
     pub fn canQueue(self: Runtime) bool {
         return !self.is_disabled and
+            !self.job_control_suspended and
             !self.late_response_pending and
             self.pending == null and
             !self.probed_before_frame;
@@ -203,6 +205,7 @@ pub const Runtime = struct {
     /// discard guard so any unread pre-suspend CPR bytes never leak into input.
     pub fn suspendForJobControl(self: *Runtime) bool {
         const had_pending = self.pending != null;
+        self.job_control_suspended = true;
         self.pending = null;
         self.probed_before_frame = false;
         self.event_probe_owed = false;
@@ -215,6 +218,7 @@ pub const Runtime = struct {
     /// any prior timeout backoff and marking a post-resume check owed once any
     /// late-response discard window settles.
     pub fn resumeAfterJobControl(self: *Runtime) void {
+        self.job_control_suspended = false;
         self.pending = null;
         self.probed_before_frame = false;
         self.focus_in_stage = 0;

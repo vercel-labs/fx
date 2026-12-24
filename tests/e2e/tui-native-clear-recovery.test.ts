@@ -786,3 +786,62 @@ tmuxTest("Ctrl+Z and fg at random moments of a reply lose no text and no typed k
     }
   }
 }, 60_000);
+
+tmuxTest("key immediately followed by Ctrl+Z drains the in-flight cursor probe before the shell prompt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-ctrlz-cpr-drain-"));
+  temp_dirs.push(dir);
+  const stderr_path = join(dir, "stderr.log");
+  mkdirSync(join(dir, ".fx"), { recursive: true });
+  writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  const gateway = startFakeGateway([fakeGatewayFinalText("READY_FOR_CTRLZ")], {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language" }],
+  });
+  const active = await TmuxSession.create({
+    cmd: "/bin/bash --norc --noprofile -i",
+    cwd: dir,
+    isolated: true,
+    width: 100,
+    height: 30,
+    env: {
+      HOME: dir,
+      PS1: "FZ_SHELL> ",
+      AI_GATEWAY_API_KEY: "fake-ctrlz-drain-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_THEME: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      TMUX: undefined,
+    },
+  });
+  session = active;
+  try {
+    const at_shell = (pane: string) => pane.trimEnd().endsWith("FZ_SHELL>");
+    const drafts = (pane: string) =>
+      pane.split("\n").filter((row) => row.startsWith("┃")).map((row) => row.slice(1).trim());
+    await active.waitForPane(at_shell, 10_000);
+    await active.sendText(`env -u TMUX ${shellQuote(FX_BIN)} 2>${shellQuote(stderr_path)}`);
+    await active.waitForComposer(10_000);
+    await active.sendText("prime");
+    await active.waitForReplyAndTurnEnd("READY_FOR_CTRLZ", 10_000);
+
+    let draft = "";
+    for (const key of ["a", "b", "c", "d", "e"]) {
+      await active.sendLiteral(`${key}\x1a`);
+      draft += key;
+      const shellPane = await active.waitForPane((pane) => pane.trimEnd().split("\n").at(-1)?.startsWith("FZ_SHELL>") ?? false, 10_000);
+      expect(shellPane.trimEnd().split("\n").at(-1)).toBe("FZ_SHELL>");
+      expect(shellPane).not.toContain(";1R");
+      expect(shellPane).not.toContain(";2R");
+      await active.sendText("fg");
+      await active.waitForPane((pane) => !at_shell(pane) && drafts(pane).includes(draft), 10_000);
+    }
+    expect(readFileSync(stderr_path, "utf8")).toBe("");
+  } finally {
+    gateway.stop();
+    await active.kill();
+    session = null;
+  }
+}, 60_000);
