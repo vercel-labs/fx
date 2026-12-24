@@ -1146,6 +1146,7 @@ test "appendRuntimeContext forwards questions_answerable while keeping interacti
     const registry = context_contract.Registry{ .default_provider = provider };
     const config = Config{
         .host = host,
+        .recovery_retry_budget_ms = null,
         .tool_context = .{
             .workspace_root = "/tmp/workspace",
             .ignored_list_entries = &.{},
