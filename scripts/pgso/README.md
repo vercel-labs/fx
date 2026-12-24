@@ -317,7 +317,10 @@ folds the stores back into an initializer. `compact-error-names` then reads
 every error name through one function: Zig's `__zig_error_name_table` holds a
 16-byte pointer and length per error, about 26 KB of relocated data, and each
 `@errorName` reads it in place. The function returns the same pointer and
-length from 16-bit offsets into one blob of the same NUL-terminated names.
+length from 16-bit offsets into one blob of the same NUL-terminated names (when
+`__pgso_index_cstrings` and `__pgso_inflate_once_ro` are present, rebuilding
+the zero-initialized `.bss` offset table once at runtime by scanning the
+NUL-terminated blob instead of storing it in read-only data).
 Where a scalar `select`, a non-clobbering PHI, or a read-only call carries an
 entry or its `+8` length field, the pair goes to a stack slot laid out and
 aligned like the entry, and valid instruction-only constant GEPs into the table
@@ -333,7 +336,15 @@ leaving hot functions inline. On `x86_64-linux`, both run it with
 constant byte, of at most 128 bytes that appears at least 24 times instead
 calls one internal `preserve_allcc` helper made of fixed moves, so the caller
 passes no length and keeps its registers live across the call.
-`globaldce,verify` then drops the dead constants.
+`compress-cold-rodata` runs after `merge-similar-cold` with `--codec auto`: it
+packs cold-only strings, non-relocated constants, and (when `__pgso_patch_ptrs`
+is defined) data-pointer tables into a single-chunk `zstd -22` payload via
+`__pgso_zstd_once_ro` when available, falling back to raw-deflate chunks via
+`__pgso_inflate_once_ro`, inflated lazily once into page-aligned zero-fill
+`.bss` pages that are patched and `mprotect`ed read-only before publishing
+ready state. `tail-merge-strings` then runs after `compress-cold-rodata` (so
+cold-only strings compress before suffix sharing merges them with hot strings),
+followed by `overlay-pointer-constants`. `globaldce,verify` then drops the dead constants.
 Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:

@@ -527,14 +527,15 @@ sys.stdout.write("main T 0 10\\n")""",
 args = sys.argv[3:]
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ir_size " + " ".join(args) + "\\n")
-if args[0] == "dropped-outputs":
+cmd = args[2] if args[:1] == ["--codec"] else args[0]
+if cmd == "dropped-outputs":
     print(json.dumps({{"callers": [], "instances": [], "outlined_functions": 3}}))
-elif args[0] == "check-outlined":
+elif cmd == "check-outlined":
     print("{{}}")
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
-    summary = {{"pass": args[0]}}
-    if args[0] == "zeroext-i16":
+    summary = {{"pass": cmd}}
+    if cmd == "zeroext-i16":
         summary.update(functions=1, calls=2)
     print(json.dumps(summary))""",
         )
@@ -598,7 +599,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
-        self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("ir_size --codec auto compress-cold-rodata ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,

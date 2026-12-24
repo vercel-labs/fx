@@ -1332,7 +1332,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs,__pgso_zstd_once_ro,__pgso_index_cstrings",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -1428,7 +1428,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs,__pgso_zstd_once_ro,__pgso_index_cstrings",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),
@@ -2837,10 +2837,11 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertIn("overlay-constants ", lines[12])
         self.assertIn("zero-fill-globals ", lines[13])
         self.assertIn("compact-error-names ", lines[14])
-        self.assertIn("tail-merge-strings ", lines[15])
-        self.assertIn("cold-memops ", lines[16])
-        self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("compress-cold-rodata ", lines[18])
+        self.assertIn("cold-memops ", lines[15])
+        self.assertTrue(lines[16].startswith("merge-similar-cold --libllvm "))
+        self.assertIn("compress-cold-rodata ", lines[17])
+        self.assertIn("--codec auto", lines[17])
+        self.assertIn("tail-merge-strings ", lines[18])
         self.assertIn("overlay-pointer-constants ", lines[19])
         self.assertIn("-passes=globaldce,verify", lines[20])
         self.assertTrue(lines[20].endswith(f"-o {self.paths.profile_use_bitcode}"))
@@ -2872,14 +2873,17 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     rewrite_sparse_constants(toolchain, paths)
                     lines = actions.read_text().splitlines()
                     compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
+                    tail_idx = next(i for i, line in enumerate(lines) if "tail-merge-strings " in line)
                     overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
                     verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce,verify" in line)
-                    self.assertLess(compress_idx, overlay_idx, lines)
+                    self.assertIn("--codec auto", lines[compress_idx])
+                    self.assertLess(compress_idx, tail_idx, lines)
+                    self.assertLess(tail_idx, overlay_idx, lines)
                     self.assertLess(overlay_idx, verify_idx, lines)
                     if target == "aarch64-linux":
                         sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
                         self.assertLess(overlay_idx, sched_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid"):
+                    for suffix in (".cold-rodata", ".tail-merged", ".ptr-overlaid"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
