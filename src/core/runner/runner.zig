@@ -1,6 +1,7 @@
 //! Places a shell command in a sandbox through a provider program. Outside code imports only this file.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const policy = @import("policy.zig");
 const launch = @import("launch.zig");
 const runner_main = @import("runner_main.zig");
@@ -31,7 +32,7 @@ pub fn setupPrompt(alloc: std.mem.Allocator, ctx: SetupPromptContext) std.mem.Al
     const team_value = text_utils.terminalSafe(ctx.sandbox_team orelse "not set");
     const project_value = text_utils.terminalSafe(ctx.sandbox_project orelse "not set");
     const owned_last_text: ?[]u8 = if (ctx.last_destination) |dest|
-        try alloc.print("{f} / {f}", .{
+        try fmt_rt.allocPrint(alloc, "{f} / {f}", .{
             text_utils.terminalSafe(dest.team_slug),
             text_utils.terminalSafe(dest.project_name),
         })

@@ -162,7 +162,7 @@ pub fn callFor(
 pub fn fxCommandWord(alloc: std.mem.Allocator, fx_bin: []const u8) std.mem.Allocator.Error![]u8 {
     const word = try command_lex.quoteWord(alloc, if (fx_bin.len > 0) fx_bin else "fx");
     defer alloc.free(word);
-    return alloc.print("{f}", .{text_utils.terminalSafe(word)});
+    return fmt_rt.allocPrint(alloc, "{f}", .{text_utils.terminalSafe(word)});
 }
 
 /// The installed fx that a fix command runs (`self_exe.installedPath`), so a
@@ -776,7 +776,7 @@ fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refu
 /// keeps bytes from 0x80 to 0xff as they are. The display text does not
 /// change: `terminalSafe` keeps its own output as it is.
 fn outsideValue(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!model_context_encoding.Scalar {
-    return model_context_encoding.scalar(try arena.print("{f}", .{text_utils.terminalSafe(value)}));
+    return model_context_encoding.scalar(try fmt_rt.allocPrint(arena, "{f}", .{text_utils.terminalSafe(value)}));
 }
 
 /// A refusal with fixed text. Nothing outside is in it, so both texts are the same.
@@ -799,7 +799,7 @@ fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamM
     const limit = @min(missing.available.len, vercel.max_team_hints);
     for (missing.available[0..limit], 0..) |team, index| {
         if (index > 0) slugs.writer.writeAll(", ") catch return error.OutOfMemory;
-        slugs.writer.print("{f}", .{text_utils.terminalSafe(team.slug)}) catch return error.OutOfMemory;
+        fmt_rt.print(&slugs.writer, "{f}", .{text_utils.terminalSafe(team.slug)}) catch return error.OutOfMemory;
     }
     const listed = model_context_encoding.scalar(slugs.written());
     if (missing.setting_slug) |slug| {
@@ -861,7 +861,7 @@ pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, er
 /// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
 fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print("the workspace folder {f} could not be resolved: {f}", .{ text_utils.terminalSafe(workspace_root), error_words.of(err) });
+    return fmt_rt.allocPrint(arena, "the workspace folder {f} could not be resolved: {f}", .{ text_utils.terminalSafe(workspace_root), error_words.of(err) });
 }
 
 fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {

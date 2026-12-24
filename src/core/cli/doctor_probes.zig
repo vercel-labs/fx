@@ -829,7 +829,7 @@ fn reportCompleted(
 pub fn completionNotice(alloc: Allocator, event: Completion, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     return switch (event.kind) {
         .provider => fmt_rt.allocPrint(alloc, "checked {s} ({d}/{d})\n", .{ providerLabel(provider), event.done, event.total }),
-        .mcp_server => alloc.print("checked MCP server {f} ({d}/{d})\n", .{ text_utils.terminalSafe(event.name), event.done, event.total }),
+        .mcp_server => fmt_rt.allocPrint(alloc, "checked MCP server {f} ({d}/{d})\n", .{ text_utils.terminalSafe(event.name), event.done, event.total }),
         .gh => fmt_rt.allocPrint(alloc, "checked gh ({d}/{d})\n", .{ event.done, event.total }),
     };
 }
@@ -868,7 +868,7 @@ pub fn catalogChecks(
     const label = checkedLabel(&label_buf, provider);
     const login = doctor_runtime.loginCommand(provider);
     if (probe.start_error) |err| {
-        try appendStaticFix(checks, alloc, .provider, .fail, try alloc.print("fx could not start the check of {s} ({f})", .{ label, error_words.of(err) }), doctor_areas.Area.again(.auth));
+        try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "fx could not start the check of {s} ({f})", .{ label, error_words.of(err) }), doctor_areas.Area.again(.auth));
         return;
     }
     if (!probe.in_time) {
@@ -975,7 +975,7 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
         return timed_out;
     }
     if (c.spawn_error) |err| {
-        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} could not be checked: fx could not start a check ({f})", .{ c.name, error_words.of(err) }), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} could not be checked: fx could not start a check ({f})", .{ c.name, error_words.of(err) }), "show", c.name);
         return failed;
     }
     const term = c.term orelse {
@@ -983,7 +983,7 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
         return failed;
     };
     if (term != .exited) {
-        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s}: fx crashed while checking it ({f})", .{ c.name, term }), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s}: fx crashed while checking it ({f})", .{ c.name, term }), "show", c.name);
         return failed;
     }
     const parsed = c.status.?.result() catch {
@@ -993,7 +993,7 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
     const word = std.meta.stringToEnum(ChildWord, parsed.status) orelse return wordFailure(checks, alloc, c.name, parsed.status, parsed.err);
     switch (word) {
         .ready => {
-            try appendCheck(checks, alloc, .mcp, .ok, try alloc.print("{s} {f}", .{ c.name, status_words.ready(parsed.tools) }), null);
+            try appendCheck(checks, alloc, .mcp, .ok, try fmt_rt.allocPrint(alloc, "{s} {f}", .{ c.name, status_words.ready(parsed.tools) }), null);
             return .{ .connection = .ready, .authentication = .ok };
         },
         .needs_login => {
@@ -1113,7 +1113,7 @@ pub fn ghCheck(checks: *std.ArrayList(Check), alloc: Allocator, probe: ?*const P
         if (err == error.FileNotFound) {
             return appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "GitHub CLI not found on PATH; {s}", .{why}), "install gh from https://cli.github.com");
         }
-        return appendStaticFix(checks, alloc, .gh, .warn, try alloc.print("GitHub CLI could not start ({f}); {s}", .{ error_words.of(err), why }), "gh --version");
+        return appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "GitHub CLI could not start ({f}); {s}", .{ error_words.of(err), why }), "gh --version");
     }
     if (p.stopped.load(.acquire)) {
         return appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "gh repo view did not answer in {d} s", .{seconds(deadline_ms)}), see_why);
@@ -1126,7 +1126,7 @@ pub fn ghCheck(checks: *std.ArrayList(Check), alloc: Allocator, probe: ?*const P
             gh_auth_required => try appendStaticFix(checks, alloc, .gh, .warn, try alloc.dupe(u8, "gh is not signed in for this repository"), "gh auth login"),
             else => try appendStaticFix(checks, alloc, .gh, .warn, try alloc.dupe(u8, "gh could not use this repository"), see_why),
         },
-        else => try appendStaticFix(checks, alloc, .gh, .warn, try alloc.print("gh repo view ended early ({f})", .{term}), see_why),
+        else => try appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "gh repo view ended early ({f})", .{term}), see_why),
     }
 }
 

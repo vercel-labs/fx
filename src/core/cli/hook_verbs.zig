@@ -3,6 +3,7 @@
 //! thing. Output goes to the writers the caller passes in; nothing here reads a terminal.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -599,7 +600,7 @@ fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]c
 /// Writes the failure for a run log that exists but cannot be read. The words say the file's own error, `cause`,
 /// when the read kept one; the JSON code stays the read's error.
 fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror, cause: ?anyerror) !u8 {
-    const message = try concatText(arena, &.{ "could not read the run log: ", try arena.print("{f}", .{error_words.of(cause orelse err)}) });
+    const message = try concatText(arena, &.{ "could not read the run log: ", try fmt_rt.allocPrint(arena, "{f}", .{error_words.of(cause orelse err)}) });
     return writeHookFailure(alloc, ctx, json, "hook_log", @errorName(err), message);
 }
 
@@ -778,7 +779,7 @@ fn lockTrustFile(
         }
         // The lock is its own file beside the trust file, which may not exist yet, so the words name the lock.
         const lock_path = try encodeSafe(arena, try hooks_host.trust.lockPath(arena, trust_file));
-        const message = try concatText(arena, &.{ "could not lock the trust file with ", lock_path, ": ", try arena.print("{f}", .{error_words.of(err)}) });
+        const message = try concatText(arena, &.{ "could not lock the trust file with ", lock_path, ": ", try fmt_rt.allocPrint(arena, "{f}", .{error_words.of(err)}) });
         return .{ .failed = try writeHookFailure(alloc, ctx, json, command, @errorName(err), message) };
     };
     return .{ .locked = lock };
@@ -840,7 +841,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
 /// `.mcp.json`, so the words name the path of the settings save that failed: fx's folder, the save's lock, or the
 /// settings file. Allocated with `arena`.
 fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, failure: config_runtime.CommitFailure) ![]const u8 {
-    const words = try arena.print("{f}", .{error_words.of(failure.err)});
+    const words = try fmt_rt.allocPrint(arena, "{f}", .{error_words.of(failure.err)});
     return switch (failure.path orelse .folder) {
         .folder => concatText(arena, &.{ "could not save the settings in ", try encodeSafe(arena, try profile_paths.rootDir(arena, home)), ": ", words }),
         .lock => concatText(arena, &.{ "could not lock ", try encodeSafe(arena, try profile_paths.settingsLockPath(arena, home)), " to save the settings: ", words }),

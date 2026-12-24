@@ -147,7 +147,7 @@ pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runt
 pub fn tooLargeText(alloc: Allocator, tool_name: []const u8, max_bytes: usize, restarted: bool) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    out.writer.print("{f} ran and returned more than {f}, over the {f} fx takes from one call; nothing was saved. Ask the tool for less, such as one page.", .{
+    fmt_rt.print(&out.writer, "{f} ran and returned more than {f}, over the {f} fx takes from one call; nothing was saved. Ask the tool for less, such as one page.", .{
         text_utils.terminalSafe(tool_name),
         ByteSize{ .bytes = max_bytes },
         ByteSize{ .bytes = max_bytes },

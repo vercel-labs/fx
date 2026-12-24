@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 pub const emergency_ceiling_bytes: usize = 64 * 1024 * 1024;
 
@@ -85,7 +86,7 @@ pub const Source = enum {
 /// Writes "300 bytes, the skill_catalog_bytes limit set on the command line",
 /// the words a notice uses for a limit that cut or left something out.
 pub fn writeLimit(writer: *std.Io.Writer, name: Name, amount: usize, unit: []const u8, source: Source) std.Io.Writer.Error!void {
-    try writer.print("{f}, the {s} limit {s}", .{ Amount{ .amount = amount, .unit = unit }, @tagName(name), source.phrase() });
+    try fmt_rt.print(writer, "{f}, the {s} limit {s}", .{ Amount{ .amount = amount, .unit = unit }, @tagName(name), source.phrase() });
 }
 
 /// "1 byte" or "300 bytes" as a `{f}` argument: the size a notice measured,

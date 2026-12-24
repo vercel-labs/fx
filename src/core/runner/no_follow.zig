@@ -5,6 +5,7 @@
 //! These words name the part that is the link instead.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const error_words = @import("../shared/error_words.zig");
 
@@ -22,7 +23,7 @@ const Words = struct {
     link: ?[]const u8,
 
     pub fn format(self: Words, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const link = self.link orelse return writer.print("{f}", .{error_words.of(self.err)});
+        const link = self.link orelse return fmt_rt.print(writer, "{f}", .{error_words.of(self.err)});
         if (std.mem.eql(u8, link, self.named)) return writer.writeAll("it is a link, which fx does not follow");
         return writer.print("{s} is a link, which fx does not follow", .{link});
     }

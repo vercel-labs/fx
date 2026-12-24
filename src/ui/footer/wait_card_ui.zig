@@ -5,6 +5,7 @@
 //! clipped, terminal-safe rows.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const wait_card = @import("../../core/agent/wait_card.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -78,7 +79,7 @@ pub fn composeRow(
 /// The subagent's name comes from its parent, and a reason may quote a
 /// provider: draw both as text, never as escapes the terminal would act on.
 fn appendTerminalSafe(alloc: Allocator, row: *std.ArrayList(u8), raw: []const u8, width: u16) !void {
-    const safe = try alloc.print("{f}", .{text_utils.terminalSafe(raw)});
+    const safe = try fmt_rt.allocPrint(alloc, "{f}", .{text_utils.terminalSafe(raw)});
     defer alloc.free(safe);
     try row_text.appendClipped(alloc, row, safe, width);
 }

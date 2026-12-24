@@ -245,7 +245,7 @@ fn showReview(app: anytype, state: *State, listed_value: folder_trust.Review) !v
 fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: bool) !void {
     var text: std.Io.Writer.Allocating = .init(app.alloc);
     defer text.deinit();
-    try text.writer.print("/trust turns on these hooks in {f}:\n", .{text_utils.terminalSafe(app.workspace_root)});
+    try fmt_rt.print(&text.writer, "/trust turns on these hooks in {f}:\n", .{text_utils.terminalSafe(app.workspace_root)});
     try folder_trust.writeListing(&text.writer, listed.files);
     if (has_servers) try text.writer.writeAll("It also trusts the servers in .mcp.json.\n");
     try text.writer.writeAll(listed_last_line ++ "\n");

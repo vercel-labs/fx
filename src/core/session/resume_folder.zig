@@ -6,6 +6,7 @@
 //! and the real paths of both folders.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 /// Where a resumed session should work, from the folder it last worked in
@@ -60,17 +61,17 @@ pub fn planLaunch(choice: Choice, busy: bool) Launch {
 
 /// The line that says a session went back to its own folder.
 pub fn writeWentBack(writer: *std.Io.Writer, saved: []const u8) std.Io.Writer.Error!void {
-    try writer.print("working in {f}, this session's folder", .{text_utils.terminalSafe(saved)});
+    try fmt_rt.print(writer, "working in {f}, this session's folder", .{text_utils.terminalSafe(saved)});
 }
 
 /// The line that says a session now works in `here` instead of `saved`.
 pub fn writeMoved(writer: *std.Io.Writer, saved: []const u8, here: []const u8) std.Io.Writer.Error!void {
-    try writer.print("this session worked in {f} · it now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
+    try fmt_rt.print(writer, "this session worked in {f} · it now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
 }
 
 /// The warning that a session's folder is gone, so it now works in `here`.
 pub fn writeGone(writer: *std.Io.Writer, saved: []const u8, here: []const u8) std.Io.Writer.Error!void {
-    try writer.print("{f} no longer exists · this session now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
+    try fmt_rt.print(writer, "{f} no longer exists · this session now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
 }
 
 test "a session goes back to the folder it last worked in while that folder exists" {

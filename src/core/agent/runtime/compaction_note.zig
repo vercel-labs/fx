@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const Allocator = std.mem.Allocator;
 const stream_provider = @import("../stream_provider.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -33,10 +34,7 @@ const CancelHint = enum {
 /// owns the returned text.
 pub fn manualCompactionNote(alloc: Allocator, route: stream_provider.Provider, model: []const u8, hint: CancelHint) Allocator.Error!?[]u8 {
     if (!route.fromOpenAIOrAnthropic(model)) return null;
-    return try alloc.print(
-        "Compaction can drop the saved thinking of {f}, so the next reply may miss some context. {s}",
-        .{ text_utils.terminalSafe(model), hint.sentence() },
-    );
+    return try fmt_rt.allocPrint(alloc, "Compaction can drop the saved thinking of {f}, so the next reply may miss some context. {s}", .{ text_utils.terminalSafe(model), hint.sentence() });
 }
 
 const TestRoute = struct {

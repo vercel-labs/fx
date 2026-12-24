@@ -173,8 +173,8 @@ fn renderSchemaNotice(
         .instructions_cut => .mcp_server_instructions_bytes,
     };
     switch (cut) {
-        .schema_rejected => try out.writer.print(" was left out: its schema is {f}, over ", .{context_limits.byteAmount(observed_bytes)}),
-        .instructions_cut => try out.writer.print(" were cut: they are {f}, over ", .{context_limits.byteAmount(observed_bytes)}),
+        .schema_rejected => try fmt_rt.print(&out.writer, " was left out: its schema is {f}, over ", .{context_limits.byteAmount(observed_bytes)}),
+        .instructions_cut => try fmt_rt.print(&out.writer, " were cut: they are {f}, over ", .{context_limits.byteAmount(observed_bytes)}),
     }
     try context_limits.writeLimit(&out.writer, limit_name, limit.effectiveBytes(), "bytes", limit.source);
     try context_limits.writeChangeHint(&out.writer, limit_name);

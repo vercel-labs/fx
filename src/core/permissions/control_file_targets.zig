@@ -4,6 +4,7 @@
 //! in `tool_admission.zig` applies the rule. It reads no file and keeps no state.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const name_fold = @import("../shared/name_fold.zig");
@@ -551,20 +552,11 @@ pub fn noPersonRefusal(alloc: std.mem.Allocator, workspace_root: []const u8, con
     const shown = try displayTarget(arena, target);
     if (control == .unchecked) {
         // The place can be readable again by now; the change was refused all the same.
-        const place = (try check(arena, workspace_root, null, target)).unchecked orelse return alloc.print(
-            "fx could not check which file one of its control files leads to, so only you can allow a change to any file until it can. No one can answer a permission prompt here, so fx did not change {f}. Make this change yourself.",
-            .{text_utils.terminalSafe(shown)},
-        );
+        const place = (try check(arena, workspace_root, null, target)).unchecked orelse return fmt_rt.allocPrint(alloc, "fx could not check which file one of its control files leads to, so only you can allow a change to any file until it can. No one can answer a permission prompt here, so fx did not change {f}. Make this change yourself.", .{text_utils.terminalSafe(shown)});
         const shown_place = try displayTarget(arena, place);
-        return alloc.print(
-            "fx cannot check {f}, so it cannot tell which file one of its control files leads to, and until it can, only you can allow a change to any file. No one can answer a permission prompt here, so fx did not change {f}. Make {f} readable again, for example with chmod u+rwx, or make this change yourself.",
-            .{ text_utils.terminalSafe(shown_place), text_utils.terminalSafe(shown), text_utils.terminalSafe(shown_place) },
-        );
+        return fmt_rt.allocPrint(alloc, "fx cannot check {f}, so it cannot tell which file one of its control files leads to, and until it can, only you can allow a change to any file. No one can answer a permission prompt here, so fx did not change {f}. Make {f} readable again, for example with chmod u+rwx, or make this change yourself.", .{ text_utils.terminalSafe(shown_place), text_utils.terminalSafe(shown), text_utils.terminalSafe(shown_place) });
     }
-    return alloc.print(
-        "{f} is one of fx's control files, so only you can allow a change to it, and no one can answer a permission prompt here. fx did not change it. Make this change yourself.",
-        .{text_utils.terminalSafe(shown)},
-    );
+    return fmt_rt.allocPrint(alloc, "{f} is one of fx's control files, so only you can allow a change to it, and no one can answer a permission prompt here. fx did not change it. Make this change yourself.", .{text_utils.terminalSafe(shown)});
 }
 
 /// How the person reads `target`: under `~/.fx` (or `$FX_HOME`) or `~`, else as it is.

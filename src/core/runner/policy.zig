@@ -530,7 +530,7 @@ fn workspaceRefusal(arena: Allocator, refusal: ?*Refusal, workspace_root: []cons
 /// failed, and returns its error.
 fn stateRefusal(arena: Allocator, refusal: ?*Refusal, path: []const u8, opened: []const u8, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    setRefusal(refusal, .{ .path = path, .detail = try arena.print("{f}", .{no_follow.words(path, opened, err)}) });
+    setRefusal(refusal, .{ .path = path, .detail = try fmt_rt.allocPrint(arena, "{f}", .{no_follow.words(path, opened, err)}) });
     return error.SandboxStateUnavailable;
 }
 

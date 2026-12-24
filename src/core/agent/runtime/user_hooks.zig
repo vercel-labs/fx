@@ -372,7 +372,7 @@ pub const TurnHooks = struct {
             return .{ .output = original };
         };
         if (prepared.truncated) {
-            if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
+            if (fmt_rt.allocPrint(arena, "Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
                     debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
                 };
@@ -856,7 +856,7 @@ pub const TurnHooks = struct {
                 try applyUpdatedInput(arena, prepared, subject, updated);
             } else {
                 const who = outcome.decided_by orelse "?";
-                const notice = try arena.print("Hook {f} returned updated input that is not a JSON object; fx ignores it", .{text_utils.terminalSafe(who)});
+                const notice = try fmt_rt.allocPrint(arena, "Hook {f} returned updated input that is not a JSON object; fx ignores it", .{text_utils.terminalSafe(who)});
                 self.deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
                 };
@@ -923,9 +923,9 @@ fn withPermissionName(buffer: []hooks_engine.Field, count: usize, mcp: ?types.Mc
 /// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
-        if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
+        if (text.len > 0) return fmt_rt.allocPrint(arena, "Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
     }
-    return arena.print("Hook {f} blocked {f}.", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool) });
+    return fmt_rt.allocPrint(arena, "Hook {f} blocked {f}.", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool) });
 }
 
 /// The notice for a compaction that a PreCompact deny stopped. A changed hook did not run, so it did not
@@ -934,12 +934,12 @@ fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u
 fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) {
-        return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        return fmt_rt.allocPrint(arena, "Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
             debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
             break :blk "Compaction stopped: a hook changed since you trusted this folder.";
         };
     }
-    return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+    return fmt_rt.allocPrint(arena, "A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
         debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
         break :blk "A hook blocked this compaction.";
     };
@@ -960,13 +960,13 @@ fn decidedByChangedHook(outcome: *const hooks_engine.Outcome) bool {
 fn promptBlockNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
     if (outcome.decision == .deny and decidedByChangedHook(outcome)) {
         const reason = outcome.reason orelse "no reason given";
-        return arena.print("Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        return fmt_rt.allocPrint(arena, "Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
             debug_trace.logf("hooks", "stopped prompt notice shortened: {s}", .{@errorName(err)});
             break :blk "Prompt stopped: a hook changed since you trusted this folder.";
         };
     }
     const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason orelse "no reason given";
-    return arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+    return fmt_rt.allocPrint(arena, "A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
         debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
         break :blk "A hook blocked this prompt.";
     };
@@ -985,12 +985,12 @@ fn preCompactDenied(arena: std.mem.Allocator, outcome: *const hooks_engine.Outco
 fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hooks_engine.Outcome) []const u8 {
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) {
-        return arena.print("{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+        return fmt_rt.allocPrint(arena, "{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
             debug_trace.logf("hooks", "stopped change notice shortened: {s}", .{@errorName(err)});
             break :blk kind.fallbackStopped();
         };
     }
-    return arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+    return fmt_rt.allocPrint(arena, "A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
         debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
         break :blk kind.fallbackRefusal();
     };
@@ -1009,9 +1009,9 @@ fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) permission_auto
 fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome, tool: []const u8) std.mem.Allocator.Error![]u8 {
     if (decidedByChangedHook(outcome)) {
         if (outcome.reason) |text| {
-            if (text.len > 0) return arena.print("Call to {f} stopped: {f}", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
+            if (text.len > 0) return fmt_rt.allocPrint(arena, "Call to {f} stopped: {f}", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
         }
-        return arena.print("Call to {f} stopped: a hook changed since you trusted this folder.", .{text_utils.terminalSafe(tool)});
+        return fmt_rt.allocPrint(arena, "Call to {f} stopped: a hook changed since you trusted this folder.", .{text_utils.terminalSafe(tool)});
     }
     return denyNoticeText(arena, outcome.decided_by orelse "?", tool, outcome.reason);
 }
@@ -1020,7 +1020,7 @@ fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome,
 /// other hook notices are (R4.6). The model's copy of the reason is a tool result, built elsewhere.
 pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allocator.Error![]u8 {
     if (comptime !file_hooks_included) return arena.dupe(u8, "");
-    return arena.print("A hook ended the turn: {f}", .{text_utils.terminalSafe(reason)});
+    return fmt_rt.allocPrint(arena, "A hook ended the turn: {f}", .{text_utils.terminalSafe(reason)});
 }
 
 /// What a PreToolUse hook asked of fx's permission check for one call.
@@ -1734,8 +1734,8 @@ fn decidedNotices(arena: std.mem.Allocator, notices: []const hooks_engine.answer
 /// Allocated with `arena`.
 fn noticeText(arena: std.mem.Allocator, notice: hooks_engine.answer.Notice) std.mem.Allocator.Error![]u8 {
     return switch (notice.kind) {
-        .message => arena.print("Hook {f}: {f}", .{ text_utils.terminalSafe(notice.hook_id), text_utils.terminalSafe(notice.text) }),
-        else => arena.print("Hook {f}", .{text_utils.terminalSafe(notice.text)}),
+        .message => fmt_rt.allocPrint(arena, "Hook {f}: {f}", .{ text_utils.terminalSafe(notice.hook_id), text_utils.terminalSafe(notice.text) }),
+        else => fmt_rt.allocPrint(arena, "Hook {f}", .{text_utils.terminalSafe(notice.text)}),
     };
 }
 
@@ -1810,14 +1810,14 @@ fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint,
 fn writeFileList(w: *std.Io.Writer, files: []const []const u8) std.Io.Writer.Error!void {
     for (files, 0..) |file, index| {
         if (index > 0) try w.writeAll(", ");
-        try w.print("{f}", .{text_utils.terminalSafe(file)});
+        try fmt_rt.print(w, "{f}", .{text_utils.terminalSafe(file)});
     }
 }
 
 fn writeTrustHint(w: *std.Io.Writer, hint: TrustHint, folder: []const u8, slash_ending: []const u8) std.Io.Writer.Error!void {
     switch (hint) {
         .slash_command => try w.writeAll(slash_ending),
-        .command_in_folder => try w.print(": run fx hook trust in {f}.", .{text_utils.terminalSafe(folder)}),
+        .command_in_folder => try fmt_rt.print(w, ": run fx hook trust in {f}.", .{text_utils.terminalSafe(folder)}),
     }
 }
 

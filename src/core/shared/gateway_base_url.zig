@@ -76,7 +76,7 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     const displayed = try url_reader.displayAlloc(alloc, value);
     defer alloc.free(displayed);
 
-    const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(displayed)});
+    const shown = try fmt_rt.allocPrint(alloc, "{f}", .{text_utils.terminalSafeTextLine(displayed)});
     defer alloc.free(shown);
 
     // `shown` is valid UTF-8, because `terminalSafeTextLine` escapes every invalid byte.

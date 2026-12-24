@@ -5,6 +5,7 @@
 //! theme loads from, with a read only when one changed.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -128,7 +129,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             _ = try app.applyThemeSetting(wanted);
-            const body = try app.alloc.print("{f} · from settings.json", .{text_utils.terminalSafe(wanted)});
+            const body = try fmt_rt.allocPrint(app.alloc, "{f} · from settings.json", .{text_utils.terminalSafe(wanted)});
             defer app.alloc.free(body);
             try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body }, true);
         }
@@ -179,9 +180,9 @@ pub fn Runtime(comptime App: type) type {
             if (broken) |found| {
                 try themes.writeBroken(&body.writer, found);
             } else {
-                try body.writer.print("{f}'s file is gone", .{text_utils.terminalSafe(name)});
+                try fmt_rt.print(&body.writer, "{f}'s file is gone", .{text_utils.terminalSafe(name)});
             }
-            try body.writer.print(", so fx keeps {f}'s colors · fix the file, or pick another with /theme", .{text_utils.terminalSafe(name)});
+            try fmt_rt.print(&body.writer, ", so fx keeps {f}'s colors · fix the file, or pick another with /theme", .{text_utils.terminalSafe(name)});
             try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body.written() }, true);
         }
     };

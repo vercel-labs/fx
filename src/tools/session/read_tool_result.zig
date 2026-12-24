@@ -114,10 +114,7 @@ fn besideRequestFailure(alloc: Allocator, args: std.json.ObjectMap) Allocator.Er
     if (request == .null) return null;
     const unknown = tool_args.unknownFields(args, &.{"request"});
     if (unknown.count == 0) return null;
-    return try alloc.print(
-        "read_tool_result {s} {f} beside \"request\"; its fields are {s}, all inside \"request\" or all without it",
-        .{ unknown.hasNoText(), unknown, comptime tool_args.fieldList(&fields) },
-    );
+    return try fmt_rt.allocPrint(alloc, "read_tool_result {s} {f} beside \"request\"; its fields are {s}, all inside \"request\" or all without it", .{ unknown.hasNoText(), unknown, comptime tool_args.fieldList(&fields) });
 }
 
 /// Takes any number of phrases: `compactor.search` looks for the first

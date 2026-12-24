@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const clipboard_read = @import("clipboard_read.zig");
@@ -81,7 +82,7 @@ pub fn Commands(comptime App: type) type {
                 },
             }
 
-            const line = try app.alloc.print("attached image: {f}", .{text_utils.terminalSafe(std.Io.Dir.path.basename(image.path))});
+            const line = try fmt_rt.allocPrint(app.alloc, "attached image: {f}", .{text_utils.terminalSafe(std.Io.Dir.path.basename(image.path))});
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = line }, true);
         }
@@ -103,7 +104,7 @@ pub fn Commands(comptime App: type) type {
             defer out.deinit();
             try out.writer.print("{d} pending\n", .{agent.pending_images.items.len});
             for (agent.pending_images.items) |image| {
-                try out.writer.print(" - {f} ({s})\n", .{ text_utils.terminalSafe(std.Io.Dir.path.basename(image.path)), image.media_type });
+                try fmt_rt.print(&out.writer, " - {f} ({s})\n", .{ text_utils.terminalSafe(std.Io.Dir.path.basename(image.path)), image.media_type });
             }
             const text = try out.toOwnedSlice();
             defer app.alloc.free(text);
