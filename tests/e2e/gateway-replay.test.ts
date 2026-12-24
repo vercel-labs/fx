@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type AddressInfo, type Server } from "node:net";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
@@ -17,6 +17,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewaySse,
   startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
 } from "./tmux-helpers";
 import { endedLogLines, rebuildLog } from "./saved-sessions";
 
@@ -1282,4 +1283,723 @@ describe("AI Gateway provider replay metadata scope", () => {
     expect(roleText("assistant")).toContain("read_file");
     expect(roleText("user")).toContain("FLATTEN_SENTINEL");
   }, TIMEOUT_MS);
+
+  test("outside fuzz (fixed seed 0x7477f00d): fake gateway sends random and split providerMetadata SSE and malformed saved replay without crash, hang, lost text, or secret leak", async () => {
+    const FUZZ_SEED = 0x7477f00d;
+    const FUZZ_TRIAL_COUNT = 10;
+    const FUZZ_MIN_CHUNK_BYTES = 1;
+    const FUZZ_MAX_CHUNK_BYTES = 13;
+    const FUZZ_PER_CALL_TIMEOUT_MS = 15_000;
+    const SECRET_API_KEY = "sk-proj-ReplayFuzzSecret9876543210abcdef";
+    const SECRET_BEARER_TOKEN = "replay-fuzz-bearer-123456";
+    const SECRET_BEARER = `Bearer ${SECRET_BEARER_TOKEN}`;
+    const PLANTED_SECRETS = [SECRET_API_KEY, SECRET_BEARER_TOKEN];
+    const UTF8_MULTI = "\u00e9\u4e2d\u{1D11E}";
+    const ANSI_ESC = "\x1b[31m";
+
+    const MODELS = [
+      "zai/glm-5.3",
+      "anthropic/claude-sonnet-4",
+      "openai/gpt-5.4",
+      "openai/gpt-oss-120b",
+      "vercel/fast",
+      "router/my-team",
+      "vmc/team-a",
+    ] as const;
+    const catalog = MODELS.map((id) =>
+      toolModel(id, id === "openai/gpt-5.4" ? { owned_by: "openai" } : {}),
+    );
+    const catalogJson = JSON.stringify({ data: catalog });
+
+    const mulberry32 = (seed: number) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const rng = mulberry32(FUZZ_SEED);
+    const randInt = (min: number, max: number) => min + Math.floor(rng() * (max - min + 1));
+    const randBool = (prob = 0.5) => rng() < prob;
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+    const shuffle = <T,>(items: readonly T[]): T[] => {
+      const out = [...items];
+      for (let i = out.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rng() * (i + 1));
+        [out[i], out[j]] = [out[j]!, out[i]!];
+      }
+      return out;
+    };
+
+    const sseBytes = (events: unknown[]): Buffer =>
+      Buffer.from(
+        `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
+        "utf8",
+      );
+
+    type RawReply =
+      | { kind: "sse"; payload: Buffer; chunked: boolean }
+      | { kind: "json"; status: number; reason: string; body: string };
+
+    type CapturedRequest = {
+      method: string;
+      path: string;
+      headers: Record<string, string>;
+      body: string;
+    };
+
+    const decodeChunked = (buf: Buffer): { body: Buffer; complete: boolean } => {
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      while (true) {
+        const lineEnd = buf.indexOf("\r\n", offset);
+        if (lineEnd < 0) return { body: Buffer.alloc(0), complete: false };
+        const sizeText = buf.subarray(offset, lineEnd).toString("ascii").split(";")[0]!.trim();
+        const size = Number.parseInt(sizeText, 16);
+        if (!Number.isFinite(size) || size < 0) return { body: Buffer.alloc(0), complete: false };
+        offset = lineEnd + 2;
+        if (size === 0) {
+          if (buf.length < offset + 2) return { body: Buffer.alloc(0), complete: false };
+          return { body: Buffer.concat(chunks), complete: true };
+        }
+        if (buf.length < offset + size + 2) return { body: Buffer.alloc(0), complete: false };
+        chunks.push(buf.subarray(offset, offset + size));
+        offset += size + 2;
+      }
+    };
+
+    // Raw TCP HTTP server: zero expect()/throw inside callbacks; all sockets and timers cleaned up in stop().
+    const sockets = new Set<Socket>();
+    const immediates = new Set<ReturnType<typeof setImmediate>>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    let activePhase = "";
+    const serverErrors: string[] = [];
+    const requests: CapturedRequest[] = [];
+    const replyQueue: RawReply[] = [];
+    let stopped = false;
+
+    const writeFragmented = (socket: Socket, bytes: Buffer) => {
+      socket.setNoDelay(true);
+      let offset = 0;
+      const sendNext = () => {
+        if (stopped || socket.destroyed) return;
+        if (offset >= bytes.length) {
+          socket.end();
+          return;
+        }
+        let step = randInt(FUZZ_MIN_CHUNK_BYTES, FUZZ_MAX_CHUNK_BYTES);
+        // Frequently split right before a UTF-8 continuation byte so multi-byte characters cross chunk boundaries.
+        const limit = Math.min(bytes.length, offset + step);
+        for (let i = offset + 1; i < limit; i += 1) {
+          const b = bytes[i]!;
+          if (b >= 0x80 && b <= 0xbf && randBool(0.6)) {
+            step = i - offset;
+            break;
+          }
+        }
+        const slice = bytes.subarray(offset, Math.min(bytes.length, offset + step));
+        offset += slice.length;
+        try {
+          socket.write(slice);
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (offset >= bytes.length) {
+          socket.end();
+          return;
+        }
+        if (randBool(0.05)) {
+          const timer = setTimeout(() => {
+            timers.delete(timer);
+            sendNext();
+          }, 1);
+          timers.add(timer);
+        } else {
+          const imm = setImmediate(() => {
+            immediates.delete(imm);
+            sendNext();
+          });
+          immediates.add(imm);
+        }
+      };
+      sendNext();
+    };
+
+    const encodeChunkedBody = (payload: Buffer): Buffer => {
+      const parts: Buffer[] = [];
+      let offset = 0;
+      while (offset < payload.length) {
+        const size = randInt(FUZZ_MIN_CHUNK_BYTES, FUZZ_MAX_CHUNK_BYTES);
+        const slice = payload.subarray(offset, Math.min(payload.length, offset + size));
+        offset += slice.length;
+        parts.push(Buffer.from(`${slice.length.toString(16)}\r\n`, "ascii"), slice, Buffer.from("\r\n", "ascii"));
+      }
+      parts.push(Buffer.from("0\r\n\r\n", "ascii"));
+      return Buffer.concat(parts);
+    };
+
+    const dispatchRequest = (socket: Socket, req: CapturedRequest) => {
+      if (stopped || socket.destroyed) return;
+      const sendJson = (status: number, reason: string, body: string) => {
+        const buf = Buffer.from(body, "utf8");
+        socket.end(
+          `HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${buf.length}\r\nConnection: close\r\n\r\n${body}`,
+        );
+      };
+      if (req.method === "GET" && req.path === "/coding-agent/v1/models") {
+        sendJson(200, "OK", catalogJson);
+        return;
+      }
+      if (req.method === "GET" && req.path === "/coding-agent/v1/credits") {
+        sendJson(200, "OK", JSON.stringify({ balance: "5.00", token_pass: null }));
+        return;
+      }
+      if (req.method === "POST" && req.body.includes(TITLE_GENERATION_MARKER)) {
+        const body = sseBytes([
+          { type: "text-delta", id: "title_1", delta: "Fuzz" },
+          finishEvent("stop"),
+        ]);
+        socket.end(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`,
+              "ascii",
+            ),
+            body,
+          ]),
+        );
+        return;
+      }
+      if (req.method !== "POST") {
+        sendJson(404, "Not Found", JSON.stringify({ error: "not found" }));
+        return;
+      }
+      requests.push(req);
+      const reply = replyQueue.shift();
+      if (!reply) {
+        serverErrors.push(`unexpected POST ${req.path} #${requests.length} phase=${activePhase} model=${req.headers["ai-language-model-id"] ?? ""}`);
+        sendJson(400, "Bad Request", JSON.stringify({ error: { message: "unexpected request" } }));
+        return;
+      }
+      if (reply.kind === "json") {
+        sendJson(reply.status, reply.reason, reply.body);
+        return;
+      }
+      if (reply.chunked) {
+        const head = Buffer.from(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+          "ascii",
+        );
+        writeFragmented(socket, Buffer.concat([head, encodeChunkedBody(reply.payload)]));
+      } else {
+        const head = Buffer.from(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${reply.payload.length}\r\nConnection: close\r\n\r\n`,
+          "ascii",
+        );
+        writeFragmented(socket, Buffer.concat([head, reply.payload]));
+      }
+    };
+
+    const server = createServer((socket) => {
+      if (stopped) {
+        socket.destroy();
+        return;
+      }
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      let handled = false;
+      let sentContinue = false;
+      socket.on("data", (chunk) => {
+        if (stopped || handled) return;
+        try {
+          buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+          const headEnd = buf.indexOf("\r\n\r\n");
+          if (headEnd < 0) return;
+          const rawHead = buf.subarray(0, headEnd).toString("latin1");
+          const lines = rawHead.split("\r\n");
+          const [method = "", rawPath = ""] = (lines[0] ?? "").split(" ");
+          const path = rawPath.split("?")[0] ?? "";
+          const headers: Record<string, string> = {};
+          for (const line of lines.slice(1)) {
+            const colon = line.indexOf(":");
+            if (colon < 0) continue;
+            headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+          }
+          if (!sentContinue && headers["expect"]?.toLowerCase() === "100-continue") {
+            sentContinue = true;
+            socket.write("HTTP/1.1 100 Continue\r\n\r\n");
+          }
+          const rest = buf.subarray(headEnd + 4);
+          const te = headers["transfer-encoding"]?.toLowerCase() ?? "";
+          let body = "";
+          if (te.includes("chunked")) {
+            const decoded = decodeChunked(rest);
+            if (!decoded.complete) return;
+            body = decoded.body.toString("utf8");
+          } else {
+            const cl = Number.parseInt(headers["content-length"] ?? "0", 10);
+            if (!Number.isFinite(cl) || cl < 0) {
+              handled = true;
+              socket.destroy();
+              return;
+            }
+            if (rest.length < cl) return;
+            body = rest.subarray(0, cl).toString("utf8");
+          }
+          handled = true;
+          dispatchRequest(socket, { method, path, headers, body });
+        } catch (err) {
+          handled = true;
+          serverErrors.push(err instanceof Error ? err.message : String(err));
+          socket.destroy();
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const chatUrl = `${baseUrl}/v4/ai/language-model`;
+    const proxy = await WatchProxy.start();
+    const homes: string[] = [];
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      for (const imm of immediates) clearImmediate(imm);
+      immediates.clear();
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+      server.close();
+      proxy.stop();
+      for (const home of homes) cleanupIsolatedTestHome(home);
+    };
+    cleanups.push(stop);
+
+    const newHome = () => {
+      const home = createIsolatedTestHome();
+      homes.push(home);
+      const fxHome = join(home, ".fx");
+      const workspace = join(home, "workspace");
+      mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+      mkdirSync(workspace, { recursive: true, mode: 0o700 });
+      writeFileSync(join(fxHome, "settings.json"), "{}\n", { mode: 0o600 });
+      return { home, fxHome, workspace };
+    };
+
+    const makeEnv = (home: string, fxHome: string, extra: Record<string, string | undefined> = {}) => ({
+      HOME: home,
+      FX_HOME: fxHome,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_GATEWAY_BASE_URL: baseUrl,
+      FX_GATEWAY_CHAT_URL: chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+      AI_GATEWAY_API_KEY: "synthetic-gateway-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL_TOKEN: undefined,
+      HTTP_PROXY: proxy.url,
+      HTTPS_PROXY: proxy.url,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      ALL_PROXY: undefined,
+      all_proxy: undefined,
+      NO_PROXY: undefined,
+      no_proxy: undefined,
+      ...extra,
+    });
+
+    const assertNoCrashOrSecret = (
+      label: string,
+      res: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean; stdout: string; stderr: string },
+    ) => {
+      expect(res.timedOut, `${label}: timed out`).toBe(false);
+      expect(res.signal, `${label}: signal ${res.signal}`).toBeNull();
+      const combined = `${res.stdout}\n${res.stderr}`;
+      expect(combined, `${label}: panic`).not.toMatch(/panic:|reached unreachable|Segmentation fault|Bus error/i);
+      for (const secret of PLANTED_SECRETS) {
+        expect(combined, `${label}: leaked secret`).not.toContain(secret);
+      }
+      expect(proxy.tried, `${label}: proxy hit`).toEqual([]);
+    };
+
+    const assertNoEmptyNamespaces = (part: PromptPart, label: string) => {
+      expectNoEmptyProviderOptions(part);
+      if (part.providerOptions && typeof part.providerOptions === "object") {
+        for (const [ns, val] of Object.entries(part.providerOptions)) {
+          expect(val && typeof val === "object" && !Array.isArray(val), `${label}: ${ns}`).toBe(true);
+          expect(Object.keys(val as Record<string, unknown>).length, `${label}: empty ${ns}`).toBeGreaterThan(0);
+        }
+      }
+    };
+
+    const buildNested = (depth: number): Record<string, unknown> => {
+      let node: Record<string, unknown> = { leaf: `v${randInt(1, 99)}${ANSI_ESC}${UTF8_MULTI}` };
+      for (let d = 0; d < depth; d += 1) node = { n: node };
+      return node;
+    };
+
+    const isAllowedOpenAi = (model: string) => model === "openai/gpt-5.4";
+
+    const randomTextMetadata = (tag: string): Record<string, unknown> | undefined => {
+      const mode = randInt(0, 5);
+      if (mode === 0) return {};
+      if (mode === 1) return { openai: {} };
+      if (mode === 2) {
+        return {
+          gateway: {
+            generationId: `gen_${tag}`,
+            routing: { finalProvider: pick(["openai", "azure", "vertex"]), secret: SECRET_API_KEY },
+          },
+        };
+      }
+      const meta: Record<string, unknown> = {};
+      if (randBool(0.85)) {
+        const openai: Record<string, unknown> = {};
+        if (randBool(0.85)) openai.itemId = `msg_${tag}_${randInt(1, 999)}`;
+        if (randBool(0.85)) openai.phase = pick(["commentary", "final_answer", `custom_${ANSI_ESC}`]);
+        if (randBool(0.4)) openai.customKey = `sib_${tag}_${UTF8_MULTI}`;
+        if (randBool(0.25)) openai.nested = buildNested(randInt(8, 16));
+        meta.openai = openai;
+      }
+      if (randBool(0.4)) meta.vendor = { tag, arr: [1, true, null, ANSI_ESC], ...(randBool(0.4) ? { deep: buildNested(6) } : {}) };
+      if (randBool(0.7)) meta.gateway = { generationId: `gen_${tag}`, routing: { finalProvider: "openai" } };
+      return meta;
+    };
+
+    const shuffledModels = shuffle(MODELS);
+    // Cover all 7 models deterministically across trials while keeping PRNG ordering and payloads.
+    const validTrials = new Set([0, 1, 2, 4, 6, 7]);
+    const malformedReplayTrials = new Set([3, 5, 8]);
+    let modelCursor = 0;
+    const nextModel = () => shuffledModels[modelCursor++ % shuffledModels.length]!;
+
+    for (let trial = 0; trial < FUZZ_TRIAL_COUNT; trial += 1) {
+      activePhase = `trial-${trial}`;
+      const { home, fxHome, workspace } = newHome();
+      const sentinel1 = `REPLAY_FUZZ_T1_${trial}`;
+      const sentinel2 = `REPLAY_FUZZ_T2_${trial}`;
+
+      if (validTrials.has(trial)) {
+        const m1 = nextModel();
+        const sameModel = trial === 0 || trial === 1 || trial === 2 || trial === 4 || randBool(0.6);
+        const m2 = sameModel ? m1 : pick(MODELS.filter((m) => m !== m1));
+        const useToolCall = trial === 1 || trial === 6;
+        const routingChoice = randInt(0, 3);
+        const finishRouting =
+          routingChoice === 0
+            ? undefined
+            : routingChoice === 1
+              ? { finalProvider: "openai", canonicalSlug: "openai/gpt-5.4" }
+              : routingChoice === 2
+                ? { finalProvider: "azure", canonicalSlug: m1 }
+                : { finalProvider: pick(["vertex", 123, `bad${ANSI_ESC}`]), canonicalSlug: `openai/bad${ANSI_ESC}` };
+        const mustStripOpenAiText =
+          m2 !== m1 ||
+          !isAllowedOpenAi(m1) ||
+          (finishRouting !== undefined && finishRouting.finalProvider !== "openai");
+
+        const buildEvents = (includeSentinel: boolean): unknown[] => {
+          const events: unknown[] = [];
+          if (randBool(0.65)) {
+            const rid = `r_${trial}_${randInt(1, 99)}`;
+            events.push({ type: "reasoning-start", id: rid });
+            if (randBool(0.5)) events.push({ type: "reasoning-delta", id: rid, delta: `think ${UTF8_MULTI} ${ANSI_ESC}` });
+            const rMeta: Record<string, unknown> = randBool(0.5)
+              ? { openai: { reasoningEncryptedContent: `ENC_${trial}`, itemId: `rs_${trial}` }, gateway: { generationId: `gen_r_${trial}` } }
+              : { anthropic: { signature: `SIG_${trial}` }, openai: {} };
+            events.push({ type: "reasoning-end", id: rid, providerMetadata: rMeta });
+          }
+          if (randBool(0.6)) {
+            // Gateway-only and empty custom parts must be omitted on capture and replay.
+            events.push({
+              type: "custom",
+              kind: "openai.compaction",
+              providerMetadata: randBool(0.7)
+                ? { gateway: { generationId: `gen_drop_${trial}`, token: SECRET_API_KEY } }
+                : {},
+            });
+          }
+          if (randBool(0.55)) {
+            events.push({
+              type: "custom",
+              kind: "openai.compaction",
+              providerMetadata: {
+                openai: { type: "compaction", itemId: `cmp_${trial}`, encryptedContent: `ENC_CMP_${trial}` },
+                gateway: { generationId: `gen_cmp_${trial}` },
+              },
+            });
+          }
+          if (includeSentinel) {
+            const tid = `t_${trial}_a`;
+            events.push({ type: "text-start", id: tid, providerMetadata: randomTextMetadata(`${trial}_s`) });
+            events.push({ type: "text-delta", id: tid, delta: `pre ${UTF8_MULTI} ` });
+            events.push({ type: "text-delta", id: tid, delta: sentinel1 });
+            events.push({ type: "text-end", id: tid, ...(randBool(0.5) ? { providerMetadata: randomTextMetadata(`${trial}_e`) } : {}) });
+            if (randBool(0.5)) {
+              const tid2 = `t_${trial}_b`;
+              events.push(...textItem(tid2, `tail_${UTF8_MULTI}_${trial}`, randomTextMetadata(`${trial}_b`)));
+            }
+          }
+          return events;
+        };
+
+        const finishMeta = finishRouting !== undefined ? { gateway: { generationId: `gen_fin_${trial}`, routing: finishRouting } } : { gateway: { generationId: `gen_fin_${trial}` } };
+        if (useToolCall) {
+          writeFileSync(join(workspace, "fuzz.txt"), `FILE_${trial}_${UTF8_MULTI}\n`);
+          const step1 = [
+            ...textItem(`tc_pre_${trial}`, `reading ${UTF8_MULTI}`, randomTextMetadata(`${trial}_tc`)),
+            {
+              type: "tool-call",
+              toolCallId: `call_${trial}`,
+              toolName: "read_file",
+              input: { path: "fuzz.txt" },
+              providerMetadata: { openai: { itemId: `fc_${trial}` }, gateway: { generationId: `gen_fc_${trial}` } },
+            },
+            finishEvent("tool-calls", finishMeta),
+          ];
+          const step2 = [...buildEvents(true), finishEvent("stop", finishMeta)];
+          replyQueue.push(
+            { kind: "sse", payload: sseBytes(step1), chunked: randBool(0.5) },
+            { kind: "sse", payload: sseBytes(step2), chunked: randBool(0.5) },
+          );
+        } else {
+          replyQueue.push({
+            kind: "sse",
+            payload: sseBytes([...buildEvents(true), finishEvent("stop", finishMeta)]),
+            chunked: randBool(0.5),
+          });
+        }
+        replyQueue.push({
+          kind: "sse",
+          payload: sseBytes([...textItem(`t2_${trial}`, `${sentinel2} ${UTF8_MULTI}`), finishEvent("stop")]),
+          chunked: randBool(0.5),
+        });
+
+        const reqBefore = requests.length;
+        const r1 = await runFx(["ask", "--json", "--yolo", `Prompt 1 trial ${trial}`], {
+          cwd: workspace,
+          env: makeEnv(home, fxHome, { FX_MODEL: m1 }),
+          timeoutMs: FUZZ_PER_CALL_TIMEOUT_MS,
+        });
+        assertNoCrashOrSecret(`trial ${trial} t1 (${m1})`, r1);
+        expect({ code: r1.code, stderr: r1.stderr, stdout: r1.stdout }, `trial ${trial} t1`).toMatchObject({ code: 0 });
+        const j1 = JSON.parse(r1.stdout);
+        expect(j1.output, `trial ${trial} t1 sentinel`).toContain(sentinel1);
+
+        const sid = j1.session_id as string;
+        for (const line of assistantLogLines(home, sid)) {
+          const pj = line.data?.provider_replay?.parts_json;
+          if (typeof pj === "string") {
+            expect(pj, `trial ${trial} saved secret`).not.toContain(SECRET_API_KEY);
+            const savedParts = JSON.parse(pj) as PromptPart[];
+            for (const part of savedParts) {
+              expect(hasGatewayKey(part.providerOptions), `trial ${trial} saved gateway`).toBe(false);
+              assertNoEmptyNamespaces(part, `trial ${trial} saved`);
+            }
+          }
+        }
+
+        const r2 = await runFx(["ask", "--json", "--yolo", "--resume", sid, "--model", m2, `Prompt 2 trial ${trial}`], {
+          cwd: workspace,
+          env: makeEnv(home, fxHome, { FX_MODEL: m2 }),
+          timeoutMs: FUZZ_PER_CALL_TIMEOUT_MS,
+        });
+        assertNoCrashOrSecret(`trial ${trial} t2 (${m1} -> ${m2})`, r2);
+        expect({ code: r2.code, stderr: r2.stderr, stdout: r2.stdout }, `trial ${trial} t2`).toMatchObject({ code: 0 });
+        const j2 = JSON.parse(r2.stdout);
+        expect(j2.output, `trial ${trial} t2 sentinel`).toContain(sentinel2);
+
+        const sentReqs = requests.slice(reqBefore);
+        expect(sentReqs.length, `trial ${trial} request count`).toBe(useToolCall ? 3 : 2);
+        const replayReq = sentReqs.at(-1)!;
+        for (const secret of PLANTED_SECRETS) {
+          expect(replayReq.body, `trial ${trial} req leaked secret`).not.toContain(secret);
+        }
+        const parsedReq = parseBody(replayReq.body);
+        const allAssistantText = assistantParts(parsedReq)
+          .filter((p) => p.type === "text")
+          .map((p) => String(p.text ?? ""))
+          .join("\n");
+        expect(allAssistantText, `trial ${trial} lost t1 text`).toContain(sentinel1);
+
+        for (const msg of parsedReq.prompt) {
+          if (msg.role !== "assistant" && msg.role !== "tool") continue;
+          const content = Array.isArray(msg.content) ? msg.content : [];
+          for (const part of content) {
+            expect(hasGatewayKey(part.providerOptions), `trial ${trial} leaked gateway: ${JSON.stringify(part)}`).toBe(false);
+            assertNoEmptyNamespaces(part, `trial ${trial} replay`);
+            if (part.type === "custom") {
+              expect(part.providerOptions, `trial ${trial} empty custom`).toBeDefined();
+            }
+            if (part.type === "text" && mustStripOpenAiText) {
+              expectNoOpenAiTextPhaseOrItemId(part);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (malformedReplayTrials.has(trial)) {
+        const m1 = nextModel();
+        replyQueue.push({
+          kind: "sse",
+          payload: sseBytes([...textItem(`m_${trial}`, `${sentinel1} ${UTF8_MULTI}`), finishEvent("stop")]),
+          chunked: randBool(0.5),
+        });
+        replyQueue.push({
+          kind: "sse",
+          payload: sseBytes([...textItem(`m2_${trial}`, sentinel2), finishEvent("stop")]),
+          chunked: randBool(0.5),
+        });
+        const r1 = await runFx(["ask", "--json", "--auto", `Seed trial ${trial}`], {
+          cwd: workspace,
+          env: makeEnv(home, fxHome, { FX_MODEL: m1 }),
+          timeoutMs: FUZZ_PER_CALL_TIMEOUT_MS,
+        });
+        assertNoCrashOrSecret(`trial ${trial} seed`, r1);
+        expect(r1.code, r1.stderr).toBe(0);
+        const sid = JSON.parse(r1.stdout).session_id as string;
+
+        const corruptParts =
+          trial === 3
+            ? `[{"type":"text","offset":0,"length":5,"providerOptions":{"openai":"${SECRET_API_KEY}"`
+            : trial === 5
+              ? JSON.stringify([
+                  {
+                    type: "text",
+                    offset: 0,
+                    length: 999_999,
+                    providerOptions: { openai: "not-an-object", gateway: { secret: SECRET_BEARER } },
+                  },
+                ])
+              : JSON.stringify({ not: "an-array", token: SECRET_API_KEY, nested: buildNested(20) });
+
+        rebuildLog(home, sid, (line) => {
+          if (line.kind !== "item" || line.type !== "assistant") return line;
+          return {
+            ...line,
+            data: {
+              ...line.data,
+              provider_replay: {
+                source: { provider: "gateway", model: m1 },
+                parts_json: corruptParts,
+              },
+            },
+          };
+        });
+
+        const reqBefore = requests.length;
+        const r2 = await runFx(["ask", "--json", "--auto", "--resume", sid, "--model", m1, `Resume trial ${trial}`], {
+          cwd: workspace,
+          env: makeEnv(home, fxHome, { FX_MODEL: m1 }),
+          timeoutMs: FUZZ_PER_CALL_TIMEOUT_MS,
+        });
+        assertNoCrashOrSecret(`trial ${trial} malformed resume`, r2);
+        expect(r2.code, `trial ${trial} exit code`).not.toBeNull();
+        expect(r2.code!, `trial ${trial} non-signal exit`).toBeLessThan(128);
+        if (r2.code === 0) {
+          const sent = requests.slice(reqBefore);
+          expect(sent.length).toBeGreaterThanOrEqual(1);
+          const body = parseBody(sent.at(-1)!.body);
+          for (const part of assistantParts(body)) {
+            expect(hasGatewayKey(part.providerOptions)).toBe(false);
+            assertNoEmptyNamespaces(part, `trial ${trial} fallback`);
+          }
+          expect(sent.at(-1)!.body).not.toContain(SECRET_API_KEY);
+          expect(sent.at(-1)!.body).not.toContain(SECRET_BEARER_TOKEN);
+        } else {
+          // If fx refused before sending, discard the queued reply for turn 2.
+          if (requests.length === reqBefore && replyQueue.length > 0) replyQueue.shift();
+        }
+        continue;
+      }
+
+      // Trial 9: adversarial gateway error responses and malformed SSE providerMetadata with planted secrets.
+      const errModel = nextModel();
+      const errorReplies: RawReply[] = [
+        {
+          kind: "json",
+          status: 400,
+          reason: "Bad Request",
+          body: JSON.stringify({
+            error: {
+              code: "invalid_request",
+              message: `rejected ${ANSI_ESC} ${SECRET_API_KEY} auth ${SECRET_BEARER}`,
+              metadata: { api_key: SECRET_API_KEY, authorization: SECRET_BEARER },
+            },
+          }),
+        },
+        {
+          kind: "sse",
+          payload: sseBytes([
+            {
+              type: "error",
+              error: {
+                code: "invalid_request",
+                statusCode: 400,
+                message: `stream failed ${SECRET_API_KEY} ${SECRET_BEARER}`,
+              },
+            },
+          ]),
+          chunked: true,
+        },
+        {
+          kind: "sse",
+          payload: sseBytes([
+            {
+              type: "text-start",
+              id: "bad_meta",
+              providerMetadata: { openai: `${SECRET_API_KEY} ${SECRET_BEARER}` },
+            },
+            { type: "text-delta", id: "bad_meta", delta: "should-fail" },
+            { type: "text-end", id: "bad_meta" },
+            finishEvent("stop"),
+          ]),
+          chunked: false,
+        },
+        {
+          kind: "sse",
+          payload: Buffer.from(
+            `data: {"type":"text-start","id":"deep","providerMetadata":${'{"a":'.repeat(2100)}1${"}".repeat(2101)}\n\ndata: [DONE]\n\n`,
+            "utf8",
+          ),
+          chunked: false,
+        },
+      ];
+      for (let i = 0; i < errorReplies.length; i += 1) {
+        activePhase = `trial-${trial}-err-${i}`;
+        const eh = newHome();
+        const errReqBefore = requests.length;
+        replyQueue.length = 0;
+        replyQueue.push(errorReplies[i]!);
+        const res = await runFx(["ask", "--json", "--auto", `Error probe ${i}`], {
+          cwd: eh.workspace,
+          env: makeEnv(eh.home, eh.fxHome, { FX_MODEL: errModel }),
+          timeoutMs: FUZZ_PER_CALL_TIMEOUT_MS,
+        });
+        assertNoCrashOrSecret(`trial ${trial} error probe ${i}`, res);
+        expect(requests.length - errReqBefore, `trial ${trial} error probe ${i} requests`).toBe(1);
+        expect(res.code, `trial ${trial} error probe ${i} non-zero`).not.toBe(0);
+        expect(res.code!, `trial ${trial} error probe ${i} non-signal`).toBeLessThan(128);
+      }
+    }
+
+    expect(serverErrors).toEqual([]);
+    expect(proxy.tried).toEqual([]);
+  }, TIMEOUT_MS * 2);
 });
