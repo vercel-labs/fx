@@ -1,13 +1,14 @@
-// Intercom in the terminal UI. `experimental.intercom` is a personal profile
-// switch, off by default, that each fx reads when it launches. These tests pin
-// which settings turn it on, and that an fx with it off keeps its file picker,
-// `/agents`, and resume, and shows nothing of Intercom: no command, help,
-// tool, or instructions. Later Intercom work adds its own cases here, each
-// with the switch off as well as on.
+// Intercom in the terminal UI. `experimental.walkie_talkie` is a secret
+// personal profile switch (`src/core/config/experiments.zig`), off by default,
+// that each fx reads when it launches. These tests pin that an fx with it off
+// (including retired `experimental.intercom` or a non-boolean value) keeps its
+// file picker, `/agents`, and resume, and shows nothing of Intercom: no
+// command, help, tool, or instructions. Later work adds its own cases here,
+// each with the switch off as well as on.
 //
-// Discovery: an fx with Intercom on offers the chat it has open
-// in `~/.fx/intercom/<id>.json`, beside a lock it holds, from its first frame
-// on, so another fx of the profile finds the chat before it holds a turn.
+// Discovery: an fx with `experimental.walkie_talkie` on offers the chat it has
+// open in `~/.fx/intercom/<id>.json`, beside a lock it holds, from its first
+// frame on, so another fx of the profile finds the chat before it holds a turn.
 // These tests read that folder as a reader's scan does; the scan's own rules
 // (stale records, locks, records a scan cannot read) are pinned by the tests
 // in src/core/intercom/contacts.zig and walked by
@@ -16,92 +17,28 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { runFx } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { Profile, type Shell } from "./shell-sessions";
 import { tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT = 60_000;
-const KEY = "experimental.intercom";
 
-/// What the setting resolves to with `profile` as `~/.fx/settings.json`
-/// (null: no file) and `project` as the workspace's `.fx.json`. `fx config
-/// get` reads the same resolved settings a launch reads. `{workspace}` in
-/// `profile` stands for the workspace's path.
-async function resolved(profile: string | null, project: string | null = null, args: string[] = []) {
-  const root = realpathSync(createIsolatedTestHome());
-  try {
-    const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-    mkdirSync(workspace);
-    if (profile !== null) {
-      writeFileSync(join(home, ".fx", "settings.json"), profile.replaceAll("{workspace}", JSON.stringify(workspace).slice(1, -1)), { mode: 0o600 });
-    }
-    if (project !== null) writeFileSync(join(workspace, ".fx.json"), project);
-    const get = await runFx(["config", "get", ...args, KEY], {
-      cwd: workspace,
-      env: { HOME: home, AI_GATEWAY_API_KEY: "", VERCEL_OIDC_TOKEN: "", FX_DISABLE_KEYCHAIN: "1" },
-    });
-    return { code: get.code, stdout: get.stdout, stderr: get.stderr };
-  } finally {
-    cleanupIsolatedTestHome(root);
-  }
-}
-
-test("experimental.intercom is on only when the profile's own settings.json holds the JSON boolean true", async () => {
-  const on = { code: 0, stdout: "true\n", stderr: "" };
-  const off = { code: 0, stdout: "false\n", stderr: "" };
-  expect(await resolved(null)).toEqual(off);
-  expect(await resolved("{}")).toEqual(off);
-  expect(await resolved('{"experimental":{"intercom":false}}')).toEqual(off);
-  expect(await resolved('{"experimental":{"intercom":true}}')).toEqual(on);
-
-  // A value that is not a boolean is ignored alone: the switch stays off, the
-  // rest of the profile loads, and fx names the value
-  // (tests/tla/intercom/IntercomSwitch.tla InvalidValueStillStarts).
-  for (const [bad, shown] of [['"true"', '"true"'], ["1", "1"], ["null", "null"], ['"\\u001b[31m"', '"\\u001b[31m"']]) {
-    expect(await resolved(`{"theme":"light","experimental":{"intercom":${bad}}}`)).toEqual({
-      ...off,
-      stderr: `fx: ~/.fx/settings.json: experimental.intercom is ignored, since ${shown} isn't true or false, so Intercom stays off; other settings still load\n`,
-    });
-  }
-  // An experimental group that is not an object still makes fx ignore the
-  // file, as for every switch. A file that is not JSON at all is covered by
-  // the loader's own test, since `fx config` refuses to read it.
-  expect(await resolved('{"experimental":true}')).toEqual({ ...off, stderr: "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" });
-
-  // A repository's .fx.json never changes it, and fx says so.
-  expect(await resolved(null, '{"experimental":{"intercom":true}}')).toEqual({
-    ...off,
-    stderr: "fx: .fx.json: experimental is ignored, since only ~/.fx/settings.json can set it\n",
-  });
-  // A workspace entry in the profile never changes it either, either way.
-  expect(await resolved('{"workspaces":{"{workspace}":{"experimental":{"intercom":true}}}}', null, ["--show-origin"])).toEqual({
-    ...off,
-    stdout: "default\tfalse\n",
-  });
-  expect(await resolved('{"experimental":{"intercom":true},"workspaces":{"{workspace}":{"experimental":{"intercom":false}}}}', null, ["--show-origin"])).toEqual({
-    ...on,
-    stdout: "file:~/.fx/settings.json\ttrue\n",
-  });
-}, TIMEOUT);
-
-// The setting absent, set to true only where fx must not read it, and set to
-// a value that isn't true or false, which fx ignores with a notice.
-for (const [label, setup, notice] of [
-  ["absent", (_profile: Profile) => {}, false],
+// The setting absent, set only via retired `experimental.intercom`, set only
+// where fx must not read it, or set to a value that isn't true or false.
+for (const [label, setup] of [
+  ["absent", (_profile: Profile) => {}],
+  ["retired experimental.intercom set to true", (profile: Profile) => profile.settings({ experimental: { intercom: true } })],
   [
     "set only in .fx.json and a workspace entry",
     (profile: Profile) => {
-      writeFileSync(join(profile.workspace, ".fx.json"), JSON.stringify({ experimental: { intercom: true } }));
-      profile.settings({ workspaces: { [profile.workspace]: { experimental: { intercom: true } } } });
+      writeFileSync(join(profile.workspace, ".fx.json"), JSON.stringify({ experimental: { walkie_talkie: true } }));
+      profile.settings({ workspaces: { [profile.workspace]: { experimental: { walkie_talkie: true } } } });
     },
-    false,
   ],
-  ["set to the string \"true\"", (profile: Profile) => profile.settings({ experimental: { intercom: "true" } }), true],
+  ["set to the string \"true\"", (profile: Profile) => profile.settings({ experimental: { walkie_talkie: "true" } })],
 ] as const) {
-  test.skipIf(!tmuxAvailable())(`with experimental.intercom ${label}, fx keeps @ files, /agents, and resume, and shows nothing of Intercom`, async () => {
+  test.skipIf(!tmuxAvailable())(`with experimental.walkie_talkie ${label}, fx keeps @ files, /agents, and resume, and shows nothing of Intercom`, async () => {
     const profile = new Profile("off");
     let passed = false;
     try {
@@ -110,8 +47,6 @@ for (const [label, setup, notice] of [
       writeFileSync(join(profile.workspace, "src", "backend.ts"), "export {};\n");
       const shell = await profile.launch();
       const session = shell.session;
-      // fx starts; a value it ignored shows as a configuration issue.
-      if (notice) await session.waitForText("1 configuration issue", TIMEOUT);
 
       // `@` offers files and no sessions.
       await session.sendLiteral("@back");
@@ -202,7 +137,7 @@ async function waitForContacts(profile: Profile, check: (found: Record<string, C
 }
 
 function intercomOn(profile: Profile) {
-  profile.settings({ experimental: { intercom: true } });
+  profile.settings({ experimental: { walkie_talkie: true } });
 }
 
 /// Launches fx in its own folder under the profile, and waits until its
@@ -213,7 +148,7 @@ async function launchIn(profile: Profile, folder: string, args: string[] = []): 
   return profile.launch({ cwd, args });
 }
 
-test.skipIf(!tmuxAvailable())("with experimental.intercom on, a chat is offered by its id before its first prompt, through a rename, its first save, and a restart, and withdrawn at exit", async () => {
+test.skipIf(!tmuxAvailable())("with experimental.walkie_talkie on, a chat is offered by its id before its first prompt, through a rename, its first save, and a restart, and withdrawn at exit", async () => {
   const profile = new Profile("discovery");
   let passed = false;
   try {
@@ -300,7 +235,7 @@ test.skipIf(!tmuxAvailable())("two fresh fx processes with Intercom on are offer
 
     // An fx that launched with the switch off offers nothing, though the
     // profile has it on again by the time the others look.
-    profile.settings({ experimental: { intercom: false } });
+    profile.settings({ experimental: { walkie_talkie: false } });
     const off = await launchIn(profile, "docs");
     intercomOn(profile);
     await off.command("/rename editor");

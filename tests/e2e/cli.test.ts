@@ -5785,7 +5785,7 @@ describe("cli: status", () => {
           [
             ["config", "set", "experimental", "true"],
             buildChannel === "dev"
-              ? "fx config: can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n"
+              ? "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n"
               : "fx config: unknown setting experimental\nusage: fx config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]\n",
           ],
           [
