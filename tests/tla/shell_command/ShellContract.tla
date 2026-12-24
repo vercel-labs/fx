@@ -23,24 +23,16 @@
 EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS
-  Design,           \* "current" | "proposed"
-  AdmissionReads,   \* "normalized" | "raw": what permission admission parses
-  GuessAmbiguous,   \* TRUE makes the decoder guess on ambiguous calls (mutation)
-  RepairCorrupted,  \* TRUE repairs leaked-markup action into run (mutation)
-  EnforceConsecCap, \* FALSE omits the consecutive invalid-call cap (mutation)
-  EnforceTurnCap,   \* FALSE omits the per-turn invalid-call cap (mutation)
-  MaxConsecInvalid, \* bound on consecutive invalid shell calls
-  MaxTurnInvalid,   \* bound on total invalid shell calls per turn
-  MaxCalls          \* bound on shell calls per turn
+  Design,          \* "current" | "proposed"
+  AdmissionReads,  \* "normalized" | "raw": what permission admission parses
+  GuessAmbiguous,  \* TRUE makes the decoder guess on ambiguous calls (mutation)
+  RepairCorrupted, \* TRUE repairs leaked-markup action into run (mutation)
+  MaxCalls         \* bound on shell calls per turn
 
 ASSUME Design \in {"current", "proposed"}
 ASSUME AdmissionReads \in {"normalized", "raw"}
 ASSUME GuessAmbiguous \in BOOLEAN
 ASSUME RepairCorrupted \in BOOLEAN
-ASSUME EnforceConsecCap \in BOOLEAN
-ASSUME EnforceTurnCap \in BOOLEAN
-ASSUME MaxConsecInvalid \in Nat /\ MaxConsecInvalid >= 1
-ASSUME MaxTurnInvalid \in Nat /\ MaxTurnInvalid >= 1
 ASSUME MaxCalls \in Nat /\ MaxCalls >= 1
 
 (* What the model meant.                                                    *)
@@ -79,11 +71,6 @@ Encodable(i, s) ==
     [] OTHER            -> TRUE
 
 Emits == {e \in [intent : Intents, shape : Shapes] : Encodable(e.intent, e.shape)}
-BoundsEmits ==
-  { [intent |-> "run", shape |-> "flat_action"],
-    [intent |-> "run", shape |-> "action_corrupted"],
-    [intent |-> "stop", shape |-> "action_corrupted"],
-    [intent |-> "run", shape |-> "action_word"] }
 NoCall == [intent |-> "none", shape |-> "none"]
 
 Unreadable == {"wrapped_broken", "invalid_json"}
@@ -188,45 +175,37 @@ ErrorKey(e) ==
   THEN e.shape \o ":" \o e.intent
   ELSE e.shape
 
-VARIABLES phase, pending, calls, lastError, consecInvalid, turnInvalid
-vars == <<phase, pending, calls, lastError, consecInvalid, turnInvalid>>
+VARIABLES phase, pending, calls, lastError
+vars == <<phase, pending, calls, lastError>>
 
 Init ==
   /\ phase = "model"
   /\ pending = NoCall
   /\ calls = << >>
   /\ lastError = NoError
-  /\ consecInvalid = 0
-  /\ turnInvalid = 0
 
 ModelEmit ==
   /\ phase = "model"
   /\ Len(calls) < MaxCalls
   /\ \E e \in Emits : pending' = e
   /\ phase' = "pipeline"
-  /\ UNCHANGED <<calls, lastError, consecInvalid, turnInvalid>>
+  /\ UNCHANGED <<calls, lastError>>
 
 ModelFinish ==
   /\ phase = "model"
   /\ phase' = "done"
-  /\ UNCHANGED <<pending, calls, lastError, consecInvalid, turnInvalid>>
+  /\ UNCHANGED <<pending, calls, lastError>>
 
 Process ==
   /\ phase = "pipeline"
-  /\ LET e         == pending
-         acc       == Accepted(e)
-         err       == IF acc THEN NoError ELSE ErrorKey(e)
-         consec    == IF acc THEN 0 ELSE consecInvalid + 1
-         total     == IF acc THEN turnInvalid ELSE turnInvalid + 1
-         dup       == ~acc /\ err = lastError
-         hitConsec == EnforceConsecCap /\ consec >= MaxConsecInvalid
-         hitTurn   == EnforceTurnCap /\ ~acc /\ total >= MaxTurnInvalid
+  /\ LET e               == pending
+         acc             == Accepted(e)
+         err             == IF acc THEN NoError ELSE ErrorKey(e)
+         repeatedInvalid == ~acc /\ err = lastError
      IN /\ calls' = Append(calls, Record(e))
         /\ lastError' = err
-        /\ consecInvalid' = consec
-        /\ turnInvalid' = total
         /\ pending' = NoCall
-        /\ phase' = IF dup \/ hitConsec \/ hitTurn \/ Len(calls) + 1 = MaxCalls THEN "done" ELSE "model"
+        /\ phase' = IF repeatedInvalid \/ Len(calls) + 1 = MaxCalls THEN "done" ELSE "model"
 
 Finished == phase = "done" /\ UNCHANGED vars
 
@@ -241,8 +220,6 @@ TypeOK ==
   /\ phase \in {"model", "pipeline", "done"}
   /\ pending \in Emits \cup {NoCall}
   /\ lastError \in {ErrorKey(e) : e \in Emits} \cup {NoError}
-  /\ consecInvalid \in 0..MaxCalls
-  /\ turnInvalid \in 0..MaxCalls
   /\ Len(calls) <= MaxCalls
 
 Calls == 1..Len(calls)
@@ -269,17 +246,12 @@ HistoryFidelity ==
 ZshForgiving ==
   \A k \in Calls : (calls[k].accepted /\ calls[k].decoded = "run_eq") => calls[k].outcome = "bash_equivalent"
 
-(* Loop guard: two matching rejected outputs in a row, MaxConsecInvalid     *)
-(* consecutive rejected calls, or MaxTurnInvalid total rejected calls end   *)
-(* the turn.                                                                *)
+(* Loop guard: two matching rejected outputs in a row end the turn.         *)
 GuardBound ==
-  /\ \A k \in 1..(Len(calls) - 1) :
-       (~calls[k].accepted /\ ~calls[k + 1].accepted
-         /\ ErrorKey(calls[k].e) = ErrorKey(calls[k + 1].e))
-         => (k + 1 = Len(calls) /\ phase = "done")
-  /\ (consecInvalid >= MaxConsecInvalid => phase = "done")
-  /\ ((Len(calls) > 0 /\ ~calls[Len(calls)].accepted /\ turnInvalid >= MaxTurnInvalid)
-       => phase = "done")
+  \A k \in 1..(Len(calls) - 1) :
+    (~calls[k].accepted /\ ~calls[k + 1].accepted
+      /\ ErrorKey(calls[k].e) = ErrorKey(calls[k + 1].e))
+      => (k + 1 = Len(calls) /\ phase = "done")
 
 (* Every processed call has exactly one recorded result.                     *)
 OneResultPerCall == phase # "pipeline" => pending = NoCall

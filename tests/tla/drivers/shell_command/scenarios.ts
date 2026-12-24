@@ -264,7 +264,7 @@ export function turnSpecs(emits: string[]): TurnSpec[] {
       calls: [{ intent: "run", shape: "wrapped_broken" }, { intent: "observe", shape: "both_bare" }] },
     { name: "no guard for two distinct corrupted calls",
       calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }] },
-    { name: "guard three distinct rejected calls",
+    { name: "no guard for three distinct rejected calls",
       calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }, { intent: "run", shape: "action_word" }] },
   ];
 }

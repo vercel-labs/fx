@@ -43,7 +43,6 @@ GitAdmission git-admission-capture-mutation CaptureNeverFires -deadlock
 GitAdmission git-admission-capture-index-mutation CaptureLeavesUserIndex -deadlock
 ShellContract proposed -
 ShellContract current-holds -
-ShellContract current-bounds -
 ShellContract current-completeness Completeness
 ShellContract current-history HistoryFidelity
 ShellContract current-zsh ZshForgiving
@@ -51,8 +50,6 @@ ShellContract mutant-admission-raw AdmissionConsistency
 ShellContract mutant-guess Exactness
 ShellContract mutant-repair-word Exactness
 ShellContract mutant-repair-corrupted Exactness
-ShellContract mutant-no-consec-cap GuardBound
-ShellContract mutant-no-turn-cap GuardBound
 FailureStreak failure-streak - -deadlock
 FailureStreak failure-streak-current EditedRetryContinues -deadlock
 FailureStreak failure-streak-mutant-any-write BlindLoopBounded -deadlock

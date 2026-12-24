@@ -288,8 +288,8 @@ function parseAskJson(stdout: string): {
 
 /**
  * Runs a list of shell calls in one `fx ask` turn, interleaving each call with
- * a valid `read_file` on `ok.txt` so the consecutive invalid-shell cap never
- * terminates the run early.
+ * a valid `read_file` on `ok.txt` so identical validation errors from separate
+ * cases do not trip the consecutive duplicate-output guard.
  */
 async function runInterleavedShellCalls(
   fixture: Fixture,
@@ -824,56 +824,83 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
   );
 
   test(
-    "B18: third consecutive distinct invalid action stops the turn at step 3",
+    "B18: five consecutive distinct invalid actions continue and succeed on a valid call",
     async () => {
-      const stopFixture = await createFixture();
-      let stopStep = 0;
-      let d1: string | null = null;
-      let d2: string | null = null;
-      const stopGateway = makeGateway(stopFixture, (body) => {
-        stopStep += 1;
-        if (stopStep === 1) {
-          return fakeGatewayToolCall("d_1", "shell", { action: "runn" });
+      const fixture = await createFixture();
+      const badActions = [
+        "runn",
+        "stopp",
+        "interact<arg_key>a",
+        "run>out",
+        "",
+      ];
+      let step = 0;
+      const badResults = new Map<string, string>();
+      let goodResult: string | null = null;
+      const gateway = makeGateway(fixture, (body) => {
+        if (step >= 1 && step <= badActions.length) {
+          const prevId = `d_${step}`;
+          const found = findToolResult(body, prevId);
+          if (found !== null) badResults.set(prevId, found);
         }
-        if (stopStep === 2) {
-          d1 = findToolResult(body, "d_1");
-          return fakeGatewayToolCall("d_2", "shell", { action: "stopp" });
+        if (step === badActions.length + 1) {
+          goodResult = findToolResult(body, "d_good");
         }
-        if (stopStep === 3) {
-          d2 = findToolResult(body, "d_2");
-          return fakeGatewayToolCall("d_3", "shell", { action: "walkk" });
+        const current = step++;
+        if (current < badActions.length) {
+          return fakeGatewayToolCall(`d_${current + 1}`, "shell", {
+            action: badActions[current]!,
+          });
         }
-        return fakeGatewayFinalText("UNEXPECTED_FOURTH");
+        if (current === badActions.length) {
+          return fakeGatewayToolCall("d_good", "shell", {
+            action: "run",
+            command: "printf RECOVERED_FIVE",
+            profile: "clean",
+          });
+        }
+        return fakeGatewayFinalText("CONSEC_RECOVERED");
       });
-      const stopRun = await runFx(
-        ["ask", "--json", "--yolo", "--no-save", "Three distinct invalid actions."],
+      const run = await runFx(
+        [
+          "ask",
+          "--json",
+          "--yolo",
+          "--no-save",
+          "Continue after five distinct invalid actions.",
+        ],
         {
-          cwd: stopFixture.workspace,
-          env: fxEnv(stopFixture, stopGateway),
+          cwd: fixture.workspace,
+          env: fxEnv(fixture, gateway),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(stopFixture.proxy.tried).toEqual([]);
-      expect(d1, "missing d_1").not.toBeNull();
-      expectInvalidShellRequest(d1!, "d_1");
-      expect(stopGateway.requestCount()).toBe(3);
-      expect(d2, "missing d_2").not.toBeNull();
-      expectInvalidShellRequest(d2!, "d_2");
-      expect(d1).not.toBe(d2);
-      expect(stopRun.code).toBe(1);
-      expect(stopRun.stderr).toContain(STOP_NOTICE);
-      const stopTrace = readTrace(stopFixture);
-      expect(stopTrace).toContain("terminal_validation_retry");
-      expect(traceLinesForCall(stopTrace, "d_3").length).toBeGreaterThan(0);
-      expectNoExecOrPermission(stopTrace, "d_1");
-      expectNoExecOrPermission(stopTrace, "d_2");
-      expectNoExecOrPermission(stopTrace, "d_3");
+      expect(fixture.proxy.tried).toEqual([]);
+      expect(run.code, run.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(badActions.length + 2);
+      const problems: string[] = [];
+      const trace = readTrace(fixture);
+      for (let i = 0; i < badActions.length; i += 1) {
+        const id = `d_${i + 1}`;
+        const raw = badResults.get(id);
+        expect(raw, `missing ${id}`).toBeDefined();
+        const err = expectInvalidShellRequest(raw!, id);
+        expect(err.problems?.length ?? 0, id).toBeGreaterThan(0);
+        problems.push(err.problems![0]!);
+        expectNoExecOrPermission(trace, id);
+      }
+      expect(new Set(problems).size).toBe(badActions.length);
+      expect(goodResult, "missing d_good").not.toBeNull();
+      expect(goodResult!).toContain("RECOVERED_FIVE");
+      expect(parseAskJson(run.stdout).output).toContain("CONSEC_RECOVERED");
+      expect(run.stderr).not.toContain(STOP_NOTICE);
+      expect(trace).not.toContain("terminal_validation_retry");
     },
     TIMEOUT,
   );
 
   test(
-    "B18: a clean read_file step resets the consecutive invalid-action streak",
+    "B18: interleaved distinct invalid actions with read_file continue and succeed",
     async () => {
       const resetFixture = await createFixture();
       const seq: Array<[string, string, Record<string, unknown>]> = [
@@ -906,7 +933,13 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
         return fakeGatewayToolCall(entry[0], entry[1], entry[2]);
       });
       const resetRun = await runFx(
-        ["ask", "--json", "--yolo", "--no-save", "Reset streak with a clean step."],
+        [
+          "ask",
+          "--json",
+          "--yolo",
+          "--no-save",
+          "Interleave invalid actions with read_file.",
+        ],
         {
           cwd: resetFixture.workspace,
           env: fxEnv(resetFixture, resetGateway),
@@ -914,14 +947,17 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
         },
       );
       expect(resetFixture.proxy.tried).toEqual([]);
+      const resetTrace = readTrace(resetFixture);
       for (const id of ["r_1", "r_2", "r_4", "r_5"]) {
         expectInvalidShellRequest(resetBad.get(id) ?? "", id);
+        expectNoExecOrPermission(resetTrace, id);
       }
       expect(r6, "missing r_6").not.toBeNull();
       expect(r6!).toContain("RESET_OK");
       expect(resetRun.code, resetRun.stderr).toBe(0);
       expect(resetGateway.requestCount()).toBe(7);
       expect(parseAskJson(resetRun.stdout).output).toContain("STREAK_RESET_OK");
+      expect(resetTrace).not.toContain("terminal_validation_retry");
     },
     TIMEOUT,
   );
@@ -965,23 +1001,33 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
   );
 
   test(
-    "B18: per-turn total cap stops after 64 distinct invalid shell steps interleaved with read_file",
+    "B18: 65 distinct invalid shell steps interleaved with read_file continue and succeed",
     async () => {
       const fixture = await createFixture();
+      const totalInvalid = 65;
       let reqIndex = 0;
       let firstBad: string | null = null;
-      let sixtyThirdBad: string | null = null;
-      let sentBad64 = false;
+      let sixtyFourthBad: string | null = null;
+      let sixtyFifthBad: string | null = null;
+      let goodResult: string | null = null;
       const gateway = makeGateway(fixture, (body) => {
         const current = reqIndex++;
         if (current === 1) firstBad = findToolResult(body, "bad_1");
-        if (current === 125) sixtyThirdBad = findToolResult(body, "bad_63");
-        if (current >= 127) {
-          return fakeGatewayFinalText("EXCEEDED_64_CAP");
+        if (current === 127) sixtyFourthBad = findToolResult(body, "bad_64");
+        if (current === 129) sixtyFifthBad = findToolResult(body, "bad_65");
+        if (current === totalInvalid * 2 + 1) {
+          goodResult = findToolResult(body, "good_after_65");
+          return fakeGatewayFinalText("PAST_64_DONE");
+        }
+        if (current === totalInvalid * 2) {
+          return fakeGatewayToolCall("good_after_65", "shell", {
+            action: "run",
+            command: "printf PAST_64_OK",
+            profile: "clean",
+          });
         }
         if (current % 2 === 0) {
           const invalidNum = current / 2 + 1;
-          if (invalidNum === 64) sentBad64 = true;
           return fakeGatewayToolCall(`bad_${invalidNum}`, "shell", {
             action: `bad_${invalidNum}`,
           });
@@ -992,7 +1038,13 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
         });
       });
       const run = await runFx(
-        ["ask", "--json", "--yolo", "--no-save", "Interleave invalid shell with reads."],
+        [
+          "ask",
+          "--json",
+          "--yolo",
+          "--no-save",
+          "Interleave invalid shell with reads.",
+        ],
         {
           cwd: fixture.workspace,
           env: fxEnv(fixture, gateway),
@@ -1000,18 +1052,21 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
         },
       );
       expect(fixture.proxy.tried).toEqual([]);
+      expect(run.code, run.stderr).toBe(0);
+      expect(gateway.requestCount()).toBe(totalInvalid * 2 + 2);
       expect(firstBad, "missing bad_1").not.toBeNull();
       expectInvalidShellRequest(firstBad!, "bad_1");
-      expect(sixtyThirdBad, "missing bad_63").not.toBeNull();
-      expectInvalidShellRequest(sixtyThirdBad!, "bad_63");
-      expect(sentBad64).toBe(true);
-      expect(gateway.requestCount()).toBe(127);
-      expect(firstBad).not.toBe(sixtyThirdBad);
-      expect(run.code).toBe(1);
-      expect(run.stderr).toContain(STOP_NOTICE);
+      expect(sixtyFourthBad, "missing bad_64").not.toBeNull();
+      expectInvalidShellRequest(sixtyFourthBad!, "bad_64");
+      expect(sixtyFifthBad, "missing bad_65").not.toBeNull();
+      expectInvalidShellRequest(sixtyFifthBad!, "bad_65");
+      expect(new Set([firstBad, sixtyFourthBad, sixtyFifthBad]).size).toBe(3);
+      expect(goodResult, "missing good_after_65").not.toBeNull();
+      expect(goodResult!).toContain("PAST_64_OK");
+      expect(parseAskJson(run.stdout).output).toContain("PAST_64_DONE");
+      expect(run.stderr).not.toContain(STOP_NOTICE);
       const trace = readTrace(fixture);
-      expect(trace).toContain("terminal_validation_retry");
-      expect(traceLinesForCall(trace, "bad_64").length).toBeGreaterThan(0);
+      expect(trace).not.toContain("terminal_validation_retry");
       expect(
         trace
           .split("\n")
@@ -1021,7 +1076,6 @@ describe("shell action repair: bug tests (expected to fail before fix)", () => {
               line.includes("execution_start"),
           ),
       ).toEqual([]);
-      expect(run.stdout).not.toContain("EXCEEDED_64_CAP");
     },
     TIMEOUT,
   );

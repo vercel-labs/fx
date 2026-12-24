@@ -146,10 +146,6 @@ function config(design: Design, body: string): string {
     '  AdmissionReads = "normalized"',
     "  GuessAmbiguous = FALSE",
     "  RepairCorrupted = FALSE",
-    "  EnforceConsecCap = TRUE",
-    "  EnforceTurnCap = TRUE",
-    "  MaxConsecInvalid = 3",
-    "  MaxTurnInvalid = 64",
     "  MaxCalls = 4",
     "",
   ].join("\n");

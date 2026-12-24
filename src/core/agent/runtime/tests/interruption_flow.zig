@@ -1782,13 +1782,12 @@ test "steering that goes on past a repeated shell validation error ends the stre
     const first_step = [_]ToolCall{ invalid_1, invalid_2 };
     const second_step = [_]ToolCall{ invalid_1, invalid_3 };
     // The second step repeats E1, which ends the turn at its end, where
-    // steering goes on instead. The third step is still the third consecutive
-    // invalid-shell step, so both E2 (broken streak) and E3 (new streak) stop
-    // the turn via the consecutive cap.
-    const Case = struct { name: []const u8, third_step: ToolCall, third_output: []const u8 };
+    // steering goes on instead. That step broke E2's streak and started
+    // E3's, so only E3 in the third step ends the turn.
+    const Case = struct { name: []const u8, third_step: ToolCall, third_output: []const u8, stops: bool };
     const cases = [_]Case{
-        .{ .name = "the broken error", .third_step = invalid_2, .third_output = e2 },
-        .{ .name = "the new error", .third_step = invalid_3, .third_output = e3 },
+        .{ .name = "the broken error", .third_step = invalid_2, .third_output = e2, .stops = false },
+        .{ .name = "the new error", .third_step = invalid_3, .third_output = e3, .stops = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -1812,8 +1811,14 @@ test "steering that goes on past a repeated shell validation error ends the stre
 
         try std.testing.expectEqual(@as(usize, 5), hooks.validated_names.items.len);
         try expectBodyContains(&gateway, 2, "STEER_AT_VALIDATION_STOP");
-        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
-        try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+        if (case.stops) {
+            try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+            try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+            try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+            try std.testing.expectEqualStrings("RECOVERED_DONE", hooks.finish_assistant_text.?);
+        }
     }
 }
 
