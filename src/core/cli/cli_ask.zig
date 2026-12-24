@@ -1930,6 +1930,7 @@ fn askErrorNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ImagePreparationFailed => image_attachments.image_preparation_failed_notice,
         error.ModelImageCapabilityUnavailable => image_attachments.model_image_capability_unavailable_notice,
+        error.SubscriptionNativeImageUnavailable => image_attachments.model_image_unsupported_notice,
         else => null,
     };
 }
@@ -3491,6 +3492,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .image_folder_rules = true,
+        .tool_hidden_by_rules = toolHiddenByRules,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
@@ -4864,7 +4866,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| ctx.alloc.free(old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
-        .model_call => |record| try noteServedModel(ctx, record.served_model),
+        .model_call => |record| if (record.purpose.affectsServedModel()) try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.showTurnPhase(update.phase) catch |err| {
@@ -5642,6 +5644,11 @@ fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
     try ctx.writeStderr(text);
     try ctx.writeStderr("\n");
+}
+
+fn toolHiddenByRules(raw_ctx: *anyopaque, tool_name: []const u8) bool {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    return permissions.hidesToolInMode(ctx.permission_mode, ctx.permission_rules, tool_name);
 }
 
 /// Keeps the model that answered in place of the requested one for
@@ -9209,6 +9216,10 @@ test "unresolved image capability has actionable text and stable JSON code" {
         "Unable to verify image support for this model, so the image was not sent. Try again later, choose another model, or remove the image.",
         askErrorNotice(error.ModelImageCapabilityUnavailable).?,
     );
+    try std.testing.expectEqualStrings(
+        image_attachments.model_image_unsupported_notice,
+        askErrorNotice(error.SubscriptionNativeImageUnavailable).?,
+    );
 
     const json = try renderResultObject(alloc, .{
         .exit_code = 1,
@@ -9220,6 +9231,18 @@ test "unresolved image capability has actionable text and stable JSON code" {
         "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"ModelImageCapabilityUnavailable\",\"notices\":[]}\n",
         json,
     );
+
+    // Vision model_call events neither set nor clear ctx.served_model.
+    var ctx: AskContext = undefined;
+    ctx.alloc = alloc;
+    ctx.served_model = try alloc.dupe(u8, "primary-served");
+    defer if (ctx.served_model) |m| alloc.free(m);
+    const vis_box = try worker_runtime.box(std.heap.c_allocator, try types.dupeModelCallRecord(std.heap.c_allocator, .{ .at_ms = 1, .purpose = .vision, .provider = "custom", .model = "v", .served_model = null }));
+    try pushEvent(@ptrCast(&ctx), .{ .model_call = vis_box });
+    try std.testing.expectEqualStrings("primary-served", ctx.served_model.?);
+    const vis_other = try worker_runtime.box(std.heap.c_allocator, try types.dupeModelCallRecord(std.heap.c_allocator, .{ .at_ms = 2, .purpose = .vision, .provider = "custom", .model = "v", .served_model = "other" }));
+    try pushEvent(@ptrCast(&ctx), .{ .model_call = vis_other });
+    try std.testing.expectEqualStrings("primary-served", ctx.served_model.?);
 }
 
 test "stdin read failure has distinct text and JSON output contracts" {

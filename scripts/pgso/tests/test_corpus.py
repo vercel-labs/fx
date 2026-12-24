@@ -160,6 +160,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "imitated-turn.test.ts",
     "imitated-turn-providers.test.ts",
     "tui-imitated-turn.test.ts",
+    "vision-fallback-usage.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

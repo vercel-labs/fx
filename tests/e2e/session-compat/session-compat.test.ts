@@ -21,6 +21,8 @@ const { bunSpawnFx } = await import("../fx-spawn");
 
 const STABLE_BIN = process.env.FX_STABLE_BIN ?? "";
 const MODEL = "fixture/compaction";
+const TEXT_ONLY_MODEL = "fixture/text-only";
+const VISION_MODEL = "google/gemini-2.5-flash";
 const RUN_TIMEOUT_MS = 60_000;
 const TEST_TIMEOUT_MS = 240_000;
 // The text fx prints, and the error its JSON answer names.
@@ -51,9 +53,16 @@ class World {
   gateway = startDynamicFakeGateway(async (raw: string) => {
     this.bodies.push(raw);
     const request = JSON.parse(raw);
-    if (isSummary(request)) return fakeGatewayFinalText("Facts:\nF1: the earlier work read big.txt.");
+    const modelId = this.gateway.requests.at(-1)?.headers.get("ai-language-model-id");
+    if (modelId !== VISION_MODEL && isSummary(request)) return fakeGatewayFinalText("Facts:\nF1: the earlier work read big.txt.");
     return this.script(request, raw);
-  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision"], context_window: 128000, max_tokens: 8192 }] });
+  }, {
+    models: [
+      { id: MODEL, type: "language", tags: ["tool-use", "vision"], context_window: 128000, max_tokens: 8192 },
+      { id: TEXT_ONLY_MODEL, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 },
+      { id: VISION_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"], context_window: 128000, max_tokens: 8192 },
+    ],
+  });
   runs = 0;
   passed = false;
 
@@ -323,6 +332,29 @@ const scenarios: Scenario[] = [
       expect(usage?.input_tokens).toBe(30);
       if (writer.name === "new") expect(usage?.providers?.open?.length).toBe(2);
       else expect(usage?.providers).toBeUndefined();
+      return answer.session_id;
+    },
+  },
+  {
+    // A non-vision model delegates image inspection to the vision fallback and
+    // records a model_call with purpose "vision". The stable release reads past
+    // that unknown purpose when opening and resuming the session (R3.5).
+    name: "a turn with a vision fallback call",
+    async write(w, writer) {
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+      const imagePath = join(w.cwd, "fallback-dot.png");
+      writeFileSync(imagePath, png);
+      const visionJson = JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "red dot", visible_text: [], details: [] }] });
+      w.script = (_request, raw) => {
+        if (w.gateway.requests.at(-1)?.headers.get("ai-language-model-id") === VISION_MODEL) return fakeGatewayFinalText(visionJson);
+        if (toolResultSeen(raw, "compat_vision")) return fakeGatewayFinalText("VISION_COMPAT_DONE");
+        return fakeGatewayToolCall("compat_vision", "vision", { image_ids: [1], focus: "describe" });
+      };
+      const answer = await w.ask(writer, ["--model", TEXT_ONLY_MODEL, "--image", imagePath, "Describe the image."]);
+      expect(answer.output).toBe("VISION_COMPAT_DONE");
+      const visionCalls = (logLines(w.home, answer.session_id) as Array<{ kind: string; type?: string; data?: any }>)
+        .filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "vision");
+      if (writer.name === "new") expect(visionCalls.length).toBeGreaterThanOrEqual(1);
       return answer.session_id;
     },
   },

@@ -180,7 +180,11 @@ fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T
 fn absentFromCaches(comptime T: type, comptime field_name: []const u8) bool {
     return (T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines")) or
         (T == session_event.ConversationUser and std.mem.eql(u8, field_name, "input_id")) or
-        (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id"));
+        (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id")) or
+        (T == types.ModelCallRecord and (std.mem.eql(u8, field_name, "cache_read_tokens") or
+            std.mem.eql(u8, field_name, "cache_write_tokens") or
+            std.mem.eql(u8, field_name, "reasoning_tokens") or
+            std.mem.eql(u8, field_name, "gateway_cost")));
 }
 
 /// Frees a decoded value tree. Only needed when decoding without an arena.

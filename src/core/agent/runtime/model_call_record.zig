@@ -29,7 +29,7 @@ pub const Sink = struct {
 /// AI Gateway and the built-in providers name their own models, which fx
 /// does not compare.
 pub fn gateServedModel(record: *types.ModelCallRecord, custom_connection: bool) void {
-    if (!custom_connection) record.served_model = null;
+    if (!custom_connection or !record.purpose.affectsServedModel()) record.served_model = null;
 }
 
 /// `ofResult` for a request a sink makes, with its served model gated by the
@@ -77,9 +77,17 @@ pub fn ofResult(
             record.served_model = servedAnswer(model, completion.served_model);
             record.routed_model = checked(completion.routed_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
+            const receipt = completion.receipt();
             record.initial_input_tokens = types.continuedInitialInputTokens(completion.initial_input_tokens, completion.usage.input_tokens);
-            record.input_tokens = completion.usage.input_tokens;
-            record.output_tokens = completion.usage.output_tokens;
+            record.input_tokens = receipt.usage.input_tokens;
+            record.output_tokens = receipt.usage.output_tokens;
+            record.cache_read_tokens = receipt.usage.cache_read_tokens;
+            record.cache_write_tokens = receipt.usage.cache_write_tokens;
+            record.reasoning_tokens = receipt.usage.reasoning_tokens;
+            record.gateway_cost = switch (receipt.price) {
+                .reported => |amount| if (amount.unit == .usd) amount.value else null,
+                else => null,
+            };
             if (stop_requested) record.outcome = .cancelled;
         },
         .failed => |*failure| {
@@ -287,4 +295,37 @@ test "ofResult stores initial_input_tokens only when strictly between zero and i
     const cancelled_record = ofResult("gateway", "google/gemini-4-neon", .turn, 0, 10, &cancelled, true);
     try std.testing.expectEqual(types.ModelCallOutcome.cancelled, cancelled_record.outcome);
     try std.testing.expectEqual(@as(?u64, null), cancelled_record.initial_input_tokens);
+}
+
+test "ModelCallPurpose.vision does not affect served model and ofResult records cache, reasoning, and reported USD cost" {
+    const session_usage = @import("../../session_usage/session_usage.zig");
+    try std.testing.expect(types.ModelCallPurpose.turn.affectsServedModel());
+    try std.testing.expect(types.ModelCallPurpose.compaction.affectsServedModel());
+    try std.testing.expect(!types.ModelCallPurpose.vision.affectsServedModel());
+
+    const usd = try session_usage.parseDecimal("0.005");
+    var completed: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .stop,
+        .served_model = "other-vision",
+        .usage = .{ .input_tokens = 10, .output_tokens = 4, .cache_read_tokens = 3, .cache_write_tokens = 2, .reasoning_tokens = 1 },
+        .price = .{ .reported = .{ .unit = .usd, .value = usd } },
+    } } };
+    var rec = ofResult("custom", "vision-m", .vision, 0, 5, &completed, false);
+    try std.testing.expectEqual(@as(?u64, 3), rec.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 2), rec.cache_write_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), rec.reasoning_tokens);
+    try std.testing.expectEqual(@as(?session_usage.Decimal, usd), rec.gateway_cost);
+    gateServedModel(&rec, true);
+    try std.testing.expect(rec.served_model == null);
+
+    var credits: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .stop,
+        .price = .{ .reported = .{ .unit = .credits, .value = usd } },
+    } } };
+    try std.testing.expect(ofResult("gateway", "m", .vision, 0, 1, &credits, false).gateway_cost == null);
+    var estimated: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .stop,
+        .price = .{ .estimated = .{ .unit = .usd, .value = usd } },
+    } } };
+    try std.testing.expect(ofResult("gateway", "m", .vision, 0, 1, &estimated, false).gateway_cost == null);
 }

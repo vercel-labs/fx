@@ -11435,6 +11435,15 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             // A large piece's blob reference, and one a byte short.
             "{\"$blob\":\"abababababababababababababababababababababababababababababababab\"}",
             "{\"$blob\":\"abababababababababababababababababababababababababababababababa\"}",
+            // Vision model_call records with cache/reasoning tokens and gateway_cost, plus malformed values.
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"google/gemini-2.5-flash\",\"cache_read_tokens\":3,\"cache_write_tokens\":2,\"reasoning_tokens\":1,\"gateway_cost\":\"0.005\"}",
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":\"0\"}",
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":0.005}",
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":\"-0.01\"}",
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":\"+1\"}",
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":[]}",
+            "{\"at_ms\":1,\"purpose\":\"vision\",\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":\"99999999999999999999999999999999999999999999\"}",
+            "{\"at_ms\":1,\"purpose\":\"future_kind\",\"provider\":\"gateway\",\"model\":\"m\"}",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
     });
 }
@@ -23543,6 +23552,34 @@ test "replay keeps a model call record a newer fx wrote and leaves out one it ca
     try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"outcome\":\"exploded\"}")) == null);
     try testing.expect((try decodeModelCall(a, "{\"at_ms\":-1,\"provider\":\"gateway\",\"model\":\"m\"}")) == null);
     try testing.expect((try decodeModelCall(a, "not json")) == null);
+
+    // Vision purpose and optional cache/reasoning/gateway_cost fields round-trip; malformed costs are dropped.
+    const cost = try session_usage.parseDecimal("0.005");
+    const vision_rec: types.ModelCallRecord = .{
+        .at_ms = 2,
+        .purpose = .vision,
+        .provider = "gateway",
+        .model = "google/gemini-2.5-flash",
+        .cache_read_tokens = 11,
+        .cache_write_tokens = 22,
+        .reasoning_tokens = 33,
+        .gateway_cost = cost,
+    };
+    var encoded: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(vision_rec, .{}, &encoded.writer);
+    try testing.expect(std.mem.find(u8, encoded.written(), "\"gateway_cost\":\"0.005\"") != null);
+    const decoded = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(types.ModelCallPurpose.vision, decoded.purpose);
+    try testing.expectEqual(@as(?u64, 11), decoded.cache_read_tokens);
+    try testing.expectEqual(@as(?u64, 22), decoded.cache_write_tokens);
+    try testing.expectEqual(@as(?u64, 33), decoded.reasoning_tokens);
+    try testing.expectEqual(@as(?session_usage.Decimal, cost), decoded.gateway_cost);
+    for ([_][]const u8{
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":0.005}",
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":\"-0.01\"}",
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":[]}",
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"gateway_cost\":\"99999999999999999999999999999999999999999999\"}",
+    }) |bad| try testing.expect((try decodeModelCall(a, bad)) == null);
 }
 
 test "the calls a command made through fx mcp call come back on resume with their shell call, tool, and outcome only (D99)" {

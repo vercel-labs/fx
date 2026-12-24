@@ -97,6 +97,7 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         // whether fx sent the request again, and fx waits 30 s at most.
         if (record.retry_after_s) |seconds| try fmt_rt.print(writer, " · server asked to wait {d} s", .{seconds});
         try writeGenerationId(writer, record);
+        if (record.purpose != .turn) try fmt_rt.print(writer, " ({s})", .{purposeLabel(record.purpose)});
         return;
     }
     try writer.writeAll(model);
@@ -149,6 +150,7 @@ fn purposeLabel(purpose: types.ModelCallPurpose) []const u8 {
     return switch (purpose) {
         .turn => "turn",
         .compaction => "compaction",
+        .vision => "vision",
     };
 }
 
@@ -186,10 +188,16 @@ fn textWriter(own: []const types.ModelCallRecord) ?usize {
     var index = own.len;
     while (index > 0) {
         index -= 1;
+        if (own[index].purpose == .vision) continue;
         if (own[index].showed_text) return index;
     }
-    if (own.len == 0 or own[own.len - 1].outcome == .failed) return null;
-    return own.len - 1;
+    index = own.len;
+    while (index > 0) {
+        index -= 1;
+        if (own[index].purpose == .vision) continue;
+        return if (own[index].outcome == .failed) null else index;
+    }
+    return null;
 }
 
 /// The try a saved failed turn call's request was sent again as: the next
@@ -544,4 +552,24 @@ test "a step's text goes above the last call that showed text, even one that fai
     const answered = stepModelCalls(&.{ call(.failed, false), call(.completed, true) }, 0);
     try std.testing.expectEqual(@as(usize, 1), answered.before.len);
     try std.testing.expectEqual(@as(usize, 1), answered.after.len);
+}
+
+test "full_transcript_metadata labels vision and failed side calls and skips vision as textWriter" {
+    try std.testing.expectEqualStrings("vision", purposeLabel(.vision));
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeModelCallText(&out.writer, .{ .at_ms = 1, .provider = "gateway", .model = "m", .purpose = .vision, .outcome = .failed, .failure = "unavailable" });
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), " (vision)"));
+    out.clearRetainingCapacity();
+    try writeModelCallText(&out.writer, .{ .at_ms = 1, .provider = "gateway", .model = "m", .purpose = .compaction, .outcome = .failed, .failure = "unavailable" });
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), " (compaction)"));
+    out.clearRetainingCapacity();
+    try writeModelCallText(&out.writer, .{ .at_ms = 1, .provider = "gateway", .model = "m", .purpose = .turn, .outcome = .failed, .failure = "unavailable" });
+    try std.testing.expect(std.mem.find(u8, out.written(), "(turn)") == null);
+    const turn_then_vision = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "m", .purpose = .turn },
+        .{ .at_ms = 2, .provider = "gateway", .model = "v", .purpose = .vision, .showed_text = true },
+    };
+    try std.testing.expectEqual(@as(?usize, 0), textWriter(&turn_then_vision));
+    try std.testing.expectEqual(@as(?usize, null), textWriter(turn_then_vision[1..]));
 }

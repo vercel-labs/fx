@@ -1672,9 +1672,9 @@ only by quitting):
   read a later result as a replay of an earlier one. **Alternative:** hash
   the command into the body, which changes the replay format and still
   repeats a handle when the same command prints the same output twice.
-- **D92 Decision (amends D25):** after each main-model reply, fx adds the
-  reply's provider token counts to the session's totals and writes them as
-  `set usage`: `input_tokens`, `output_tokens`, `cache_read_tokens`,
+- **D92 Decision (amends D25):** after each main-model reply and each vision
+  fallback call, fx adds the reply's provider token counts to the session's
+  totals and writes them as `set usage`: `input_tokens`, `output_tokens`, `cache_read_tokens`,
   `cache_write_tokens` and `reasoning_tokens`, each null until a provider
   reports it. The first reply a process records reads the totals from the
   newest `set usage`, so a resumed or forked session keeps counting; a value
@@ -1997,8 +1997,8 @@ as it was sent):
     whose numbers are out of range, is left out with a trace line, so a
     record never fails a session. A v1 log never holds one.
   - **Older fx:** an fx from before D96 leaves the item out (D17).
-  - **Not yet:** calls made inside tools, such as web search and image
-    descriptions, and the permission reviewer's calls have no record.
+  - **Not yet:** calls made inside tools other than vision fallback, such as
+    web search, and the permission reviewer's calls have no record.
 
   **Why:** the generation id is what support and billing ask for, and a call
   record kept only in memory was gone after a restart, so Ctrl+O showed

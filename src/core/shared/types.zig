@@ -2157,10 +2157,21 @@ pub const PersistedContextNote = struct {
     sources: []ContextNoteSource = &.{},
 };
 
-/// What a model call was for: the turn's own request, or a compaction the
-/// turn ran. A record with a purpose this fx doesn't know is left out when
-/// read, as one written by a newer fx can be.
-pub const ModelCallPurpose = enum { turn, compaction };
+/// What a model call was for: the turn's own request, a compaction the turn
+/// ran, or a vision fallback call. A record with a purpose this fx doesn't
+/// know is left out when read, as one written by a newer fx can be.
+pub const ModelCallPurpose = enum {
+    turn,
+    compaction,
+    vision,
+
+    pub fn affectsServedModel(self: ModelCallPurpose) bool {
+        return switch (self) {
+            .turn, .compaction => true,
+            .vision => false,
+        };
+    }
+};
 
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
@@ -2292,6 +2303,10 @@ pub const ModelCallRecord = struct {
     initial_input_tokens: ?u64 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
+    cache_read_tokens: ?u64 = null,
+    cache_write_tokens: ?u64 = null,
+    reasoning_tokens: ?u64 = null,
+    gateway_cost: ?session_usage.Decimal = null,
     after_tool_step_count: usize = 0,
     /// How many of the turn's steering messages came before the call at
     /// its boundary, so a message delivered after it, at the same boundary,

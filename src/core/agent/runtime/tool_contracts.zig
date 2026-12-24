@@ -1,5 +1,7 @@
 const std = @import("std");
 const observation = @import("observation.zig");
+const model_call_record = @import("model_call_record.zig");
+const text_completion = @import("text_completion.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const types = @import("../../shared/types.zig");
@@ -215,6 +217,8 @@ pub const ToolExecutionRequest = struct {
     /// True when a later ready call in the same assistant batch is still slated
     /// to execute, letting `shell` skip its solo-run yield floor.
     has_trailing_ready_call: bool = false,
+    model_calls: ?model_call_record.Sink = null,
+    usage_sink: ?text_completion.UsageSink = null,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;

@@ -108,6 +108,7 @@
     "verify-tui-usage": 53,
     "verify-tui-wait-wakeups": 10,
     "verify-ultrafast-fake-gateway": 42,
+    "verify-vision-fallback-usage": 8,
     "verify-vision-route-fake-gateway": 57,
     "verify-web-fetch-fake-network": 2,
     "verify-web-fetch-permission-progress": 1,

@@ -649,6 +649,7 @@ pub const FakeAgentRuntimeDeps = struct {
     context_enabled: bool = false,
     image_folder_rules: bool = false,
     root_permission_mode: ?PermissionMode = null,
+    permission_rules: types.PermissionRuleSet = .{},
     cache_warmer: ?*cache_warmer.Warmer = null,
     /// The error `push_event` returns after it frees the event, as a host
     /// whose queue is out of memory does.
@@ -1275,6 +1276,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 snapshotRootPermissionMode
             else
                 null,
+            .tool_hidden_by_rules = toolHiddenByRules,
             .finalize_turn = finalizeTurn,
             .release_agent_terminal_lease = releaseAgentTerminalLease,
             .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
@@ -1435,6 +1437,11 @@ pub const FakeAgentRuntimeDeps = struct {
     fn snapshotRootPermissionMode(raw: *anyopaque) PermissionMode {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         return self.root_permission_mode.?;
+    }
+
+    fn toolHiddenByRules(raw: *anyopaque, tool_name: []const u8) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return permissions.hidesToolInMode(self.root_permission_mode orelse .ask, self.permission_rules, tool_name);
     }
 
     fn catalogFailure(raw: *anyopaque) ?model_catalog.FailureCategory {
@@ -2468,7 +2475,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.inner_usages.append(self.alloc, usage) catch return;
     }
 
-    fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply) anyerror!void {
+    fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply, _: AgentRuntimeDeps.UsageScope) anyerror!void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
         if (self.note_usage_in_send_order and reply.source == null) self.noteSendOrder('U');
         try self.recorded_usages.append(self.alloc, reply.usage);
