@@ -39,6 +39,10 @@ const RetryIdentity = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
 const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
+pub const max_rejected_argument_bytes: usize = file_mutation_contract.max_preparation_bytes;
+const max_rejected_placeholder_bytes: usize = 1024;
+const max_rejected_placeholder_path_json_bytes: usize = 512;
+const rejected_arguments_reason = "arguments exceeded size limit";
 
 const CachedReviewHold = struct {
     exact_id: PermissionActionId,
@@ -1570,6 +1574,174 @@ test "a grant event frees what it copied when an allocation fails" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
+pub fn shouldBoundRejectedArguments(
+    tool_name: []const u8,
+    raw_arguments_bytes: usize,
+    failure_reason: ?[]const u8,
+) bool {
+    if (file_mutation_contract.isToolName(tool_name)) {
+        if (failure_reason) |reason| {
+            if (file_mutation_contract.isPreparationSizeFailure(reason)) return true;
+        }
+    }
+    return raw_arguments_bytes > max_rejected_argument_bytes;
+}
+
+/// Builds a compact valid-JSON object replacing rejected oversized tool-call
+/// arguments, keeping a short top-level `path` when its JSON encoding fits
+/// within `max_rejected_placeholder_path_json_bytes` and optionally wrapping
+/// in `{"run":...,"arguments":...}` for a `toolbox` run. Always returns at
+/// most `max_rejected_placeholder_bytes` bytes owned by `alloc`.
+pub fn boundedRejectedArguments(
+    alloc: Allocator,
+    arguments_json: []const u8,
+    toolbox_run: ?[]const u8,
+    original_bytes: usize,
+) Allocator.Error![]u8 {
+    var path_json_buf: [max_rejected_placeholder_path_json_bytes]u8 = undefined;
+    const encoded_path = try extractBoundedPathJson(alloc, arguments_json, &path_json_buf);
+
+    var inner_plain_buf: [max_rejected_placeholder_bytes]u8 = undefined;
+    const inner_plain = formatPlaceholderInner(&inner_plain_buf, null, original_bytes);
+
+    var inner_with_path_buf: [max_rejected_placeholder_bytes]u8 = undefined;
+    const inner_preferred = if (encoded_path) |path_json|
+        formatPlaceholderInner(&inner_with_path_buf, path_json, original_bytes)
+    else
+        inner_plain;
+
+    if (toolbox_run) |run_name| {
+        var out_buf: [max_rejected_placeholder_bytes]u8 = undefined;
+        if (formatToolboxPlaceholder(&out_buf, run_name, inner_preferred)) |wrapped| {
+            return try alloc.dupe(u8, wrapped);
+        }
+        if (encoded_path != null) {
+            if (formatToolboxPlaceholder(&out_buf, run_name, inner_plain)) |wrapped| {
+                return try alloc.dupe(u8, wrapped);
+            }
+        }
+        return try alloc.dupe(u8, inner_plain);
+    }
+    return try alloc.dupe(u8, inner_preferred);
+}
+
+fn formatPlaceholderInner(
+    buf: *[max_rejected_placeholder_bytes]u8,
+    encoded_path: ?[]const u8,
+    original_bytes: usize,
+) []const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    if (encoded_path) |path_json| {
+        writer.print(
+            "{{\"path\":{s},\"omitted\":true,\"reason\":\"{s}\",\"original_bytes\":{d}}}",
+            .{ path_json, rejected_arguments_reason, original_bytes },
+        ) catch unreachable;
+    } else {
+        writer.print(
+            "{{\"omitted\":true,\"reason\":\"{s}\",\"original_bytes\":{d}}}",
+            .{ rejected_arguments_reason, original_bytes },
+        ) catch unreachable;
+    }
+    return writer.buffered();
+}
+
+fn formatToolboxPlaceholder(
+    buf: *[max_rejected_placeholder_bytes]u8,
+    run_name: []const u8,
+    inner_json: []const u8,
+) ?[]const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    writer.writeAll("{\"run\":") catch return null;
+    text_utils.writeJsonCompact(run_name, &writer) catch return null;
+    writer.writeAll(",\"arguments\":") catch return null;
+    writer.writeAll(inner_json) catch return null;
+    writer.writeByte('}') catch return null;
+    return writer.buffered();
+}
+
+fn extractBoundedPathJson(
+    scratch: Allocator,
+    arguments_json: []const u8,
+    out_buf: *[max_rejected_placeholder_path_json_bytes]u8,
+) Allocator.Error!?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(scratch, arguments_json);
+    defer scanner.deinit();
+    const first = scanner.next() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    if (first != .object_begin) return null;
+    var key_buf: [16]u8 = undefined;
+    var path_buf: [max_rejected_placeholder_path_json_bytes]u8 = undefined;
+    while (true) {
+        const next_type = scanner.peekNextTokenType() catch return null;
+        if (next_type == .object_end) return null;
+        if (next_type != .string) return null;
+        const key = (readBoundedScannerString(&scanner, &key_buf) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        });
+        const is_path = if (key) |text| std.mem.eql(u8, text, "path") else false;
+        if (!is_path) {
+            scanner.skipValue() catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => null,
+            };
+            continue;
+        }
+        const value_type = scanner.peekNextTokenType() catch return null;
+        if (value_type != .string) {
+            scanner.skipValue() catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => null,
+            };
+            continue;
+        }
+        const raw_path = (readBoundedScannerString(&scanner, &path_buf) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        }) orelse return null;
+        var writer = std.Io.Writer.fixed(out_buf);
+        text_utils.writeJsonCompact(raw_path, &writer) catch return null;
+        return writer.buffered();
+    }
+}
+
+fn readBoundedScannerString(scanner: *std.json.Scanner, buffer: []u8) !?[]const u8 {
+    var len: usize = 0;
+    var fits = true;
+    var escaped = false;
+    while (true) switch (try scanner.next()) {
+        .string => |last| {
+            if (!escaped) return last;
+            appendBoundedPiece(buffer, &len, &fits, last);
+            return if (fits) buffer[0..len] else null;
+        },
+        .partial_string => |text| {
+            escaped = true;
+            appendBoundedPiece(buffer, &len, &fits, text);
+        },
+        inline .partial_string_escaped_1,
+        .partial_string_escaped_2,
+        .partial_string_escaped_3,
+        .partial_string_escaped_4,
+        => |bytes| {
+            escaped = true;
+            appendBoundedPiece(buffer, &len, &fits, &bytes);
+        },
+        else => return error.SyntaxError,
+    };
+}
+
+fn appendBoundedPiece(buffer: []u8, len: *usize, fits: *bool, piece: []const u8) void {
+    if (!fits.* or piece.len > buffer.len - len.*) {
+        fits.* = false;
+        return;
+    }
+    @memcpy(buffer[len.*..][0..piece.len], piece);
+    len.* += piece.len;
+}
+
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
     const texts = try toolCallValidationTexts(hooks, arena, call);
     return switch (texts.result) {
@@ -2007,4 +2179,68 @@ test "a safety review's wait shows as a warning and its resend as a live line th
     try std.testing.expectEqual(types.RouteRecoveryStatusTone.live, shown[1].tone());
     try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", shown[1].text.slice());
     try std.testing.expectEqual(@as(usize, 2), shown[1].attempt);
+}
+
+test "boundedRejectedArguments respects path encoding cap, toolbox wrapping, and OOM cleanup" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(shouldBoundRejectedArguments("write_file", 100, file_mutation_contract.write_content_limit_failure));
+    try std.testing.expect(shouldBoundRejectedArguments("write_file", 100, file_mutation_contract.path_limit_failure));
+    try std.testing.expect(shouldBoundRejectedArguments("edit_file", 100, file_mutation_contract.edit_old_string_limit_failure));
+    try std.testing.expect(shouldBoundRejectedArguments("edit_file", 100, file_mutation_contract.edit_new_string_limit_failure));
+    try std.testing.expect(!shouldBoundRejectedArguments("write_file", 100, "write_file requires string field \"path\""));
+    try std.testing.expect(!shouldBoundRejectedArguments("shell", max_rejected_argument_bytes, "shell failed"));
+    try std.testing.expect(shouldBoundRejectedArguments("shell", max_rejected_argument_bytes + 1, "shell failed"));
+
+    // 510 ASCII bytes + 2 quotes = 512 JSON-encoded bytes (kept); 511 = 513 (omitted).
+    const fit_path = text_utils.repeat("a", 510);
+    const over_path = text_utils.repeat("a", 511);
+    const escaped_over = text_utils.repeat("\\n", 256); // decodes to 256 bytes, encodes to 514 > 512
+    const cases = [_]struct {
+        raw: []const u8,
+        expected_path: ?[]const u8,
+    }{
+        .{ .raw = "{\"content\":\"skip\",\"path\":\"dir/file.txt\"}", .expected_path = "dir/file.txt" },
+        .{ .raw = "{\"\\u0070ath\":\"escaped.txt\",\"content\":\"x\"}", .expected_path = "escaped.txt" },
+        .{ .raw = "{\"path\":\"" ++ fit_path ++ "\"}", .expected_path = fit_path },
+        .{ .raw = "{\"path\":\"" ++ over_path ++ "\"}", .expected_path = null },
+        .{ .raw = "{\"path\":\"" ++ escaped_over ++ "\"}", .expected_path = null },
+        .{ .raw = "{\"path\":123}", .expected_path = null },
+        .{ .raw = "{\"content\":\"no path\"}", .expected_path = null },
+    };
+    for (cases) |case| {
+        const out = try boundedRejectedArguments(alloc, case.raw, null, 9999);
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= max_rejected_placeholder_bytes);
+        try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, out));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+        defer parsed.deinit();
+        if (case.expected_path) |expected| {
+            try std.testing.expectEqualStrings(expected, parsed.value.object.get("path").?.string);
+        } else {
+            try std.testing.expect(parsed.value.object.get("path") == null);
+        }
+        try std.testing.expectEqual(@as(i64, 9999), parsed.value.object.get("original_bytes").?.integer);
+    }
+
+    // Toolbox wrapping drops path if needed, and falls back to plain inner when run itself overflows 1024 B.
+    const long_run = text_utils.repeat("r", 950);
+    const wrapped_huge_run = try boundedRejectedArguments(alloc, "{\"path\":\"x.txt\"}", long_run, 42);
+    defer alloc.free(wrapped_huge_run);
+    try std.testing.expect(wrapped_huge_run.len <= max_rejected_placeholder_bytes);
+    try std.testing.expect(std.mem.find(u8, wrapped_huge_run, "\"run\"") == null);
+
+    const medium_run = text_utils.repeat("r", 480);
+    const wrapped_med_run = try boundedRejectedArguments(alloc, "{\"path\":\"" ++ fit_path ++ "\"}", medium_run, 42);
+    defer alloc.free(wrapped_med_run);
+    try std.testing.expect(wrapped_med_run.len <= max_rejected_placeholder_bytes);
+    try std.testing.expect(std.mem.find(u8, wrapped_med_run, "\"run\":") != null);
+    try std.testing.expect(std.mem.find(u8, wrapped_med_run, "\"path\":") == null);
+
+    const Sweep = struct {
+        fn run(a: Allocator) !void {
+            const out = try boundedRejectedArguments(a, "{\"nested\":[1,2],\"path\":\"a.txt\"}", "write_file", 123);
+            a.free(out);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

@@ -4718,6 +4718,120 @@ fn prepareAvailabilityTerminal(
     };
 }
 
+/// Validates ready calls that can trigger oversized-argument bounding when
+/// project context collection is disabled, leaving non-terminal candidates
+/// untouched so context-disabled execution semantics stay unchanged.
+fn prepareOversizedTerminalsWithoutContext(
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    classifier_ctx: *PreparationClassifierContext,
+    prepared_tool_calls: []const PreparedToolCall,
+    toolbox_subjects: []const ?ToolCall,
+    preparation_batch: *tool_preparation.ReadyCallBatch,
+) !void {
+    for (prepared_tool_calls, 0..) |prepared_call, i| {
+        if (prepared_call != .ready) continue;
+        const outer = prepared_call.call();
+        const tool_call = toolbox_subjects[i] orelse outer;
+        const raw_len = @max(outer.arguments_json.len, tool_call.arguments_json.len);
+        const is_builtin_file_mutation = blk: {
+            if (!file_mutation_contract.isToolName(tool_call.name)) break :blk false;
+            const spec = deps.tool_registry.lookup(tool_call.name) orelse break :blk false;
+            break :blk spec.executor_kind == .write_file or spec.executor_kind == .edit_file;
+        };
+        if (is_builtin_file_mutation) {
+            if (raw_len <= std.Io.Dir.max_path_bytes) continue;
+            var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+            defer mem_utils.deinit_arena(scratch);
+            const decode_ctx: tool_dispatch.DispatchContext = .{
+                .allocator = scratch.allocator(),
+                .scratch_allocator = tool_dispatch.presentation_scratch_allocator,
+            };
+            switch (try tool_dispatch.validateRegisteredToolCall(decode_ctx, deps.tool_registry, tool_call)) {
+                .failure => |reason| if (runtime_tool_admission.shouldBoundRejectedArguments(
+                    tool_call.name,
+                    raw_len,
+                    reason,
+                )) {
+                    preparation_batch.preparations[i] = .{ .terminal = .{
+                        .kind = .file_mutation_failure,
+                        .model_output = try arena.dupe(u8, reason),
+                    } };
+                },
+                .valid, .not_registered => {},
+            }
+        } else if (raw_len > runtime_tool_admission.max_rejected_argument_bytes) {
+            if (try prepareValidationTerminal(@ptrCast(classifier_ctx), arena, tool_call)) |terminal| {
+                preparation_batch.preparations[i] = .{ .terminal = .{
+                    .kind = .validation_failure,
+                    .model_output = terminal.model_output,
+                    .display_output = terminal.display_output,
+                    .status = terminal.status,
+                } };
+            }
+        }
+    }
+}
+
+/// Replaces `arguments_json` on terminally rejected oversized calls before the
+/// assistant step or `tool_running` log items are recorded, leaving accepted
+/// calls, siblings, `argument_integrity`, and `provider_replay` intact.
+fn boundRejectedOversizedArguments(
+    arena: Allocator,
+    prepared_tool_calls: []PreparedToolCall,
+    effective_tool_calls: []ToolCall,
+    toolbox_subjects: []?ToolCall,
+    preparations: []const ?tool_preparation.Result,
+) !void {
+    for (
+        prepared_tool_calls,
+        effective_tool_calls,
+        toolbox_subjects,
+        preparations,
+    ) |*prepared_call, *effective_call, *maybe_subject, maybe_preparation| {
+        if (prepared_call.* != .ready) continue;
+        const preparation = maybe_preparation orelse continue;
+        const terminal = switch (preparation) {
+            .candidate => continue,
+            .terminal => |value| value,
+        };
+        if (terminal.kind != .file_mutation_failure and terminal.kind != .validation_failure) continue;
+        const subject = maybe_subject.* orelse effective_call.*;
+        const raw_len = @max(effective_call.arguments_json.len, subject.arguments_json.len);
+        if (!runtime_tool_admission.shouldBoundRejectedArguments(
+            subject.name,
+            raw_len,
+            terminal.model_output,
+        )) continue;
+        if (maybe_subject.*) |*inner| {
+            const bounded_inner = try runtime_tool_admission.boundedRejectedArguments(
+                arena,
+                inner.arguments_json,
+                null,
+                inner.arguments_json.len,
+            );
+            const bounded_outer = try runtime_tool_admission.boundedRejectedArguments(
+                arena,
+                inner.arguments_json,
+                inner.name,
+                inner.arguments_json.len,
+            );
+            inner.arguments_json = bounded_inner;
+            effective_call.arguments_json = bounded_outer;
+            prepared_call.ready.arguments_json = bounded_outer;
+        } else {
+            const bounded = try runtime_tool_admission.boundedRejectedArguments(
+                arena,
+                effective_call.arguments_json,
+                null,
+                effective_call.arguments_json.len,
+            );
+            effective_call.arguments_json = bounded;
+            prepared_call.ready.arguments_json = bounded;
+        }
+    }
+}
+
 /// The call a `toolbox {run}` carries, which fx prepares, admits, and runs as
 /// the agent's own direct call of it, so a run meets every check a direct
 /// call does (`tests/tla/toolbox/Toolbox.tla` RunNeedsAdmission): the call of
@@ -18394,7 +18508,23 @@ fn processQueuedPromptLoop(
                     );
                 };
             }
+        } else {
+            try prepareOversizedTerminalsWithoutContext(
+                arena,
+                deps,
+                &classifier_ctx,
+                prepared_tool_calls,
+                toolbox_subjects,
+                &preparation_batch,
+            );
         }
+        try boundRejectedOversizedArguments(
+            arena,
+            prepared_tool_calls,
+            effective_tool_calls,
+            toolbox_subjects,
+            preparation_batch.preparations,
+        );
 
         const context_deferred_calls = arena.alloc(bool, prepared_tool_calls.len) catch |err| {
             return settleFailedContextGate(
