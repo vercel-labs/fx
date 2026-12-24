@@ -12,8 +12,8 @@ from scripts import child_process
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.differential import run_differential_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
-from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, entry_present, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
+from scripts.pgso.ir_cold_pre_minsize import profiled_function_names, summarize_cold_pre_minsize_evidence
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -527,11 +527,18 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        production_proftext = paths.logs / "production.proftext"
+        no_merge_kwargs: dict[str, object] = (
+            {"allowed_functions": profiled_function_names(read_text(production_proftext, "production text profile"))}
+            if entry_present(production_proftext)
+            else {}
+        )
         no_merge_functions = collect_no_merge_functions(
             toolchain,
             paths,
             benchmark_profiles=benchmark_profiles,
             startup_scenarios=startup_exclude_scenarios,
+            **no_merge_kwargs,
         )
         cold_rodata_exclude = collect_cold_rodata_exclude_functions(
             toolchain,

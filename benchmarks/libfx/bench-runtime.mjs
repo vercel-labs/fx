@@ -20,6 +20,32 @@ if (!new Set(["native", "wasm"]).has(backend) ||
 }
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const streamCache = new Map();
+const streamDeltas = (chunks, bytes) => {
+  const key = `${chunks}:${bytes}`;
+  const cached = streamCache.get(key);
+  if (cached) return cached;
+  const pad = "x".repeat(248);
+  const stride = Math.max(1, Math.ceil(bytes / 256));
+  const out = Array.from({ length: chunks }, (_, c) => {
+    if (chunks * bytes < 16_384 || bytes < 8) return "x".repeat(bytes);
+    const parts = [];
+    let rem = bytes;
+    for (let i = 0; rem > 0; i++) {
+      const block = `${(c * stride + i).toString(36).padStart(7, "0")}${pad}\n`;
+      if (rem >= block.length) {
+        parts.push(block);
+        rem -= block.length;
+      } else {
+        parts.push(block.slice(0, rem));
+        break;
+      }
+    }
+    return parts.join("");
+  });
+  streamCache.set(key, out);
+  return out;
+};
 const server = createServer((request, response) => {
   request.resume();
   request.on("end", () => {
@@ -31,9 +57,10 @@ const server = createServer((request, response) => {
     const url = new URL(request.url, "http://localhost");
     const chunks = Number(url.searchParams.get("chunks") ?? 1);
     const bytes = Number(url.searchParams.get("bytes") ?? 5);
-    const delta = url.pathname === "/warm" ? "hello" : "x".repeat(bytes);
+    const deltas = url.pathname === "/warm" ? null : streamDeltas(chunks, bytes);
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (let index = 0; index < chunks; index += 1) {
+      const delta = deltas ? deltas[index] : "hello";
       response.write(`data: ${JSON.stringify({ type: "text-delta", id: String(index), delta })}\n\n`);
     }
     response.write('data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\n');
