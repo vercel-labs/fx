@@ -11040,7 +11040,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The full paths can wrap or truncate. Check each result by its content.
       await session.resizeWindow(160, 95);
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00100", "RULES_LINE_00100"], TIMEOUT);
       expect(countOccurrences(full, "● Read more output from ")).toBe(2);
       expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
       await session.sendKeys("C-o");
