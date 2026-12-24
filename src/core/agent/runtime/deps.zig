@@ -262,6 +262,14 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team_label: ?[]u8 = null,
 };
 
+/// Outcome of proving a turn's live fx login token against an unlearned old
+/// login that another process rewrote during a model pick.
+pub const ChangedFxLoginProof = union(enum) {
+    same: RefreshedGatewayCredential,
+    turn_bound,
+    unproven,
+};
+
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
 pub const HookNoticeTone = enum { neutral, warning };
 
@@ -595,6 +603,10 @@ pub const AgentRuntimeDeps = struct {
     /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
     /// turn after a model pick, sets it.
     same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
+    /// Compares `turn_token` against an unlearned old login refused with
+    /// `error.OldFxLoginChanged` during a model pick (`credentials.proveChangedFxLogin`).
+    /// Only the TUI sets it.
+    prove_changed_fx_login: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8) anyerror!?ChangedFxLoginProof = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
