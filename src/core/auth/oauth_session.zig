@@ -679,8 +679,18 @@ const ProcessKey = struct {
     /// The issuer names no account for an access token, so fx cannot check
     /// one: the old record's login is used as it is (`OldLoginCheck.learn`).
     old_account_uncheckable: bool = false,
+    /// SHA-256 digest of the old record's `(access_token, refresh_token)` pair
+    /// while no checked account is known (`old_account == null`), so a rewrite
+    /// by another process is not adopted without account proof.
+    old_tokens_digest: ?[old_tokens_digest_len]u8 = null,
+    /// The raw team stored in the old record when an entry naming it was first
+    /// read without a checked account, kept separate from `old_team` (which
+    /// tracks an in-place take).
+    old_record_team: OldLoginTeam = .{},
 };
 var process_key: ProcessKey = .{};
+
+const old_tokens_digest_len = std.crypto.hash.sha2.Sha256.digest_length;
 
 /// A team as the old record names it: by id, by slug, or both.
 const OldLoginTeam = struct {
@@ -706,6 +716,16 @@ const OldLoginTeam = struct {
 
     fn known(self: OldLoginTeam) bool {
         return self.id != null or self.slug != null;
+    }
+
+    fn matches(self: OldLoginTeam, other: OldLoginTeam) bool {
+        if (self.id) |id| {
+            if (other.id) |other_id| return std.mem.eql(u8, id.slice(), other_id.slice());
+        }
+        if (self.slug) |slug| {
+            if (other.slug) |other_slug| return std.mem.eql(u8, slug.slice(), other_slug.slice());
+        }
+        return !self.known() and !other.known();
     }
 };
 
@@ -803,6 +823,63 @@ fn oldAccountUncheckable() bool {
     return process_key.old_account_uncheckable;
 }
 
+fn oldTokensDigest(session: Session) [old_tokens_digest_len]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&hash));
+    hash.update("fx-old-login-tokens-v1\x00");
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, session.access_token.len, .little);
+    hash.update(&len_buf);
+    hash.update(session.access_token);
+    std.mem.writeInt(u64, &len_buf, session.refresh_token.len, .little);
+    hash.update(&len_buf);
+    hash.update(session.refresh_token);
+    var digest: [old_tokens_digest_len]u8 = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+fn clearProcessOldTokensLocked() void {
+    if (process_key.old_tokens_digest) |*digest| std.crypto.secureZero(u8, digest);
+    process_key.old_tokens_digest = null;
+}
+
+fn noteProcessOldTokens(session: Session) void {
+    const digest = oldTokensDigest(session);
+    const io = io_mod.getIo();
+    process_key.mutex.lockUncancelable(io);
+    defer process_key.mutex.unlock(io);
+    if (!sameProcessHome()) return;
+    process_key.old_tokens_digest = digest;
+}
+
+fn processOldTokensMatch(session: Session) bool {
+    const digest = oldTokensDigest(session);
+    const io = io_mod.getIo();
+    process_key.mutex.lockUncancelable(io);
+    defer process_key.mutex.unlock(io);
+    if (!sameProcessHome()) return true;
+    const expected = process_key.old_tokens_digest orelse return true;
+    return std.mem.eql(u8, &expected, &digest);
+}
+
+fn processOldRecordTeam() OldLoginTeam {
+    const io = io_mod.getIo();
+    process_key.mutex.lockUncancelable(io);
+    defer process_key.mutex.unlock(io);
+    if (!sameProcessHome()) return .{};
+    return process_key.old_record_team;
+}
+
+fn noteProcessOldRecordTeam(team: OldLoginTeam) void {
+    if (!team.known()) return;
+    const io = io_mod.getIo();
+    process_key.mutex.lockUncancelable(io);
+    defer process_key.mutex.unlock(io);
+    if (!sameProcessHome()) return;
+    process_key.old_record_team = team;
+}
+
 /// Forgets the old login's checked account and team, as a sign-in in this
 /// process gives its chats a login of their own.
 fn forgetProcessOldLogin() void {
@@ -811,6 +888,8 @@ fn forgetProcessOldLogin() void {
     defer process_key.mutex.unlock(io);
     process_key.old_account = null;
     process_key.old_team = .{};
+    process_key.old_record_team = .{};
+    clearProcessOldTokensLocked();
 }
 
 /// Gives `session` this process's old team in place of the record's, so a
@@ -852,6 +931,8 @@ fn bindKey(key: []const u8) !void {
         process_key.old_account = null;
         process_key.old_account_uncheckable = false;
         process_key.old_team = .{};
+        process_key.old_record_team = .{};
+        clearProcessOldTokensLocked();
     } else if (!std.mem.eql(u8, process_key.key.slice(), key)) {
         process_key.old_team = .{};
     }
@@ -937,7 +1018,10 @@ fn checkOldRecordForProcess(alloc: Allocator, session: Session) CheckedLogin {
         return .none;
     }
     const expected = processOldAccount();
-    const use = checkOldLogin(owned.fx_account, if (expected) |*value| value.slice() else null, same_team);
+    var use = checkOldLogin(owned.fx_account, if (expected) |*value| value.slice() else null, same_team);
+    if (use == .use and expected == null and !processOldTokensMatch(owned)) {
+        use = .changed;
+    }
     switch (use) {
         .use => {},
         .verify, .changed => {
@@ -948,7 +1032,14 @@ fn checkOldRecordForProcess(alloc: Allocator, session: Session) CheckedLogin {
     }
     if (same_team) {
         noteProcessOldTeam(owned);
-        if (expected == null) if (owned.fx_account) |account| noteProcessOldAccount(account);
+        if (expected == null) {
+            if (owned.fx_account) |account| {
+                noteProcessOldAccount(account);
+            } else {
+                noteProcessOldTokens(owned);
+                noteProcessOldRecordTeam(OldLoginTeam.of(owned));
+            }
+        }
     } else {
         keepProcessOldTeam(alloc, &owned, own_team) catch {
             owned.deinit(alloc);
@@ -981,14 +1072,19 @@ fn oldRecordHoldsKey(alloc: Allocator, key: []const u8) Allocator.Error!bool {
 /// account fx checked when the team was picked (`entry_account`), unless
 /// this process checked one since. It takes `session`, which has the entry's
 /// team.
-fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]const u8) CheckedLogin {
+fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]const u8, raw_team: OldLoginTeam) CheckedLogin {
     var owned = session;
     const process_account = processOldAccount();
     const expected = if (process_account) |*value| value.slice() else entry_account;
     // The process learned one account and the entry's team was picked for
     // another: no record can be both, so the chat waits for the person.
     const disagree = if (process_account) |*value| if (entry_account) |picked| !std.mem.eql(u8, value.slice(), picked) else false else false;
-    const use: OldLoginUse = if (disagree) .changed else checkOldLogin(owned.fx_account, expected, true);
+    const known_raw_team = processOldRecordTeam();
+    const same_team = expected != null or !known_raw_team.known() or known_raw_team.matches(raw_team);
+    var use: OldLoginUse = if (disagree) .changed else checkOldLogin(owned.fx_account, expected, same_team);
+    if (use == .use and expected == null and !processOldTokensMatch(owned)) {
+        use = .changed;
+    }
     if (use != .use) {
         debug_trace.logf("auth", "old login withheld reason={t} entry=true", .{use});
         owned.deinit(alloc);
@@ -998,8 +1094,10 @@ fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]con
         if (process_account == null) noteProcessOldAccount(account);
     } else if (owned.fx_account) |account| {
         noteProcessOldAccount(account);
-    } else if (!oldAccountUncheckable()) {
-        return .{ .learn = owned };
+    } else {
+        noteProcessOldTokens(owned);
+        noteProcessOldRecordTeam(raw_team);
+        if (!oldAccountUncheckable()) return .{ .learn = owned };
     }
     return .{ .use = owned };
 }
@@ -1314,23 +1412,42 @@ const LoginStore = struct {
         }
     }
 
+    fn applyEntryMetadata(alloc: Allocator, session: *Session, entry: login_store.Entry) Allocator.Error!void {
+        const team_id = if (entry.team_id) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (team_id) |value| alloc.free(value);
+        const team_slug = if (entry.team_slug) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (team_slug) |value| alloc.free(value);
+        const account_id = if (session.account_id == null)
+            (if (entry.account_id) |value| try alloc.dupe(u8, value) else null)
+        else
+            null;
+        if (session.team_id) |value| alloc.free(value);
+        if (session.team_slug) |value| alloc.free(value);
+        session.team_id = team_id;
+        session.team_slug = team_slug;
+        if (account_id) |value| session.account_id = value;
+    }
+
     /// The login filed under `key`: its entry's team and account with its
-    /// credential's tokens; null when either is missing. The caller owns it.
-    fn readLogin(self: *LoginStore, alloc: Allocator, key: []const u8) !?Session {
+    /// credential's tokens; null when either is missing. When `raw_old_team` is
+    /// non-null and the entry names the old record, it receives the raw team
+    /// from the old record before the entry's team replaces it.
+    fn readLoginWithRawTeam(self: *LoginStore, alloc: Allocator, key: []const u8, raw_old_team: ?*OldLoginTeam) !?Session {
         var entry = (try self.readEntry(alloc, key)) orelse return null;
         defer entry.deinit(alloc);
         var session = (try self.readCredential(alloc, entry.credential)) orelse return null;
         errdefer session.deinit(alloc);
-        if (session.team_id) |value| alloc.free(value);
-        if (session.team_slug) |value| alloc.free(value);
-        session.team_id = null;
-        session.team_slug = null;
-        if (entry.team_id) |value| session.team_id = try alloc.dupe(u8, value);
-        if (entry.team_slug) |value| session.team_slug = try alloc.dupe(u8, value);
-        if (session.account_id == null) if (entry.account_id) |value| {
-            session.account_id = try alloc.dupe(u8, value);
-        };
+        if (raw_old_team) |out| {
+            out.* = if (login_store.namesOldRecord(entry.credential)) OldLoginTeam.of(session) else .{};
+        }
+        try applyEntryMetadata(alloc, &session, entry);
         return session;
+    }
+
+    /// The login filed under `key`: its entry's team and account with its
+    /// credential's tokens; null when either is missing. The caller owns it.
+    fn readLogin(self: *LoginStore, alloc: Allocator, key: []const u8) !?Session {
+        return self.readLoginWithRawTeam(alloc, key, null);
     }
 
     /// The login filed under `key`, as `readLogin` reads it, with what this
@@ -1339,9 +1456,13 @@ const LoginStore = struct {
     fn readLoginChecked(self: *LoginStore, alloc: Allocator, key: []const u8) !CheckedLogin {
         var entry = (try self.readEntry(alloc, key)) orelse return .none;
         defer entry.deinit(alloc);
-        const session = (try self.readLogin(alloc, key)) orelse return .none;
-        if (!login_store.namesOldRecord(entry.credential)) return .{ .use = session };
-        return checkOldRecordEntry(alloc, session, entry.old_record_account);
+        var session = (try self.readCredential(alloc, entry.credential)) orelse return .none;
+        errdefer session.deinit(alloc);
+        const names_old = login_store.namesOldRecord(entry.credential);
+        const raw_team = if (names_old) OldLoginTeam.of(session) else OldLoginTeam{};
+        try applyEntryMetadata(alloc, &session, entry);
+        if (!names_old) return .{ .use = session };
+        return checkOldRecordEntry(alloc, session, entry.old_record_account, raw_team);
     }
 
     /// Files `entry` under `key` and lists it, as the last key when
@@ -1734,6 +1855,7 @@ fn saveOldRecordTokens(alloc: Allocator, legacy: *NativeMutation, record: Sessio
     renewed.team_slug = record.team_slug;
     renewed.account_id = record.account_id;
     try legacy.save(alloc, renewed);
+    noteProcessOldTokens(renewed);
 }
 
 /// The account an entry that names the old record keeps: the one the record
@@ -1785,6 +1907,8 @@ const KeyMutation = struct {
     hold: Hold,
     /// The entry's `old_record_account`, when it names the old record.
     old_record_account: ?login_store.KeyBuffer = null,
+    /// The raw team stored in the old record when `load` last read it.
+    raw_old_team: OldLoginTeam = .{},
 
     /// The credential's own lock, or the old record's when the entry names
     /// it (`login_store.old_record_credential`).
@@ -1857,7 +1981,8 @@ const KeyMutation = struct {
 
     /// The login of this key, or null when the store holds none for it.
     pub fn load(self: *KeyMutation, alloc: Allocator) !?Session {
-        return self.store.readLogin(alloc, self.key.slice());
+        self.raw_old_team = .{};
+        return self.store.readLoginWithRawTeam(alloc, self.key.slice(), if (self.hold == .old_record) &self.raw_old_team else null);
     }
 
     /// Saves `session`. A login for this key, as a renewal saves, writes only
@@ -1963,11 +2088,23 @@ pub const Mutation = if (host_target.is_wasm) HostMutation else StoreMutation;
 /// becomes the last key and this process's; no token is copied
 /// (`LoginPerTeam.tla` `NoSilentMove`, `NoSpentRefresh`, `OldLoginKept`).
 fn saveOldRecordLogin(alloc: Allocator, legacy: *NativeMutation, session: Session) !void {
-    var record = (try legacy.load(alloc)) orelse return legacy.save(alloc, session);
+    var record = (try legacy.load(alloc)) orelse {
+        try legacy.save(alloc, session);
+        noteProcessOldTokens(session);
+        return;
+    };
     defer record.deinit(alloc);
-    const own = sessionKey(record) catch return legacy.save(alloc, session);
+    const own = sessionKey(record) catch {
+        try legacy.save(alloc, session);
+        noteProcessOldTokens(session);
+        return;
+    };
     const picked = try sessionKey(session);
-    if (std.mem.eql(u8, own.slice(), picked.slice())) return legacy.save(alloc, session);
+    if (std.mem.eql(u8, own.slice(), picked.slice())) {
+        try legacy.save(alloc, session);
+        noteProcessOldTokens(session);
+        return;
+    }
     var store = (try LoginStore.open(true)).?;
     defer store.close();
     if (!sameTokens(record, session)) try saveOldRecordTokens(alloc, legacy, record, session);
@@ -1984,6 +2121,7 @@ fn saveOldRecordLogin(alloc: Allocator, legacy: *NativeMutation, session: Sessio
     picked_entry.old_record_account = account;
     try store.fileEntry(alloc, picked.slice(), picked_entry, true, null);
     try bindKey(picked.slice());
+    noteProcessOldRecordTeam(OldLoginTeam.of(record));
     debug_trace.logf("auth", "team picked on the old login, kept in place", .{});
 }
 
@@ -2047,6 +2185,10 @@ const StoreMutation = union(enum) {
                         return check;
                     }
                 }
+                if (check.expected == null) {
+                    const known_raw_team = processOldRecordTeam();
+                    same_team = !known_raw_team.known() or known_raw_team.matches(mutation.raw_old_team);
+                }
             },
             .old_record => {
                 var bound: login_store.KeyBuffer = .{};
@@ -2055,7 +2197,15 @@ const StoreMutation = union(enum) {
             },
         }
         check.use = checkOldLogin(session.fx_account, check.expectedAccount(), same_team);
-        if (check.use == .use and check.expected == null and session.fx_account == null and !oldAccountUncheckable()) {
+        const can_learn = check.expected == null and session.fx_account == null and !oldAccountUncheckable();
+        if (check.use == .use and check.expected == null and !processOldTokensMatch(session)) {
+            check.use = .changed;
+            // Keep `learn` so a model-pick account check can still record the
+            // turn token's account while `.changed` blocks silent reuse.
+            if (can_learn) check.learn = true;
+            return check;
+        }
+        if (check.use == .use and can_learn) {
             check.use = .verify;
             check.learn = true;
         }
@@ -2100,7 +2250,12 @@ const StoreMutation = union(enum) {
     /// after `check` lets them use it: it notes the account and team they
     /// keep, and gives `session` their team when the record names another.
     pub fn useOldLogin(self: *StoreMutation, alloc: Allocator, session: *Session, check: OldLoginCheck) Allocator.Error!void {
-        if (session.fx_account) |account| noteProcessOldAccount(account);
+        if (session.fx_account) |account| {
+            noteProcessOldAccount(account);
+        } else if (self.holdsOldRecord() and check.expected == null) {
+            noteProcessOldTokens(session.*);
+            if (self.* == .key) noteProcessOldRecordTeam(self.key.raw_old_team);
+        }
         if (check.keep_team) |team| {
             if (team.known()) try keepProcessOldTeam(alloc, session, team);
             debug_trace.logf("auth", "old login used for the chat's own team reason=same_account", .{});

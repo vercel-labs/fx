@@ -393,6 +393,7 @@ function writeSeededFxLogin(
   expiresAtMs = Date.now() + 60 * 60 * 1000,
   issuer = "https://vercel.com",
   teamId?: string,
+  fxAccount?: string,
 ): void {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
@@ -412,6 +413,7 @@ function writeSeededFxLogin(
     auth.team_id = teamId;
     auth.team_slug = "example-internal-team";
   }
+  if (fxAccount) auth.fx_account = fxAccount;
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
 }
@@ -16574,7 +16576,7 @@ tmuxTest(
       },
     });
     oauth = startFakeOAuth("unexpected-refresh-token");
-    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123");
+    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123", "acct_fixture");
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
       AI_GATEWAY_API_KEY: undefined,

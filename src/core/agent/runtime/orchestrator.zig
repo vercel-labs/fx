@@ -9752,10 +9752,34 @@ fn refreshGatewayCredentialForJobPinned(
     pin_gateway_team: bool,
 ) !bool {
     no_active_google_account.* = false;
+    var old_fx_login_changed = false;
     const refreshed = (if (rejected_token == null)
-        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account)
+        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account, &old_fx_login_changed)
     else
-        try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
+        try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse {
+        if (pin_gateway_team and old_fx_login_changed and job.credential_source == .fx_login and job.account_id == null) {
+            if (credential_renewal.proveChangedFxLogin(deps, alloc, active_api_key.*, trace_ctx)) |proof| switch (proof) {
+                .same => |proved| {
+                    if (gatewayTeamChanged(job.*, proved)) {
+                        credential_renewal.free(alloc, proved);
+                        debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=gateway_team_changed", .{});
+                        return error.IdentityChanged;
+                    }
+                    try adoptJobCredential(alloc, job, job_arena, mode, proved, active_api_key, owned_api_key, trace_ctx);
+                    return true;
+                },
+                .turn_bound => {
+                    debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
+                    return false;
+                },
+                .unproven => {
+                    debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unproven", .{});
+                    return error.FxLoginAccountUnproven;
+                },
+            };
+        }
+        return false;
+    };
     if (pin_gateway_team) {
         // An fx login with no account_id of its own, whose token changed
         // since the turn began, such as one an older fx renewed: only a token
@@ -9778,11 +9802,7 @@ fn refreshGatewayCredentialForJobPinned(
                 return error.FxLoginAccountUnproven;
             },
         };
-        const team_changed = if (refreshed.gateway_team) |team|
-            !optionalBytesEqual(job.gateway_team, team)
-        else
-            job.credential_source == .fx_login and job.gateway_team != null;
-        if (team_changed) {
+        if (gatewayTeamChanged(job.*, refreshed)) {
             credential_renewal.free(alloc, refreshed);
             debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=gateway_team_changed", .{});
             return error.IdentityChanged;
@@ -9790,6 +9810,13 @@ fn refreshGatewayCredentialForJobPinned(
     }
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
+}
+
+fn gatewayTeamChanged(job: QueuedPrompt, refreshed: RefreshedGatewayCredential) bool {
+    return if (refreshed.gateway_team) |team|
+        !optionalBytesEqual(job.gateway_team, team)
+    else
+        job.credential_source == .fx_login and job.gateway_team != null;
 }
 
 /// Whether `refreshed`, an fx login with no account_id of its own, is a token

@@ -118,6 +118,7 @@ function writeFxLogin(
       token_type: "Bearer",
       team_id: "team_1",
       team_slug: "example-team",
+      fx_account: "acct_fixture",
     }) + "\n",
     { mode: 0o600 },
   );
