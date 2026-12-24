@@ -347,8 +347,10 @@ and `--addrsig` on objects and link with `--icf=safe`.
 
 Before arm64 code generation, `zeroext-i16` lets callers test a 16-bit return
 value without masking off the upper bits. It changes a private or internal
-`fastcc` definition and all its calls together. It leaves hot functions and
-their direct callees alone, and skips a function if its address escapes, a
+`fastcc` definition and all its calls together. Production arm64 builds pass
+`--allow-hot` so hot functions and their direct callees (such as
+`Io.Writer.writeAll`, which already zero-extends `w0`) participate too; it skips
+a function if its address escapes, a
 call has a different signature, or a return attribute or `musttail` call
 prevents the change. This runs on fx, measured benchmarks, and transformed
 unit tests. If the pass, verification, or link fails, the build retries with

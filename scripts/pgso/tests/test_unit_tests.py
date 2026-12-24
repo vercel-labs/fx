@@ -527,14 +527,15 @@ sys.stdout.write("main T 0 10\\n")""",
 args = sys.argv[3:]
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ir_size " + " ".join(args) + "\\n")
-if args[0] == "dropped-outputs":
+cmd = args[1] if args[:1] == ["--allow-hot"] else args[0]
+if cmd == "dropped-outputs":
     print(json.dumps({{"callers": [], "instances": [], "outlined_functions": 3}}))
-elif args[0] == "check-outlined":
+elif cmd == "check-outlined":
     print("{{}}")
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
-    summary = {{"pass": args[0]}}
-    if args[0] == "zeroext-i16":
+    summary = {{"pass": cmd}}
+    if cmd == "zeroext-i16":
         summary.update(functions=1, calls=2)
     print(json.dumps(summary))""",
         )
@@ -592,7 +593,7 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
         self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
-        staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
+        staged = next(line.split()[-1] for line in lines if line.startswith("ir_size --allow-hot zeroext-i16 "))
         self.assertIn(f"opt -passes=verify -disable-output {staged}", lines)
         self.assertIn(staged, next(line for line in lines if line.startswith("llc ")))
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
