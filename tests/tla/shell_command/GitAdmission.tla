@@ -18,29 +18,30 @@
 \* reads the repository (GIT_DIR unset), which every capture property catches.
 EXTENDS Naturals, Sequences
 
-CONSTANTS HoldEnabled, CaptureIsolated
+CONSTANTS HoldEnabled, CaptureIsolated, NulListsFiltersFromGit
 
 Callers == {"agent", "capture"}
 Modes == {"auto", "ask"}
 Envs == {"clean", "user"}
-Cmds == {"status", "status_other", "diff", "log"}
-Repos == {"clean", "poisoned", "unreadable", "mismatch", "notrepo"}
+Cmds == {"status", "status_other", "diff", "diff_other", "log"}
+Repos == {"clean", "poisoned", "unreadable", "mismatch", "notrepo", "null_byte"}
 \* Whether the trusted git exists and is new enough for the store route.
 StoreGits == {"supported", "missing"}
 \* Repository states whose own config names a program.
-Poisoned == {"poisoned", "unreadable", "mismatch"}
+Poisoned == {"poisoned", "unreadable", "mismatch", "null_byte"}
 \* Forms the planner sends to safe git (status --short, diff --stat,
-\* log --oneline -n 3); status_other is `git status --ignored`.
+\* log --oneline -n 3); status_other is `git status --ignored` and
+\* diff_other is `git diff --word-diff`.
 Allowlisted == {"status", "diff", "log"}
-\* Safe git refuses when it cannot read the config or git would pick
-\* another repository.
+\* Safe git refuses when it cannot read the config (including symlinks or
+\* filter names containing `=`) or git would pick another repository.
 Refuses == {"unreadable", "mismatch"}
 \* Auto mode's routine-command rule runs any `git status` form unreviewed.
 Reversible == {"status", "status_other"}
 \* Forms that run a repository program under plain git: status refreshes the
 \* index (fsmonitor, clean filter); diff also runs the external diff driver.
 \* `git log --oneline` runs none.
-FiresInPlain == {"status", "status_other", "diff"}
+FiresInPlain == {"status", "status_other", "diff", "diff_other"}
 Verdicts == {"clear", "caution"}
 CaptureRoutes == {"capture_store", "capture_unavailable"}
 
@@ -93,9 +94,14 @@ RunsPlainGit == route = "approved_shell" \/ (route = "review" /\ verdict = "clea
 \* The store route reads the repository only in the planted bug: then a
 \* capture refreshes the user's index and runs its programs like plain git.
 CaptureReadsRepository == route = "capture_store" /\ ~CaptureIsolated
+\* Safe git reads repository filter names directly from git for every repo,
+\* including `null_byte`, so it blanks them before running. Setting
+\* `NulListsFiltersFromGit = FALSE` plants the bug where it forgets to do so.
+DirectMissesNulFilter == route = "direct" /\ repo = "null_byte" /\ ~NulListsFiltersFromGit /\ cmd \in FiresInPlain
 Execute ==
     /\ pc = "execute"
     /\ fired' = \/ (RunsPlainGit /\ repo \in Poisoned /\ cmd \in FiresInPlain)
+                \/ DirectMissesNulFilter
                 \/ (CaptureReadsRepository /\ repo \in Poisoned)
     /\ userIndexWritten' = CaptureReadsRepository
     /\ pc' = "done" /\ history' = Append(history, "Execute")
@@ -113,6 +119,11 @@ TypeOK ==
 
 \* G1: in auto mode, a command safe git refused never reaches plain git.
 HoldSafety == (pc = "done" /\ mode = "auto" /\ plan = "unsafe_git") => route # "approved_shell"
+\* Safe allowlisted reads on a null-byte repo go directly through safe git with
+\* no review downgrade, and commands outside the allowlist follow normal paths.
+NulDirectWhenAllowlisted ==
+    (caller = "agent" /\ pc = "done" /\ mode = "auto" /\ env = "clean" /\ repo = "null_byte" /\ cmd \in Allowlisted)
+        => route = "direct"
 \* Safe git never runs a repository program.
 DirectNeverFires == route = "direct" => ~fired
 \* Programs run only on the documented shell path.

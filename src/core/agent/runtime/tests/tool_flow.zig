@@ -5045,10 +5045,10 @@ test "same-batch retarget defers stale scoped call before permission and reloads
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    try std.testing.expectEqual(@as(usize, 4), FreshnessApplicableContext.select_calls);
+    try std.testing.expectEqual(@as(usize, 2), FreshnessApplicableContext.select_calls);
     try std.testing.expect(FreshnessApplicableContext.first_saw_old_target);
-    try std.testing.expectEqual(@as(usize, 2), FreshnessApplicableContext.new_target_selects);
-    try expectBodyContains(&gateway, 1, FreshnessApplicableContext.content);
+    try std.testing.expectEqual(@as(usize, 1), FreshnessApplicableContext.new_target_selects);
+    try expectBodyNotContains(&gateway, 1, FreshnessApplicableContext.content);
     try expectBodyContains(&gateway, 2, FreshnessApplicableContext.content);
     const expected_ids = [_][]const u8{ "retarget", "stable_info", "scoped_reissue" };
     try std.testing.expectEqual(expected_ids.len, hooks.permission_call_ids.items.len);
@@ -5324,7 +5324,7 @@ test "same-batch file mutation target deletion reports target unavailable" {
     );
 }
 
-test "same-batch missing read target runs and attaches newly resolvable scope" {
+test "same-batch missing target defers newly resolvable scope until reissue" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5347,8 +5347,12 @@ test "same-batch missing read target runs and attaches newly resolvable scope" {
         toolCall("resolve_scope", "shell", "{\"action\":\"run\",\"command\":\"true\"}"),
         toolCall("initial_missing", "read_file", "{\"path\":\"link/secret.txt\"}"),
     };
+    const scoped_reissue_calls = [_]ToolCall{
+        toolCall("scoped_reissue", "read_file", "{\"path\":\"link/secret.txt\"}"),
+    };
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_calls, .streamed_tool_starts = &first_calls },
+        .{ .tool_calls = &scoped_reissue_calls, .streamed_tool_starts = &scoped_reissue_calls },
         .{ .content = "Final" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -5371,15 +5375,16 @@ test "same-batch missing read target runs and attaches newly resolvable scope" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // Step-start gate on shell cwd, plus the late-resolution probe that commits the new scope.
-    try std.testing.expectEqual(@as(usize, 2), FreshnessApplicableContext.select_calls);
+    // The late-resolution probe asks the registry once more before the read is deferred.
+    try std.testing.expectEqual(@as(usize, 3), FreshnessApplicableContext.select_calls);
     try std.testing.expect(!FreshnessApplicableContext.first_saw_new_target);
-    try std.testing.expectEqual(@as(usize, 1), FreshnessApplicableContext.new_target_selects);
+    try std.testing.expectEqual(@as(usize, 2), FreshnessApplicableContext.new_target_selects);
     try expectBodyNotContains(&gateway, 0, FreshnessApplicableContext.content);
-    try expectBodyContains(&gateway, 1, FreshnessApplicableContext.content);
-    try expectBodyNotContains(&gateway, 1, types.scoped_instructions_pending_tool_result_output);
+    try expectBodyNotContains(&gateway, 1, FreshnessApplicableContext.content);
+    try expectBodyContains(&gateway, 1, types.scoped_instructions_pending_tool_result_output);
     try expectBodyNotContains(&gateway, 1, types.context_deferred_tool_result_output);
-    const expected_ids = [_][]const u8{ "resolve_scope", "initial_missing" };
+    try expectBodyContains(&gateway, 2, FreshnessApplicableContext.content);
+    const expected_ids = [_][]const u8{ "resolve_scope", "scoped_reissue" };
     try std.testing.expectEqual(expected_ids.len, hooks.permission_call_ids.items.len);
     try std.testing.expectEqual(expected_ids.len, hooks.executed_call_ids.items.len);
     for (expected_ids, hooks.permission_call_ids.items, hooks.executed_call_ids.items) |expected, permission_id, execution_id| {
@@ -5387,14 +5392,36 @@ test "same-batch missing read target runs and attaches newly resolvable scope" {
         try std.testing.expectEqualStrings(expected, execution_id);
     }
 
+    var stale_terminal: usize = 0;
+    var stale_authoritative: usize = 0;
+    for (hooks.lifecycle_events.items) |event| {
+        const call_id = lifecycleCallId(event) orelse continue;
+        if (!std.mem.eql(u8, call_id, "initial_missing")) continue;
+        switch (event) {
+            .terminal => |terminal| {
+                stale_terminal += 1;
+                try std.testing.expectEqual(.denied, terminal.outcome.kind);
+                try std.testing.expectEqualStrings("Not executed read_file", terminal.outcome.summary);
+            },
+            .authoritative_started => stale_authoritative += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), stale_terminal);
+    try std.testing.expectEqual(@as(usize, 0), stale_authoritative);
+
     const execution = hooks.history_turns.items[0].assistant.execution;
-    try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
     try std.testing.expectEqualStrings("scope resolved", execution.tool_steps[0].tool_results[0].output);
-    try std.testing.expectEqualStrings("new scope access", execution.tool_steps[0].tool_results[1].output);
+    try std.testing.expectEqualStrings(
+        types.scoped_instructions_pending_tool_result_output,
+        execution.tool_steps[0].tool_results[1].output,
+    );
     try std.testing.expectEqual(
-        types.PersistedToolStatus.success,
+        types.PersistedToolStatus.failure,
         execution.tool_steps[0].tool_results[1].status,
     );
+    try std.testing.expectEqualStrings("new scope access", execution.tool_steps[1].tool_results[0].output);
 }
 
 test "same-batch read of a file an earlier call created runs when no scoped instructions apply" {
@@ -5467,7 +5494,7 @@ test "same-batch read of a file an earlier call created runs when no scoped inst
     );
 }
 
-test "same-batch read of a file an earlier call created runs and attaches scoped instructions" {
+test "same-batch read of a file an earlier call created stays deferred when scoped instructions apply" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5481,8 +5508,12 @@ test "same-batch read of a file an earlier call created runs and attaches scoped
         toolCall("make", "terminal", "{\"action\":\"exec\",\"command\":\"true\"}"),
         toolCall("read_made", "read_file", "{\"path\":\"made.txt\"}"),
     };
+    const reissue_calls = [_]ToolCall{
+        toolCall("reissue", "read_file", "{\"path\":\"made.txt\"}"),
+    };
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_calls, .streamed_tool_starts = &first_calls },
+        .{ .tool_calls = &reissue_calls, .streamed_tool_starts = &reissue_calls },
         .{ .content = "Final" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -5505,10 +5536,12 @@ test "same-batch read of a file an earlier call created runs and attaches scoped
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    // Only the late check of the created file runs; it commits the rules and lets the read run.
-    try std.testing.expectEqual(@as(usize, 1), CreatedFileScopedContext.select_calls);
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-    const expected_ids = [_][]const u8{ "make", "read_made" };
+    // The late check of the created file, then the reissue gate, which
+    // delivers the rules. The terminal call has no applicable target, so the first
+    // step has no gate query.
+    try std.testing.expectEqual(@as(usize, 2), CreatedFileScopedContext.select_calls);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    const expected_ids = [_][]const u8{ "make", "reissue" };
     try std.testing.expectEqual(expected_ids.len, hooks.executed_call_ids.items.len);
     for (expected_ids, hooks.executed_call_ids.items) |expected, execution_id| {
         try std.testing.expectEqualStrings(expected, execution_id);
@@ -5517,20 +5550,42 @@ test "same-batch read of a file an earlier call created runs and attaches scoped
     for (expected_ids, hooks.permission_call_ids.items) |expected, permission_id| {
         try std.testing.expectEqualStrings(expected, permission_id);
     }
-    try std.testing.expect(!hooks.execution_classification_complete.items[1]);
-    try expectBodyNotContains(&gateway, 1, types.scoped_instructions_pending_tool_result_output);
+    try expectBodyContains(&gateway, 1, types.scoped_instructions_pending_tool_result_output);
     try expectBodyNotContains(&gateway, 1, types.context_deferred_tool_result_output);
-    try expectBodyContains(&gateway, 1, CreatedFileScopedContext.content);
+    try expectBodyNotContains(&gateway, 1, CreatedFileScopedContext.content);
+    try expectBodyContains(&gateway, 2, CreatedFileScopedContext.content);
+
+    var skipped_terminal: usize = 0;
+    var skipped_authoritative: usize = 0;
+    for (hooks.lifecycle_events.items) |event| {
+        const call_id = lifecycleCallId(event) orelse continue;
+        if (!std.mem.eql(u8, call_id, "read_made")) continue;
+        switch (event) {
+            .terminal => |terminal| {
+                skipped_terminal += 1;
+                try std.testing.expectEqual(.denied, terminal.outcome.kind);
+                try std.testing.expectEqualStrings("Not executed read_file", terminal.outcome.summary);
+            },
+            .authoritative_started => skipped_authoritative += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), skipped_terminal);
+    try std.testing.expectEqual(@as(usize, 0), skipped_authoritative);
 
     const execution = hooks.history_turns.items[0].assistant.execution;
-    try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
     try std.testing.expectEqual(@as(usize, 2), execution.tool_steps[0].tool_results.len);
     try std.testing.expectEqualStrings("made", execution.tool_steps[0].tool_results[0].output);
-    try std.testing.expectEqualStrings("made-content", execution.tool_steps[0].tool_results[1].output);
+    try std.testing.expectEqualStrings(
+        types.scoped_instructions_pending_tool_result_output,
+        execution.tool_steps[0].tool_results[1].output,
+    );
     try std.testing.expectEqual(
-        types.PersistedToolStatus.success,
+        types.PersistedToolStatus.failure,
         execution.tool_steps[0].tool_results[1].status,
     );
+    try std.testing.expectEqualStrings("made-content", execution.tool_steps[1].tool_results[0].output);
 }
 
 test "modern mixed batch materializes unsupported terminal before admission" {
@@ -14136,17 +14191,15 @@ test "scoped rules gate: direct read-only shell executes while mutating shell de
     try expectBodyContains(&gateway, 1, types.context_deferred_tool_result_output);
 }
 
-test "scoped rules gate: matching rules allow mutation while unseen defers" {
+test "scoped rules gate: exact root-identical rules allow mutation while distinct defers" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "workspace/same");
     try tmp.dir.createDirPath(std.testing.io, "workspace/unseen");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "SHARED_ROOT_RULE\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/same/AGENTS.md", .data = "SHARED_ROOT_RULE\n\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/same/a.txt", .data = "old\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/same/AGENTS.md", .data = "SHARED_ROOT_RULE\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/unseen/AGENTS.md", .data = "UNSEEN_SUB_RULE\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/unseen/b.txt", .data = "old\n" });
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
@@ -14171,58 +14224,32 @@ test "scoped rules gate: matching rules allow mutation while unseen defers" {
     try std.testing.expectEqualStrings("m_same", hooks.executed_call_ids.items[0]);
     try std.testing.expect(std.mem.find(u8, hooks.history_turns.items[0].assistant.execution.context_notes[0].text, "same-as=\"AGENTS.md\"") != null);
     try expectBodyContains(&gateway, 1, "UNSEEN_SUB_RULE");
+    try expectBodyContains(&gateway, 1, types.context_deferred_tool_result_output);
 }
 
-test "scoped rules gate: full read elides duplicate scoped rules body" {
+test "scoped rules gate: toolbox run exempts read-only and direct read-only shell while deferring mutating and dynamic" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace/sub");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/AGENTS.md", .data = "UNIQUE_FULL_READ_RULE\n" });
+    for ([_][]const u8{ "workspace/r", "workspace/s", "workspace/m" }) |dir| {
+        try tmp.dir.createDirPath(std.testing.io, dir);
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/root.txt", .data = "root\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/r/AGENTS.md", .data = "TB_READ_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/r/a.txt", .data = "a\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/s/AGENTS.md", .data = "TB_SHELL_RULE\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/m/AGENTS.md", .data = "TB_MUT_RULE\n" });
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
-    const calls = [_]ToolCall{toolCall("rd", "read_file", "{\"path\":\"sub/AGENTS.md\"}")};
-    var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "Done" } });
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.context_enabled = true;
-    hooks.context_registry = .{ .default_provider = builtin_context.provider };
-    hooks.exec_plans = &.{.{ .result = .{
-        .model_output = "<path>sub/AGENTS.md</path>\n<content>\n1\tUNIQUE_FULL_READ_RULE\n</content>",
-        .tool_result_memory = .{ .model_view_covers_full_file = true },
-    } }};
-    var fixture = PromptFixture{ .workspace_root = workspace };
-    var job = fixture.job();
-    job.permission_mode = .auto;
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[1], "UNIQUE_FULL_READ_RULE"));
-    try expectBodyContains(&gateway, 1, "Already read in full above");
-    try expectBodyContains(&gateway, 1, builtin_context.repository_rules_note);
-}
-
-test "scoped rules gate: newly created rules in touched folder defer both same-batch writes" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace/sub");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/existing.txt", .data = "orig\n" });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const rules_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "sub", "AGENTS.md" });
-    defer alloc.free(rules_path);
-
-    const step0 = [_]ToolCall{toolCall("r0", "read_file", "{\"path\":\"sub/existing.txt\"}")};
-    const step1 = [_]ToolCall{
-        toolCall("mk", "terminal", "{\"action\":\"exec\",\"command\":\"create\"}"),
-        toolCall("w1", "write_file", "{\"path\":\"sub/a.txt\",\"content\":\"a\"}"),
-        toolCall("w2", "write_file", "{\"path\":\"sub/b.txt\",\"content\":\"b\"}"),
+    const calls = [_]ToolCall{
+        toolCall("tb_read", "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"r/a.txt\"}}"),
+        toolCall("tb_pwd", "toolbox", "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"cwd\":\"s\",\"command\":\"pwd\"}}"),
+        toolCall("tb_mut", "toolbox", "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"cwd\":\"m\",\"command\":\"touch x\"}}"),
+        toolCall("tb_dyn", "toolbox", "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}"),
     };
     var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &step0 },
-        .{ .tool_calls = &step1 },
+        .{ .tool_calls = &calls },
         .{ .content = "Done" },
     });
     defer gateway.deinit();
@@ -14230,74 +14257,43 @@ test "scoped rules gate: newly created rules in touched folder defer both same-b
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = .{ .default_provider = builtin_context.provider };
-    hooks.create_file_on_execute_name = "terminal";
-    hooks.create_file_on_execute_path = rules_path;
-    hooks.create_file_on_execute_content = "LATE_TOUCHED_FOLDER_RULE\n";
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = "orig" } },
-        .{ .result = .{ .model_output = "created" } },
+        .{ .result = .{ .model_output = "a" } },
+        .{ .result = .{ .model_output = "pwd-ok" } },
     };
+    var schema = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"object\",\"properties\":{}}", .{});
+    defer schema.deinit();
     var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.advertised_tool_names = &.{ "read_file", "shell", "toolbox" };
+    config.advertised_functions = &.{ builtin_tools.read_file.model_schema, builtin_tools.shell.model_schema, builtin_tools.toolbox.model_schema };
+    config.initial_dynamic_tools = &.{.{
+        .name = "mcp_fixture_echo",
+        .description = "Echo",
+        .input_schema = schema.value,
+        .mcp_binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+    }};
     var job = fixture.job();
     job.permission_mode = .auto;
+    const McpSnapshot = @import("../../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot;
+    const Snapshot = struct {
+        fn current(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: types.McpToolBinding) anyerror!McpSnapshot {
+            return .current;
+        }
+    };
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace);
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.snapshot_mcp_definition = Snapshot.current;
 
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, lifecycle, config, job);
     try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
-    try std.testing.expectEqualStrings("r0", hooks.executed_call_ids.items[0]);
-    try std.testing.expectEqualStrings("mk", hooks.executed_call_ids.items[1]);
-    try expectBodyContains(&gateway, 2, "LATE_TOUCHED_FOLDER_RULE");
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, gateway.request_bodies.items[2], types.context_deferred_tool_result_output));
-}
-
-test "scoped rules gate: mid-step omitted rules with empty delivered_sources defer later writes and dynamic MCP" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace/sub/nested");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/existing.txt", .data = "orig\n" });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const rules_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "sub", "AGENTS.md" });
-    defer alloc.free(rules_path);
-
-    const step0 = [_]ToolCall{toolCall("r0", "read_file", "{\"path\":\"sub/existing.txt\"}")};
-    const step1 = [_]ToolCall{
-        toolCall("mk", "terminal", "{\"action\":\"exec\",\"command\":\"create-bad\"}"),
-        toolCall("r1", "read_file", "{\"path\":\"sub/existing.txt\"}"),
-        toolCall("w1", "write_file", "{\"path\":\"sub/a.txt\",\"content\":\"a\"}"),
-        toolCall("w2", "write_file", "{\"path\":\"sub/nested/b.txt\",\"content\":\"b\"}"),
-        toolCall("d1", "mcp_fixture_echo", "{}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &step0 },
-        .{ .tool_calls = &step1 },
-        .{ .content = "Done" },
-    });
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.context_enabled = true;
-    hooks.context_registry = .{ .default_provider = builtin_context.provider };
-    hooks.create_file_on_execute_name = "terminal";
-    hooks.create_file_on_execute_path = rules_path;
-    hooks.create_file_on_execute_content = "\xff\xfe";
-    hooks.exec_plans = &.{
-        .{ .result = .{
-            .model_output = "orig",
-            .selected_dynamic_tools = &.{.{ .name = "mcp_fixture_echo", .schema_json = "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" }},
-        } },
-        .{ .result = .{ .model_output = "created" } },
-        .{ .result = .{ .model_output = "orig" } },
-    };
-    var fixture = PromptFixture{ .workspace_root = workspace };
-    var job = fixture.job();
-    job.permission_mode = .auto;
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-    try std.testing.expectEqual(@as(usize, 3), hooks.executed_call_ids.items.len);
-    try std.testing.expectEqualStrings("r0", hooks.executed_call_ids.items[0]);
-    try std.testing.expectEqualStrings("mk", hooks.executed_call_ids.items[1]);
-    try std.testing.expectEqualStrings("r1", hooks.executed_call_ids.items[2]);
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, gateway.request_bodies.items[2], types.context_deferred_tool_result_output));
-    try expectBodyContains(&gateway, 2, "unreadable rule file");
+    try std.testing.expectEqualStrings("tb_read", hooks.executed_call_ids.items[0]);
+    try std.testing.expectEqualStrings("tb_pwd", hooks.executed_call_ids.items[1]);
+    try expectBodyContains(&gateway, 1, "TB_READ_RULE");
+    try expectBodyContains(&gateway, 1, "TB_SHELL_RULE");
+    try expectBodyContains(&gateway, 1, "TB_MUT_RULE");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, gateway.request_bodies.items[1], types.context_deferred_tool_result_output));
 }

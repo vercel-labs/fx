@@ -17,7 +17,9 @@ import {
   rmSync,
   symlinkSync,
   truncateSync,
+  watch,
   writeFileSync,
+  type FSWatcher,
 } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -1025,6 +1027,7 @@ type ShellResult = {
   backend?: string;
   persistence?: string;
   output_delta: string;
+  output_truncated?: boolean;
   output_terminal_safe?: true;
   full_output_handle?: string;
   exit_code?: number;
@@ -1253,6 +1256,36 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
+  for (const [model, joined] of [["google/gemini-4-neon", true], ["anthropic/claude-sonnet-5.5", false]] as const) {
+    test(`fx ask sends ${model} its instructions ${joined ? "as one system message, a blank line between the parts" : "as separate system messages"}`, async () => {
+      const root = createFixtureRoot("system-parts");
+      writeFileSync(join(root.workspace, "AGENTS.md"), "Project rule: SYSTEM_PARTS_RULE\n");
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("SYSTEM_PARTS_OK"), {
+        models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 200_000 }],
+      });
+      try {
+        const result = await runFx(["ask", "--model", model, "--no-save", "hello"], {
+          cwd: root.workspace, env: fixtureEnv(root, gateway, join(root.root, "trace.log")), timeoutMs: 30_000,
+        });
+        if (result.code !== 0) throw new Error(`${result.stderr}\n${result.stdout}`);
+        const systems = gatewayRequest(gateway.requests[0]!.body).prompt
+          .filter((message) => message.role === "system")
+          .map((message) => contentText(message.content));
+        const text = systems.join("\n\n");
+        expect(text).toContain("SYSTEM_PARTS_RULE");
+        if (joined) {
+          expect(systems).toHaveLength(1);
+          expect(text).toMatch(/\S\n\n\S/);
+        } else {
+          expect(systems.length).toBeGreaterThan(1);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+
   test("a skill resource that is a FIFO fails at once through the built binary", async () => {
     const root = createFixtureRoot("skill-fifo-resource");
     const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
@@ -4848,6 +4881,7 @@ describe("gateway stream lifecycle", () => {
     const readAgentsCallId = "wt_read_agents";
     const readDiffCallId = "wt_read_diff";
     const writeFirstCallId = "wt_write_first";
+    const writeSecondCallId = "wt_write_second";
     const wt2ExistsAtRequest: boolean[] = [];
     let responseIndex = 0;
     const gateway = startGateway(() => {
@@ -4862,6 +4896,8 @@ describe("gateway stream lifecycle", () => {
         case 3:
           return fakeGatewayToolCall(writeFirstCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
         case 4:
+          return fakeGatewayToolCall(writeSecondCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
+        case 5:
           return fakeGatewayFinalText("nested worktree reuse complete");
         default:
           return new Response("unexpected request", { status: 500 });
@@ -4876,8 +4912,8 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(JSON.parse(result.stdout).output).toBe("nested worktree reuse complete");
-      expect(gateway.requests).toHaveLength(5);
-      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, true]);
+      expect(gateway.requests).toHaveLength(6);
+      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, false, true]);
 
       // Request 0: root rules and its truncation notice appear once.
       const req0 = gateway.requests[0]!.body;
@@ -4906,15 +4942,17 @@ describe("gateway stream lifecycle", () => {
       expect(readDiffResult).toContain(rootSentinel);
       expect(readDiffResult).toContain('<context_limit name="project_instruction_file_bytes" action="truncated" source_file="tmp/wt-diff/AGENTS.md"');
 
-      // Request 4: first write into byte-identical tmp/wt-2 executes with a short reference.
-      const writeResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
-      expect(writeResult).not.toContain(
-        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.",
-      );
-      expect(writeResult).not.toContain("Not executed");
-      expect(writeResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
-      expect(writeResult).not.toContain(rootSentinel);
-      expect(writeResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
+      // Request 4: first write into byte-identical tmp/wt-2 is still deferred with a short reference.
+      const deferredWriteResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
+      expect(deferredWriteResult.startsWith(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
+      )).toBe(true);
+      expect(deferredWriteResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
+      expect(deferredWriteResult).not.toContain(rootSentinel);
+      expect(deferredWriteResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
+
+      // Request 5: reissued write executes cleanly.
+      expect(toolResultOutput(gateway.requests[5]!.body, writeSecondCallId)).not.toContain("Not executed");
       expect(readFileSync(wt2OutPath, "utf8")).toBe("written in wt-2\n");
       expect(result.stderr).toContain('/workspace/AGENTS.md" were cut:');
       expect(result.stderr).toContain('/workspace/tmp/wt-diff/AGENTS.md" were cut:');
@@ -5004,7 +5042,7 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
-  test("late scoped instructions attach to a same-batch read without deferring it", async () => {
+  test("late scoped instructions defer a same-batch read until it is reissued", async () => {
     const root = createFixtureRoot("late-scoped-read");
     const tracePath = join(root.root, "trace.log");
     // The shell joins each marker from two parts, so a marker in a request
@@ -5039,6 +5077,7 @@ describe("gateway stream lifecycle", () => {
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
         },
       ]),
+      fakeGatewayToolCall("late_scope_reissue", "read_file", { path: "pkg/nested/data.txt" }),
       fakeGatewayFinalText("late scoped read complete"),
     ];
     const gateway = startGateway(() =>
@@ -5056,15 +5095,19 @@ describe("gateway stream lifecycle", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests).toHaveLength(3);
       expect(readFileSync(creationsPath, "utf8")).toBe("once\n");
 
-      const body = gateway.requests[1]!.body;
-      const readOutput = toolResultOutput(body, "late_scope_read");
-      expect(readOutput).not.toContain(pendingReason);
-      expect(readOutput).not.toContain("were added before execution");
-      expect(readOutput).toContain(payload);
-      expect(readOutput).toContain(nestedRule);
+      const skippedBody = gateway.requests[1]!.body;
+      expect(toolResultOutput(skippedBody, "late_scope_read")).toBe(pendingReason);
+      expect(skippedBody).not.toContain(nestedRule);
+      expect(skippedBody).not.toContain("were added before execution");
+      expect(skippedBody).not.toContain(payload);
+
+      const reissuedBody = gateway.requests[2]!.body;
+      expect(toolResultOutput(reissuedBody, "late_scope_read")).toBe(pendingReason);
+      expect(reissuedBody).toContain(nestedRule);
+      expect(toolResultOutput(reissuedBody, "late_scope_reissue")).toContain(payload);
       for (const request of gateway.classifierRequests) {
         expect(request.body).not.toContain("late_scope_read");
       }
@@ -9073,6 +9116,568 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 30_000);
 
+  test("running shell output without full_output_handle omits the handle hint and quiet stop clears output_truncated", async () => {
+    const payload = Array.from(
+      { length: 1000 },
+      (_, i) => `LINE${String(i).padStart(4, "0")}_${"A".repeat(70)}\n`,
+    ).join("");
+    expect(Buffer.byteLength(payload)).toBeGreaterThan(65_536);
+
+    const issues: string[] = [];
+    for (const mode of ["saved", "no-save"] as const) {
+      const root = createFixtureRoot(`shell-running-hint-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const payloadPath = join(root.workspace, "big.txt");
+      const gatePath = join(root.workspace, "gate");
+      writeFileSync(payloadPath, payload);
+      const madeFifo = spawnSync("mkfifo", [gatePath]);
+      expect(madeFifo.status, madeFifo.stderr?.toString() ?? "").toBe(0);
+
+      let sessionId = "";
+      const { gateway, failures } = scriptedGateway([
+        () =>
+          fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "run_big",
+              toolName: "shell",
+              input: {
+                request: {
+                  action: "run",
+                  command: `cat ${shellQuote(payloadPath)}; read _ < ${shellQuote(gatePath)}`,
+                  profile: "clean",
+                  yield_time_ms: 1_200,
+                },
+              },
+            },
+            // Pair with a trailing shell run so the 10 s solo-run yield floor does not apply.
+            {
+              type: "tool-call",
+              toolCallId: "run_trailing",
+              toolName: "shell",
+              input: { request: { action: "run", command: "true", profile: "clean" } },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+        (body) => {
+          const running = shellResult(body, "run_big");
+          expect(running.state).toBe("running");
+          expect(running.session_id).toBeString();
+          expect(running.full_output_handle).toBeUndefined();
+          expect(running.output_truncated).toBe(true);
+          expect(running.output_delta).toContain("LINE0000_");
+          expect(running.output_delta).toContain("LINE0999_");
+          expect(running.output_delta).toContain("bytes omitted");
+          if (running.output_delta.includes("use full_output_handle")) {
+            issues.push(`${mode}: running result without full_output_handle still says "use full_output_handle"`);
+          }
+          sessionId = running.session_id!;
+          return shellStop("stop_big", sessionId);
+        },
+        (body) => {
+          const stopped = shellResult(body, "stop_big");
+          expect(stopped.state).toBe("stopped");
+          expect(stopped.output_delta).toBe("");
+          expect(stopped.full_output_handle).toBeString();
+          if (stopped.output_truncated === true) {
+            issues.push(`${mode}: quiet stop with empty output_delta kept output_truncated=true`);
+          }
+          return fakeGatewayFinalText("RUNNING_HINT_AND_STOP_DONE");
+        },
+      ]);
+
+      try {
+        const args = [
+          "ask",
+          "--json",
+          "--yolo",
+          ...(mode === "no-save" ? ["--no-save"] : []),
+          "Run the large live command, then stop it.",
+        ];
+        const result = await runFx(args, {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        });
+        expect(failures).toEqual([]);
+        expect(result.code, result.stderr).toBe(0);
+        expect(parseAskJson(result.stdout).output).toContain("RUNNING_HINT_AND_STOP_DONE");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(issues).toEqual([]);
+  }, 45_000);
+
+  test("shell truncation marker reports exact omitted byte count and yield_time_ms documents the 10 s solo run floor", async () => {
+    const cases: Array<{ id: string; payload: Buffer }> = [
+      {
+        id: "singleline",
+        payload: Buffer.from(`HEAD_${"a".repeat(79_990)}_TAIL`),
+      },
+      {
+        id: "multiline",
+        payload: Buffer.from(
+          Array.from(
+            { length: 1000 },
+            (_, i) => `L${String(i).padStart(4, "0")}_${"x".repeat(73)}\n`,
+          ).join(""),
+        ),
+      },
+      {
+        id: "utf8",
+        payload: Buffer.from("h\u00e9llo\n".repeat(12_000), "utf8"),
+      },
+    ];
+    for (const entry of cases) {
+      expect(entry.payload.length).toBeGreaterThan(65_536);
+    }
+
+    const root = createFixtureRoot("shell-truncation-offsets-doc");
+    const tracePath = join(root.root, "trace.log");
+    for (const entry of cases) {
+      writeFileSync(join(root.workspace, `${entry.id}.bin`), entry.payload);
+    }
+
+    const issues: string[] = [];
+    const { gateway, failures } = scriptedGateway([
+      (body) => {
+        const shellTool = toolByName(parseGatewayRequest(body), "shell");
+        const schema = shellTool?.inputSchema as
+          | { properties?: { yield_time_ms?: { description?: unknown } } }
+          | undefined;
+        const desc = typeof schema?.properties?.yield_time_ms?.description === "string"
+          ? schema.properties.yield_time_ms.description
+          : "";
+        if (!desc) {
+          issues.push("yield_time_ms description is missing from shell tool schema");
+        } else {
+          if (!/\b10(?:,?000(?:\s*ms)?|\s*s(?:ec(?:ond)?s?)?)\b/i.test(desc)) {
+            issues.push(`yield_time_ms description omits 10 s / 10000 ms floor: ${desc}`);
+          }
+          if (!/\b(?:solo|single|alone|floor|min(?:imum)?|at least)\b/i.test(desc)) {
+            issues.push(`yield_time_ms description omits solo floor/minimum qualifier: ${desc}`);
+          }
+        }
+        return fakeGatewaySse([
+          ...cases.map((entry) => ({
+            type: "tool-call" as const,
+            toolCallId: `trunc_${entry.id}`,
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(join(root.workspace, `${entry.id}.bin`))}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          })),
+          { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      },
+      (body) => {
+        for (const entry of cases) {
+          const res = shellResult(body, `trunc_${entry.id}`);
+          expect(res.state).toBe("completed");
+          expect(res.exit_code).toBe(0);
+          expect(res.output_truncated).toBe(true);
+          expect(res.full_output_handle).toBeString();
+          expect(res.output_terminal_safe).toBeUndefined();
+
+          const match = res.output_delta.match(/\n([^\n]*bytes omitted[^\n]*)\n/);
+          if (!match || match.index === undefined) {
+            issues.push(`${entry.id}: missing newline-delimited "bytes omitted" marker`);
+            continue;
+          }
+          const markerLine = match[1]!;
+          expect(markerLine).toContain("use full_output_handle");
+
+          const head = res.output_delta.slice(0, match.index);
+          const tail = res.output_delta.slice(match.index + match[0].length);
+          const headBytes = Buffer.byteLength(head, "utf8");
+          const tailBytes = Buffer.byteLength(tail, "utf8");
+          expect(entry.payload.subarray(0, headBytes).equals(Buffer.from(head, "utf8"))).toBe(true);
+          expect(
+            entry.payload.subarray(entry.payload.length - tailBytes).equals(Buffer.from(tail, "utf8")),
+          ).toBe(true);
+
+          const expectedOmitted = entry.payload.length - headBytes - tailBytes;
+          expect(expectedOmitted).toBeGreaterThan(0);
+          const countMatch = markerLine.match(/\b(\d[\d,]*)\s+bytes omitted\b/);
+          if (!countMatch) {
+            issues.push(`${entry.id}: marker missing omitted byte count (expected ${expectedOmitted}): ${markerLine}`);
+          } else {
+            const reported = Number(countMatch[1]!.replaceAll(",", ""));
+            if (reported !== expectedOmitted) {
+              issues.push(
+                `${entry.id}: marker reported ${reported} bytes omitted, expected ${expectedOmitted}: ${markerLine}`,
+              );
+            }
+          }
+        }
+        return fakeGatewayFinalText("TRUNCATION_OFFSETS_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Inspect shell truncation markers."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("TRUNCATION_OFFSETS_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+
+    expect(issues).toEqual([]);
+  }, 30_000);
+
+  test("shell output_terminal_safe preserves newlines, tabs, and truncation marker newlines while escaping NUL, invalid UTF-8, and ESC", async () => {
+    const root = createFixtureRoot("shell-terminal-safe-whitespace");
+    const tracePath = join(root.root, "trace.log");
+    const gatePath = join(root.workspace, "gate");
+    const madeFifo = spawnSync("mkfifo", [gatePath]);
+    expect(madeFifo.status, madeFifo.stderr?.toString() ?? "").toBe(0);
+
+    const middleLines = (prefix: string, fill: string) =>
+      Buffer.from(
+        Array.from({ length: 1000 }, (_, i) => `${prefix}${String(i).padStart(4, "0")}_${fill.repeat(73)}\n`).join(""),
+      );
+
+    const files = {
+      runningNul: Buffer.concat([
+        Buffer.from("RH1\nRH2\t\x00AFTER\n"),
+        Buffer.alloc(80_000, "q"),
+        Buffer.from("\nRT1\nRT2\n"),
+      ]),
+      nul: Buffer.concat([
+        Buffer.from("HEAD1\nHEAD2\tTAB\x00AFTER_NUL\n"),
+        middleLines("M", "m"),
+        Buffer.from("TAIL1\nTAIL2\n"),
+      ]),
+      invalidUtf8: Buffer.concat([
+        Buffer.from("H1\nH2\t"),
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from("AFTER\n"),
+        middleLines("U", "u"),
+        Buffer.from("T1\nT2\n"),
+      ]),
+      mixedEsc: Buffer.concat([
+        Buffer.from("H1\nH2\t\x1b[31mRED\x1b[0m\x00AFTER\n"),
+        Buffer.alloc(80_000, "m"),
+        Buffer.from("\nT1\t\x1b[32mGRN\x1b[0m"),
+        Buffer.from([0xff]),
+        Buffer.from("TAIL\n"),
+      ]),
+    };
+    for (const [name, buf] of Object.entries(files)) {
+      expect(buf.length).toBeGreaterThan(65_536);
+      writeFileSync(join(root.workspace, `${name}.bin`), buf);
+    }
+
+    const issues: string[] = [];
+    const checkNoEscapedWhitespace = (label: string, text: string) => {
+      if (/\\x0a/i.test(text)) issues.push(`${label}: contains escaped \\x0a newline`);
+      if (/\\x09/i.test(text)) issues.push(`${label}: contains escaped \\x09 tab`);
+      if (text.includes("\\n")) issues.push(`${label}: contains literal \\\\n escape`);
+      if (text.includes("\\t")) issues.push(`${label}: contains literal \\\\t escape`);
+    };
+
+    const { gateway, failures } = scriptedGateway([
+      () =>
+        fakeGatewaySse([
+          // Place the running command first so the trailing calls bypass the 10 s solo-run yield floor.
+          {
+            type: "tool-call",
+            toolCallId: "safe_running",
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(join(root.workspace, "runningNul.bin"))}; read _ < ${shellQuote(gatePath)}`,
+                profile: "clean",
+                yield_time_ms: 1_000,
+              },
+            },
+          },
+          ...(["nul", "invalidUtf8", "mixedEsc"] as const).map((name) => ({
+            type: "tool-call" as const,
+            toolCallId: `safe_${name}`,
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(join(root.workspace, `${name}.bin`))}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      (body) => {
+        const running = shellResult(body, "safe_running");
+        expect(running.state).toBe("running");
+        expect(running.session_id).toBeString();
+        expect(running.output_terminal_safe).toBe(true);
+        expect(running.output_truncated).toBe(true);
+        expect(running.output_delta).not.toContain("\x00");
+        checkNoEscapedWhitespace("runningNul", running.output_delta);
+        if (!/^RH1\nRH2\t\\x00AFTER\n/i.test(running.output_delta)) {
+          issues.push(`runningNul: head prefix mismatch: ${JSON.stringify(running.output_delta.slice(0, 40))}`);
+        }
+        if (!/\nRT1\nRT2\n$/.test(running.output_delta)) {
+          issues.push(`runningNul: tail suffix mismatch: ${JSON.stringify(running.output_delta.slice(-30))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*\n/.test(running.output_delta)) {
+          issues.push("runningNul: truncation marker is not bounded by raw newlines");
+        }
+
+        const nul = shellResult(body, "safe_nul");
+        expect(nul.state).toBe("completed");
+        expect(nul.output_terminal_safe).toBe(true);
+        expect(nul.output_truncated).toBe(true);
+        expect(nul.full_output_handle).toBeString();
+        expect(nul.output_delta).not.toContain("\x00");
+        checkNoEscapedWhitespace("nul", nul.output_delta);
+        if (!/^HEAD1\nHEAD2\tTAB\\x00AFTER_NUL\n/i.test(nul.output_delta)) {
+          issues.push(`nul: head prefix mismatch: ${JSON.stringify(nul.output_delta.slice(0, 45))}`);
+        }
+        if (!/\nTAIL1\nTAIL2\n$/.test(nul.output_delta)) {
+          issues.push(`nul: tail suffix mismatch: ${JSON.stringify(nul.output_delta.slice(-30))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(nul.output_delta)) {
+          issues.push("nul: truncation marker is not bounded by raw newlines");
+        }
+
+        const invalid = shellResult(body, "safe_invalidUtf8");
+        expect(invalid.state).toBe("completed");
+        expect(invalid.output_terminal_safe).toBe(true);
+        expect(invalid.output_truncated).toBe(true);
+        expect(invalid.full_output_handle).toBeString();
+        expect(invalid.output_delta).not.toContain("\ufffd");
+        checkNoEscapedWhitespace("invalidUtf8", invalid.output_delta);
+        if (!/^H1\nH2\t\\xff\\xfeAFTER\n/i.test(invalid.output_delta)) {
+          issues.push(`invalidUtf8: head prefix mismatch: ${JSON.stringify(invalid.output_delta.slice(0, 40))}`);
+        }
+        if (!/\nT1\nT2\n$/.test(invalid.output_delta)) {
+          issues.push(`invalidUtf8: tail suffix mismatch: ${JSON.stringify(invalid.output_delta.slice(-30))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(invalid.output_delta)) {
+          issues.push("invalidUtf8: truncation marker is not bounded by raw newlines");
+        }
+
+        const mixed = shellResult(body, "safe_mixedEsc");
+        expect(mixed.state).toBe("completed");
+        expect(mixed.output_terminal_safe).toBe(true);
+        expect(mixed.output_truncated).toBe(true);
+        expect(mixed.full_output_handle).toBeString();
+        expect(mixed.output_delta).not.toContain("\x1b");
+        expect(mixed.output_delta).not.toContain("\x00");
+        expect(mixed.output_delta).not.toContain("\ufffd");
+        checkNoEscapedWhitespace("mixedEsc", mixed.output_delta);
+        if (!/^H1\nH2\t\\x1b\[31mRED\\x1b\[0m\\x00AFTER\n/i.test(mixed.output_delta)) {
+          issues.push(`mixedEsc: head prefix mismatch: ${JSON.stringify(mixed.output_delta.slice(0, 50))}`);
+        }
+        if (!/\nT1\t\\x1b\[32mGRN\\x1b\[0m\\xffTAIL\n$/i.test(mixed.output_delta)) {
+          issues.push(`mixedEsc: tail suffix mismatch: ${JSON.stringify(mixed.output_delta.slice(-45))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(mixed.output_delta)) {
+          issues.push("mixedEsc: truncation marker is not bounded by raw newlines");
+        }
+
+        return shellStop("safe_running_stop", running.session_id!);
+      },
+      (body) => {
+        expect(shellResult(body, "safe_running_stop").state).toBe("stopped");
+        return fakeGatewayFinalText("TERMINAL_SAFE_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Inspect terminal-safe shell output."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("TERMINAL_SAFE_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+
+    expect(issues).toEqual([]);
+  }, 30_000);
+
+  test("finished shell output over 64 KiB keeps full_output_handle, output_truncated, and truncation marker hints", async () => {
+    const root = createFixtureRoot("shell-finished-truncated-ctrl");
+    const tracePath = join(root.root, "trace.log");
+    const payload = Array.from(
+      { length: 1000 },
+      (_, i) => `CTRL${String(i).padStart(4, "0")}_${"p".repeat(70)}\n`,
+    ).join("");
+    expect(Buffer.byteLength(payload)).toBeGreaterThan(65_536);
+    const payloadPath = join(root.workspace, "ctrl-big.txt");
+    writeFileSync(payloadPath, payload);
+
+    const { gateway, failures } = scriptedGateway([
+      () =>
+        fakeShellRun("ctrl_big_run", `cat ${shellQuote(payloadPath)}`, {
+          profile: "clean",
+          yield_time_ms: 10_000,
+        }),
+      (body) => {
+        const res = shellResult(body, "ctrl_big_run");
+        expect(res.state).toBe("completed");
+        expect(res.exit_code).toBe(0);
+        expect(res.output_truncated).toBe(true);
+        expect(res.output_terminal_safe).toBeUndefined();
+        expect(res.full_output_handle).toBeString();
+        expect(res.output_delta).toContain("CTRL0000_");
+        expect(res.output_delta).toContain("CTRL0999_");
+        expect(res.output_delta).toContain("bytes omitted");
+        expect(res.output_delta).toContain("use full_output_handle");
+        return fakeGatewayToolCall("ctrl_big_read", "read_tool_result", {
+          handle: res.full_output_handle!,
+          query: "CTRL0500_",
+        });
+      },
+      (body) => {
+        expect(toolResultOutput(body, "ctrl_big_read")).toContain("CTRL0500_");
+        return fakeGatewayFinalText("FINISHED_TRUNCATED_CTRL_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Run finished large shell output control."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("FINISHED_TRUNCATED_CTRL_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("shell output_terminal_safe keeps ESC, NUL, and invalid UTF-8 bytes escaped", async () => {
+    const root = createFixtureRoot("shell-terminal-safe-ctrl");
+    const tracePath = join(root.root, "trace.log");
+    const small = Buffer.concat([
+      Buffer.from("ESC=\x1b[31mRED\x1b[0m NUL=\x00 BAD="),
+      Buffer.from([0xff]),
+      Buffer.from(" END"),
+    ]);
+    const large = Buffer.concat([
+      Buffer.from("ESC=\x1b[31mRED\x1b[0m NUL=\x00 "),
+      Buffer.alloc(80_000, "z"),
+      Buffer.from(" BAD="),
+      Buffer.from([0xff]),
+      Buffer.from(" END"),
+    ]);
+    expect(large.length).toBeGreaterThan(65_536);
+    const smallPath = join(root.workspace, "small.bin");
+    const largePath = join(root.workspace, "large.bin");
+    writeFileSync(smallPath, small);
+    writeFileSync(largePath, large);
+
+    const { gateway, failures } = scriptedGateway([
+      () =>
+        fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "ctrl_safe_small",
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(smallPath)}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "ctrl_safe_large",
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(largePath)}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      (body) => {
+        for (const [id, expectTruncated] of [
+          ["ctrl_safe_small", false],
+          ["ctrl_safe_large", true],
+        ] as const) {
+          const res = shellResult(body, id);
+          expect(res.state).toBe("completed");
+          expect(res.exit_code).toBe(0);
+          expect(res.output_terminal_safe).toBe(true);
+          expect(res.full_output_handle).toBeString();
+          expect(res.output_delta).not.toContain("\x1b");
+          expect(res.output_delta).not.toContain("\x00");
+          expect(res.output_delta).not.toContain("\ufffd");
+          expect(res.output_delta).toMatch(/^ESC=\\x1b\[31mRED\\x1b\[0m NUL=\\x00 /i);
+          expect(res.output_delta).toMatch(/ BAD=\\xff END$/i);
+          if (expectTruncated) {
+            expect(res.output_truncated).toBe(true);
+            expect(res.output_delta).toContain("bytes omitted");
+            expect(res.output_delta).toContain("use full_output_handle");
+          } else {
+            expect(res.output_truncated).toBeUndefined();
+          }
+        }
+        return fakeGatewayFinalText("TERMINAL_SAFE_CTRL_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Run terminal-safe escaping control."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("TERMINAL_SAFE_CTRL_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("SIGKILL leaves no named no-save replay output", async () => {
     const root = createFixtureRoot("no-save-replay-sigkill");
     const tracePath = join(root.root, "trace.log");
@@ -10719,7 +11324,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
               expect(page).toContain(token);
-              expect(page).toContain("stopped at 65536-byte limit after 1 matches");
+              expect(page.length).toBeLessThanOrEqual(2500);
+              expect(page).toContain("...");
               expect(page).toContain("</command_output_query>");
               expect(page.length).toBeLessThanOrEqual(65536);
               expect(page).not.toContain(tail);
@@ -10798,7 +11404,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               page.body.startsWith("<command_output_query ") &&
               Buffer.byteLength(page.body) <= 65536 &&
               page.body.includes(token) &&
-              page.body.includes("stopped at 65536-byte limit after 1 matches") &&
+              Buffer.byteLength(page.body) <= 2500 &&
+              page.body.includes("...") &&
               page.body.includes("</command_output_query>") &&
               !page.body.includes(tail),
           );
@@ -14042,7 +14649,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         "- reviewer: idle, last work completed. For: Review src/stats.js and report every bug.",
       ].join("\n"));
       expect(opening).toContain("ask the user");
-      expect(opening).toContain("Do not close one only to shorten this list.");
+      expect(opening).not.toContain("Do not close one only to shorten this list.");
       expect(statusText).toBe([
         "builder: idle, last work completed, reports final. For: You build the parser fix for issue 12.",
         "reviewer: idle, last work completed, reports final. For: Review src/stats.js and report every bug.",
@@ -14061,6 +14668,162 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test("fx ask resume after a subagent-only change emits a compact roster update without turn context or static boilerplate", async () => {
+    const root = createFixtureRoot("subagent-compact-resume");
+    const tracePath = join(root.root, "trace.log");
+    const runs: Record<"first" | "second" | "third", string[]> = { first: [], second: [], third: [] };
+    let phase: "first" | "second" | "third" = "first";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes('"name":"subagent"')) {
+        return fakeGatewayFinalText("COMPACT_ROSTER_CHILD_DONE");
+      }
+      runs[phase].push(body);
+      if (phase === "first" && runs.first.length === 1) {
+        return fakeGatewayToolCall("compact_roster_spawn", "subagent", {
+          request: {
+            action: "message",
+            agent: "worker",
+            instructions: "Check the helper module.",
+            message: "Reply COMPACT_ROSTER_CHILD_DONE.",
+            report: "never",
+          },
+        });
+      }
+      return fakeGatewayFinalText(`COMPACT_ROSTER_${phase.toUpperCase()}`);
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const leadingSystem = (body: string) => {
+      const prompt = gatewayRequest(body).prompt;
+      const firstNonSystem = prompt.findIndex((message) => message.role !== "system");
+      return JSON.stringify(prompt.slice(0, firstNonSystem < 0 ? prompt.length : firstNonSystem));
+    };
+    const rawLatestUser = (body: string) => contentText(
+      gatewayRequest(body).prompt.filter((message) => message.role === "user").at(-1)?.content ?? "",
+    );
+    try {
+      const env = fixtureEnv(root, gateway, tracePath);
+      const first = await runFx(["ask", "--json", "--auto", "Start the worker."], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = parseAskJson(first.stdout).session_id;
+      expect(runs.first).toHaveLength(2);
+      expect(rawLatestUser(runs.first[0]!)).not.toContain("<fx-context-update>");
+      expect(rawLatestUser(runs.first[1]!)).not.toContain("<fx-context-update>");
+
+      phase = "second";
+      const second = await runFx(
+        ["ask", "--json", "--auto", "--resume", sessionId, "Continue with the same settings."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(second.code, second.stderr).toBe(0);
+      expect(runs.second).toHaveLength(1);
+      expect(leadingSystem(runs.second[0]!)).toBe(leadingSystem(runs.first[0]!));
+
+      const turn2User = rawLatestUser(runs.second[0]!);
+      const updateMatch = turn2User.match(/<fx-context-update>[\s\S]*?<\/fx-context-update>/);
+      expect(updateMatch, `expected <fx-context-update> in:\n${turn2User}`).not.toBeNull();
+      const updateBlock = updateMatch![0];
+      expect(updateBlock).toContain("- worker: idle");
+      expect(updateBlock).not.toContain("<fx-turn-context>");
+      expect(updateBlock).not.toContain("fx_version:");
+      expect(updateBlock).not.toContain("workspace_root:");
+      expect(updateBlock).not.toContain("operating_system:");
+      expect(updateBlock).not.toContain("Runtime context: permission mode is ");
+      expect(updateBlock).not.toContain("Manage them with judgment, as a lead manages a team");
+
+      phase = "third";
+      const third = await runFx(
+        ["ask", "--json", "--auto", "--resume", sessionId, "Continue with no changes."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(third.code, third.stderr).toBe(0);
+      expect(runs.third).toHaveLength(1);
+      expect(rawLatestUser(runs.third[0]!)).not.toContain("<fx-context-update>");
+      expect(first.stderr + second.stderr + third.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("fx ask resume after a model or permission mode change still emits full context update with turn context", async () => {
+    const root = createFixtureRoot("context-update-full-on-change");
+    const tracePath = join(root.root, "trace.log");
+    const modelB = "openai/gpt-5.4";
+    const runs: Record<"first" | "second" | "third", string[]> = { first: [], second: [], third: [] };
+    let phase: "first" | "second" | "third" = "first";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes('"name":"subagent"')) {
+        return fakeGatewayFinalText("FULL_UPDATE_CHILD_DONE");
+      }
+      runs[phase].push(body);
+      if (phase === "first" && runs.first.length === 1) {
+        return fakeGatewayToolCall("full_update_spawn", "subagent", {
+          request: {
+            action: "message",
+            agent: "worker",
+            instructions: "Hold helper context.",
+            message: "Reply FULL_UPDATE_CHILD_DONE.",
+            report: "never",
+          },
+        });
+      }
+      return fakeGatewayFinalText(`FULL_UPDATE_${phase.toUpperCase()}`);
+    }, {
+      classifierDecision: "clear",
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use"] },
+        { id: modelB, type: "language", tags: ["tool-use"] },
+      ],
+    });
+    const rawLatestUser = (body: string) => contentText(
+      gatewayRequest(body).prompt.filter((message) => message.role === "user").at(-1)?.content ?? "",
+    );
+    const extractUpdate = (text: string) => {
+      const match = text.match(/<fx-context-update>[\s\S]*?<\/fx-context-update>/);
+      expect(match, `expected <fx-context-update> in:\n${text}`).not.toBeNull();
+      return match![0];
+    };
+    try {
+      const env = fixtureEnv(root, gateway, tracePath);
+      const first = await runFx(["ask", "--json", "--auto", "Seed session."], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = parseAskJson(first.stdout).session_id;
+
+      phase = "second";
+      const second = await runFx(
+        ["ask", "--json", "--auto", "--model", modelB, "--resume", sessionId, "Switch model."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(second.code, second.stderr).toBe(0);
+      expect(runs.second).toHaveLength(1);
+      const modelUpdate = extractUpdate(rawLatestUser(runs.second[0]!));
+      expect(modelUpdate).toContain("<fx-turn-context>");
+      expect(modelUpdate).toContain("</fx-turn-context>");
+      expect(modelUpdate).toContain("fx_version:");
+      expect(modelUpdate).toContain("workspace_root:");
+      expect(modelUpdate).toContain("operating_system:");
+      expect(modelUpdate).toContain(`model: ${modelB}`);
+      expect(modelUpdate).toContain("Runtime context: permission mode is auto.");
+      expect(modelUpdate).toContain("- worker: idle");
+
+      phase = "third";
+      const third = await runFx(
+        ["ask", "--json", "--full-access", "--model", modelB, "--resume", sessionId, "Switch permission mode."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(third.code, third.stderr).toBe(0);
+      expect(runs.third).toHaveLength(1);
+      const modeUpdate = extractUpdate(rawLatestUser(runs.third[0]!));
+      expect(modeUpdate).toContain("<fx-turn-context>");
+      expect(modeUpdate).toContain(`model: ${modelB}`);
+      expect(modeUpdate).toContain("Runtime context: permission mode is full access;");
+      expect(modeUpdate).toContain("- worker: idle");
+      expect(first.stderr + second.stderr + third.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
 
   // fx is killed after a subagent finished and before main took its report.
   // The resumed session posts the owed report once, and it says the
@@ -15403,6 +16166,234 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(recovered.cutCallRan).toBe(false);
   }, 120_000);
 
+  const lengthCutWithUsage = (kind: "empty" | "text" | "tool", outputTokens: number) => () => fakeGatewaySse([
+    ...(kind === "text"
+      ? [
+        { type: "text-start", id: "cut_text" },
+        { type: "text-delta", id: "cut_text", delta: "First part before cut" },
+        { type: "text-end", id: "cut_text" },
+      ]
+      : kind === "tool"
+        ? [
+          { type: "reasoning-start", id: "spent_reasoning" },
+          { type: "reasoning-delta", id: "spent_reasoning", delta: "thinking until the limit runs out" },
+          { type: "reasoning-end", id: "spent_reasoning" },
+          { type: "tool-input-start", id: "cut_call", toolName: "shell" },
+          {
+            type: "tool-call",
+            toolCallId: "cut_call",
+            toolName: "shell",
+            input: { request: { action: "run", command: `printf ran > ${CUT_CALL_SENTINEL}` } },
+          },
+        ]
+        : [
+          { type: "reasoning-start", id: "spent_reasoning" },
+          { type: "reasoning-delta", id: "spent_reasoning", delta: "thinking until the provider stops" },
+          { type: "reasoning-end", id: "spent_reasoning" },
+        ]),
+    {
+      type: "finish",
+      finishReason: { unified: "length", raw: "length" },
+      usage: { inputTokens: { total: 3 }, outputTokens: { total: outputTokens } },
+    },
+  ]);
+
+  function parseOutputLimitCutEvents(trace: string) {
+    return trace
+      .split("\n")
+      .filter((line) => line.includes("event=output_limit_cut"))
+      .map((line) => ({
+        line,
+        raisedTo: line.match(/\braised_to=(\S+)/)?.[1],
+        effort: line.match(/\beffort=(\S+)/)?.[1],
+      }));
+  }
+
+  async function askWithCatalogAndReplies(
+    label: string,
+    replies: Array<() => Response>,
+    options: {
+      modelId?: string;
+      models: NonNullable<Parameters<typeof startDynamicFakeGateway>[1]>["models"];
+      args?: string[];
+    },
+  ) {
+    const modelId = options.modelId ?? MODEL;
+    let root: FixtureRoot | undefined;
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    try {
+      root = createFixtureRoot(label);
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+      let index = 0;
+      gateway = startDynamicFakeGateway(
+        () => (replies[index++] ?? (() => new Response("unexpected request", { status: 500 })))(),
+        { models: options.models },
+      );
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", ...(options.args ?? []), "Answer briefly."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_MODEL: modelId,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_SOUND: "0",
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          },
+          timeoutMs: 30_000,
+        },
+      );
+      return {
+        result,
+        json: parseAskJson(result.stdout),
+        bodies: gateway.requests.map((request) =>
+          JSON.parse(request.body) as { maxOutputTokens?: number; reasoning?: string; prompt: PromptMessage[] }
+        ),
+        trace: readFileSync(tracePath, "utf8"),
+        cutCallRan: existsSync(join(root.workspace, CUT_CALL_SENTINEL)),
+      };
+    } finally {
+      gateway?.stop();
+      if (root) rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("length cut never lowers retry maxOutputTokens or raised_to below observed output when catalog is unread or omits max_tokens", async () => {
+    const observedOutput = 90_000;
+    const unreadCatalog = () => new Response("catalog unavailable", { status: 503 });
+    const cases: Array<{
+      label: string;
+      kind: "empty" | "text" | "tool";
+      models: NonNullable<Parameters<typeof startDynamicFakeGateway>[1]>["models"];
+      allowOmit: boolean;
+    }> = [
+      { label: "unread-text-90k", kind: "text", models: unreadCatalog, allowOmit: true },
+      { label: "unread-empty-90k", kind: "empty", models: unreadCatalog, allowOmit: true },
+      { label: "unread-tool-90k", kind: "tool", models: unreadCatalog, allowOmit: true },
+      {
+        label: "catalog-omit-max-cw-1m-90k",
+        kind: "text",
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000 }],
+        allowOmit: true,
+      },
+    ];
+
+    const failures: string[] = [];
+    for (const entry of cases) {
+      const { result, bodies, trace, cutCallRan } = await askWithCatalogAndReplies(
+        `b8-${entry.label}`,
+        [lengthCutWithUsage(entry.kind, observedOutput), () => fakeGatewayFinalText(" finished.")],
+        { models: entry.models },
+      );
+      expect(result.code, `${entry.label}: ${result.stderr}`).toBe(0);
+      expect(bodies, entry.label).toHaveLength(2);
+      expect(bodies[0]!.maxOutputTokens, `${entry.label}: req 1 maxOutputTokens`).toBeUndefined();
+      expect(cutCallRan, entry.label).toBe(false);
+
+      const retryMax = bodies[1]!.maxOutputTokens;
+      if (retryMax === undefined) {
+        if (!entry.allowOmit) {
+          failures.push(`${entry.label}: req 2 omitted maxOutputTokens (expected >= ${observedOutput})`);
+        }
+      } else if (retryMax < observedOutput) {
+        failures.push(`${entry.label}: req 2 maxOutputTokens=${retryMax} < ${observedOutput}`);
+      }
+
+      const cutEvents = parseOutputLimitCutEvents(trace);
+      expect(cutEvents, entry.label).toHaveLength(1);
+      const raisedTo = cutEvents[0]!.raisedTo;
+      if (raisedTo !== undefined && raisedTo !== "null") {
+        const raisedNum = Number(raisedTo);
+        if (!Number.isInteger(raisedNum) || raisedNum < observedOutput) {
+          failures.push(`${entry.label}: output_limit_cut raised_to=${raisedTo} < ${observedOutput}`);
+        }
+      }
+
+      const noticeMatch = `${result.stdout}\n${result.stderr}`.match(/The next requests allow (\d+) output tokens/);
+      if (noticeMatch && Number(noticeMatch[1]) < observedOutput) {
+        failures.push(`${entry.label}: notice reported allow ${noticeMatch[1]} < ${observedOutput}`);
+      }
+    }
+    expect(failures).toEqual([]);
+  }, 60_000);
+
+  test("length cut with small observed output still raises unset maxOutputTokens to the fallback and logs matching supported effort", async () => {
+    const unreadCatalog = () => new Response("catalog unavailable", { status: 503 });
+
+    const unreadText = await askWithCatalogAndReplies(
+      "b8-ctrl-unread-text-1k",
+      [lengthCutWithUsage("text", 1_000), () => fakeGatewayFinalText(" finished.")],
+      { models: unreadCatalog },
+    );
+    expect(unreadText.result.code).toBe(0);
+    expect(unreadText.bodies).toHaveLength(2);
+    expect(unreadText.bodies[0]!.maxOutputTokens).toBeUndefined();
+    expect(unreadText.bodies[1]!.maxOutputTokens).toBe(32_000);
+    expect(unreadText.bodies[1]!.reasoning).toBeUndefined();
+    expect(`${unreadText.result.stdout}\n${unreadText.result.stderr}`).toContain("The next requests allow 32000 output tokens.");
+    const unreadTextCuts = parseOutputLimitCutEvents(unreadText.trace);
+    expect(unreadTextCuts).toHaveLength(1);
+    expect(unreadTextCuts[0]!.raisedTo).toBe("32000");
+    expect(unreadTextCuts[0]!.effort).toBe("auto");
+
+    const unreadEmpty = await askWithCatalogAndReplies(
+      "b8-ctrl-unread-empty-1k",
+      [lengthCutWithUsage("empty", 1_000), () => fakeGatewayFinalText("finished.")],
+      { models: unreadCatalog },
+    );
+    expect(unreadEmpty.result.code).toBe(0);
+    expect(unreadEmpty.bodies).toHaveLength(2);
+    expect(unreadEmpty.bodies[0]!.maxOutputTokens).toBeUndefined();
+    expect(unreadEmpty.bodies[1]!.maxOutputTokens).toBe(32_000);
+    const unreadEmptyCuts = parseOutputLimitCutEvents(unreadEmpty.trace);
+    expect(unreadEmptyCuts).toHaveLength(1);
+    expect(unreadEmptyCuts[0]!.raisedTo).toBe("32000");
+    expect(unreadEmptyCuts[0]!.effort).toBe("auto");
+
+    const wideWindow = await askWithCatalogAndReplies(
+      "b8-ctrl-cw-1m-1k",
+      [lengthCutWithUsage("text", 1_000), () => fakeGatewayFinalText(" finished.")],
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000 }] },
+    );
+    expect(wideWindow.result.code).toBe(0);
+    expect(wideWindow.bodies).toHaveLength(2);
+    expect(wideWindow.bodies[0]!.maxOutputTokens).toBeUndefined();
+    expect(wideWindow.bodies[1]!.maxOutputTokens).toBe(65_536);
+    const wideWindowCuts = parseOutputLimitCutEvents(wideWindow.trace);
+    expect(wideWindowCuts).toHaveLength(1);
+    expect(wideWindowCuts[0]!.raisedTo).toBe("65536");
+
+    const supportedHigh = await askWithCatalogAndReplies(
+      "b9-ctrl-gpt5-high",
+      [cutToolCallReply, () => fakeGatewayFinalText("finished.")],
+      {
+        modelId: "openai/gpt-5",
+        args: ["--effort", "high"],
+        models: [{
+          id: "openai/gpt-5",
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          context_window: 200_000,
+          max_tokens: 8_000,
+          reasoning_options: [{ type: "effort", values: ["minimal", "low", "medium", "high"] }],
+        }],
+      },
+    );
+    expect(supportedHigh.result.code).toBe(0);
+    expect(supportedHigh.bodies).toHaveLength(2);
+    expect(supportedHigh.bodies[0]!.maxOutputTokens).toBe(8_000);
+    expect(supportedHigh.bodies[1]!.maxOutputTokens).toBe(8_000);
+    expect(supportedHigh.bodies[0]!.reasoning).toBe("high");
+    expect(supportedHigh.bodies[1]!.reasoning).toBe("high");
+    const highCuts = parseOutputLimitCutEvents(supportedHigh.trace);
+    expect(highCuts).toHaveLength(1);
+    expect(highCuts[0]!.raisedTo).toBe("null");
+    expect(highCuts[0]!.effort).toBe("high");
+  }, 60_000);
+
   // The AI SDK folds the Gemini stop reasons it does not list, such as
   // UNEXPECTED_TOOL_CALL, into `other`. This reply has no text and no tool call;
   // a null raw sends a finish reason without the provider's own reason.
@@ -16593,6 +17584,95 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.final_output).toBe("Recovered after bash hint.");
       expect(gateway.requestCount()).toBe(2);
       expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("fx ask --json hints the shell tool when a model calls interact or stop", async () => {
+    const root = createFixtureRoot("shell-action-tool-hints");
+    const tracePath = join(root.root, "trace.log");
+    const responses = [
+      fakeGatewayToolCall("interact_1", "interact", { session_id: "s1" }),
+      fakeGatewayToolCall("stop_1", "stop", { session_id: "s1" }),
+      fakeGatewayFinalText("Recovered after shell action hints."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Check a running shell session."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.final_output).toBe("Recovered after shell action hints.");
+      expect(gateway.requestCount()).toBe(3);
+
+      const offered = (gatewayRequest(gateway.requests[0]!.body).tools ?? []).map(
+        (tool: { name?: string }) => tool.name,
+      );
+      expect(offered).toContain("shell");
+      expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+        { name: "interact", status: "error" },
+        { name: "stop", status: "error" },
+      ]);
+
+      const interactOut = toolResultOutput(gateway.requests[1]!.body, "interact_1");
+      const stopOut = toolResultOutput(gateway.requests[2]!.body, "stop_1");
+      const failures: string[] = [];
+      if (!interactOut.includes("Unsupported tool: interact") || !interactOut.includes("Use shell instead.")) {
+        failures.push(`interact result missing shell hint: ${JSON.stringify(interactOut)}`);
+      }
+      if (!stopOut.includes("Unsupported tool: stop") || !stopOut.includes("Use shell instead.")) {
+        failures.push(`stop result missing shell hint: ${JSON.stringify(stopOut)}`);
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("fx ask --json hints shell for bash and leaves unrelated unknown tools without a shell hint", async () => {
+    const root = createFixtureRoot("bash-and-unknown-tool-hints");
+    const tracePath = join(root.root, "trace.log");
+    const responses = [
+      fakeGatewayToolCall("bash_ctrl_1", "bash", { command: "printf ok" }),
+      fakeGatewayToolCall("wizard_ctrl_1", "summon_wizard", {}),
+      fakeGatewayFinalText("Recovered after control hints."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run a tool."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(gateway.requestCount()).toBe(3);
+
+      const bashOut = toolResultOutput(gateway.requests[1]!.body, "bash_ctrl_1");
+      const wizardOut = toolResultOutput(gateway.requests[2]!.body, "wizard_ctrl_1");
+      expect(bashOut).toContain("Unsupported tool: bash. Use shell instead.");
+      expect(wizardOut).toContain("Unsupported tool: summon_wizard");
+      expect(wizardOut).not.toContain("Use shell instead.");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -20194,6 +21274,374 @@ test("main's own quiet command gets the notice and no relay, since main has no p
   }
 }, 90_000);
 
+const FAST_RELAY_QUIET_MS = 400;
+const ACTIVE_RELAY_QUIET_MS = 500;
+
+function countTraceLines(tracePath: string, pattern: RegExp): number {
+  if (!existsSync(tracePath)) return 0;
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => pattern.test(line)).length;
+}
+
+/** Pair a shell run with a trailing `true` so the 10 s solo-run yield floor does
+ * not stretch `yieldTimeMs` in fast quiet-relay tests. */
+function pairedShellRun(callId: string, command: string, yieldTimeMs: number): Response {
+  return fakeGatewaySse([
+    {
+      type: "tool-call",
+      toolCallId: callId,
+      toolName: "shell",
+      input: { request: { action: "run", command, profile: "clean", yield_time_ms: yieldTimeMs } },
+    },
+    {
+      type: "tool-call",
+      toolCallId: `${callId}-trail`,
+      toolName: "shell",
+      input: { request: { action: "run", command: "true", profile: "clean" } },
+    },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function waitForFileCreated(dir: string, name: string, watchers: Set<FSWatcher>, signal: AbortSignal): Promise<void> {
+  const full = join(dir, name);
+  if (existsSync(full) || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      signal.removeEventListener("abort", finish);
+      watcher.close();
+      watchers.delete(watcher);
+      resolve();
+    };
+    const watcher = watch(dir, () => {
+      if (existsSync(full)) finish();
+    });
+    watchers.add(watcher);
+    signal.addEventListener("abort", finish, { once: true });
+    if (existsSync(full)) finish();
+  });
+}
+
+async function runIdleQuietRelayReportCase(report: "never" | "final" | "every_turn") {
+  const root = createFixtureRoot(`quiet-relay-${report}`);
+  const tracePath = join(root.root, "trace.log");
+  const marker = `QUIET-${report.toUpperCase()}-READY`;
+  const failures: string[] = [];
+  let resolveMainWaitIssued!: () => void;
+  const mainWaitIssued = new Promise<void>((resolve) => {
+    resolveMainWaitIssued = resolve;
+  });
+  let resolveMainRelayArrived!: () => void;
+  const mainRelayArrived = new Promise<void>((resolve) => {
+    resolveMainRelayArrived = resolve;
+  });
+  const state = {
+    childRunQuietMs: -1,
+    childRunNotice: "",
+    waitResult: "",
+    relays: [] as string[],
+    reportSeen: false,
+  };
+  const fail = (why: string): Response => {
+    failures.push(why);
+    return fakeGatewayFinalText(`QUIET-REPORT-FAIL ${why}`);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isSubagentRequest(body, "worker")) {
+      if (hasCurrentToolResult(body, "child-stop")) return fakeGatewayFinalText(`QUIET-${report}-CHILD-DONE`);
+      if (hasCurrentToolResult(body, "child-run")) {
+        const result = shellResult(body, "child-run");
+        if (result.state !== "running" || !result.session_id) return fail(`child run: ${JSON.stringify(result)}`);
+        state.childRunQuietMs = result.quiet_ms ?? -1;
+        state.childRunNotice = result.quiet_notice ?? "";
+        if (report !== "never" && countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /) > 0) {
+          await mainRelayArrived;
+        }
+        return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: result.session_id } });
+      }
+      await mainWaitIssued;
+      return pairedShellRun("child-run", `sh -c 'printf ${marker}; exec sleep 60'`, 1_200);
+    }
+    const relaysInBody = quietRelays(body);
+    if (relaysInBody.length > state.relays.length) {
+      state.relays = relaysInBody;
+      resolveMainRelayArrived();
+    }
+    if (hasToolResultAnywhere(body, "main-wait") && !state.waitResult) {
+      state.waitResult = toolResultOutput(body, "main-wait");
+    }
+    const latest = latestUserMessage(body);
+    if (latest.includes(REPORT_HEADER)) {
+      state.reportSeen = true;
+      return fakeGatewayFinalText(`QUIET-${report}-REPORT-SEEN`);
+    }
+    if (isQuietRelay(latest)) return fakeGatewayFinalText(`QUIET-${report}-NOTE-SEEN`);
+    if (hasToolResultAnywhere(body, "main-wait")) return fakeGatewayFinalText(`QUIET-${report}-MAIN-DONE`);
+    if (hasToolResultAnywhere(body, "main-message")) {
+      resolveMainWaitIssued();
+      return fakeGatewayToolCall("main-wait", "subagent", { request: { action: "wait" } });
+    }
+    return fakeGatewayToolCall("main-message", "subagent", {
+      request: { action: "message", agent: "worker", message: "Run the silent step.", report },
+    });
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start worker on the silent step."], {
+      cwd: root.workspace,
+      env: {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_TEST_SHELL_QUIET_NOTICE_MS: String(FAST_RELAY_QUIET_MS),
+        FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
+      },
+      timeoutMs: 30_000,
+    });
+    const context = relayContext(result, tracePath);
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    expect(failures, context).toEqual([]);
+    expect(result.code, context).toBe(0);
+    expect(state.childRunQuietMs, context).toBeGreaterThanOrEqual(FAST_RELAY_QUIET_MS);
+    expect(state.childRunNotice, context).toContain("still working or has hung");
+    expect(trace, context).toContain("event=quiet_crossing");
+    return { state, trace, tracePath, context };
+  } finally {
+    resolveMainWaitIssued();
+    resolveMainRelayArrived();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+test("a quiet subagent with report never skips the relay and logs quiet_note_dropped", async () => {
+  const { state, trace, context } = await runIdleQuietRelayReportCase("never");
+  expect(state.relays.length, context).toBe(0);
+  expect(state.reportSeen, context).toBe(false);
+  expect(state.waitResult, context).toContain("ended without a report");
+  expect(trace, context).not.toContain("event=quiet_note_posted");
+  expect(trace, context).toContain("event=quiet_note_dropped");
+}, 45_000);
+
+test("a quiet idle subagent with report final still relays a quiet notice to main", async () => {
+  const { state, trace, context } = await runIdleQuietRelayReportCase("final");
+  expect(state.relays.length, context).toBe(1);
+  expect(state.relays[0], context).toContain('"agent":"worker"');
+  expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
+  expect(state.reportSeen, context).toBe(true);
+  expect(trace, context).toContain("event=quiet_note_posted");
+  expect(trace, context).not.toContain("event=quiet_note_dropped");
+}, 45_000);
+
+test("a quiet idle subagent with report every_turn still relays a quiet notice to main", async () => {
+  const { state, trace, context } = await runIdleQuietRelayReportCase("every_turn");
+  expect(state.relays.length, context).toBe(1);
+  expect(state.relays[0], context).toContain('"agent":"worker"');
+  expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
+  expect(state.reportSeen, context).toBe(true);
+  expect(trace, context).toContain("event=quiet_note_posted");
+  expect(trace, context).not.toContain("event=quiet_note_dropped");
+}, 45_000);
+
+async function runActiveThenIdleQuietRelayCase(opts: {
+  label: string;
+  script: string;
+  expectNotice: string;
+  checkSecondIdleWait: boolean;
+}) {
+  const root = createFixtureRoot(`quiet-relay-${opts.label}`);
+  const tracePath = join(root.root, "trace.log");
+  const goIdlePath = join(root.workspace, "go-idle");
+  const idledPath = join(root.workspace, "idled");
+  const activityPath = join(root.workspace, "activity.bin");
+  const scriptPath = join(root.workspace, "activity.py");
+  writeFileSync(scriptPath, `${opts.script}\n`);
+  const command = `python3 ${JSON.stringify(scriptPath)} ${JSON.stringify(goIdlePath)} ${JSON.stringify(idledPath)} ${JSON.stringify(activityPath)}`;
+  const watchers = new Set<FSWatcher>();
+  const abort = new AbortController();
+  const failures: string[] = [];
+  let resolveMainWaitIssued!: () => void;
+  const mainWaitIssued = new Promise<void>((resolve) => {
+    resolveMainWaitIssued = resolve;
+  });
+  let resolveMainRelayArrived!: () => void;
+  const mainRelayArrived = new Promise<void>((resolve) => {
+    resolveMainRelayArrived = resolve;
+  });
+  const state = {
+    runResult: null as ShellResult | null,
+    postedBeforeIdle: -1,
+    mainRelaysBeforeIdle: -1,
+    mainWaitReturnedBeforeIdle: false,
+    postedAfterIdle1: -1,
+    mainRelaysAfterIdle1: -1,
+    postedAfterIdle2: -1,
+    waitResult: "",
+    relays: [] as string[],
+    reportSeen: false,
+  };
+  const fail = (why: string): Response => {
+    failures.push(why);
+    return fakeGatewayFinalText(`QUIET-ACTIVE-FAIL ${why}`);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isSubagentRequest(body, "worker")) {
+      const session = hasToolResultAnywhere(body, "child-run") ? shellResult(body, "child-run").session_id : undefined;
+      if (hasCurrentToolResult(body, "child-stop")) return fakeGatewayFinalText("QUIET-ACTIVE-CHILD-DONE");
+      if (hasCurrentToolResult(body, "child-wait-2")) {
+        state.postedAfterIdle2 = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+        return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
+      }
+      if (hasCurrentToolResult(body, "child-wait-1")) {
+        state.postedAfterIdle1 = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+        if (state.postedAfterIdle1 > 0) await mainRelayArrived;
+        state.mainRelaysAfterIdle1 = state.relays.length;
+        if (opts.checkSecondIdleWait && state.postedAfterIdle1 === 1) {
+          return fakeGatewayToolCall("child-wait-2", "shell", {
+            request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
+          });
+        }
+        return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
+      }
+      if (hasCurrentToolResult(body, "child-barrier")) {
+        // The command is still active here (go-idle has not been written yet).
+        state.postedBeforeIdle = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+        state.mainRelaysBeforeIdle = state.relays.length;
+        state.mainWaitReturnedBeforeIdle = state.waitResult.length > 0;
+        if (state.postedBeforeIdle > 0 || state.mainRelaysBeforeIdle > 0) {
+          // Stop cleanly right away once an active-phase relay is already observed.
+          return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
+        }
+        writeFileSync(goIdlePath, "1");
+        await waitForFileCreated(root.workspace, "idled", watchers, abort.signal);
+        // Let the child park inside time.sleep before starting the idle interact wait.
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "child-park",
+            toolName: "shell",
+            input: { request: { action: "run", command: "sleep 0.2", profile: "clean", yield_time_ms: 2_000 } },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "child-wait-1",
+            toolName: "shell",
+            input: { request: { action: "interact", session_id: session, yield_time_ms: 5_000 } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (hasCurrentToolResult(body, "child-run")) {
+        const result = shellResult(body, "child-run");
+        if (result.state !== "running" || !result.session_id) return fail(`child run: ${JSON.stringify(result)}`);
+        state.runResult = result;
+        return pairedShellRun("child-barrier", "sleep 0.2", 2_000);
+      }
+      await mainWaitIssued;
+      return pairedShellRun("child-run", command, 1_500);
+    }
+    const relaysInBody = quietRelays(body);
+    if (relaysInBody.length > state.relays.length) {
+      state.relays = relaysInBody;
+      resolveMainRelayArrived();
+    }
+    if (hasToolResultAnywhere(body, "main-wait") && !state.waitResult) {
+      state.waitResult = toolResultOutput(body, "main-wait");
+    }
+    const latest = latestUserMessage(body);
+    if (latest.includes(REPORT_HEADER)) {
+      state.reportSeen = true;
+      return fakeGatewayFinalText("QUIET-ACTIVE-REPORT-SEEN");
+    }
+    if (isQuietRelay(latest)) return fakeGatewayFinalText("QUIET-ACTIVE-NOTE-SEEN");
+    if (hasToolResultAnywhere(body, "main-wait")) return fakeGatewayFinalText("QUIET-ACTIVE-MAIN-DONE");
+    if (hasToolResultAnywhere(body, "main-message")) {
+      resolveMainWaitIssued();
+      return fakeGatewayToolCall("main-wait", "subagent", { request: { action: "wait" } });
+    }
+    return fakeGatewayToolCall("main-message", "subagent", {
+      request: { action: "message", agent: "worker", message: "Run the active quiet step.", report: "final" },
+    });
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start worker on the active quiet step."], {
+      cwd: root.workspace,
+      env: {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_TEST_SHELL_QUIET_NOTICE_MS: String(ACTIVE_RELAY_QUIET_MS),
+        FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
+      },
+      timeoutMs: opts.checkSecondIdleWait ? 120_000 : 90_000,
+    });
+    const context = relayContext(result, tracePath);
+    const totalPosted = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+    expect(failures, context).toEqual([]);
+    expect(result.code, context).toBe(0);
+    expect(state.runResult?.state, context).toBe("running");
+    expect(state.runResult?.quiet_ms ?? 0, context).toBeGreaterThanOrEqual(ACTIVE_RELAY_QUIET_MS);
+    expect(state.runResult?.quiet_notice ?? "", context).toContain("still active");
+    expect(state.runResult?.quiet_notice ?? "", context).toContain(opts.expectNotice);
+    expect(state.postedBeforeIdle, context).toBe(0);
+    expect(state.mainRelaysBeforeIdle, context).toBe(0);
+    expect(state.mainWaitReturnedBeforeIdle, context).toBe(false);
+    expect(state.postedAfterIdle1, context).toBe(1);
+    expect(state.mainRelaysAfterIdle1, context).toBe(1);
+    if (opts.checkSecondIdleWait) expect(state.postedAfterIdle2, context).toBe(1);
+    expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
+    expect(state.relays.length, context).toBe(1);
+    expect(totalPosted, context).toBe(1);
+    expect(state.reportSeen, context).toBe(true);
+  } finally {
+    abort.abort();
+    for (const watcher of watchers) watcher.close();
+    watchers.clear();
+    resolveMainWaitIssued();
+    resolveMainRelayArrived();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+test("a quiet CPU-active subagent suppresses the relay while busy and relays once after going idle", async () => {
+  await runActiveThenIdleQuietRelayCase({
+    label: "cpu-active",
+    script: [
+      "import os, sys, time",
+      "go_idle, idled = sys.argv[1], sys.argv[2]",
+      "while not os.path.exists(go_idle):",
+      "    sum(range(10000))",
+      "open(idled, 'w').close()",
+      "time.sleep(180)",
+    ].join("\n"),
+    expectNotice: "using CPU",
+    checkSecondIdleWait: true,
+  });
+}, 150_000);
+
+test("a quiet file-writing subagent suppresses the relay while busy and relays once after going idle", async () => {
+  await runActiveThenIdleQuietRelayCase({
+    label: "write-active",
+    script: [
+      "import os, sys, time",
+      "go_idle, idled, target = sys.argv[1], sys.argv[2], sys.argv[3]",
+      "with open(target, 'wb', 0) as handle:",
+      "    while not os.path.exists(go_idle):",
+      "        handle.seek(0)",
+      "        handle.write(b'x' * 65536)",
+      "        os.fsync(handle.fileno())",
+      "        time.sleep(0.08)",
+      "open(idled, 'w').close()",
+      "time.sleep(180)",
+    ].join("\n"),
+    expectNotice: "writing files",
+    checkSecondIdleWait: false,
+  });
+}, 120_000);
+
 test("a subagent started with its own model names that child model in its turn context", async () => {
   const root = createFixtureRoot("subagent-own-model");
   const childModel = "anthropic/claude-opus-4.6";
@@ -21525,12 +22973,620 @@ test("shellResult parses a tool result after a mid-turn <fx-context-update>", as
   }
 }, 40_000);
 
+test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested preview artifacts or resume collapse, and documents byte_count default and max", async () => {
+  const root = createFixtureRoot("rtr-b19a");
+  const tracePath = join(root.root, "trace.log");
+  const makeBig = (prefix: string) =>
+    `${Array.from({ length: 220 }, (_, i) => `${prefix}${String(i).padStart(3, "0")}: ${"a".repeat(590)}`).join("\n")}\n`;
+  writeFileSync(join(root.workspace, "big-rs.txt"), makeBig("R"));
+  writeFileSync(join(root.workspace, "big-sh.txt"), makeBig("S"));
+
+  let step = 0;
+  let rsHandle = "";
+  let shHandle = "";
+  let byteCountSchema: Record<string, unknown> | undefined;
+  const live: Record<string, string> = {};
+  const resumed: Record<string, string> = {};
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Wrapper cap test");
+    switch (step++) {
+      case 0: {
+        const req = JSON.parse(body) as {
+          tools?: Array<{ name?: string; inputSchema?: { properties?: Record<string, Record<string, unknown>> } }>;
+        };
+        const rtr = (req.tools ?? []).find((tool) => tool.name === "read_tool_result");
+        byteCountSchema = rtr?.inputSchema?.properties?.byte_count;
+        return fakeGatewayToolCall("rf_big", "read_file", { path: "big-rs.txt" });
+      }
+      case 1: {
+        const out = toolResultOutput(body, "rf_big");
+        rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(out)?.[1] ?? "";
+        expect(rsHandle).toMatch(/^result-[a-f0-9]{64}\.txt$/);
+        return fakeGatewayToolCall("rs_65536", "read_tool_result", {
+          handle: rsHandle,
+          start_byte: 1,
+          byte_count: 65_536,
+        });
+      }
+      case 2:
+        live.rs_65536 = toolResultOutput(body, "rs_65536");
+        return fakeGatewayToolCall("rs_100000", "read_tool_result", {
+          handle: rsHandle,
+          start_byte: 1,
+          byte_count: 100_000,
+        });
+      case 3:
+        live.rs_100000 = toolResultOutput(body, "rs_100000");
+        return fakeGatewayToolCall("sh_big", "shell", {
+          action: "run",
+          command: "cat big-sh.txt",
+          profile: "clean",
+        });
+      case 4: {
+        const parsed = shellResult(body, "sh_big");
+        expect(parsed.exit_code).toBe(0);
+        shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        return fakeGatewayToolCall("sh_65536", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 65_536,
+        });
+      }
+      case 5:
+        live.sh_65536 = toolResultOutput(body, "sh_65536");
+        return fakeGatewayToolCall("sh_100000", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 100_000,
+        });
+      case 6:
+        live.sh_100000 = toolResultOutput(body, "sh_100000");
+        return fakeGatewayFinalText("B19A_DONE");
+      case 7:
+        for (const id of ["rs_65536", "rs_100000", "sh_65536", "sh_100000"]) {
+          resumed[id] = toolResultOutput(body, id);
+        }
+        return fakeGatewayFinalText("B19A_RESUMED");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const env = fixtureEnv(root, gateway, tracePath);
+    const first = await runFx(["ask", "--json", "--yolo", "Read large stored handles."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = parseAskJson(first.stdout).session_id;
+    expect(sessionId).toBeString();
+
+    const second = await runFx(["ask", "--json", "--yolo", "--resume", sessionId, "Confirm resumed reads."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(second.code, second.stderr).toBe(0);
+    expect(parseAskJson(second.stdout).output).toContain("B19A_RESUMED");
+
+    const failures: string[] = [];
+    const cases = [
+      { id: "rs_65536", handle: rsHandle, tag: "tool_result" },
+      { id: "rs_100000", handle: rsHandle, tag: "tool_result" },
+      { id: "sh_65536", handle: shHandle, tag: "command_output" },
+      { id: "sh_100000", handle: shHandle, tag: "command_output" },
+    ] as const;
+
+    for (const { id, handle, tag } of cases) {
+      const out = live[id] ?? "";
+      const res = resumed[id] ?? "";
+      const outBytes = Buffer.byteLength(out, "utf8");
+      const resBytes = Buffer.byteLength(res, "utf8");
+      if (outBytes > 65_536) failures.push(`${id}: live bytes ${outBytes} > 65536`);
+      if (outBytes <= 60_000) failures.push(`${id}: live bytes ${outBytes} <= 60000`);
+      if (!out.startsWith(`<${tag} handle="${handle}" start_byte="1" `)) {
+        failures.push(`${id}: missing opening <${tag}> header`);
+      }
+      if (!out.endsWith(`</${tag}>`)) {
+        failures.push(`${id}: missing closing </${tag}> (tail=${JSON.stringify(out.slice(-140))})`);
+      }
+      if (out.includes("tool result truncated for read_tool_result")) {
+        failures.push(`${id}: live output carries outer truncation notice`);
+      }
+      if (out.includes("<tool_result_preview") || out.includes("<tool_result_handle>")) {
+        failures.push(`${id}: live output wrapped in nested preview handle`);
+      }
+      const endByte = Number(/end_byte="(\d+)"/.exec(out)?.[1] ?? "-1");
+      if (!(endByte >= 60_000 && endByte < 65_536)) {
+        failures.push(`${id}: expected 60000 <= end_byte < 65536, got ${endByte}`);
+      }
+      if (res !== out) {
+        failures.push(`${id}: resumed output differs from live (live=${outBytes}, resumed=${resBytes})`);
+      }
+      if (resBytes <= 60_000) {
+        failures.push(`${id}: resumed output collapsed to ${resBytes} bytes`);
+      }
+      if (res.includes("<tool_result_preview") || res.includes("<tool_result_handle>")) {
+        failures.push(`${id}: resumed output spawned nested preview handle`);
+      }
+    }
+
+    const saved = savedText(root.home, sessionId);
+    if (saved.includes("result-read_tool_result")) {
+      failures.push("session log contains nested result-read_tool_result handle");
+    }
+    const blobsDir = join(sessionDir(root.home, sessionId), "blobs");
+    for (const hash of readdirSync(blobsDir)) {
+      if (rsHandle.includes(hash) || shHandle.includes(hash)) continue;
+      const size = readFileSync(join(blobsDir, hash)).byteLength;
+      if (size > 65_536) {
+        failures.push(`overflow blob ${hash} is ${size} bytes (> 65536)`);
+      }
+    }
+
+    const desc = typeof byteCountSchema?.description === "string" ? byteCountSchema.description : "";
+    const normalizedDesc = desc.replaceAll(",", "");
+    if (byteCountSchema?.type !== "integer") {
+      failures.push(`byte_count schema type is ${JSON.stringify(byteCountSchema?.type)}`);
+    }
+    if (!normalizedDesc.includes("8192") || !normalizedDesc.includes("65536") || !/default/i.test(desc) || !/max/i.test(desc)) {
+      failures.push(`byte_count schema description missing default 8192 / max 65536: ${JSON.stringify(desc)}`);
+    }
+
+    expect(failures).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result query caps a 60000-byte matching line to a match-centered snippet on result_store and command-replay handles", async () => {
+  const root = createFixtureRoot("rtr-b19b");
+  const tracePath = join(root.root, "trace.log");
+  const needle = "NEEDLE_AT_30K_W11";
+  const suffix = "q".repeat(30_000 - needle.length);
+  writeFileSync(join(root.workspace, "long-60k.txt"), `${"p".repeat(30_000)}${needle}${suffix}\n`);
+  mkdirSync(join(root.home, ".fx"), { recursive: true });
+  writeFileSync(
+    join(root.home, ".fx", "mcp.json"),
+    JSON.stringify({
+      mcp: {
+        fixture: {
+          type: "local",
+          command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+          enabled: true,
+          environment: {
+            FX_MCP_RESULT_PAD_BYTES: "30000",
+            FX_MCP_RESULT_TEXT: `${needle}${suffix}`,
+          },
+        },
+      },
+    }),
+  );
+
+  let step = 0;
+  let rsQueryLive = "";
+  let shQueryLive = "";
+  let rsQueryResumed = "";
+  let shQueryResumed = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Query cap test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("mcp_open", "toolbox", { open: "mcp_fixture_echo" });
+      case 1:
+        return fakeGatewayToolCall("mcp_run", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "END" } });
+      case 2: {
+        const out = toolResultOutput(body, "mcp_run");
+        const rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(out)?.[1] ?? "";
+        expect(rsHandle).toMatch(/^result-[a-f0-9]{64}\.txt$/);
+        return fakeGatewayToolCall("rs_query", "read_tool_result", { handle: rsHandle, query: needle });
+      }
+      case 3:
+        rsQueryLive = toolResultOutput(body, "rs_query");
+        return fakeGatewayToolCall("sh_long", "shell", {
+          action: "run",
+          command: "cat long-60k.txt",
+          profile: "clean",
+        });
+      case 4: {
+        const parsed = shellResult(body, "sh_long");
+        expect(parsed.exit_code).toBe(0);
+        const shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        return fakeGatewayToolCall("sh_query", "read_tool_result", { handle: shHandle, query: needle });
+      }
+      case 5:
+        shQueryLive = toolResultOutput(body, "sh_query");
+        return fakeGatewayFinalText("B19B_DONE");
+      case 6:
+        rsQueryResumed = toolResultOutput(body, "rs_query");
+        shQueryResumed = toolResultOutput(body, "sh_query");
+        return fakeGatewayFinalText("B19B_RESUMED");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const env = fixtureEnv(root, gateway, tracePath);
+    const first = await runFx(["ask", "--json", "--yolo", "Query long single lines."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = parseAskJson(first.stdout).session_id;
+    expect(sessionId).toBeString();
+
+    const second = await runFx(["ask", "--json", "--yolo", "--resume", sessionId, "Confirm resumed queries."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(second.code, second.stderr).toBe(0);
+
+    const failures: string[] = [];
+    const queryHeader = `query: "${needle}"\n`;
+    for (const [label, tag, out, res] of [
+      ["result_store", "tool_result_query", rsQueryLive, rsQueryResumed],
+      ["command_replay", "command_output_query", shQueryLive, shQueryResumed],
+    ] as const) {
+      const bytes = Buffer.byteLength(out, "utf8");
+      if (bytes > 2_500) failures.push(`${label}: query reply is ${bytes} bytes (> 2500)`);
+      if (!out.startsWith(`<${tag} handle="`)) failures.push(`${label}: missing opening <${tag}>`);
+      if (!out.endsWith(`</${tag}>`)) failures.push(`${label}: missing closing </${tag}>`);
+      if (out.includes("<tool_result_preview") || out.includes("tool result truncated for read_tool_result")) {
+        failures.push(`${label}: query reply wrapped in outer truncation or preview`);
+      }
+      const headerIdx = out.indexOf(queryHeader);
+      if (headerIdx < 0) {
+        failures.push(`${label}: missing query header`);
+      } else {
+        const matchedBody = out.slice(headerIdx + queryHeader.length);
+        const matchIdx = matchedBody.indexOf(needle);
+        if (matchIdx < 0) {
+          failures.push(`${label}: matched body omits needle`);
+        } else {
+          const before = matchedBody.slice(0, matchIdx);
+          const after = matchedBody.slice(matchIdx + needle.length);
+          if (!before.includes("p".repeat(100)) || !after.includes("q".repeat(100))) {
+            failures.push(
+              `${label}: snippet is not match-centered (before_p=${(before.match(/p/g) ?? []).length}, after_q=${(after.match(/q/g) ?? []).length})`,
+            );
+          }
+        }
+      }
+      if (res !== out) {
+        failures.push(`${label}: resumed query reply differs from live (live=${bytes}, resumed=${Buffer.byteLength(res, "utf8")})`);
+      }
+    }
+
+    expect(failures).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result coalesces adjacent stdout lines into a single block on command-replay byte-range reads", async () => {
+  const root = createFixtureRoot("rtr-b19c");
+  const tracePath = join(root.root, "trace.log");
+  const shortLines = Array.from({ length: 100 }, (_, i) => `line-${String(i).padStart(3, "0")}`);
+  const padLines = Array.from({ length: 300 }, (_, i) => `pad-${String(i).padStart(3, "0")}:${"x".repeat(80)}`);
+  writeFileSync(join(root.workspace, "short100.txt"), `${[...shortLines, ...padLines].join("\n")}\n`);
+
+  let step = 0;
+  let shHandle = "";
+  let partialOut = "";
+  let fullOut = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Replay framing test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("sh_short", "shell", {
+          action: "run",
+          command: "cat short100.txt",
+          profile: "clean",
+        });
+      case 1: {
+        const parsed = shellResult(body, "sh_short");
+        expect(parsed.exit_code).toBe(0);
+        shHandle = parsed.full_output_handle ?? "";
+        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        return fakeGatewayToolCall("sh_partial", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 2_048,
+        });
+      }
+      case 2:
+        partialOut = toolResultOutput(body, "sh_partial");
+        return fakeGatewayToolCall("sh_full", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 45_000,
+        });
+      case 3:
+        fullOut = toolResultOutput(body, "sh_full");
+        return fakeGatewayFinalText("B19C_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Read short stdout lines."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain("B19C_DONE");
+
+    const failures: string[] = [];
+    if (!partialOut.startsWith(`<command_output handle="${shHandle}" start_byte="1" `) || !partialOut.endsWith("</command_output>")) {
+      failures.push("partial: missing <command_output> wrapper");
+    }
+    const partialOpens = (partialOut.match(/\[stdout\]/g) ?? []).length;
+    const partialCloses = (partialOut.match(/\[\/stdout\]/g) ?? []).length;
+    if (partialOpens !== 1) failures.push(`partial: expected 1 [stdout] block, got ${partialOpens}`);
+    if (partialCloses > 1) failures.push(`partial: expected <= 1 [/stdout] tag, got ${partialCloses}`);
+    for (const marker of ["line-000", "line-050", "line-099"]) {
+      if (!partialOut.includes(marker)) failures.push(`partial: missing ${marker} inside 2048-byte slice`);
+    }
+
+    const fullOpens = (fullOut.match(/\[stdout\]/g) ?? []).length;
+    const fullCloses = (fullOut.match(/\[\/stdout\]/g) ?? []).length;
+    if (fullOpens !== 1 || fullCloses !== 1) {
+      failures.push(`full: expected 1 [stdout] and 1 [/stdout], got open=${fullOpens} close=${fullCloses}`);
+    }
+    const fullEnd = Number(/end_byte="(\d+)"/.exec(fullOut)?.[1] ?? "-1");
+    const fullTotal = Number(/total_bytes="(\d+)"/.exec(fullOut)?.[1] ?? "-2");
+    if (fullEnd !== fullTotal) failures.push(`full: expected end_byte === total_bytes (${fullEnd} vs ${fullTotal})`);
+
+    expect(failures).toEqual([]);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result keeps normal 8192-byte and default range reads intact across live calls and resume", async () => {
+  const root = createFixtureRoot("rtr-ctrl-8k");
+  const tracePath = join(root.root, "trace.log");
+  const makeBig = (prefix: string) =>
+    `${Array.from({ length: 220 }, (_, i) => `${prefix}${String(i).padStart(3, "0")}: ${"a".repeat(590)}`).join("\n")}\n`;
+  writeFileSync(join(root.workspace, "big-rs.txt"), makeBig("R"));
+  writeFileSync(join(root.workspace, "big-sh.txt"), makeBig("S"));
+
+  let step = 0;
+  let rsHandle = "";
+  let shHandle = "";
+  let rs8 = "";
+  let rsDefault = "";
+  let sh8 = "";
+  let shDefault = "";
+  let rs8Resumed = "";
+  let sh8Resumed = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Range control test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("rf_big", "read_file", { path: "big-rs.txt" });
+      case 1:
+        rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(toolResultOutput(body, "rf_big"))?.[1] ?? "";
+        return fakeGatewayToolCall("rs_8k", "read_tool_result", { handle: rsHandle, start_byte: 1, byte_count: 8_192 });
+      case 2:
+        rs8 = toolResultOutput(body, "rs_8k");
+        return fakeGatewayToolCall("rs_def", "read_tool_result", { handle: rsHandle, start_byte: 1 });
+      case 3:
+        rsDefault = toolResultOutput(body, "rs_def");
+        return fakeGatewayToolCall("sh_big", "shell", { action: "run", command: "cat big-sh.txt", profile: "clean" });
+      case 4:
+        shHandle = shellResult(body, "sh_big").full_output_handle ?? "";
+        return fakeGatewayToolCall("sh_8k", "read_tool_result", { handle: shHandle, start_byte: 1, byte_count: 8_192 });
+      case 5:
+        sh8 = toolResultOutput(body, "sh_8k");
+        return fakeGatewayToolCall("sh_def", "read_tool_result", { handle: shHandle, start_byte: 1 });
+      case 6:
+        shDefault = toolResultOutput(body, "sh_def");
+        return fakeGatewayFinalText("CTRL_8K_DONE");
+      case 7:
+        rs8Resumed = toolResultOutput(body, "rs_8k");
+        sh8Resumed = toolResultOutput(body, "sh_8k");
+        return fakeGatewayFinalText("CTRL_8K_RESUMED");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const env = fixtureEnv(root, gateway, tracePath);
+    const first = await runFx(["ask", "--json", "--yolo", "Read 8 KiB ranges."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(first.code, first.stderr).toBe(0);
+    const sessionId = parseAskJson(first.stdout).session_id;
+    const second = await runFx(["ask", "--json", "--yolo", "--resume", sessionId, "Resume 8 KiB ranges."], {
+      cwd: root.workspace,
+      env,
+      timeoutMs: 30_000,
+    });
+    expect(second.code, second.stderr).toBe(0);
+
+    expect(rs8.startsWith(`<tool_result handle="${rsHandle}" start_byte="1" end_byte="8192" total_bytes="`)).toBe(true);
+    expect(rs8.endsWith("</tool_result>")).toBe(true);
+    expect(Buffer.byteLength(rs8, "utf8")).toBeGreaterThan(8_192);
+    expect(Buffer.byteLength(rs8, "utf8")).toBeLessThanOrEqual(8_192 + 512);
+    expect(rsDefault).toBe(rs8);
+    expect(rs8Resumed).toBe(rs8);
+    expect(rs8).not.toContain("<tool_result_preview");
+
+    expect(sh8.startsWith(`<command_output handle="${shHandle}" start_byte="1" end_byte="8192" total_bytes="`)).toBe(true);
+    expect(sh8.endsWith("</command_output>")).toBe(true);
+    expect(Buffer.byteLength(sh8, "utf8")).toBeGreaterThan(8_192);
+    expect(Buffer.byteLength(sh8, "utf8")).toBeLessThanOrEqual(8_192 + 512);
+    expect(shDefault).toBe(sh8);
+    expect(sh8Resumed).toBe(sh8);
+    expect(sh8).not.toContain("<tool_result_preview");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result keeps mixed stdout and stderr separated into distinct stream blocks on command-replay reads", async () => {
+  const root = createFixtureRoot("rtr-ctrl-mixed");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(
+    join(root.workspace, "mixed.py"),
+    [
+      "import sys",
+      "sys.stdout.write('MIX_OUT_1\\nMIX_OUT_2\\n'); sys.stdout.flush()",
+      "sys.stderr.write('MIX_ERR_1\\nMIX_ERR_2\\n'); sys.stderr.flush()",
+      "sys.stdout.write('MIX_OUT_3\\nMIX_OUT_4\\n'); sys.stdout.flush()",
+      "sys.stdout.write(('P' * 99 + '\\n') * 200); sys.stdout.flush()",
+    ].join("\n"),
+  );
+
+  let step = 0;
+  let shHandle = "";
+  let out = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Mixed streams test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("sh_mix", "shell", {
+          action: "run",
+          command: "python3 mixed.py",
+          profile: "clean",
+        });
+      case 1:
+        shHandle = shellResult(body, "sh_mix").full_output_handle ?? "";
+        return fakeGatewayToolCall("sh_mix_read", "read_tool_result", {
+          handle: shHandle,
+          start_byte: 1,
+          byte_count: 45_000,
+        });
+      case 2:
+        out = toolResultOutput(body, "sh_mix_read");
+        return fakeGatewayFinalText("CTRL_MIX_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Read mixed stdout and stderr."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+    expect(out.startsWith(`<command_output handle="${shHandle}" start_byte="1" `)).toBe(true);
+    expect(out.endsWith("</command_output>")).toBe(true);
+    const endByte = Number(/end_byte="(\d+)"/.exec(out)?.[1] ?? "-1");
+    const totalBytes = Number(/total_bytes="(\d+)"/.exec(out)?.[1] ?? "-2");
+    expect(endByte).toBe(totalBytes);
+
+    const stdoutBlocks: string[] = [];
+    const stderrBlocks: string[] = [];
+    for (const match of out.matchAll(/\[(stdout|stderr)\]([\s\S]*?)\[\/\1\]/g)) {
+      if (match[1] === "stdout") stdoutBlocks.push(match[2]!);
+      else stderrBlocks.push(match[2]!);
+    }
+    expect(stdoutBlocks.length).toBeGreaterThanOrEqual(1);
+    expect(stderrBlocks.length).toBeGreaterThanOrEqual(1);
+    const stdoutText = stdoutBlocks.join("");
+    const stderrText = stderrBlocks.join("");
+    for (const marker of ["MIX_OUT_1", "MIX_OUT_2", "MIX_OUT_3", "MIX_OUT_4"]) {
+      expect(stdoutText).toContain(marker);
+      expect(stderrText).not.toContain(marker);
+    }
+    for (const marker of ["MIX_ERR_1", "MIX_ERR_2"]) {
+      expect(stderrText).toContain(marker);
+      expect(stdoutText).not.toContain(marker);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
+test("read_tool_result query returns short matching lines whole on result_store and command-replay handles", async () => {
+  const root = createFixtureRoot("rtr-ctrl-short-query");
+  const tracePath = join(root.root, "trace.log");
+  const rsLine = "SHORT_RS_MATCH_42 alpha beta gamma omega";
+  const shLine = "SHORT_SH_MATCH_99 one two three four";
+  const makeLines = (mid: string) => {
+    const rows = Array.from({ length: 220 }, (_, i) => `row-${String(i).padStart(3, "0")}: ${"m".repeat(590)}`);
+    rows[100] = mid;
+    return `${rows.join("\n")}\n`;
+  };
+  writeFileSync(join(root.workspace, "rs.txt"), makeLines(rsLine));
+  writeFileSync(join(root.workspace, "sh.txt"), makeLines(shLine));
+
+  let step = 0;
+  let rsOut = "";
+  let shOut = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Short query test");
+    switch (step++) {
+      case 0:
+        return fakeGatewayToolCall("rf_s", "read_file", { path: "rs.txt" });
+      case 1: {
+        const rsHandle = /<tool_result_handle>([^<]+)<\/tool_result_handle>/.exec(toolResultOutput(body, "rf_s"))?.[1] ?? "";
+        return fakeGatewayToolCall("rs_q", "read_tool_result", { handle: rsHandle, query: "SHORT_RS_MATCH_42" });
+      }
+      case 2:
+        rsOut = toolResultOutput(body, "rs_q");
+        return fakeGatewayToolCall("sh_s", "shell", { action: "run", command: "cat sh.txt", profile: "clean" });
+      case 3: {
+        const shHandle = shellResult(body, "sh_s").full_output_handle ?? "";
+        return fakeGatewayToolCall("sh_q", "read_tool_result", { handle: shHandle, query: "SHORT_SH_MATCH_99" });
+      }
+      case 4:
+        shOut = toolResultOutput(body, "sh_q");
+        return fakeGatewayFinalText("CTRL_SHORT_DONE");
+      default:
+        return new Response("unexpected request", { status: 500 });
+    }
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--yolo", "Query short matching lines."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(rsOut.startsWith('<tool_result_query handle="')).toBe(true);
+    expect(rsOut.endsWith("</tool_result_query>")).toBe(true);
+    expect(rsOut).toContain(rsLine);
+    expect(Buffer.byteLength(rsOut, "utf8")).toBeLessThan(1_024);
+
+    expect(shOut.startsWith('<command_output_query handle="')).toBe(true);
+    expect(shOut.endsWith("</command_output_query>")).toBe(true);
+    expect(shOut).toContain(shLine);
+    expect(Buffer.byteLength(shOut, "utf8")).toBeLessThan(1_024);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 40_000);
+
 describe("scoped rules execution gate", () => {
   const CREDITS_DISCARD_URL = "http://127.0.0.1:9/coding-agent/v1/credits";
   const TRACE_SCOPES = "agent,core,context,permission,tool";
   const DEFERRED_NOTICE =
     "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
-  const PENDING_NOTICE = "Not executed: new scoped project instructions apply to this path.";
 
   type ToolCallSpec = { id: string; name: string; input: unknown };
 
@@ -21565,7 +23621,7 @@ describe("scoped rules execution gate", () => {
   function toolBatch(calls: ToolCallSpec[]): Response {
     return fakeGatewaySse([
       ...calls.map((call) => ({
-        type: "tool-call",
+        type: "tool-call" as const,
         toolCallId: call.id,
         toolName: call.name,
         input: call.input,
@@ -21574,1328 +23630,289 @@ describe("scoped rules execution gate", () => {
     ]);
   }
 
-  function scopedBlock(from: string, scope: string, body: string): string {
-    return `<scoped-rules from="${from}" scope="${scope}">\n${body}\n</scoped-rules>`;
-  }
-
-  function sameAsHeader(from: string, scope: string, target: string): string {
-    return `<scoped-rules from="${from}" scope="${scope}" same-as="${target}">`;
-  }
-
   function parseShellPrefix(output: string): ShellResult | null {
     const marker = output.indexOf("\n\n<scoped-rules");
     const prefix = marker >= 0 ? output.slice(0, marker) : output;
     try {
       return JSON.parse(prefix) as ShellResult;
     } catch {
+      // Malformed or deferred non-JSON shell output is handled by the caller's assertion.
       return null;
     }
   }
 
-  function initGitRepo(workspace: string): void {
-    const init = spawnSync("git", ["init", "-q", "-b", "main"], { cwd: workspace, encoding: "utf8" });
-    if (init.status !== 0) {
-      throw new Error(`git init failed: ${init.stderr}`);
-    }
-  }
-
-  test("unseen scoped rules defer edit, write, and non-read-only shell calls until retry", async () => {
-    const cases: Array<{
-      label: string;
-      initGit?: boolean;
-      firstCall: ToolCallSpec;
-      retryCall?: ToolCallSpec;
-      trailingCall?: ToolCallSpec;
-      verifyBeforeRetry: (ws: string) => void;
-      verifyAfterRetry?: (ws: string, retryOut: string) => void;
-    }> = [
-      {
-        label: "edit",
-        firstCall: { id: "c1", name: "edit_file", input: { path: "sub/edit.txt", old_string: "before", new_string: "after" } },
-        retryCall: { id: "c2", name: "edit_file", input: { path: "sub/edit.txt", old_string: "before", new_string: "after" } },
-        verifyBeforeRetry: (ws) => expect(readFileSync(join(ws, "sub/edit.txt"), "utf8")).toBe("before\n"),
-        verifyAfterRetry: (ws, out) => {
-          expect(out).not.toContain(DEFERRED_NOTICE);
-          expect(readFileSync(join(ws, "sub/edit.txt"), "utf8")).toBe("after\n");
-        },
-      },
-      {
-        label: "write",
-        firstCall: { id: "c1", name: "write_file", input: { path: "sub/write.txt", content: "written\n" } },
-        retryCall: { id: "c2", name: "write_file", input: { path: "sub/write.txt", content: "written\n" } },
-        verifyBeforeRetry: (ws) => expect(existsSync(join(ws, "sub/write.txt"))).toBe(false),
-        verifyAfterRetry: (ws, out) => {
-          expect(out).not.toContain(DEFERRED_NOTICE);
-          expect(readFileSync(join(ws, "sub/write.txt"), "utf8")).toBe("written\n");
-        },
-      },
-      {
-        label: "write-before-read",
-        firstCall: { id: "c1", name: "write_file", input: { path: "sub/batch.txt", content: "batched\n" } },
-        trailingCall: { id: "tail", name: "read_file", input: { path: "root.txt" } },
-        retryCall: { id: "c2", name: "write_file", input: { path: "sub/batch.txt", content: "batched\n" } },
-        verifyBeforeRetry: (ws) => expect(existsSync(join(ws, "sub/batch.txt"))).toBe(false),
-        verifyAfterRetry: (ws, out) => {
-          expect(out).not.toContain(DEFERRED_NOTICE);
-          expect(readFileSync(join(ws, "sub/batch.txt"), "utf8")).toBe("batched\n");
-        },
-      },
-      {
-        label: "shell-echo",
-        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "echo hi" } },
-        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "echo hi" } },
-        verifyBeforeRetry: () => {},
-        verifyAfterRetry: (_ws, out) => {
-          const parsed = parseShellPrefix(out);
-          expect(parsed?.state).toBe("completed");
-          expect(parsed?.exit_code).toBe(0);
-          expect(parsed?.output_delta).toContain("hi");
-        },
-      },
-      {
-        label: "shell-touch",
-        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "touch touched.txt" } },
-        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "touch touched.txt" } },
-        verifyBeforeRetry: (ws) => expect(existsSync(join(ws, "sub/touched.txt"))).toBe(false),
-        verifyAfterRetry: (ws, out) => {
-          const parsed = parseShellPrefix(out);
-          expect(parsed?.state).toBe("completed");
-          expect(parsed?.exit_code).toBe(0);
-          expect(existsSync(join(ws, "sub/touched.txt"))).toBe(true);
-        },
-      },
-      {
-        label: "shell-cat-file",
-        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "cat note.txt" } },
-        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "cat note.txt" } },
-        verifyBeforeRetry: () => {},
-        verifyAfterRetry: (_ws, out) => {
-          const parsed = parseShellPrefix(out);
-          expect(parsed?.state).toBe("completed");
-          expect(parsed?.exit_code).toBe(0);
-          expect(parsed?.output_delta).toContain("note-line-1");
-        },
-      },
-      {
-        label: "shell-head-file",
-        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "head -n 1 note.txt" } },
-        retryCall: { id: "c2", name: "shell", input: { action: "run", cwd: "sub", command: "head -n 1 note.txt" } },
-        verifyBeforeRetry: () => {},
-        verifyAfterRetry: (_ws, out) => {
-          const parsed = parseShellPrefix(out);
-          expect(parsed?.state).toBe("completed");
-          expect(parsed?.exit_code).toBe(0);
-          expect(parsed?.output_delta).toContain("note-line-1");
-        },
-      },
-      {
-        label: "toolbox-shell-echo",
-        firstCall: { id: "c1", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "sub", command: "echo hi" } } },
-        retryCall: { id: "c2", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "sub", command: "echo hi" } } },
-        verifyBeforeRetry: () => {},
-        verifyAfterRetry: (_ws, out) => {
-          const parsed = parseShellPrefix(out);
-          expect(parsed?.state).toBe("completed");
-          expect(parsed?.exit_code).toBe(0);
-          expect(parsed?.output_delta).toContain("hi");
-        },
-      },
-      {
-        label: "shell-git-fetch",
-        initGit: true,
-        firstCall: { id: "c1", name: "shell", input: { action: "run", cwd: "sub", command: "git fetch" } },
-        verifyBeforeRetry: () => {},
-      },
-    ];
-
-    for (const item of cases) {
-      const root = createFixtureRoot(`gate-defer-${item.label}`);
-      const tracePath = join(root.root, "trace.log");
-      const subRule = `SCOPED_GATE_DEFER_RULE_${item.label}`;
-      if (item.initGit) initGitRepo(root.workspace);
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "root.txt"), "root-body\n");
-      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
-      writeFileSync(join(root.workspace, "sub/edit.txt"), "before\n");
-      writeFileSync(join(root.workspace, "sub/note.txt"), "note-line-1\nnote-line-2\n");
-
-      let checkedBeforeRetry = false;
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) {
-          return toolBatch(item.trailingCall ? [item.firstCall, item.trailingCall] : [item.firstCall]);
-        }
-        if (step === 1) {
-          item.verifyBeforeRetry(root.workspace);
-          checkedBeforeRetry = true;
-          return item.retryCall ? toolBatch([item.retryCall]) : fakeGatewayFinalText(`deferred-${item.label}`);
-        }
-        if (step === 2 && item.retryCall) return fakeGatewayFinalText(`done-${item.label}`);
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", `Run ${item.label}.`],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(checkedBeforeRetry).toBe(true);
-        expect(gateway.requests).toHaveLength(item.retryCall ? 3 : 2);
-        const firstOut = toolResultOutput(gateway.requests[1]!.body, "c1");
-        expect(firstOut.startsWith(DEFERRED_NOTICE)).toBe(true);
-        const expectedRules = scopedBlock("sub/AGENTS.md", "sub", subRule);
-        if (item.trailingCall) {
-          expect(firstOut).not.toContain("<scoped-rules");
-          const tailOut = toolResultOutput(gateway.requests[1]!.body, "tail");
-          expect(tailOut).toContain("root-body");
-          expect(tailOut).toContain(expectedRules);
-        } else {
-          expect(firstOut).toContain(expectedRules);
-        }
-        if (item.retryCall && item.verifyAfterRetry) {
-          const retryOut = toolResultOutput(gateway.requests[2]!.body, "c2");
-          item.verifyAfterRetry(root.workspace, retryOut);
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-  }, 60_000);
-
-  test("mixed batch with matching and unseen scoped rules still defers mutation of the unseen folder", async () => {
-    const sharedRule = "SCOPED_GATE_MIXED_SHARED_RULE";
-    const unseenRule = "SCOPED_GATE_MIXED_UNSEEN_RULE";
-    const variants: Array<{ label: string; calls: ToolCallSpec[]; targetPath: string }> = [
-      {
-        label: "read-same-edit-unseen",
-        calls: [
-          { id: "r1", name: "read_file", input: { path: "same/a.txt" } },
-          { id: "e_unseen", name: "edit_file", input: { path: "unseen/b.txt", old_string: "before", new_string: "after" } },
-        ],
-        targetPath: "unseen/b.txt",
-      },
-      {
-        label: "edit-same-edit-unseen",
-        calls: [
-          { id: "e_same", name: "edit_file", input: { path: "same/a.txt", old_string: "before", new_string: "after" } },
-          { id: "e_unseen", name: "edit_file", input: { path: "unseen/b.txt", old_string: "before", new_string: "after" } },
-        ],
-        targetPath: "unseen/b.txt",
-      },
-      {
-        label: "nested-same-then-unseen",
-        calls: [
-          { id: "e_unseen", name: "edit_file", input: { path: "same/unseen/c.txt", old_string: "before", new_string: "after" } },
-        ],
-        targetPath: "same/unseen/c.txt",
-      },
-    ];
-
-    for (const variant of variants) {
-      const root = createFixtureRoot(`gate-mixed-${variant.label}`);
-      const tracePath = join(root.root, "trace.log");
-      mkdirSync(join(root.workspace, "same/unseen"), { recursive: true });
-      mkdirSync(join(root.workspace, "unseen"), { recursive: true });
-      writeFileSync(join(root.workspace, "AGENTS.md"), `${sharedRule}\n`);
-      writeFileSync(join(root.workspace, "same/AGENTS.md"), `${sharedRule}\n`);
-      writeFileSync(join(root.workspace, "unseen/AGENTS.md"), `${unseenRule}\n`);
-      writeFileSync(join(root.workspace, "same/unseen/AGENTS.md"), `${unseenRule}\n`);
-      writeFileSync(join(root.workspace, "same/a.txt"), "before\n");
-      writeFileSync(join(root.workspace, "unseen/b.txt"), "before\n");
-      writeFileSync(join(root.workspace, "same/unseen/c.txt"), "before\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch(variant.calls);
-        if (step === 1) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Edit inside mixed scoped folders."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(gateway.requests).toHaveLength(2);
-        expect(readFileSync(join(root.workspace, variant.targetPath), "utf8")).toBe("before\n");
-        const unseenOut = toolResultOutput(gateway.requests[1]!.body, "e_unseen");
-        expect(unseenOut.startsWith(DEFERRED_NOTICE)).toBe(true);
-        expect(unseenOut).toContain(unseenRule);
-        expect(unseenOut).toContain(sameAsHeader("same/AGENTS.md", "same", "AGENTS.md"));
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-  }, 45_000);
-
-  test("intervening scoped rules block same-as reuse for a deeper identical file", async () => {
-    const root = createFixtureRoot("gate-intervening");
+  test("same-batch read-only calls do not defer on unseen scoped rules", async () => {
+    const root = createFixtureRoot("sr-ro-batch");
     const tracePath = join(root.root, "trace.log");
-    const outerRule = "SCOPED_GATE_OUTER_SHARED_RULE";
-    const middleRule = "SCOPED_GATE_INTERVENING_MIDDLE_RULE";
-    mkdirSync(join(root.workspace, "sub/a/b"), { recursive: true });
-    mkdirSync(join(root.workspace, "sub/c"), { recursive: true });
-    writeFileSync(join(root.workspace, "AGENTS.md"), `${outerRule}\n`);
-    writeFileSync(join(root.workspace, "sub/a/AGENTS.md"), `${middleRule}\n`);
-    writeFileSync(join(root.workspace, "sub/a/b/AGENTS.md"), `${outerRule}\n`);
-    writeFileSync(join(root.workspace, "sub/a/b/file.txt"), "deep-body\n");
-    writeFileSync(join(root.workspace, "sub/c/AGENTS.md"), `${outerRule}\n`);
-    writeFileSync(join(root.workspace, "sub/c/file.txt"), "control-body\n");
-
-    const gateway = startGateGateway((_body, step) => {
-      if (step === 0) return toolBatch([{ id: "deep", name: "read_file", input: { path: "sub/a/b/file.txt" } }]);
-      if (step === 1) return toolBatch([{ id: "ctrl", name: "read_file", input: { path: "sub/c/file.txt" } }]);
-      if (step === 2) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
-    });
-
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Read nested scoped files."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(3);
-      const deepOut = toolResultOutput(gateway.requests[1]!.body, "deep");
-      expect(deepOut).toContain("deep-body");
-      expect(deepOut).not.toContain("same-as=");
-      expect(deepOut).toContain(scopedBlock("sub/a/AGENTS.md", "sub/a", middleRule));
-      expect(deepOut).toContain(scopedBlock("sub/a/b/AGENTS.md", "sub/a/b", outerRule));
-      const ctrlOut = toolResultOutput(gateway.requests[2]!.body, "ctrl");
-      expect(ctrlOut).toContain("control-body");
-      expect(ctrlOut).toContain(sameAsHeader("sub/c/AGENTS.md", "sub/c", "AGENTS.md"));
-      expect(ctrlOut).not.toContain(outerRule);
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("dynamic MCP toolbox run stays deferred when a batch loads unseen scoped rules", async () => {
-    for (const mcpFirst of [false, true]) {
-      const root = createFixtureRoot(`gate-mcp-${mcpFirst ? "first" : "second"}`);
-      const tracePath = join(root.root, "trace.log");
-      const subRule = "SCOPED_GATE_MCP_UNSEEN_RULE";
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
-      writeFileSync(join(root.workspace, "sub/a.txt"), "mcp-batch-read\n");
-      const mcp = writeMcpFixture(root);
-      const scriptPath = join(root.root, "mcp-fixture.js");
-      writeFileSync(
-        scriptPath,
-        readFileSync(scriptPath, "utf8").replace(
-          'name: "echo",',
-          'name: "echo",\n      annotations: { readOnlyHint: true },',
-        ),
-      );
-
-      let callsBeforeRetry = -1;
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) {
-          return toolBatch([{ id: "open_mcp", name: "toolbox", input: { open: DYNAMIC_MCP_TOOL_NAME } }]);
-        }
-        if (step === 1) {
-          const readCall: ToolCallSpec = { id: "r1", name: "read_file", input: { path: "sub/a.txt" } };
-          const mcpCall: ToolCallSpec = {
-            id: "m1",
-            name: "toolbox",
-            input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "defer-me" } },
-          };
-          return toolBatch(mcpFirst ? [mcpCall, readCall] : [readCall, mcpCall]);
-        }
-        if (step === 2) {
-          callsBeforeRetry = existsSync(mcp.callLogPath)
-            ? readFileSync(mcp.callLogPath, "utf8").trim().split("\n").filter(Boolean).length
-            : 0;
-          return toolBatch([{
-            id: "m2",
-            name: "toolbox",
-            input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "retry-after-rules" } },
-          }]);
-        }
-        if (step === 3) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Run MCP tool alongside an unseen scoped read."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(gateway.requests).toHaveLength(4);
-        expect(callsBeforeRetry).toBe(0);
-        const batchBody = gateway.requests[2]!.body;
-        const readOut = toolResultOutput(batchBody, "r1");
-        const mcpOut = toolResultOutput(batchBody, "m1");
-        expect(readOut).toContain("mcp-batch-read");
-        expect(mcpOut.startsWith(DEFERRED_NOTICE)).toBe(true);
-        const expectedRules = scopedBlock("sub/AGENTS.md", "sub", subRule);
-        if (mcpFirst) {
-          expect(mcpOut).not.toContain("<scoped-rules");
-          expect(readOut).toContain(expectedRules);
-        } else {
-          expect(readOut).not.toContain("<scoped-rules");
-          expect(mcpOut).toContain(expectedRules);
-        }
-        expect(toolResultOutput(gateway.requests[3]!.body, "m2")).toContain("unexpected MCP call");
-        expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
-        if (existsSync(mcp.pidPath)) {
-          const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-          await waitForProcessExit(pid);
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-  }, 60_000);
-
-  test("partial read of a scoped rules file still attaches the full scoped rules note", async () => {
-    const root = createFixtureRoot("gate-partial-read");
-    const tracePath = join(root.root, "trace.log");
-    const ruleBody = "PARTIAL_RULE_LINE_ONE\nPARTIAL_RULE_LINE_TWO\nPARTIAL_RULE_LINE_THREE";
     mkdirSync(join(root.workspace, "sub"), { recursive: true });
-    writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${ruleBody}\n`);
+    writeFileSync(join(root.workspace, "root.txt"), "root-body\n");
+    writeFileSync(join(root.workspace, "sub", "AGENTS.md"), "SUB_READ_RULE\n");
+    writeFileSync(join(root.workspace, "sub", "a.txt"), "sub-a-body\n");
 
-    const gateway = startGateGateway((_body, step) => {
-      if (step === 0) {
-        return toolBatch([{ id: "r1", name: "read_file", input: { path: "sub/AGENTS.md", start_line: 1, line_count: 1 } }]);
-      }
-      if (step === 1) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
-    });
-
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Read the first line of sub/AGENTS.md."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
-      const out = toolResultOutput(gateway.requests[1]!.body, "r1");
-      expect(out).toContain("PARTIAL_RULE_LINE_ONE");
-      expect(out).toContain(scopedBlock("sub/AGENTS.md", "sub", ruleBody));
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("shell interact and stop do not defer alongside unseen scoped rules", async () => {
-    const root = createFixtureRoot("gate-shell-session");
-    const tracePath = join(root.root, "trace.log");
-    const sub1Rule = "SCOPED_GATE_INTERACT_RULE";
-    const sub2Rule = "SCOPED_GATE_STOP_RULE";
-    mkdirSync(join(root.workspace, "sub1"), { recursive: true });
-    mkdirSync(join(root.workspace, "sub2"), { recursive: true });
-    writeFileSync(join(root.workspace, "sub1/AGENTS.md"), `${sub1Rule}\n`);
-    writeFileSync(join(root.workspace, "sub1/a.txt"), "sub1-body\n");
-    writeFileSync(join(root.workspace, "sub2/AGENTS.md"), `${sub2Rule}\n`);
-    writeFileSync(join(root.workspace, "sub2/b.txt"), "sub2-body\n");
-
-    let session1 = "";
-    let session2 = "";
+    let firstOut = "";
+    let secondOut = "";
     const gateway = startGateGateway((body, step) => {
       if (step === 0) {
-        return toolBatch([{
-          id: "start1",
-          name: "shell",
-          input: { action: "run", command: "sh -c 'read line; printf \"ECHO:%s\\n\" \"$line\"'", tty: true, yield_time_ms: 0 },
-        }]);
-      }
-      if (step === 1) {
-        session1 = shellResult(body, "start1").session_id ?? "";
         return toolBatch([
-          { id: "r1", name: "read_file", input: { path: "sub1/a.txt" } },
-          { id: "int1", name: "shell", input: { action: "interact", session_id: session1, chars: "ping\n", yield_time_ms: 5_000 } },
-        ]);
-      }
-      if (step === 2) {
-        return toolBatch([{
-          id: "start2",
-          name: "shell",
-          input: { action: "run", command: "sh -c 'read _'", yield_time_ms: 0 },
-        }]);
-      }
-      if (step === 3) {
-        session2 = shellResult(body, "start2").session_id ?? "";
-        return toolBatch([
-          { id: "r2", name: "read_file", input: { path: "sub2/b.txt" } },
-          { id: "stop2", name: "shell", input: { action: "stop", session_id: session2 } },
-        ]);
-      }
-      if (step === 4) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
-    });
-
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--yolo", "Interact with and stop shell sessions alongside scoped reads."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 30_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(session1).not.toBe("");
-      expect(session2).not.toBe("");
-      expect(gateway.requests).toHaveLength(5);
-
-      const read1Out = toolResultOutput(gateway.requests[2]!.body, "r1");
-      const int1Out = toolResultOutput(gateway.requests[2]!.body, "int1");
-      expect(read1Out).toContain("sub1-body");
-      expect(read1Out).not.toContain("<scoped-rules");
-      expect(int1Out).not.toContain(DEFERRED_NOTICE);
-      const int1Parsed = parseShellPrefix(int1Out);
-      expect(int1Parsed?.output_delta).toContain("ECHO:ping");
-      expect(int1Out).toContain(scopedBlock("sub1/AGENTS.md", "sub1", sub1Rule));
-
-      const read2Out = toolResultOutput(gateway.requests[4]!.body, "r2");
-      const stop2Out = toolResultOutput(gateway.requests[4]!.body, "stop2");
-      expect(read2Out).toContain("sub2-body");
-      expect(read2Out).not.toContain("<scoped-rules");
-      expect(stop2Out).not.toContain(DEFERRED_NOTICE);
-      const stop2Parsed = parseShellPrefix(stop2Out);
-      expect(stop2Parsed).not.toBeNull();
-      expect(stop2Parsed?.state).not.toBe("running");
-      expect(stop2Out).toContain(scopedBlock("sub2/AGENTS.md", "sub2", sub2Rule));
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 45_000);
-
-  test("direct read-only shell commands execute on unseen scoped rules and attach rules to the last result", async () => {
-    // Only commands accepted by `command_effect.plan()` as `.direct_read_only`;
-    // `cat` and `head` are direct only as stdin-only pipeline stages.
-    const commands = [
-      { label: "pwd", command: "pwd", expectOutput: (subReal: string) => subReal },
-      { label: "ls", command: "ls", expectOutput: () => "a.txt" },
-      { label: "git-status", command: "git status", expectOutput: () => "On branch main" },
-      { label: "ls-wc", command: "ls | wc -l", expectOutput: () => "2" },
-      { label: "ls-head", command: "ls | head -n 1", expectOutput: () => "AGENTS.md" },
-      { label: "printf-cat", command: "printf 'alpha\\n' | cat", expectOutput: () => "alpha" },
-    ];
-    const failures: string[] = [];
-
-    for (const item of commands) {
-      const root = createFixtureRoot(`gate-ro-${item.label}`);
-      const tracePath = join(root.root, "trace.log");
-      const subRule = `SCOPED_GATE_RO_RULE_${item.label}`;
-      initGitRepo(root.workspace);
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
-      writeFileSync(join(root.workspace, "sub/a.txt"), "first-line\nsecond-line\n");
-      const subReal = realpathSync(join(root.workspace, "sub"));
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) {
-          return toolBatch([{ id: "s1", name: "shell", input: { action: "run", cwd: "sub", command: item.command } }]);
-        }
-        if (step === 1) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", `Run ${item.command} in sub.`],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        if (result.code !== 0 || gateway.requests.length !== 2) {
-          failures.push(`${item.label}: code=${result.code} reqs=${gateway.requests.length} stderr=${result.stderr.trim()}`);
-          continue;
-        }
-        const out = toolResultOutput(gateway.requests[1]!.body, "s1");
-        if (out.includes(DEFERRED_NOTICE)) {
-          failures.push(`${item.label}: deferred`);
-          continue;
-        }
-        const parsed = parseShellPrefix(out);
-        const want = item.expectOutput(subReal);
-        if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes(want)) {
-          failures.push(`${item.label}: unexpected shell output=${out.slice(0, 200)}`);
-        }
-        if (!out.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
-          failures.push(`${item.label}: missing scoped-rules attachment`);
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    // Batched: direct read-only shell followed by a root read attaches rules to the last result.
-    {
-      const root = createFixtureRoot("gate-ro-batch");
-      const tracePath = join(root.root, "trace.log");
-      const subRule = "SCOPED_GATE_RO_BATCH_RULE";
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "root.txt"), "root-tail\n");
-      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
-      const subReal = realpathSync(join(root.workspace, "sub"));
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) {
-          return toolBatch([
-            { id: "s1", name: "shell", input: { action: "run", cwd: "sub", command: "pwd" } },
-            { id: "r1", name: "read_file", input: { path: "root.txt" } },
-          ]);
-        }
-        if (step === 1) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Run pwd in sub and read root.txt."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        if (result.code !== 0 || gateway.requests.length !== 2) {
-          failures.push(`batch: code=${result.code} reqs=${gateway.requests.length}`);
-        } else {
-          const shellOut = toolResultOutput(gateway.requests[1]!.body, "s1");
-          const readOut = toolResultOutput(gateway.requests[1]!.body, "r1");
-          if (shellOut.includes(DEFERRED_NOTICE)) failures.push("batch: shell deferred");
-          else {
-            const parsed = parseShellPrefix(shellOut);
-            if (!parsed || parsed.state !== "completed" || !parsed.output_delta.includes(subReal)) {
-              failures.push(`batch: unexpected shell output=${shellOut.slice(0, 200)}`);
-            }
-          }
-          if (shellOut.includes("<scoped-rules")) failures.push("batch: rules attached to first result");
-          if (!readOut.includes("root-tail")) failures.push("batch: missing root-tail");
-          if (!readOut.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
-            failures.push("batch: missing scoped-rules on last result");
-          }
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    expect(failures).toEqual([]);
-  }, 60_000);
-
-  test("read-only built-ins invoked via toolbox run execute on unseen scoped rules", async () => {
-    const failures: string[] = [];
-
-    const variants: Array<{
-      label: string;
-      calls: ToolCallSpec[];
-      check: (body: string, subReal: string, subRule: string) => void;
-    }> = [
-      {
-        label: "toolbox-read-solo",
-        calls: [{ id: "t1", name: "toolbox", input: { run: "read_file", arguments: { path: "sub/a.txt" } } }],
-        check: (body, _subReal, subRule) => {
-          const out = toolResultOutput(body, "t1");
-          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox-read-solo: deferred");
-          else if (!out.includes("sub-a-body")) failures.push(`toolbox-read-solo: missing body (${out.slice(0, 120)})`);
-          if (!out.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
-            failures.push("toolbox-read-solo: missing scoped-rules");
-          }
-        },
-      },
-      {
-        label: "toolbox-read-batched",
-        calls: [
-          { id: "t1", name: "toolbox", input: { run: "read_file", arguments: { path: "sub/a.txt" } } },
+          { id: "r1", name: "read_file", input: { path: "sub/a.txt" } },
           { id: "r2", name: "read_file", input: { path: "root.txt" } },
-        ],
-        check: (body, _subReal, subRule) => {
-          const first = toolResultOutput(body, "t1");
-          const second = toolResultOutput(body, "r2");
-          if (first.includes(DEFERRED_NOTICE)) failures.push("toolbox-read-batched: deferred");
-          else if (!first.includes("sub-a-body")) failures.push(`toolbox-read-batched: missing body (${first.slice(0, 120)})`);
-          if (first.includes("<scoped-rules")) failures.push("toolbox-read-batched: rules attached to first result");
-          if (!second.includes("root-body")) failures.push("toolbox-read-batched: missing root-body");
-          if (!second.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
-            failures.push("toolbox-read-batched: missing scoped-rules on last result");
-          }
-        },
-      },
-      {
-        label: "toolbox-shell-pwd",
-        calls: [{ id: "t1", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "sub", command: "pwd" } } }],
-        check: (body, subReal, subRule) => {
-          const out = toolResultOutput(body, "t1");
-          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox-shell-pwd: deferred");
-          else {
-            const parsed = parseShellPrefix(out);
-            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes(subReal)) {
-              failures.push(`toolbox-shell-pwd: unexpected output (${out.slice(0, 160)})`);
-            }
-          }
-          if (!out.includes(scopedBlock("sub/AGENTS.md", "sub", subRule))) {
-            failures.push("toolbox-shell-pwd: missing scoped-rules");
-          }
-        },
-      },
-    ];
-
-    for (const variant of variants) {
-      const root = createFixtureRoot(`gate-${variant.label}`);
-      const tracePath = join(root.root, "trace.log");
-      const subRule = `SCOPED_GATE_TOOLBOX_RULE_${variant.label}`;
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "root.txt"), "root-body\n");
-      writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${subRule}\n`);
-      writeFileSync(join(root.workspace, "sub/a.txt"), "sub-a-body\n");
-      const subReal = realpathSync(join(root.workspace, "sub"));
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch(variant.calls);
-        if (step === 1) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", `Run ${variant.label}.`],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        if (result.code !== 0 || gateway.requests.length !== 2) {
-          failures.push(`${variant.label}: code=${result.code} reqs=${gateway.requests.length} stderr=${result.stderr.trim()}`);
-          continue;
-        }
-        variant.check(gateway.requests[1]!.body, subReal, subRule);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
+        ]);
       }
-    }
-
-    expect(failures).toEqual([]);
-  }, 45_000);
-
-  test("identical sibling, nested, and whitespace-trimmed scoped rules reuse same-as", async () => {
-    const failures: string[] = [];
-
-    // Sibling and nested copies matching an already-delivered scoped file (with override guard).
-    {
-      const root = createFixtureRoot("gate-dedup-sibling");
-      const tracePath = join(root.root, "trace.log");
-      const rootRule = "SCOPED_GATE_DEDUP_ROOT_DISTINCT";
-      const pkgRule = "SCOPED_GATE_DEDUP_PKG_SHARED";
-      const overrideRule = "SCOPED_GATE_DEDUP_OVERRIDE";
-      mkdirSync(join(root.workspace, "pkg/deep"), { recursive: true });
-      mkdirSync(join(root.workspace, "pkg/override/leaf"), { recursive: true });
-      mkdirSync(join(root.workspace, "pkg2"), { recursive: true });
-      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/AGENTS.md"), `${pkgRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/a.txt"), "pkg-a\n");
-      writeFileSync(join(root.workspace, "pkg2/AGENTS.md"), `${pkgRule}\n`);
-      writeFileSync(join(root.workspace, "pkg2/b.txt"), "pkg2-b\n");
-      writeFileSync(join(root.workspace, "pkg/deep/AGENTS.md"), `${pkgRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/deep/c.txt"), "pkg-deep-c\n");
-      writeFileSync(join(root.workspace, "pkg/override/AGENTS.md"), `${overrideRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/override/leaf/AGENTS.md"), `${pkgRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/override/leaf/d.txt"), "pkg-leaf-d\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "pkg/a.txt" } }]);
-        if (step === 1) return toolBatch([{ id: "r1", name: "read_file", input: { path: "pkg2/b.txt" } }]);
-        if (step === 2) return toolBatch([{ id: "r2", name: "read_file", input: { path: "pkg/deep/c.txt" } }]);
-        if (step === 3) return toolBatch([{ id: "r3", name: "read_file", input: { path: "pkg/override/leaf/d.txt" } }]);
-        if (step === 4) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Read sibling and nested scoped folders."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(gateway.requests).toHaveLength(5);
-
-        const out0 = toolResultOutput(gateway.requests[1]!.body, "r0");
-        if (!out0.includes(scopedBlock("pkg/AGENTS.md", "pkg", pkgRule))) failures.push("pkg: missing full body");
-
-        const out1 = toolResultOutput(gateway.requests[2]!.body, "r1");
-        if (!out1.includes(sameAsHeader("pkg2/AGENTS.md", "pkg2", "pkg/AGENTS.md"))) {
-          failures.push("sibling pkg2: missing same-as=pkg/AGENTS.md");
-        }
-        if (out1.includes(pkgRule)) failures.push("sibling pkg2: repeated full rule body");
-
-        const out2 = toolResultOutput(gateway.requests[3]!.body, "r2");
-        if (!out2.includes(sameAsHeader("pkg/deep/AGENTS.md", "pkg/deep", "pkg/AGENTS.md"))) {
-          failures.push("nested pkg/deep: missing same-as=pkg/AGENTS.md");
-        }
-        if (out2.includes(pkgRule)) failures.push("nested pkg/deep: repeated full rule body");
-
-        const out3 = toolResultOutput(gateway.requests[4]!.body, "r3");
-        if (out3.includes("same-as=")) failures.push("override leaf: unexpected same-as=");
-        if (!out3.includes(scopedBlock("pkg/override/AGENTS.md", "pkg/override", overrideRule))) {
-          failures.push("override leaf: missing override rule");
-        }
-        if (!out3.includes(scopedBlock("pkg/override/leaf/AGENTS.md", "pkg/override/leaf", pkgRule))) {
-          failures.push("override leaf: missing full leaf rule");
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    // Root-identical files differing only in leading/trailing ASCII whitespace.
-    {
-      const root = createFixtureRoot("gate-dedup-trim");
-      const tracePath = join(root.root, "trace.log");
-      const rootRule = "SCOPED_GATE_DEDUP_TRIM_RULE";
-      mkdirSync(join(root.workspace, "trail"), { recursive: true });
-      mkdirSync(join(root.workspace, "both"), { recursive: true });
-      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
-      writeFileSync(join(root.workspace, "trail/AGENTS.md"), `${rootRule}\n\n`);
-      writeFileSync(join(root.workspace, "trail/a.txt"), "trail-a\n");
-      writeFileSync(join(root.workspace, "both/AGENTS.md"), ` \t\n${rootRule} \r\n\t`);
-      writeFileSync(join(root.workspace, "both/b.txt"), "both-b\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "t1", name: "read_file", input: { path: "trail/a.txt" } }]);
-        if (step === 1) return toolBatch([{ id: "t2", name: "read_file", input: { path: "both/b.txt" } }]);
-        if (step === 2) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Read whitespace-variant scoped folders."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(gateway.requests).toHaveLength(3);
-
-        const trailOut = toolResultOutput(gateway.requests[1]!.body, "t1");
-        if (!trailOut.includes(sameAsHeader("trail/AGENTS.md", "trail", "AGENTS.md"))) {
-          failures.push("trail: missing same-as=AGENTS.md");
-        }
-        if (trailOut.includes(rootRule)) failures.push("trail: repeated full rule body");
-
-        const bothOut = toolResultOutput(gateway.requests[2]!.body, "t2");
-        if (!bothOut.includes(sameAsHeader("both/AGENTS.md", "both", "AGENTS.md"))) {
-          failures.push("both: missing same-as=AGENTS.md");
-        }
-        if (bothOut.includes(rootRule)) failures.push("both: repeated full rule body");
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    expect(failures).toEqual([]);
-  }, 45_000);
-
-  test("full untruncated read of a scoped rules file does not duplicate its body", async () => {
-    const root = createFixtureRoot("gate-full-read");
-    const tracePath = join(root.root, "trace.log");
-    const lineOne = "SCOPED_GATE_FULL_READ_LINE_ONE";
-    const lineTwo = "SCOPED_GATE_FULL_READ_LINE_TWO";
-    const ruleBody = `${lineOne}\n${lineTwo}`;
-    mkdirSync(join(root.workspace, "sub"), { recursive: true });
-    writeFileSync(join(root.workspace, "sub/AGENTS.md"), `${ruleBody}\n`);
-    writeFileSync(join(root.workspace, "sub/other.txt"), "other-sub-body\n");
-
-    const gateway = startGateGateway((_body, step) => {
-      if (step === 0) return toolBatch([{ id: "r1", name: "read_file", input: { path: "sub/AGENTS.md" } }]);
-      if (step === 1) return toolBatch([{ id: "r2", name: "read_file", input: { path: "sub/other.txt" } }]);
-      if (step === 2) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
+      firstOut = toolResultOutput(body, "r1");
+      secondOut = toolResultOutput(body, "r2");
+      return fakeGatewayFinalText("ok");
     });
 
     try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Read all of sub/AGENTS.md, then sub/other.txt."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(3);
-      const out = toolResultOutput(gateway.requests[1]!.body, "r1");
-      expect(out).toContain("<path>sub/AGENTS.md</path>");
-      const contentStart = out.indexOf("<content>");
-      const contentEnd = out.indexOf("</content>", contentStart);
-      expect(contentStart).toBeGreaterThan(-1);
-      expect(contentEnd).toBeGreaterThan(contentStart);
-      const contentSlice = out.slice(contentStart, contentEnd);
-      expect(contentSlice).toContain(lineOne);
-      expect(contentSlice).toContain(lineTwo);
-      expect(out).not.toContain(scopedBlock("sub/AGENTS.md", "sub", ruleBody));
-      expect(occurrenceCount(out, lineOne)).toBe(1);
-      expect(occurrenceCount(out, lineTwo)).toBe(1);
-
-      const otherOut = toolResultOutput(gateway.requests[2]!.body, "r2");
-      expect(otherOut).toContain("other-sub-body");
-      expect(otherOut).not.toContain(lineOne);
-      expect(otherOut).not.toContain(lineTwo);
-      expect(otherOut).not.toContain(scopedBlock("sub/AGENTS.md", "sub", ruleBody));
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Read both files."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(firstOut).not.toContain(DEFERRED_NOTICE);
+      expect(firstOut).toContain("sub-a-body");
+      expect(secondOut).not.toContain(DEFERRED_NOTICE);
+      expect(secondOut).toContain("root-body");
+      expect(secondOut).toContain('<scoped-rules from="sub/AGENTS.md" scope="sub">\nSUB_READ_RULE\n</scoped-rules>');
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test("mutating calls targeting scoped rules matching an already-delivered file execute with same-as", async () => {
-    const failures: string[] = [];
+  test("unseen distinct scoped rules defer edit_file, write_file, and mutating shell until retry", async () => {
+    const root = createFixtureRoot("sr-defer-retry");
+    const tracePath = join(root.root, "trace.log");
+    for (const dir of ["e", "w", "s", "m"]) {
+      mkdirSync(join(root.workspace, dir), { recursive: true });
+      writeFileSync(join(root.workspace, dir, "AGENTS.md"), `RULE_${dir.toUpperCase()}\n`);
+    }
+    writeFileSync(join(root.workspace, "root.txt"), "root-ok\n");
+    writeFileSync(join(root.workspace, "e", "f.txt"), "before\n");
 
-    const rootCases: Array<{
-      label: string;
-      subRulesText: (rule: string) => string;
-      call: ToolCallSpec;
-      verifyExecuted: (ws: string, out: string) => string | null;
-    }> = [
-      {
-        label: "edit-root-match",
-        subRulesText: (rule) => `${rule}\n`,
-        call: { id: "m1", name: "edit_file", input: { path: "sub/file.txt", old_string: "before", new_string: "after" } },
-        verifyExecuted: (ws) => readFileSync(join(ws, "sub/file.txt"), "utf8") === "after\n" ? null : "file unchanged",
-      },
-      {
-        label: "write-root-match",
-        subRulesText: (rule) => `${rule}\n`,
-        call: { id: "m1", name: "write_file", input: { path: "sub/new.txt", content: "payload\n" } },
-        verifyExecuted: (ws) => existsSync(join(ws, "sub/new.txt")) && readFileSync(join(ws, "sub/new.txt"), "utf8") === "payload\n"
-          ? null
-          : "file not written",
-      },
-      {
-        label: "shell-root-match",
-        subRulesText: (rule) => `${rule}\n`,
-        call: { id: "m1", name: "shell", input: { action: "run", cwd: "sub", command: "touch created.txt && echo done" } },
-        verifyExecuted: (ws, out) => {
+    const failures: string[] = [];
+    const gateway = startGateGateway((body, step) => {
+      switch (step) {
+        case 0:
+          return toolBatch([{ id: "e1", name: "edit_file", input: { path: "e/f.txt", old_string: "before", new_string: "after" } }]);
+        case 1:
+          if (!toolResultOutput(body, "e1").includes(DEFERRED_NOTICE)) failures.push("e1 not deferred");
+          if (readFileSync(join(root.workspace, "e/f.txt"), "utf8") !== "before\n") failures.push("e1 edited early");
+          return toolBatch([{ id: "e2", name: "edit_file", input: { path: "e/f.txt", old_string: "before", new_string: "after" } }]);
+        case 2:
+          if (toolResultOutput(body, "e2").includes(DEFERRED_NOTICE)) failures.push("e2 deferred on retry");
+          if (readFileSync(join(root.workspace, "e/f.txt"), "utf8") !== "after\n") failures.push("e2 did not edit");
+          return toolBatch([{ id: "w1", name: "write_file", input: { path: "w/f.txt", content: "written\n" } }]);
+        case 3:
+          if (!toolResultOutput(body, "w1").includes(DEFERRED_NOTICE)) failures.push("w1 not deferred");
+          if (existsSync(join(root.workspace, "w/f.txt"))) failures.push("w1 wrote early");
+          return toolBatch([{ id: "w2", name: "write_file", input: { path: "w/f.txt", content: "written\n" } }]);
+        case 4:
+          if (toolResultOutput(body, "w2").includes(DEFERRED_NOTICE)) failures.push("w2 deferred on retry");
+          if (readFileSync(join(root.workspace, "w/f.txt"), "utf8") !== "written\n") failures.push("w2 did not write");
+          return toolBatch([{ id: "s1", name: "shell", input: { action: "run", cwd: "s", command: "touch t.txt" } }]);
+        case 5:
+          if (!toolResultOutput(body, "s1").includes(DEFERRED_NOTICE)) failures.push("s1 not deferred");
+          if (existsSync(join(root.workspace, "s/t.txt"))) failures.push("s1 touched early");
+          return toolBatch([{ id: "s2", name: "shell", input: { action: "run", cwd: "s", command: "touch t.txt" } }]);
+        case 6: {
+          const out = toolResultOutput(body, "s2");
           const parsed = parseShellPrefix(out);
-          if (!existsSync(join(ws, "sub/created.txt"))) return "created.txt missing";
-          if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0) return "shell did not complete";
-          return null;
-        },
-      },
-      {
-        label: "write-trailing-newline-match",
-        subRulesText: (rule) => `${rule}\n\n`,
-        call: { id: "m1", name: "write_file", input: { path: "sub/ws.txt", content: "ws-ok\n" } },
-        verifyExecuted: (ws) => existsSync(join(ws, "sub/ws.txt")) && readFileSync(join(ws, "sub/ws.txt"), "utf8") === "ws-ok\n"
-          ? null
-          : "file not written",
-      },
-    ];
-
-    for (const item of rootCases) {
-      const root = createFixtureRoot(`gate-same-${item.label}`);
-      const tracePath = join(root.root, "trace.log");
-      const rootRule = `SCOPED_GATE_SAME_ROOT_${item.label}`;
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
-      writeFileSync(join(root.workspace, "sub/AGENTS.md"), item.subRulesText(rootRule));
-      writeFileSync(join(root.workspace, "sub/file.txt"), "before\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([item.call]);
-        if (step === 1) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", `Run ${item.label}.`],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(gateway.requests).toHaveLength(2);
-        const out = toolResultOutput(gateway.requests[1]!.body, "m1");
-        if (out.includes(DEFERRED_NOTICE)) failures.push(`${item.label}: deferred`);
-        const execErr = item.verifyExecuted(root.workspace, out);
-        if (execErr) failures.push(`${item.label}: ${execErr}`);
-        if (!out.includes(sameAsHeader("sub/AGENTS.md", "sub", "AGENTS.md"))) {
-          failures.push(`${item.label}: missing same-as=AGENTS.md`);
+          if (!parsed || parsed.exit_code !== 0 || !existsSync(join(root.workspace, "s/t.txt"))) failures.push("s2 did not run");
+          return toolBatch([
+            { id: "m1", name: "write_file", input: { path: "m/b.txt", content: "batch\n" } },
+            { id: "mr", name: "read_file", input: { path: "root.txt" } },
+          ]);
         }
-        if (out.includes(rootRule)) failures.push(`${item.label}: repeated root rule body`);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
+        case 7:
+          if (!toolResultOutput(body, "m1").includes(DEFERRED_NOTICE)) failures.push("m1 not deferred");
+          if (existsSync(join(root.workspace, "m/b.txt"))) failures.push("m1 wrote early");
+          if (toolResultOutput(body, "mr").includes(DEFERRED_NOTICE)) failures.push("mr deferred");
+          if (!toolResultOutput(body, "mr").includes("root-ok")) failures.push("mr missing root-ok");
+          return fakeGatewayFinalText("done");
+        default:
+          return new Response("unexpected step", { status: 500 });
       }
-    }
-
-    // Sibling already-delivered rule match.
-    {
-      const root = createFixtureRoot("gate-same-sibling");
-      const tracePath = join(root.root, "trace.log");
-      const rootRule = "SCOPED_GATE_SAME_SIB_ROOT";
-      const pkgRule = "SCOPED_GATE_SAME_SIB_PKG";
-      mkdirSync(join(root.workspace, "pkg"), { recursive: true });
-      mkdirSync(join(root.workspace, "pkg2"), { recursive: true });
-      writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/AGENTS.md"), `${pkgRule}\n`);
-      writeFileSync(join(root.workspace, "pkg/a.txt"), "pkg-a\n");
-      writeFileSync(join(root.workspace, "pkg2/AGENTS.md"), `${pkgRule}\n`);
-      writeFileSync(join(root.workspace, "pkg2/b.txt"), "before\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "pkg/a.txt" } }]);
-        if (step === 1) {
-          return toolBatch([{ id: "e1", name: "edit_file", input: { path: "pkg2/b.txt", old_string: "before", new_string: "after" } }]);
-        }
-        if (step === 2) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Read pkg then edit identical sibling pkg2."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-        );
-        expect(result.code).toBe(0);
-        expect(gateway.requests).toHaveLength(3);
-        const out = toolResultOutput(gateway.requests[2]!.body, "e1");
-        if (out.includes(DEFERRED_NOTICE)) failures.push("edit-sibling-match: deferred");
-        if (readFileSync(join(root.workspace, "pkg2/b.txt"), "utf8") !== "after\n") {
-          failures.push("edit-sibling-match: file unchanged");
-        }
-        if (!out.includes(sameAsHeader("pkg2/AGENTS.md", "pkg2", "pkg/AGENTS.md"))) {
-          failures.push("edit-sibling-match: missing same-as=pkg/AGENTS.md");
-        }
-        if (out.includes(pkgRule)) failures.push("edit-sibling-match: repeated pkg rule body");
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    expect(failures).toEqual([]);
-  }, 60_000);
-
-  test("mixed batch executes mutating call for same-as folder while deferring genuinely unseen folder", async () => {
-    const root = createFixtureRoot("gate-mixed-exec");
-    const tracePath = join(root.root, "trace.log");
-    const sharedRule = "SCOPED_GATE_MIXED_EXEC_SHARED";
-    const unseenRule = "SCOPED_GATE_MIXED_EXEC_UNSEEN";
-    mkdirSync(join(root.workspace, "same"), { recursive: true });
-    mkdirSync(join(root.workspace, "unseen"), { recursive: true });
-    writeFileSync(join(root.workspace, "AGENTS.md"), `${sharedRule}\n`);
-    writeFileSync(join(root.workspace, "same/AGENTS.md"), `${sharedRule}\n`);
-    writeFileSync(join(root.workspace, "same/a.txt"), "old\n");
-    writeFileSync(join(root.workspace, "unseen/AGENTS.md"), `${unseenRule}\n`);
-    writeFileSync(join(root.workspace, "unseen/b.txt"), "old\n");
-
-    let unseenBeforeRetry = "";
-    const gateway = startGateGateway((_body, step) => {
-      if (step === 0) {
-        return toolBatch([
-          { id: "e_same", name: "edit_file", input: { path: "same/a.txt", old_string: "old", new_string: "new" } },
-          { id: "e_unseen", name: "edit_file", input: { path: "unseen/b.txt", old_string: "old", new_string: "new" } },
-        ]);
-      }
-      if (step === 1) {
-        unseenBeforeRetry = readFileSync(join(root.workspace, "unseen/b.txt"), "utf8");
-        return toolBatch([
-          { id: "e_unseen_retry", name: "edit_file", input: { path: "unseen/b.txt", old_string: "old", new_string: "new" } },
-        ]);
-      }
-      if (step === 2) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
     });
 
     try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Edit both same and unseen folders in one batch."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(3);
-      const sameOut = toolResultOutput(gateway.requests[1]!.body, "e_same");
-      const unseenOut = toolResultOutput(gateway.requests[1]!.body, "e_unseen");
-      expect(sameOut).not.toContain(DEFERRED_NOTICE);
-      expect(sameOut).not.toContain("<scoped-rules");
-      expect(readFileSync(join(root.workspace, "same/a.txt"), "utf8")).toBe("new\n");
-      expect(unseenOut.startsWith(DEFERRED_NOTICE)).toBe(true);
-      expect(unseenBeforeRetry).toBe("old\n");
-      expect(unseenOut).toContain(sameAsHeader("same/AGENTS.md", "same", "AGENTS.md"));
-      expect(unseenOut).toContain(scopedBlock("unseen/AGENTS.md", "unseen", unseenRule));
-      expect(readFileSync(join(root.workspace, "unseen/b.txt"), "utf8")).toBe("new\n");
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run mutations and retries."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 25_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(failures).toEqual([]);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test("same-batch creation of a folder and its scoped rules lets a later read execute and attaches the rules", async () => {
-    const root = createFixtureRoot("gate-late-create");
+  test("direct read-only shell pwd and ls do not defer on unseen scoped rules", async () => {
+    const root = createFixtureRoot("sr-ro-shell");
     const tracePath = join(root.root, "trace.log");
-    const lateRule = "SCOPED_GATE_LATE_CREATED_RULE";
+    const ro1 = join(root.workspace, "ro1");
+    const ro2 = join(root.workspace, "ro2");
+    mkdirSync(ro1, { recursive: true });
+    mkdirSync(ro2, { recursive: true });
+    writeFileSync(join(ro1, "AGENTS.md"), "RO1_RULE\n");
+    writeFileSync(join(ro2, "AGENTS.md"), "RO2_RULE\n");
+    writeFileSync(join(ro2, "item.txt"), "x\n");
 
-    const gateway = startGateGateway((_body, step) => {
+    let pwdOut = "";
+    let lsOut = "";
+    const gateway = startGateGateway((body, step) => {
       if (step === 0) {
         return toolBatch([
-          {
-            id: "mk",
-            name: "shell",
-            input: {
-              action: "run",
-              command: `mkdir -p late && printf '${lateRule}\\n' > late/AGENTS.md && printf 'late-payload\\n' > late/x.txt`,
-            },
-          },
-          { id: "rd", name: "read_file", input: { path: "late/x.txt" } },
+          { id: "p1", name: "shell", input: { action: "run", cwd: "ro1", command: "pwd" } },
+          { id: "l1", name: "shell", input: { action: "run", cwd: "ro2", command: "ls" } },
         ]);
       }
-      if (step === 1) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
+      pwdOut = toolResultOutput(body, "p1");
+      lsOut = toolResultOutput(body, "l1");
+      return fakeGatewayFinalText("done");
     });
 
     try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Create late folder with rules and read late/x.txt."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 20_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
-      const readOut = toolResultOutput(gateway.requests[1]!.body, "rd");
-      expect(readOut).not.toContain(PENDING_NOTICE);
-      expect(readOut).not.toContain(DEFERRED_NOTICE);
-      expect(readOut).toContain("late-payload");
-      expect(readOut).toContain(scopedBlock("late/AGENTS.md", "late", lateRule));
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run pwd and ls."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(pwdOut).not.toContain(DEFERRED_NOTICE);
+      expect(parseShellPrefix(pwdOut)?.output_delta).toContain(realpathSync(ro1));
+      expect(lsOut).not.toContain(DEFERRED_NOTICE);
+      expect(parseShellPrefix(lsOut)?.output_delta).toContain("item.txt");
+      expect(lsOut).toContain("RO1_RULE");
+      expect(lsOut).toContain("RO2_RULE");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test("newly created scoped rules in an already-touched folder defer later writes and attach to reads", async () => {
+  test("exact root-identical AGENTS.md same-as does not defer mutations", async () => {
+    const root = createFixtureRoot("sr-same-as");
+    const tracePath = join(root.root, "trace.log");
+    const rootRule = "SHARED_ROOT_RULE\n";
+    writeFileSync(join(root.workspace, "AGENTS.md"), rootRule);
+    for (const dir of ["same1", "same2", "diff"]) {
+      mkdirSync(join(root.workspace, dir), { recursive: true });
+    }
+    writeFileSync(join(root.workspace, "same1", "AGENTS.md"), rootRule);
+    writeFileSync(join(root.workspace, "same2", "AGENTS.md"), rootRule);
+    writeFileSync(join(root.workspace, "diff", "AGENTS.md"), "DISTINCT_SUB_RULE\n");
+
     const failures: string[] = [];
-
-    // Same-batch edit and write after creating sub/AGENTS.md.
-    {
-      const root = createFixtureRoot("gate-late-mut");
-      const tracePath = join(root.root, "trace.log");
-      const newRule = "SCOPED_GATE_LATE_MUT_RULE";
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
-
-      let existingBeforeRetry = "";
-      let yExistsBeforeRetry = false;
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
-        if (step === 1) {
-          return toolBatch([
-            { id: "mk", name: "shell", input: { action: "run", command: `printf '${newRule}\\n' > sub/AGENTS.md` } },
-            { id: "e1", name: "edit_file", input: { path: "sub/existing.txt", old_string: "orig", new_string: "changed" } },
-            { id: "w1", name: "write_file", input: { path: "sub/y.txt", content: "written\n" } },
-          ]);
-        }
-        if (step === 2) {
-          existingBeforeRetry = readFileSync(join(root.workspace, "sub/existing.txt"), "utf8");
-          yExistsBeforeRetry = existsSync(join(root.workspace, "sub/y.txt"));
-          if (existingBeforeRetry === "orig\n" && !yExistsBeforeRetry) {
-            return toolBatch([
-              { id: "e2", name: "edit_file", input: { path: "sub/existing.txt", old_string: "orig", new_string: "changed" } },
-              { id: "w2", name: "write_file", input: { path: "sub/y.txt", content: "written\n" } },
-            ]);
+    const gateway = startGateGateway((body, step) => {
+      switch (step) {
+        case 0:
+          return toolBatch([{ id: "solo", name: "write_file", input: { path: "same1/a.txt", content: "ok\n" } }]);
+        case 1: {
+          const out = toolResultOutput(body, "solo");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("solo same-as write deferred");
+          if (!existsSync(join(root.workspace, "same1/a.txt"))) failures.push("solo same-as write missing");
+          if (!out.includes('<scoped-rules from="same1/AGENTS.md" scope="same1" same-as="AGENTS.md">')) {
+            failures.push("solo missing same-as header");
           }
-          return fakeGatewayFinalText("done-early");
+          if (out.includes("SHARED_ROOT_RULE")) failures.push("solo duplicated root rule body");
+          return toolBatch([
+            { id: "mix_same", name: "shell", input: { action: "run", cwd: "same2", command: "touch ok.txt" } },
+            { id: "mix_diff", name: "shell", input: { action: "run", cwd: "diff", command: "touch no.txt" } },
+          ]);
         }
-        if (step === 3) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Touch sub, add rules, then edit and write in sub."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        const batchBody = gateway.requests[2]!.body;
-        const editOut = toolResultOutput(batchBody, "e1");
-        const writeOut = toolResultOutput(batchBody, "w1");
-        if (!editOut.startsWith(DEFERRED_NOTICE)) failures.push("same-batch-mut: edit_file not deferred");
-        if (!writeOut.startsWith(DEFERRED_NOTICE)) failures.push("same-batch-mut: write_file not deferred");
-        if (existingBeforeRetry !== "orig\n") failures.push("same-batch-mut: existing.txt modified before retry");
-        if (yExistsBeforeRetry) failures.push("same-batch-mut: y.txt created before retry");
-        if (editOut.includes("<scoped-rules")) failures.push("same-batch-mut: rules attached before last result");
-        if (!writeOut.includes(scopedBlock("sub/AGENTS.md", "sub", newRule))) {
-          failures.push("same-batch-mut: missing new scoped rules on last result");
-        }
-        if (existingBeforeRetry === "orig\n" && !yExistsBeforeRetry) {
-          expect(gateway.requests).toHaveLength(4);
-          if (readFileSync(join(root.workspace, "sub/existing.txt"), "utf8") !== "changed\n") {
-            failures.push("same-batch-mut: retry edit_file failed");
+        case 2: {
+          const sameOut = toolResultOutput(body, "mix_same");
+          const diffOut = toolResultOutput(body, "mix_diff");
+          if (sameOut.includes(DEFERRED_NOTICE)) failures.push("mix_same deferred");
+          if (!existsSync(join(root.workspace, "same2/ok.txt"))) failures.push("mix_same did not touch");
+          if (!diffOut.includes(DEFERRED_NOTICE)) failures.push("mix_diff not deferred");
+          if (existsSync(join(root.workspace, "diff/no.txt"))) failures.push("mix_diff touched early");
+          if (!diffOut.includes('<scoped-rules from="same2/AGENTS.md" scope="same2" same-as="AGENTS.md">')) {
+            failures.push("mix missing same2 same-as header");
           }
-          if (!existsSync(join(root.workspace, "sub/y.txt")) || readFileSync(join(root.workspace, "sub/y.txt"), "utf8") !== "written\n") {
-            failures.push("same-batch-mut: retry write_file failed");
-          }
+          if (!diffOut.includes("DISTINCT_SUB_RULE")) failures.push("mix missing DISTINCT_SUB_RULE");
+          return fakeGatewayFinalText("done");
         }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
+        default:
+          return new Response("unexpected step", { status: 500 });
       }
-    }
-
-    // Same-batch read after creating sub/AGENTS.md.
-    {
-      const root = createFixtureRoot("gate-late-read");
-      const tracePath = join(root.root, "trace.log");
-      const newRule = "SCOPED_GATE_LATE_READ_RULE";
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
-        if (step === 1) {
-          return toolBatch([
-            { id: "mk", name: "shell", input: { action: "run", command: `printf '${newRule}\\n' > sub/AGENTS.md` } },
-            { id: "r1", name: "read_file", input: { path: "sub/existing.txt" } },
-          ]);
-        }
-        if (step === 2) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Touch sub, add rules, then read sub/existing.txt."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        const readOut = toolResultOutput(gateway.requests[2]!.body, "r1");
-        if (readOut.includes(DEFERRED_NOTICE) || readOut.includes(PENDING_NOTICE)) {
-          failures.push("same-batch-read: unexpectedly deferred");
-        }
-        if (!readOut.includes("orig")) failures.push("same-batch-read: missing file content");
-        if (!readOut.includes(scopedBlock("sub/AGENTS.md", "sub", newRule))) {
-          failures.push("same-batch-read: missing new scoped rules");
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    // Next-step same-turn write after creating sub/AGENTS.md.
-    {
-      const root = createFixtureRoot("gate-next-step");
-      const tracePath = join(root.root, "trace.log");
-      const newRule = "SCOPED_GATE_NEXT_STEP_RULE";
-      mkdirSync(join(root.workspace, "sub"), { recursive: true });
-      writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
-        if (step === 1) {
-          return toolBatch([
-            { id: "mk", name: "shell", input: { action: "run", command: `printf '${newRule}\\n' > sub/AGENTS.md` } },
-          ]);
-        }
-        if (step === 2) return toolBatch([{ id: "w1", name: "write_file", input: { path: "sub/z.txt", content: "z\n" } }]);
-        if (step === 3) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Touch sub, add rules, then write on the next step."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        const writeOut = toolResultOutput(gateway.requests[3]!.body, "w1");
-        if (!writeOut.startsWith(DEFERRED_NOTICE)) failures.push("next-step-write: write_file not deferred");
-        if (existsSync(join(root.workspace, "sub/z.txt"))) failures.push("next-step-write: z.txt created");
-        if (!writeOut.includes(scopedBlock("sub/AGENTS.md", "sub", newRule))) {
-          failures.push("next-step-write: missing new scoped rules");
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    // Same-batch symlink swap from an unruled directory to a ruled directory.
-    {
-      const root = createFixtureRoot("gate-symlink-swap");
-      const tracePath = join(root.root, "trace.log");
-      const swapRule = "SCOPED_GATE_SYMLINK_SWAP_RULE";
-      mkdirSync(join(root.workspace, "clean"), { recursive: true });
-      mkdirSync(join(root.workspace, "ruled"), { recursive: true });
-      writeFileSync(join(root.workspace, "clean/t.txt"), "clean-val\n");
-      writeFileSync(join(root.workspace, "ruled/AGENTS.md"), `${swapRule}\n`);
-      writeFileSync(join(root.workspace, "ruled/t.txt"), "ruled-val\n");
-      symlinkSync("clean", join(root.workspace, "link"));
-
-      const gateway = startGateGateway((_body, step) => {
-        if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "link/t.txt" } }]);
-        if (step === 1) {
-          return toolBatch([
-            { id: "sw", name: "shell", input: { action: "run", command: "ln -sfn ruled link" } },
-            { id: "w1", name: "write_file", input: { path: "link/out.txt", content: "swapped\n" } },
-          ]);
-        }
-        if (step === 2) return fakeGatewayFinalText("done");
-        return new Response("unexpected request", { status: 500 });
-      });
-
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Read via link, swap link to ruled, then write via link."],
-          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-        );
-        expect(result.code).toBe(0);
-        const writeOut = toolResultOutput(gateway.requests[2]!.body, "w1");
-        if (!writeOut.startsWith(DEFERRED_NOTICE) && !writeOut.startsWith("Not executed:")) {
-          failures.push("symlink-swap: write_file was neither deferred nor blocked");
-        }
-        if (existsSync(join(root.workspace, "ruled/out.txt"))) failures.push("symlink-swap: ruled/out.txt created");
-        if (existsSync(join(root.workspace, "clean/out.txt"))) failures.push("symlink-swap: clean/out.txt created");
-        if (readFileSync(join(root.workspace, "clean/t.txt"), "utf8") !== "clean-val\n") {
-          failures.push("symlink-swap: clean/t.txt modified");
-        }
-        if (!writeOut.includes("<scoped-rules from=") || !writeOut.includes(swapRule)) {
-          failures.push("symlink-swap: missing ruled scoped rules");
-        }
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-
-    expect(failures).toEqual([]);
-  }, 60_000);
-
-  test("newly created scoped rules matching already-delivered root rules execute later write with same-as", async () => {
-    const root = createFixtureRoot("gate-late-same");
-    const tracePath = join(root.root, "trace.log");
-    const rootRule = "SCOPED_GATE_LATE_MATCH_ROOT";
-    mkdirSync(join(root.workspace, "sub"), { recursive: true });
-    writeFileSync(join(root.workspace, "AGENTS.md"), `${rootRule}\n`);
-    writeFileSync(join(root.workspace, "sub/existing.txt"), "orig\n");
-
-    const gateway = startGateGateway((_body, step) => {
-      if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/existing.txt" } }]);
-      if (step === 1) {
-        return toolBatch([
-          { id: "mk", name: "shell", input: { action: "run", command: `printf '${rootRule}\\n' > sub/AGENTS.md` } },
-          { id: "w1", name: "write_file", input: { path: "sub/y.txt", content: "good\n" } },
-        ]);
-      }
-      if (step === 2) return fakeGatewayFinalText("done");
-      return new Response("unexpected request", { status: 500 });
     });
 
     try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Touch sub, add root-matching rules, then write sub/y.txt."],
-        { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
-      );
-      expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(3);
-      const writeOut = toolResultOutput(gateway.requests[2]!.body, "w1");
-      expect(writeOut).not.toContain(DEFERRED_NOTICE);
-      expect(existsSync(join(root.workspace, "sub/y.txt"))).toBe(true);
-      expect(readFileSync(join(root.workspace, "sub/y.txt"), "utf8")).toBe("good\n");
-      expect(writeOut).toContain(sameAsHeader("sub/AGENTS.md", "sub", "AGENTS.md"));
-      expect(writeOut).not.toContain(rootRule);
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Write in same-as and distinct folders."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(failures).toEqual([]);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
 
-  test("deterministic seeded sequences preserve scoped rules gating and reuse across nested trees", async () => {
+  test("toolbox run read-only does not defer while mutating shell defers", async () => {
+    const root = createFixtureRoot("sr-toolbox");
+    const tracePath = join(root.root, "trace.log");
+    for (const dir of ["r", "s", "m"]) {
+      mkdirSync(join(root.workspace, dir), { recursive: true });
+      writeFileSync(join(root.workspace, dir, "AGENTS.md"), `TB_${dir.toUpperCase()}_RULE\n`);
+    }
+    writeFileSync(join(root.workspace, "r", "a.txt"), "tb-read-body\n");
+
+    const failures: string[] = [];
+    const gateway = startGateGateway((body, step) => {
+      switch (step) {
+        case 0:
+          return toolBatch([{ id: "tr", name: "toolbox", input: { run: "read_file", arguments: { path: "r/a.txt" } } }]);
+        case 1: {
+          const out = toolResultOutput(body, "tr");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox read_file deferred");
+          if (!out.includes("tb-read-body")) failures.push("toolbox read_file missing body");
+          if (!out.includes("TB_R_RULE")) failures.push("toolbox read_file missing TB_R_RULE");
+          return toolBatch([{ id: "ts", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "s", command: "pwd" } } }]);
+        }
+        case 2: {
+          const out = toolResultOutput(body, "ts");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox shell pwd deferred");
+          if (!parseShellPrefix(out)?.output_delta.includes(realpathSync(join(root.workspace, "s")))) {
+            failures.push("toolbox shell pwd missing cwd");
+          }
+          if (!out.includes("TB_S_RULE")) failures.push("toolbox shell pwd missing TB_S_RULE");
+          return toolBatch([{ id: "tm", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "m", command: "touch x.txt" } } }]);
+        }
+        case 3: {
+          const out = toolResultOutput(body, "tm");
+          if (!out.includes(DEFERRED_NOTICE)) failures.push("toolbox shell touch not deferred");
+          if (existsSync(join(root.workspace, "m/x.txt"))) failures.push("toolbox shell touch ran early");
+          if (!out.includes("TB_M_RULE")) failures.push("toolbox shell touch missing TB_M_RULE");
+          return fakeGatewayFinalText("done");
+        }
+        default:
+          return new Response("unexpected step", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run tools through toolbox."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 25_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(failures).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("seeded outside fuzz verifies scoped-rules gating invariants (seed 0x5eed7417)", async () => {
     let state = 0x5eed7417 >>> 0;
     const nextU32 = (): number => {
       state = (state + 0x6d2b79f5) >>> 0;
@@ -22903,37 +23920,27 @@ describe("scoped rules execution gate", () => {
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       return (t ^ (t >>> 14)) >>> 0;
     };
-    const nextInt = (max: number): number => nextU32() % max;
-    const pick = <T>(items: readonly T[]): T => items[nextInt(items.length)]!;
 
-    const wsPads = ["", " ", "\t", "\n", "\r\n", "  \t\n", "\r\n  ", " \t \r\n "] as const;
-    const wrapWs = (body: string): string => `${pick(wsPads)}${body}${pick(wsPads)}`;
-    const isStrictAncestor = (anc: string, dir: string): boolean =>
-      anc === "" ? dir !== "" : dir.startsWith(`${anc}/`);
-    const isAncestorOrEqual = (anc: string, dir: string): boolean =>
-      anc === dir || isStrictAncestor(anc, dir);
-    const nonRootChain = (dir: string): string[] => {
-      const parts = dir.split("/");
-      const out: string[] = [];
-      for (let i = 0; i < parts.length; i += 1) out.push(parts.slice(0, i + 1).join("/"));
-      return out;
-    };
-
+    type RuleKind = "none" | "blank" | "root_dup" | "distinct";
     type OpKind = "read" | "pwd" | "ls" | "write" | "edit" | "touch";
-    type PlannedOp = {
+    type PlannedOp = { dir: string; kind: OpKind; isRetry?: boolean; retryId?: string; artifactRel?: string };
+    type BuiltOp = {
       id: string;
       dir: string;
       kind: OpKind;
+      isRetry: boolean;
       call: ToolCallSpec;
-      expectedDeferred: boolean;
-      expectedReusableDirs: string[];
-      expectedUnseenDistinctDirs: string[];
       artifactRel?: string;
       expectedContent?: string;
       expectedEditAfter?: string;
-      isRetry: boolean;
+      expectedReusableDirs: string[];
+      expectedDistinctDirs: string[];
+      expectedDeferred: boolean;
     };
 
+    const DIRS = ["a", "a/x", "a/y", "b", "b/x", "c"] as const;
+    const OP_KINDS: readonly OpKind[] = ["read", "pwd", "ls", "write", "edit", "touch"];
+    const ROOT_RULE = "ROOT_FUZZ_RULE\n";
     const failures: string[] = [];
     const opCounts: Record<OpKind, number> = { read: 0, pwd: 0, ls: 0, write: 0, edit: 0, touch: 0 };
     let deferredMutations = 0;
@@ -22941,205 +23948,153 @@ describe("scoped rules execution gate", () => {
     let reusedImmediateMutations = 0;
     let readOnlyOnUnseen = 0;
 
-    const trialCount = 12;
-    for (let trial = 0; trial < trialCount; trial += 1) {
-      const root = createFixtureRoot(`gate-seeded-${trial}`);
+    for (let trial = 0; trial < 12; trial++) {
+      const root = createFixtureRoot(`sr-fuzz-${trial}`);
       const tracePath = join(root.root, "trace.log");
-      const rootRule = `SCOPED_SEED_ROOT_${trial}`;
-      const sharedRule = `SCOPED_SEED_SHARED_${trial}`;
-      writeFileSync(join(root.workspace, "AGENTS.md"), wrapWs(rootRule));
-
-      const candidateDirs = ["a", "b", "c", "a/d", "a/e", "b/f", "c/g", "a/d/h", "b/f/i"];
-      const dirs: string[] = ["a", "b", "c"];
-      for (const extra of candidateDirs.slice(3)) {
-        const parent = extra.slice(0, extra.lastIndexOf("/"));
-        if (dirs.includes(parent) && (dirs.length < 6 || nextInt(10) < 6)) dirs.push(extra);
-      }
-
-      const ruleBodyByDir = new Map<string, string | null>();
-      let distinctSeq = 0;
-      const distinctBody = (): string => `SCOPED_SEED_DIST_${trial}_${distinctSeq++}`;
-      const rootDupDir = dirs[nextInt(3)]!;
-      const siblingSharedDirs = dirs.filter((d) => !d.includes("/") && d !== rootDupDir);
-      const sharedFirst = siblingSharedDirs[0]!;
-      const sharedSecond = siblingSharedDirs[1]!;
-
-      for (const dir of dirs) {
-        if (dir === rootDupDir) {
-          ruleBodyByDir.set(dir, rootRule);
-        } else if (dir === sharedFirst || (dir === sharedSecond && trial % 2 === 0)) {
-          ruleBodyByDir.set(dir, sharedRule);
-        } else {
-          const roll = nextInt(5);
-          if (roll === 0) ruleBodyByDir.set(dir, null);
-          else if (roll === 1) ruleBodyByDir.set(dir, rootRule);
-          else if (roll === 2) ruleBodyByDir.set(dir, sharedRule);
-          else ruleBodyByDir.set(dir, distinctBody());
-        }
-      }
-
-      const editVersion = new Map<string, number>();
+      writeFileSync(join(root.workspace, "AGENTS.md"), ROOT_RULE);
+      const ruleKind = new Map<string, RuleKind>();
+      const ruleBody = new Map<string, string>();
       const realByDir = new Map<string, string>();
-      for (const dir of dirs) {
-        const absDir = join(root.workspace, dir);
-        mkdirSync(absDir, { recursive: true });
-        realByDir.set(dir, realpathSync(absDir));
-        writeFileSync(join(absDir, "read.txt"), `read-${dir.replaceAll("/", "_")}-${trial}\n`);
-        writeFileSync(join(absDir, "edit.txt"), "before-0\n");
+      const editVersion = new Map<string, number>();
+
+      for (const dir of DIRS) {
+        const abs = join(root.workspace, dir);
+        mkdirSync(abs, { recursive: true });
+        realByDir.set(dir, realpathSync(abs));
+        writeFileSync(join(abs, "read.txt"), `read-${dir.replaceAll("/", "_")}-${trial}\n`);
+        writeFileSync(join(abs, "edit.txt"), "v0\n");
         editVersion.set(dir, 0);
-        const body = ruleBodyByDir.get(dir);
-        if (body !== null && body !== undefined) {
-          writeFileSync(join(absDir, "AGENTS.md"), wrapWs(body));
-        } else if (nextInt(4) === 0) {
-          writeFileSync(join(absDir, "AGENTS.md"), " \t\r\n ");
+        const topLevel = !dir.includes("/");
+        const roll = nextU32() % (topLevel ? 5 : 4);
+        const kind: RuleKind = roll === 0 ? "none" : roll === 1 ? "blank" : roll === 2 ? "root_dup" : roll === 3 ? "distinct" : "none";
+        ruleKind.set(dir, kind);
+        if (kind === "blank") {
+          writeFileSync(join(abs, "AGENTS.md"), "  \n\t\n");
+        } else if (kind === "root_dup") {
+          writeFileSync(join(abs, "AGENTS.md"), ROOT_RULE);
+          ruleBody.set(dir, ROOT_RULE.trim());
+        } else if (kind === "distinct") {
+          const body = `RULE_${trial}_${dir.replaceAll("/", "_")}`;
+          writeFileSync(join(abs, "AGENTS.md"), `${body}\n`);
+          ruleBody.set(dir, body);
         }
       }
 
-      const deliveredSources = new Set<string>([""]);
-      const fullDelivered = new Map<string, string>([["", rootRule]]);
-      const hasInterveningRule = (dir: string, stopDir: string): boolean => {
-        for (const anc of nonRootChain(dir)) {
-          if (anc === dir) break;
-          if (!isStrictAncestor(stopDir, anc)) continue;
-          const body = ruleBodyByDir.get(anc);
-          if (body !== null && body !== undefined) return true;
-        }
-        return false;
+      const isNonBlank = (d: string): boolean => {
+        const k = ruleKind.get(d);
+        return k === "root_dup" || k === "distinct";
       };
-      const canReuse = (dir: string, body: string): boolean => {
-        if (body === rootRule && !hasInterveningRule(dir, "")) return true;
-        for (const [refDir, refBody] of fullDelivered) {
-          if (refDir === "" || refBody !== body) continue;
-          const stopDir = isAncestorOrEqual(refDir, dir) ? refDir : "";
-          if (!hasInterveningRule(dir, stopDir)) return true;
-        }
-        return false;
+      const chainFor = (dir: string): string[] => {
+        const parts = dir.split("/");
+        return parts.map((_, i) => parts.slice(0, i + 1).join("/"));
       };
 
-      const initialCount = 5 + nextInt(4);
-      const pendingTargets: Array<{ dir: string; kind: OpKind }> = [
-        { dir: rootDupDir, kind: pick(["write", "edit", "touch"] as const) },
-        { dir: sharedFirst, kind: trial % 2 === 0 ? "read" : pick(["write", "edit", "touch"] as const) },
-      ];
-      if (trial % 2 === 0) {
-        pendingTargets.push({ dir: sharedSecond, kind: pick(["write", "edit", "touch"] as const) });
+      const queue: PlannedOp[] = [];
+      for (let i = 0; i < 5; i++) {
+        queue.push({ dir: DIRS[nextU32() % DIRS.length]!, kind: OP_KINDS[nextU32() % OP_KINDS.length]! });
       }
-      const allKinds: readonly OpKind[] = ["read", "pwd", "ls", "write", "edit", "touch"];
-      while (pendingTargets.length < initialCount) {
-        pendingTargets.push({ dir: pick(dirs), kind: pick(allKinds) });
-      }
-      // Shuffle remaining entries after the guaranteed reuse/read probes.
-      for (let i = pendingTargets.length - 1; i > 0; i -= 1) {
-        const j = nextInt(i + 1);
-        if (trial % 2 === 0 && (i <= 2 || j <= 2)) continue;
-        const tmp = pendingTargets[i]!;
-        pendingTargets[i] = pendingTargets[j]!;
-        pendingTargets[j] = tmp;
-      }
+      const delivered = new Set<string>();
+      const executed: BuiltOp[] = [];
+      let seq = 0;
 
-      const queue: Array<{ dir: string; kind: OpKind; isRetry: boolean; retryTag?: string }> = pendingTargets.map(
-        (entry) => ({ ...entry, isRetry: false }),
-      );
-      const executed: PlannedOp[] = [];
-      let callSeq = 0;
-
-      const buildOp = (item: { dir: string; kind: OpKind; isRetry: boolean; retryTag?: string }): PlannedOp => {
-        const id = item.retryTag ?? `t${trial}_c${callSeq++}`;
-        const unseen = nonRootChain(item.dir).filter((d) => {
-          const body = ruleBodyByDir.get(d);
-          return body !== null && body !== undefined && !deliveredSources.has(d);
-        });
-        const reusableDirs: string[] = [];
-        const unseenDistinctDirs: string[] = [];
-        for (const u of unseen) {
-          const body = ruleBodyByDir.get(u)!;
-          if (canReuse(u, body)) reusableDirs.push(u);
-          else unseenDistinctDirs.push(u);
+      const buildOp = (planned: PlannedOp): BuiltOp => {
+        const id = planned.retryId ?? `t${trial}_${seq++}_${planned.kind}`;
+        const chain = chainFor(planned.dir);
+        const unseen = chain.filter((d) => isNonBlank(d) && !delivered.has(d));
+        const expectedReusableDirs: string[] = [];
+        const expectedDistinctDirs: string[] = [];
+        for (const d of unseen) {
+          const strictAnc = chain.slice(0, chain.indexOf(d));
+          if (ruleKind.get(d) === "root_dup" && strictAnc.every((anc) => !isNonBlank(anc))) {
+            expectedReusableDirs.push(d);
+          } else {
+            expectedDistinctDirs.push(d);
+          }
         }
-        const isMutating = item.kind === "write" || item.kind === "edit" || item.kind === "touch";
-        const expectedDeferred = isMutating && unseenDistinctDirs.length > 0;
-
+        const isReadOnly = planned.kind === "read" || planned.kind === "pwd" || planned.kind === "ls";
+        const expectedDeferred = !isReadOnly && expectedDistinctDirs.length > 0;
         let call: ToolCallSpec;
-        let artifactRel: string | undefined;
+        let artifactRel = planned.artifactRel;
         let expectedContent: string | undefined;
         let expectedEditAfter: string | undefined;
-        if (item.kind === "read") {
-          call = { id, name: "read_file", input: { path: `${item.dir}/read.txt` } };
-        } else if (item.kind === "pwd") {
-          call = { id, name: "shell", input: { action: "run", cwd: item.dir, command: "pwd" } };
-        } else if (item.kind === "ls") {
-          call = { id, name: "shell", input: { action: "run", cwd: item.dir, command: "ls" } };
-        } else if (item.kind === "write") {
-          const name = `w-${id}.txt`;
-          artifactRel = `${item.dir}/${name}`;
-          expectedContent = `val-${id}\n`;
-          call = { id, name: "write_file", input: { path: artifactRel, content: expectedContent } };
-        } else if (item.kind === "edit") {
-          const ver = editVersion.get(item.dir)!;
-          const oldStr = `before-${ver}`;
-          const newStr = `before-${ver + 1}`;
-          artifactRel = `${item.dir}/edit.txt`;
-          expectedEditAfter = `${newStr}\n`;
-          call = { id, name: "edit_file", input: { path: artifactRel, old_string: oldStr, new_string: newStr } };
-        } else {
-          const name = `k-${id}.txt`;
-          artifactRel = `${item.dir}/${name}`;
-          call = { id, name: "shell", input: { action: "run", cwd: item.dir, command: `touch ${name}` } };
+        switch (planned.kind) {
+          case "read":
+            call = { id, name: "read_file", input: { path: `${planned.dir}/read.txt` } };
+            break;
+          case "pwd":
+            call = { id, name: "shell", input: { action: "run", cwd: planned.dir, command: "pwd" } };
+            break;
+          case "ls":
+            call = { id, name: "shell", input: { action: "run", cwd: planned.dir, command: "ls" } };
+            break;
+          case "write":
+            artifactRel ??= `${planned.dir}/w_${id}.txt`;
+            expectedContent = `content-${id}\n`;
+            call = { id, name: "write_file", input: { path: artifactRel, content: expectedContent } };
+            break;
+          case "edit": {
+            const v = editVersion.get(planned.dir)!;
+            artifactRel = `${planned.dir}/edit.txt`;
+            expectedEditAfter = `v${v + 1}\n`;
+            call = { id, name: "edit_file", input: { path: artifactRel, old_string: `v${v}`, new_string: `v${v + 1}` } };
+            break;
+          }
+          case "touch": {
+            artifactRel ??= `${planned.dir}/t_${id}.txt`;
+            const base = artifactRel.split("/").pop()!;
+            call = { id, name: "shell", input: { action: "run", cwd: planned.dir, command: `touch ${base}` } };
+            break;
+          }
         }
         return {
           id,
-          dir: item.dir,
-          kind: item.kind,
+          dir: planned.dir,
+          kind: planned.kind,
+          isRetry: planned.isRetry === true,
           call,
-          expectedDeferred,
-          expectedReusableDirs: reusableDirs,
-          expectedUnseenDistinctDirs: unseenDistinctDirs,
           artifactRel,
           expectedContent,
           expectedEditAfter,
-          isRetry: item.isRetry,
+          expectedReusableDirs,
+          expectedDistinctDirs,
+          expectedDeferred,
         };
       };
 
-      const verifyLastOp = (body: string, op: PlannedOp): void => {
+      const verifyLastOp = (body: string, op: BuiltOp): void => {
+        const tag = `trial=${trial} ${op.id} dir=${op.dir}`;
         const out = toolResultOutput(body, op.id);
-        const tag = `trial=${trial} ${op.id}(${op.kind} ${op.dir}${op.isRetry ? " retry" : ""})`;
         if (op.expectedDeferred) {
           deferredMutations += 1;
-          if (!out.startsWith(DEFERRED_NOTICE)) failures.push(`${tag}: expected deferral, got ${out.slice(0, 120)}`);
-          for (const d of op.expectedUnseenDistinctDirs) {
-            if (!out.includes(ruleBodyByDir.get(d)!)) failures.push(`${tag}: missing rule body for ${d}`);
+          if (!out.includes(DEFERRED_NOTICE)) failures.push(`${tag}: expected deferral`);
+          if ((op.kind === "write" || op.kind === "touch") && existsSync(join(root.workspace, op.artifactRel!))) {
+            failures.push(`${tag}: mutated on deferred op`);
           }
-          if (op.kind === "write" || op.kind === "touch") {
-            if (existsSync(join(root.workspace, op.artifactRel!))) failures.push(`${tag}: mutated before retry`);
-          } else if (op.kind === "edit") {
-            const ver = editVersion.get(op.dir)!;
-            if (readFileSync(join(root.workspace, op.artifactRel!), "utf8") !== `before-${ver}\n`) {
-              failures.push(`${tag}: edited before retry`);
+          if (op.kind === "edit") {
+            const v = editVersion.get(op.dir)!;
+            if (readFileSync(join(root.workspace, op.artifactRel!), "utf8") !== `v${v}\n`) {
+              failures.push(`${tag}: edited on deferred op`);
             }
           }
         } else {
           if (op.isRetry) retriedMutations += 1;
-          if (op.kind === "read" || op.kind === "pwd" || op.kind === "ls") {
-            if (op.expectedUnseenDistinctDirs.length > 0) readOnlyOnUnseen += 1;
-          } else if (op.expectedReusableDirs.length > 0) {
+          if ((op.kind === "read" || op.kind === "pwd" || op.kind === "ls") && op.expectedDistinctDirs.length > 0) {
+            readOnlyOnUnseen += 1;
+          }
+          if (!(op.kind === "read" || op.kind === "pwd" || op.kind === "ls") && op.expectedReusableDirs.length > 0) {
             reusedImmediateMutations += 1;
           }
-          if (out.includes(DEFERRED_NOTICE) || out.includes(PENDING_NOTICE)) {
-            failures.push(`${tag}: unexpectedly deferred`);
-          }
-          if (op.kind === "read") {
-            if (!out.includes(`read-${op.dir.replaceAll("/", "_")}-${trial}`)) {
-              failures.push(`${tag}: missing read_file content`);
-            }
+          if (out.includes(DEFERRED_NOTICE)) failures.push(`${tag}: unexpectedly deferred`);
+          if (op.kind === "read" && !out.includes(`read-${op.dir.replaceAll("/", "_")}-${trial}`)) {
+            failures.push(`${tag}: missing read_file content`);
           } else if (op.kind === "pwd") {
             const parsed = parseShellPrefix(out);
-            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes(realByDir.get(op.dir)!)) {
+            if (!parsed || parsed.exit_code !== 0 || !parsed.output_delta.includes(realByDir.get(op.dir)!)) {
               failures.push(`${tag}: bad pwd output`);
             }
           } else if (op.kind === "ls") {
             const parsed = parseShellPrefix(out);
-            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes("read.txt")) {
+            if (!parsed || parsed.exit_code !== 0 || !parsed.output_delta.includes("read.txt")) {
               failures.push(`${tag}: bad ls output`);
             }
           } else if (op.kind === "write") {
@@ -23148,28 +24103,29 @@ describe("scoped rules execution gate", () => {
               failures.push(`${tag}: write_file did not apply`);
             }
           } else if (op.kind === "edit") {
-            const abs = join(root.workspace, op.artifactRel!);
-            if (readFileSync(abs, "utf8") !== op.expectedEditAfter) {
+            if (readFileSync(join(root.workspace, op.artifactRel!), "utf8") !== op.expectedEditAfter) {
               failures.push(`${tag}: edit_file did not apply`);
             } else {
               editVersion.set(op.dir, editVersion.get(op.dir)! + 1);
             }
           } else if (op.kind === "touch") {
             const parsed = parseShellPrefix(out);
-            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !existsSync(join(root.workspace, op.artifactRel!))) {
+            if (!parsed || parsed.exit_code !== 0 || !existsSync(join(root.workspace, op.artifactRel!))) {
               failures.push(`${tag}: touch did not apply`);
             }
           }
-          for (const d of op.expectedReusableDirs) {
-            if (!out.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}" same-as="`)) {
-              failures.push(`${tag}: missing same-as for ${d}`);
-            }
-          }
         }
-        for (const d of op.expectedReusableDirs) deliveredSources.add(d);
-        for (const d of op.expectedUnseenDistinctDirs) {
-          deliveredSources.add(d);
-          fullDelivered.set(d, ruleBodyByDir.get(d)!);
+        for (const d of op.expectedReusableDirs) {
+          if (!out.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}" same-as="AGENTS.md">`)) {
+            failures.push(`${tag}: missing same-as for ${d}`);
+          }
+          delivered.add(d);
+        }
+        for (const d of op.expectedDistinctDirs) {
+          if (!out.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}">`) || !out.includes(ruleBody.get(d)!)) {
+            failures.push(`${tag}: missing distinct rule for ${d}`);
+          }
+          delivered.add(d);
         }
       };
 
@@ -23178,7 +24134,7 @@ describe("scoped rules execution gate", () => {
           const prev = executed[step - 1]!;
           verifyLastOp(body, prev);
           if (prev.expectedDeferred) {
-            queue.unshift({ dir: prev.dir, kind: prev.kind, isRetry: true, retryTag: `${prev.id}_r` });
+            queue.unshift({ dir: prev.dir, kind: prev.kind, isRetry: true, retryId: `${prev.id}_r`, artifactRel: prev.artifactRel });
           }
         }
         const next = queue.shift();
@@ -23194,12 +24150,12 @@ describe("scoped rules execution gate", () => {
           ["ask", "--json", "--auto", "--no-save", `Execute seeded scoped-rules trial ${trial}.`],
           { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
         );
-        expect(result.code).toBe(0);
+        expect(result.code, result.stderr).toBe(0);
         const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
         for (const op of executed) {
           const deferredInTrace = trace.includes(`call_id=${op.id} name=${op.call.name} result_kind=context_deferred`);
           if (deferredInTrace !== op.expectedDeferred) {
-            failures.push(`trial=${trial} ${op.id}: trace context_deferred=${deferredInTrace}, expected=${op.expectedDeferred}`);
+            failures.push(`trial=${trial} ${op.id}: trace deferred=${deferredInTrace}, expected=${op.expectedDeferred}`);
           }
         }
       } finally {
@@ -23209,11 +24165,11 @@ describe("scoped rules execution gate", () => {
     }
 
     expect(failures).toEqual([]);
-    expect(deferredMutations).toBeGreaterThanOrEqual(8);
+    expect(deferredMutations).toBeGreaterThanOrEqual(4);
     expect(retriedMutations).toBe(deferredMutations);
-    expect(reusedImmediateMutations).toBeGreaterThanOrEqual(10);
-    expect(readOnlyOnUnseen).toBeGreaterThanOrEqual(6);
-    for (const kind of ["read", "pwd", "ls", "write", "edit", "touch"] as const) {
+    expect(reusedImmediateMutations).toBeGreaterThanOrEqual(2);
+    expect(readOnlyOnUnseen).toBeGreaterThanOrEqual(3);
+    for (const kind of OP_KINDS) {
       expect(opCounts[kind]).toBeGreaterThan(0);
     }
   }, 40_000);

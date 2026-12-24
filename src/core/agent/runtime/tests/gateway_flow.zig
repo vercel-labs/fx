@@ -4642,6 +4642,86 @@ test "consecutive cut replies keep configured, auto, and fitted effort without l
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
+test "output_limit_cut trace records effective next effort across fitted, unread, and anchored turns" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const low_high = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const Case = struct {
+        model: []const u8,
+        listed: []const types.ReasoningEffort,
+        anchor: ?types.ReasoningEffort,
+        asked: types.ReasoningEffort,
+        wire_reasoning: ?[]const u8,
+        wire_update: ?[]const u8,
+        trace_effort: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .model = "model-a", .listed = &low_high, .anchor = null, .asked = effort("max"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = null, .trace_effort = "effort=high" },
+        .{ .model = "model-a", .listed = &.{}, .anchor = null, .asked = effort("high"), .wire_reasoning = null, .wire_update = null, .trace_effort = "effort=auto" },
+        .{ .model = "model-a", .listed = &low_high, .anchor = null, .asked = effort("high"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = null, .trace_effort = "effort=high" },
+        .{ .model = "openai/gpt-6.1-sol", .listed = &gpt6_efforts, .anchor = effort("high"), .asked = .auto, .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = "\"reasoningEffortUpdate\":\"medium\"", .trace_effort = "effort=medium" },
+        .{ .model = "openai/gpt-6.1-sol", .listed = &gpt6_efforts, .anchor = effort("high"), .asked = effort("medium"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = "\"reasoningEffortUpdate\":\"medium\"", .trace_effort = "effort=medium" },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-effort.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = case.model,
+            .capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(case.listed) },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .length },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var history = [_]HistoryTurn{turnThatAsked(case.anchor orelse .auto)};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(case.model);
+        job.agent_settings.effort = case.asked;
+        if (case.anchor != null) job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        if (case.wire_reasoning) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "\"reasoning\":");
+        }
+        if (case.wire_update) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+        }
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        var cuts: usize = 0;
+        var lines = std.mem.splitScalar(u8, trace, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "event=output_limit_cut") != null) {
+                cuts += 1;
+                try std.testing.expect(std.mem.find(u8, line, case.trace_effort) != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), cuts);
+    }
+}
+
 const switch_claude = "anthropic/claude-fable-5.2";
 const switch_other_gpt6 = "openai/gpt-6-sol";
 const switch_overrides = [_]ModelCapabilityOverride{
@@ -6532,76 +6612,72 @@ test "a second screenshot keeps the provider's count and compacts before the req
     try std.testing.expectEqual(true, compacted);
 }
 
-/// One turn of tool steps on a 200,000-token window. The first step's reply
-/// replays 400,000 bytes of reasoning, about 100,000 tokens, and each later
-/// one 100,000 bytes more, so the requests grow to about 125,000, 150,000,
-/// 175,000 and 200,000 tokens. The server counts the first two requests
-/// whole. With `counts_cached`, it counts every later one whole too, at
-/// fx's own estimate; without it, it leaves out the prompt it cached from
-/// the request before, as some OpenAI-compatible servers do, and reports
-/// only the 25,000 new tokens. Returns whether any request carried a
-/// compacted conversation.
-fn growingTurnCompacts(counts_cached: bool) !bool {
+test "a live turn accepts a lower same-turn calibration count with and without a mid-turn image" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-
-    const ids = [_][]const u8{ "grow-step-1", "grow-step-2", "grow-step-3", "grow-step-4", "grow-step-5" };
-    const reasoning_bytes = [_]usize{ 400_000, 100_000, 100_000, 100_000, 100_000 };
-    const whole = [_]u64{ 100, 100_000, 125_000, 150_000, 175_000 };
-    const uncached = [_]u64{ 100, 100_000, 25_000, 25_000, 25_000 };
-    var calls: [ids.len][1]ToolCall = undefined;
-    var states: [ids.len][]u8 = undefined;
-    var initialized: usize = 0;
-    defer for (states[0..initialized]) |state| alloc.free(state);
-    var completions: [ids.len + 4]FakeCompletion = undefined;
-    for (ids, 0..) |id, index| {
-        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"notes.md\"}")};
-        const reasoning = try alloc.alloc(u8, reasoning_bytes[index]);
-        defer alloc.free(reasoning);
-        @memset(reasoning, 'r');
-        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ reasoning, id });
-        initialized += 1;
-        const reported = if (counts_cached) whole[index] else uncached[index];
-        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = reported } };
-    }
-    // The final reply, or a summary and the requests after it.
-    for (completions[ids.len..]) |*completion| completion.* = .{ .content = "summary of the notes" };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    const model = "provider/uncached-usage";
-    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 200_000 } }};
-    hooks.capability_overrides = hooks.available_capability_overrides;
-    hooks.permission_decisions = &.{ .once, .once, .once, .once, .once };
-    hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = "read one" } },
-        .{ .result = .{ .model_output = "read two" } },
-        .{ .result = .{ .model_output = "read three" } },
-        .{ .result = .{ .model_output = "read four" } },
-        .{ .result = .{ .model_output = "read five" } },
+    const model = "provider/lower-same-turn-calibration";
+    const route = "gateway\x00" ++ model;
+    const tool_calls = [_]ToolCall{toolCall("lower-step-1", "read_file", "{\"path\":\"notes.md\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &tool_calls, .finish_reason = .tool_calls, .usage = .{ .input_tokens = 140_000 } },
+        .{ .content = "done", .finish_reason = .stop, .usage = .{ .input_tokens = 60_000 } },
     };
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var job = fixture.job();
-    job.model = @constCast(model);
-    try runFakePrompt(&gateway, &hooks, config, job);
-    for (gateway.request_bodies.items) |body| {
-        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    const tool_images = [_]types.ToolImage{.{ .data = @constCast(test_image_base64), .mime_type = @constCast("image/png") }};
+
+    inline for (.{ false, true }) |add_image| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(result_dir);
+
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
+            .context_window = 500_000,
+            .image_input_support = .native,
+            .supports_vision = true,
+            .supports_file_input = true,
+        } }};
+        hooks.capability_overrides = hooks.available_capability_overrides;
+        hooks.permission_decisions = &.{.once};
+        hooks.exec_plans = &.{.{ .result = .{
+            .model_output = "read notes",
+            .tool_result_memory = if (add_image) .{ .tool_images = &tool_images } else .{},
+        } }};
+
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.tool_result_dir = result_dir;
+        const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var job = fixture.job();
+        job.model = @constCast(model);
+
+        try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        const live = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+        try std.testing.expectEqual(@as(usize, 60_000), live.cost.exact_input_tokens);
+
+        var next_cost = live.cost.request;
+        if (add_image) {
+            try std.testing.expect(live.cost.request.image_identity != null);
+            next_cost.serialized_bytes += 400;
+            next_cost.text_tokens += 100;
+            next_cost.estimated_input_tokens += 100;
+            try std.testing.expectEqual(@as(usize, 60_100), prompt_context.calibrateProviderRequest(next_cost, live.cost).estimated_input_tokens);
+        } else {
+            next_cost.serialized_bytes *= 2;
+            try std.testing.expectEqual(@as(usize, 120_000), prompt_context.calibrateProviderRequest(next_cost, live.cost).estimated_input_tokens);
+        }
+
+        var resumed: runtime_agent.Agent = .{};
+        defer resumed.deinit(alloc);
+        resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+        const restored = resumed.request_token_calibration orelse return error.TestExpectedCalibration;
+        try std.testing.expectEqual(@as(usize, 60_000), restored.cost.exact_input_tokens);
     }
-    return false;
-}
-
-test "a turn whose provider counts every growing request whole compacts before it outgrows the window" {
-    try std.testing.expect(try growingTurnCompacts(true));
-}
-
-test "a server count that leaves out the cached prompt of a growing request does not stop the turn from compacting" {
-    try std.testing.expect(try growingTurnCompacts(false));
 }
 
 test "cancelled automatic compaction is retried by the next prompt" {
@@ -20550,6 +20626,102 @@ test "processQueuedPrompt raises an unset limit once after a cut reply and keeps
     }
 }
 
+test "processQueuedPrompt omits unset retry maxOutputTokens when observed output exceeds fallback" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        catalog_listed: bool,
+        window: u32,
+        limit: ?u32,
+        observed: u64,
+        retry_json: ?[]const u8,
+        trace_raised: []const u8,
+        raised_metric: ?u32,
+        notice: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 1_000, .retry_json = "\"maxOutputTokens\":32000", .trace_raised = "raised_to=32000", .raised_metric = 32_000, .notice = "The next requests allow 32000 output tokens." },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 32_000, .retry_json = "\"maxOutputTokens\":32000", .trace_raised = "raised_to=32000", .raised_metric = 32_000, .notice = "The next requests allow 32000 output tokens." },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 32_001, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 1_000_000, .limit = null, .observed = 90_000, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = @as(u64, std.math.maxInt(u32)) + 1, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 256_000, .limit = 16_000, .observed = 1_000, .retry_json = "\"maxOutputTokens\":16000", .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 256_000, .limit = 16_000, .observed = 50_000, .retry_json = "\"maxOutputTokens\":16000", .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+    };
+    for (cases) |case| {
+        diagnostics.resetForTest();
+        defer diagnostics.resetForTest();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-floor.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = "provider/model",
+            .capabilities = .{ .catalog_listed = case.catalog_listed, .context_window = case.window, .max_output_tokens = case.limit },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .content = "partial", .finish_reason = .length, .usage = .{ .output_tokens = case.observed } },
+            .{ .content = " done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("provider/model");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        if (case.retry_json) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "\"maxOutputTokens\"");
+        }
+        var stops: [1]diagnostics.OutputLimitStop = undefined;
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotOutputLimitStops(&stops));
+        try std.testing.expectEqual(case.raised_metric, stops[0].raisedTo());
+        if (case.notice) |expected| {
+            try expectShownText(&hooks, expected);
+        } else {
+            for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, "The next requests allow") == null);
+        }
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, case.trace_raised) != null);
+    }
+
+    // A shorter second cut after an over-fallback cut keeps the limit unset instead of lowering it.
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/model",
+        .capabilities = .{ .context_window = 256_000, .max_output_tokens = null },
+    }};
+    const completions = [_]FakeCompletion{
+        .{ .content = "part1 ", .finish_reason = .length, .usage = .{ .output_tokens = 90_000 } },
+        .{ .content = "part2 ", .finish_reason = .length, .usage = .{ .output_tokens = 1_000 } },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("provider/model");
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    for (0..3) |index| try expectBodyNotContains(&gateway, index, "\"maxOutputTokens\"");
+}
+
 test "processQueuedPrompt joins an answer cut at its output limit with the reply that finishes it" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -21447,4 +21619,181 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
         try std.testing.expectEqual(@as(usize, 2), saved.kept_turns);
         try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
     }
+}
+
+test "provider compaction fit check discards block when active prompt or JSON escaping exceeds usable" {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+
+    // Active prompt pushes a medium OpenAI block past usable_tokens when kept turns are empty.
+    {
+        const model = "openai/gpt-6.3-astra";
+        const pad = try alloc.alloc(u8, 64_000);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+        var step = [_]types.ToolExecutionStep{.{ .assistant = pad }};
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("u1") }, .assistant = @constCast("a1"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u2") }, .assistant = @constCast("a2") } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u3") }, .assistant = @constCast("a3") } },
+        };
+        const prompt_prefix = "ACTIVE_PROMPT ";
+        const active_prompt = try alloc.alloc(u8, prompt_prefix.len + 40_000);
+        defer alloc.free(active_prompt);
+        @memcpy(active_prompt[0..prompt_prefix.len], prompt_prefix);
+        @memset(active_prompt[prompt_prefix.len..], 'x');
+        const encrypted = try alloc.alloc(u8, 72_000);
+        defer alloc.free(encrypted);
+        @memset(encrypted, 'A');
+        const block_json = try std.mem.concat(alloc, u8, &.{
+            "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"ACTIVE_BLOCK_",
+            encrypted,
+            "\"}}}]",
+        });
+        defer alloc.free(block_json);
+        const completions = [_]FakeCompletion{
+            .{ .content = "Compacted.", .provider_state_json = block_json, .generation_id = "gen_block" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Done" },
+            .{ .content = "Done" },
+        };
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        job.prompt = active_prompt;
+        job.history = &history;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        const saved = try savedCompaction(&hooks);
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+        try std.testing.expect(saved.kept_without_reasoning);
+        try std.testing.expect(gateway.request_bodies.items.len >= 3);
+        try expectBodyContains(&gateway, 0, "\"compactionTrigger\":true");
+        try expectBodyNotContains(&gateway, gateway.request_bodies.items.len - 1, "ACTIVE_BLOCK_");
+    }
+
+    // JSON escaping expands an Anthropic block past usable_tokens while raw bytes fit.
+    for ([_]struct { marker: []const u8, ch: u8 }{
+        .{ .marker = "NL_BLOAT_", .ch = '\n' },
+        .{ .marker = "QT_BLOAT_", .ch = '"' },
+    }) |case| {
+        const model = "anthropic/claude-fable-5.2";
+        const pad = try alloc.alloc(u8, 64_000);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+        var step = [_]types.ToolExecutionStep{.{ .assistant = pad }};
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("u1") }, .assistant = @constCast("a1"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u2") }, .assistant = @constCast("a2"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u3") }, .assistant = @constCast("a3") } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u4") }, .assistant = @constCast("a4") } },
+        };
+        const block_text = try alloc.alloc(u8, case.marker.len + 60_000);
+        defer alloc.free(block_text);
+        @memcpy(block_text[0..case.marker.len], case.marker);
+        @memset(block_text[case.marker.len..], case.ch);
+        try std.testing.expect(token_estimate.textTokens(block_text) < 20_000);
+        const parts_json = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+        defer alloc.free(parts_json);
+        const completions = [_]FakeCompletion{
+            .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Done" },
+            .{ .content = "Done" },
+        };
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000 } }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        job.history = &history;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        const saved = try savedCompaction(&hooks);
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+        try std.testing.expect(saved.kept_without_reasoning);
+        try std.testing.expect(gateway.request_bodies.items.len >= 3);
+        try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+        try expectBodyNotContains(&gateway, gateway.request_bodies.items.len - 1, case.marker);
+    }
+}
+
+test "provider compaction fit check discards escaped block shorter in raw bytes than plain fallback" {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-fable-5.2";
+    const user_plain = try alloc.alloc(u8, 36_000);
+    defer alloc.free(user_plain);
+    @memset(user_plain, 'w');
+    const reply_plain = try alloc.alloc(u8, 36_000);
+    defer alloc.free(reply_plain);
+    @memset(reply_plain, 'r');
+    const active_prompt = try alloc.alloc(u8, 280_000);
+    defer alloc.free(active_prompt);
+    @memset(active_prompt, 'p');
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = user_plain }, .assistant = reply_plain } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent1") }, .assistant = @constCast("ans1") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent2") }, .assistant = @constCast("ans2") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent3") }, .assistant = @constCast("ans3") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent4") }, .assistant = @constCast("ans4") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent5") }, .assistant = @constCast("ans5") } },
+    };
+    const marker = "DIFF_BLOAT_";
+    const block_text = try alloc.alloc(u8, marker.len + 60_000);
+    defer alloc.free(block_text);
+    @memcpy(block_text[0..marker.len], marker);
+    @memset(block_text[marker.len..], '\n');
+    const parts_json = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+    defer alloc.free(parts_json);
+    const completions = [_]FakeCompletion{
+        .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
+        .{ .content = "Done" },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 100_000, .max_output_tokens = 4_000 } }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.prompt = active_prompt;
+    job.history = &history;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    const saved = try savedCompaction(&hooks);
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+    try std.testing.expect(saved.kept_without_reasoning);
+    const rendered = (try compactor.modelText(arena_state.allocator(), saved.summary, null)).?;
+    try std.testing.expect(rendered.len >= 65_000);
+    try std.testing.expect(block_text.len + parts_json.len < rendered.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+    try expectBodyNotContains(&gateway, 1, marker);
 }

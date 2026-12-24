@@ -232,16 +232,15 @@ fn argIsAbsentOrFalse(args: std.json.ObjectMap, key: []const u8) bool {
 }
 
 /// True only when `call` is a non-TTY, foreground `shell` `run` command whose
-/// `command_effect.plan()` is strictly `.direct_read_only`. Never widens to
-/// `knownReversibleAutoCommand`, and callers still enforce `permissions.zig`
-/// (RULES.md R4.1, R4.5).
+/// `command_effect.plan()` is strictly `.direct_read_only`. Callers still
+/// enforce `permissions.zig` (RULES.md R4.1, R4.5).
 pub fn isDirectReadOnlyShellRun(
     registry: tool_dispatch.Registry,
     arena: Allocator,
     call: ToolCall,
     resolved_cwd: []const u8,
 ) Allocator.Error!bool {
-    if (!builtin_tools_built) return false;
+    if (comptime !builtin_tools_built or host_target.is_wasm) return false;
     const tool = registry.lookup(call.name) orelse return false;
     if (tool.executor_kind != .terminal) return false;
     const expected_action = tool.captured_command_action orelse return false;
@@ -1657,7 +1656,11 @@ fn promptUnavailableReview(
         "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
-    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation) catch |err| switch (err) {
+    const explanation = if (hold.warning) |w|
+        if (hold.review_explanation) |base| try arena.print("{s} {s}", .{ w, base }) else w
+    else
+        hold.review_explanation;
+    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, explanation) catch |err| switch (err) {
         error.OutOfMemory, error.Cancelled => return err,
         // A subagent whose request has no turn to wait in cannot ask.
         else => {
@@ -1666,7 +1669,9 @@ fn promptUnavailableReview(
         },
     };
     if (asked.decision == .permission_required) return hold;
-    return asked;
+    var result = asked;
+    if (result.warning == null) result.warning = hold.warning;
+    return result;
 }
 
 /// Names the call whose prompt about a review with no decision could not
@@ -1713,6 +1718,34 @@ fn nonAllowAutoReviewOutcome(
     };
 }
 
+/// Explains an oversized `write_file` overwrite diff held before remote review
+/// so the model can switch to smaller targeted `edit_file` calls without asking
+/// the user. Returns null for every other tool, newly created files, non-diff
+/// incomplete evidence, and targets requiring read disclosure (avoiding a
+/// diff-size oracle on read-denied files, `RULES.md` R4.2).
+fn oversizedWriteFileDiffExplanation(
+    arena: Allocator,
+    call: ToolCall,
+    file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) error{ OutOfMemory, Cancelled }!?[]const u8 {
+    if (!std.mem.eql(u8, call.name, "write_file")) return null;
+    const authorization = file_authorization orelse return null;
+    if (authorization.read_disclosure_required) return null;
+    const prepared = authorization.prepared orelse return null;
+    if (std.meta.activeTag(prepared.preimage) != .present) return null;
+    const observed_bytes = try permission_auto_classifier.serializedFileReviewBytes(
+        arena,
+        prepared.review,
+        cancel_flag,
+    );
+    if (observed_bytes <= permission_auto_classifier.max_review_evidence_bytes) return null;
+    return try arena.print(
+        "Serialized diff is {d} bytes, exceeding the 64 KiB ({d}-byte) automatic-review cap. Apply the change with smaller targeted edit_file calls instead of overwriting the whole file.",
+        .{ observed_bytes, permission_auto_classifier.max_review_evidence_bytes },
+    );
+}
+
 fn automaticReviewOutcome(
     input: Input,
     arena: Allocator,
@@ -1720,6 +1753,7 @@ fn automaticReviewOutcome(
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
     file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    git_config_warning: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     if (!input.auto_classifier.enabled()) {
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
@@ -1750,9 +1784,21 @@ fn automaticReviewOutcome(
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
+    if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
     const review = try runAutomaticReview(input, arena, call, request);
-    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
+    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |initial_blocked| {
+        var blocked = initial_blocked;
+        if (review == .evidence_incomplete) {
+            blocked.review_explanation = try oversizedWriteFileDiffExplanation(
+                arena,
+                call,
+                file_authorization,
+                input.auto_classifier.provider_input.cancel_flag,
+            );
+        }
+        return blocked;
+    }
     var outcome = if (file_authorization) |authorization|
         try exactOnceFileMutationOutcome(arena, call.name, authorization)
     else
@@ -1909,6 +1955,7 @@ fn resolveOrdinaryPermissionOutcome(
     permission_mode: PermissionMode,
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
+    var warning: ?[]const u8 = null;
     if (command_call) {
         const default_outcome = try defaultRunCommandPermissionOutcome(
             input,
@@ -1917,6 +1964,13 @@ fn resolveOrdinaryPermissionOutcome(
             permission_mode,
         );
         if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
+        if (try runCommandContextOrNull(input, arena, call)) |command| {
+            if (command_effect.startsWithGit(command.command) and
+                try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd))
+            {
+                warning = command_effect.git_config_null_byte_warning;
+            }
+        }
     }
     if (toolApprovalPolicy(input, call.name) == .ask_only) {
         return if (permission_mode == .auto)
@@ -1947,25 +2001,32 @@ fn resolveOrdinaryPermissionOutcome(
                 ))
             {
                 switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
-                    .clear => |grant_epoch| return withShellGrantEpoch(
-                        shellPermissionOutcome(command, .once, .auto_mode),
-                        grant_epoch,
-                    ),
+                    .clear => |grant_epoch| {
+                        var auto_outcome = withShellGrantEpoch(
+                            shellPermissionOutcome(command, .once, .auto_mode),
+                            grant_epoch,
+                        );
+                        auto_outcome.warning = warning;
+                        return auto_outcome;
+                    },
                     .review => {},
                 }
             }
         }
-        return automaticReviewOutcome(
+        var reviewed = try automaticReviewOutcome(
             input,
             arena,
             call,
             targets,
             is_dynamic_tool,
             null,
+            warning,
         );
+        reviewed.warning = warning;
+        return reviewed;
     }
 
-    return .{ .decision = .permission_required };
+    return .{ .decision = .permission_required, .warning = warning };
 }
 
 fn resolveFileMutationAdmission(
@@ -2098,6 +2159,7 @@ fn resolveFileMutationPreflightAdmission(
                     targets,
                     false,
                     authorization,
+                    null,
                 );
                 if (reviewed.decision != .permission_required) {
                     if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
@@ -2895,18 +2957,17 @@ fn requestPermissionOutcomeResolved(
         blocked.requirement = unavailable_requirement;
         return bindVisionPathExecutionAuthority(blocked, vision_path_authority);
     }
-    return bindVisionPathExecutionAuthority(
-        try promptPermissionOutcome(
-            input,
-            arena,
-            call,
-            resolution.auto_review_result,
-            vision_path_label,
-            unavailable_requirement,
-            null,
-        ),
-        vision_path_authority,
+    var asked = try promptPermissionOutcome(
+        input,
+        arena,
+        call,
+        resolution.auto_review_result,
+        vision_path_label,
+        unavailable_requirement,
+        resolution.warning,
     );
+    if (asked.warning == null) asked.warning = resolution.warning;
+    return bindVisionPathExecutionAuthority(asked, vision_path_authority);
 }
 
 pub fn appendGrants(
@@ -7482,6 +7543,7 @@ const FakeAutoClassifier = struct {
     proven_current_branch: ?[]const u8 = null,
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
     exact_arguments_json: ?[]const u8 = null,
     schema_json: ?[]const u8 = null,
     file_display_path: ?[]const u8 = null,
@@ -7504,7 +7566,10 @@ const FakeAutoClassifier = struct {
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
-            .command => |command| self.exact_command = command.command,
+            .command => |command| {
+                self.exact_command = command.command;
+                self.git_config_warning = command.git_config_warning;
+            },
             .file_mutation => |file| {
                 self.file_display_path = file.display_path;
                 self.file_additions = file.additions;
@@ -10736,6 +10801,121 @@ test "automatic git that safe git refuses is held instead of running plain git" 
         try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
     }
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "git config null byte runs safe reads directly without warning and warns on reviewed or ask paths" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "workspace/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .caution };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+
+    // Safe direct reads run directly via safe_git with no review and no warning,
+    // including header null bytes, comment null bytes + normal filter, and embedded null bytes.
+    const safe_call: ToolCall = .{ .id = "nul-git-status", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    for ([_][]const u8{
+        "[filter \"x.clean\x00\"]\n\ta = /bin/true\n",
+        "# note\x00\n[filter \"x\"]\n\tclean = /bin/true\n\trequired = true\n",
+        "[filter \"z\x00\"]\n\tclean = /bin/true\n",
+    }) |cfg| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = cfg });
+        const direct = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+        try std.testing.expectEqual(ToolPermissionDecision.once, direct.decision);
+        try std.testing.expect(direct.tool_failure == null);
+        try std.testing.expect(direct.execution_authority.?.run_command == .direct_only);
+        try std.testing.expect(direct.warning == null);
+    }
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
+
+    // Commands outside the safe path still route to review with a warning and reviewer evidence.
+    const review_call: ToolCall = .{ .id = "nul-git-diff-word", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git diff --word-diff\",\"profile\":\"clean\"}" };
+    const caution = try requestPermissionOutcome(input, arena, review_call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, caution.decision);
+    try std.testing.expect(caution.tool_failure == null);
+    try std.testing.expect(caution.execution_authority == null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, caution.warning.?);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, fake.git_config_warning.?);
+
+    fake.decision = .clear;
+    const log_call: ToolCall = .{ .id = "nul-git-log-p", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git log -p\",\"profile\":\"clean\"}" };
+    const cleared = try requestPermissionOutcome(input, arena, log_call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, cleared.decision);
+    try std.testing.expect(cleared.execution_authority.?.run_command == .shell_allowed);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, cleared.warning.?);
+
+    // Ask mode without a prompter preserves the warning.
+    const ask_no_prompt = try requestPermissionOutcome(input, arena, safe_call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, ask_no_prompt.decision);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_no_prompt.warning.?);
+
+    // Ask mode and unavailable-review fallback both pass the warning in explanation and preserve it.
+    var recording = RecordingPrompter{ .decision = .once };
+    var prompt_input = input;
+    prompt_input.permission_prompter = recording.personPrompter();
+    const ask_prompted = try requestPermissionOutcome(prompt_input, arena, safe_call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, ask_prompted.decision);
+    try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, ask_prompted.warning.?);
+
+    fake.invalid = true;
+    fake.invalid_reason = .transport_call_failed;
+    recording.last_explanation = null;
+    const unavail_prompted = try requestPermissionOutcome(prompt_input, arena, review_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, unavail_prompted.decision);
+    try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, unavail_prompted.warning.?);
+
+    // User profile preserves existing routing while still attaching the warning.
+    const calls_before_user = fake.calls;
+    const user_call: ToolCall = .{ .id = "nul-git-user", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}" };
+    const user_outcome = try requestPermissionOutcome(input, arena, user_call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_user, fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, user_outcome.decision);
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, user_outcome.execution_authority.?.run_command.shell_allowed.source);
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, user_outcome.warning.?);
+
+    // Allocation failures propagate cleanly on null-byte git admission.
+    fake.invalid = false;
+    fake.invalid_reason = null;
+    fake.decision = .caution;
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        try std.testing.checkAllAllocationFailures(
+            testing_allocator.no_resize,
+            checkShellAdmissionAllocationFailures,
+            .{ input, safe_call, mode },
+        );
+    }
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkShellAdmissionAllocationFailures,
+        .{ input, review_call, .auto },
+    );
+
+    // Mixed symlink and null byte stays a hard unsafe_git hold.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.inc", .data = "" });
+    try tmp.dir.symLink(std.testing.io, "../../target.inc", "workspace/.git/config.worktree", .{});
+    const calls_before_mixed = fake.calls;
+    const mixed = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
+    try std.testing.expectEqual(calls_before_mixed, fake.calls);
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, mixed.tool_failure.?);
 }
 
 test "session deny narrows configured command allow" {
@@ -18155,15 +18335,237 @@ test "shell input admission returns non-TTY error for running captured sessions 
     try std.testing.expect(std.mem.find(u8, ansi_text, "non-TTY") != null);
 }
 
+test "oversized write_file overwrite diff returns actionable advice without prompting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "external");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const makeLines = struct {
+        fn build(a: Allocator, prefix: []const u8, count: usize) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            for (0..count) |i| {
+                try out.writer.print("{s}_{d:0>5}_", .{ prefix, i });
+                try out.writer.splatByteAll('x', 70);
+                try out.writer.writeByte('\n');
+            }
+            return out.toOwnedSlice();
+        }
+    }.build;
+
+    const old_large = try makeLines(arena, "OLD", 512);
+    const new_large = try makeLines(arena, "NEW", 1024);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "external/target.txt", .data = old_large });
+    const target_path = try std.Io.Dir.path.join(arena, &.{ external, "target.txt" });
+
+    // Real Reviewer.review with a transport that must not be called when evidence is incomplete.
+    const NoSend = struct {
+        sends: usize = 0,
+        fn build(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror![]u8 {
+            return a.dupe(u8, "{}");
+        }
+        fn send(raw: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            const args = try a.dupe(u8, "{\"decision\":\"clear\",\"rationale\":\"ok\"}");
+            const id = try a.dupe(u8, "r1");
+            const name = try a.dupe(u8, permission_auto_classifier.tool_name);
+            const calls = try a.alloc(ToolCall, 1);
+            calls[0] = .{ .id = id, .name = name, .arguments_json = args };
+            const Box = struct {
+                calls: []ToolCall,
+                fn deinit(p: *anyopaque, da: Allocator) void {
+                    const b: *@This() = @ptrCast(@alignCast(p));
+                    for (b.calls) |c| {
+                        da.free(c.id);
+                        da.free(c.name);
+                        da.free(c.arguments_json);
+                    }
+                    da.free(b.calls);
+                    da.destroy(b);
+                }
+            };
+            const box = try a.create(Box);
+            box.* = .{ .calls = calls };
+            return .{ .completion = .{
+                .completion = .{ .tool_calls = calls, .finish_reason = .tool_calls },
+                .context = @ptrCast(box),
+                .deinit_fn = Box.deinit,
+            } };
+        }
+        fn review(raw: ?*anyopaque, a: Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return permission_auto_classifier.Reviewer.withTransportModel(.{
+                .context = raw.?,
+                .build_fn = build,
+                .send_fn = send,
+            }, null, 1_000, "test/reviewer").review(a, req);
+        }
+    };
+
+    const jsonCall = struct {
+        fn makeWrite(a: Allocator, id: []const u8, path: []const u8, content: []const u8) !ToolCall {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try out.writer.writeAll("{\"path\":");
+            try text_utils.writeJsonCompact(path, &out.writer);
+            try out.writer.writeAll(",\"content\":");
+            try text_utils.writeJsonCompact(content, &out.writer);
+            try out.writer.writeByte('}');
+            return .{ .id = id, .name = "write_file", .arguments_json = try out.toOwnedSlice() };
+        }
+        fn makeEdit(a: Allocator, id: []const u8, path: []const u8, old: []const u8, new: []const u8) !ToolCall {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try out.writer.writeAll("{\"path\":");
+            try text_utils.writeJsonCompact(path, &out.writer);
+            try out.writer.writeAll(",\"old_string\":");
+            try text_utils.writeJsonCompact(old, &out.writer);
+            try out.writer.writeAll(",\"new_string\":");
+            try text_utils.writeJsonCompact(new, &out.writer);
+            try out.writer.writeByte('}');
+            return .{ .id = id, .name = "edit_file", .arguments_json = try out.toOwnedSlice() };
+        }
+    };
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    const runWith = struct {
+        fn inputFor(w: *WorkerRuntime, ws: []const u8, ns: *NoSend, prom: *RecordingPrompter, parent_mode: bool, call: ToolCall) Input {
+            var inp = testInputWithClassifier(w, .{
+                .provider = .{ .context = @ptrCast(ns), .review_fn = NoSend.review },
+                .provider_input = .{ .credential = "k", .credential_source = .ai_gateway_api_key },
+            });
+            inp.workspace_root = ws;
+            inp.permission_prompter = if (parent_mode) prom.parentPrompter() else prom.personPrompter();
+            inp.permission_review_turn.?.target_call_id = call.id;
+            return inp;
+        }
+    }.inputFor;
+
+    // 1. Oversized write_file overwrite gets advice naming 64 KiB, observed bytes, diff, and edit_file; never prompts.
+    var no_send = NoSend{};
+    var prompter = RecordingPrompter{};
+    const big_write = try jsonCall.makeWrite(arena, "wf_big", target_path, new_large);
+    const pending_big = [_]ToolCall{big_write};
+    var inp = runWith(&worker, workspace, &no_send, &prompter, false, big_write);
+    inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_big };
+    const held = try requestPermissionOutcome(inp, arena, big_write, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, held.denial_reason.?);
+    try std.testing.expect(!unavailableReviewAsks(inp, held));
+    try std.testing.expectEqual(@as(usize, 0), no_send.sends);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+    const advice = held.review_explanation orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.find(u8, advice, "64 KiB") != null);
+    try std.testing.expect(std.mem.find(u8, advice, "65536") != null);
+    try std.testing.expect(std.mem.find(u8, advice, "diff") != null);
+    try std.testing.expect(std.mem.find(u8, advice, "edit_file") != null);
+    var expected_review = try diff_mod.FileReview.init(alloc, old_large, new_large);
+    defer expected_review.deinit(alloc);
+    const expected_bytes = try permission_auto_classifier.serializedFileReviewBytes(alloc, expected_review, null);
+    try std.testing.expect(expected_bytes > permission_auto_classifier.max_review_evidence_bytes);
+    const bytes_str = try arena.print("{d}", .{expected_bytes});
+    try std.testing.expect(std.mem.find(u8, advice, bytes_str) != null);
+    var disk_file = try tmp.dir.openFile(io_mod.getIo(), "external/target.txt", .{});
+    defer disk_file.close(io_mod.getIo());
+    const on_disk = try io_mod.readFileToEnd(alloc, &disk_file, 1024 * 1024);
+    defer alloc.free(on_disk);
+    try std.testing.expectEqualStrings(old_large, on_disk);
+
+    // 2. Parent prompter also never prompts on evidence_incomplete.
+    var parent_prompter = RecordingPrompter{};
+    var parent_inp = runWith(&worker, workspace, &no_send, &parent_prompter, true, big_write);
+    parent_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_big };
+    const parent_held = try requestPermissionOutcome(parent_inp, arena, big_write, .auto, &.{});
+    try std.testing.expect(!unavailableReviewAsks(parent_inp, parent_held));
+    try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
+
+    // 3. read_file deny suppresses advice entirely (no byte-length/diff oracle, R4.2).
+    var deny_read = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied_inp = inp;
+    denied_inp.permission_rules = .{ .rules = &deny_read };
+    const denied_held = try requestPermissionOutcome(denied_inp, arena, big_write, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, denied_held.denial_reason.?);
+    try std.testing.expect(denied_held.review_explanation == null);
+    try std.testing.expectEqual(@as(usize, 0), no_send.sends);
+
+    // 4. Sensitive brand-new file (preimage == .absent) > 64 KiB stays bare.
+    const bashrc_path = try std.Io.Dir.path.join(arena, &.{ external, ".bashrc" });
+    const new_bashrc = try jsonCall.makeWrite(arena, "wf_new_sensitive", bashrc_path, new_large);
+    const pending_new = [_]ToolCall{new_bashrc};
+    var new_inp = runWith(&worker, workspace, &no_send, &prompter, false, new_bashrc);
+    new_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_new };
+    const new_held = try requestPermissionOutcome(new_inp, arena, new_bashrc, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, new_held.denial_reason.?);
+    try std.testing.expect(new_held.review_explanation == null);
+
+    // 5. Oversized edit_file stays bare.
+    const big_edit = try jsonCall.makeEdit(arena, "ef_big", target_path, old_large, new_large);
+    const pending_edit = [_]ToolCall{big_edit};
+    var edit_inp = runWith(&worker, workspace, &no_send, &prompter, false, big_edit);
+    edit_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_edit };
+    const edit_held = try requestPermissionOutcome(edit_inp, arena, big_edit, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, edit_held.denial_reason.?);
+    try std.testing.expect(edit_held.review_explanation == null);
+
+    // 6. Shell evidence_incomplete stays bare.
+    const AlwaysIncomplete = struct {
+        fn classify(_: *anyopaque, _: Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return .evidence_incomplete;
+        }
+    };
+    var dummy: u8 = 0;
+    const shell_call: ToolCall = .{ .id = "sh_big", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch /tmp/never\"}" };
+    var sh_inp = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&dummy), AlwaysIncomplete.classify));
+    sh_inp.workspace_root = workspace;
+    sh_inp.permission_prompter = prompter.personPrompter();
+    const sh_held = try requestPermissionOutcome(sh_inp, arena, shell_call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, sh_held.denial_reason.?);
+    try std.testing.expect(sh_held.review_explanation == null);
+
+    // 7. Non-diff evidence_incomplete on a small write_file overwrite (e.g. display_path/branch overflow) stays bare.
+    var small_next = try arena.dupe(u8, old_large);
+    small_next[0] = 'Z';
+    const small_diff_call = try jsonCall.makeWrite(arena, "wf_small_nondiff2", target_path, small_next);
+    var nondiff_inp = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&dummy), AlwaysIncomplete.classify));
+    nondiff_inp.workspace_root = workspace;
+    const nondiff_held = try requestPermissionOutcome(nondiff_inp, arena, small_diff_call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, nondiff_held.denial_reason.?);
+    try std.testing.expect(nondiff_held.review_explanation == null);
+
+    // 8. Reviewed write_file overwrite <= 64 KiB reaches the reviewer and succeeds without explanation.
+    const pending_small = [_]ToolCall{small_diff_call};
+    var ok_inp = runWith(&worker, workspace, &no_send, &prompter, false, small_diff_call);
+    ok_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_small };
+    const ok_out = try requestPermissionOutcome(ok_inp, arena, small_diff_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, ok_out.decision);
+    try std.testing.expect(ok_out.review_explanation == null);
+    try std.testing.expectEqual(@as(usize, 1), no_send.sends);
+}
+
 test "scoped rules gate: isDirectReadOnlyShellRun classifies strictly direct read-only shell runs" {
-    if (!builtin_tools_built) return;
+    if (comptime !builtin_tools_built or host_target.is_wasm) return;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cwd = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, test_builtin_tools.read_file };
+    var monitor_tool = test_builtin_tools.shell;
+    monitor_tool.name = "monitor";
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, monitor_tool, test_builtin_tools.read_file };
     const registry: tool_dispatch.Registry = .{ .tools = &tools };
 
     const allowed = [_][]const u8{
@@ -18172,6 +18574,7 @@ test "scoped rules gate: isDirectReadOnlyShellRun classifies strictly direct rea
         "{\"action\":\"run\",\"command\":\"ls | wc -l\"}",
         "{\"action\":\"run\",\"command\":\"printf ok | cat\"}",
         "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":false,\"background\":false}",
+        "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":null,\"background\":null}",
     };
     for (allowed) |args| {
         try std.testing.expect(try isDirectReadOnlyShellRun(registry, arena, .{ .id = "ok", .name = "shell", .arguments_json = args }, cwd));
@@ -18183,25 +18586,179 @@ test "scoped rules gate: isDirectReadOnlyShellRun classifies strictly direct rea
         .{ .id = "m3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build\"}" },
         .{ .id = "m4", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git fetch\"}" },
         .{ .id = "m5", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":true}" },
-        .{ .id = "m6", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"background\":true}" },
-        .{ .id = "m7", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\"}" },
-        .{ .id = "m8", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
-        .{ .id = "m9", .name = "shell", .arguments_json = "{\"command\":\"pwd\"}" },
-        .{ .id = "m10", .name = "shell", .arguments_json = "{\"action\":\"run\"}" },
-        .{ .id = "m11", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"   \"}" },
-        .{ .id = "m12", .name = "shell", .arguments_json = "not-json" },
-        .{ .id = "m13", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
-        .{ .id = "m14", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"pwd\"}" },
+        .{ .id = "m6", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":\"false\"}" },
+        .{ .id = "m7", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"background\":true}" },
+        .{ .id = "m8", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"background\":0}" },
+        .{ .id = "m9", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\"}" },
+        .{ .id = "m10", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        .{ .id = "m11", .name = "shell", .arguments_json = "{\"command\":\"pwd\"}" },
+        .{ .id = "m12", .name = "shell", .arguments_json = "{\"action\":\"run\"}" },
+        .{ .id = "m13", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"   \"}" },
+        .{ .id = "m14", .name = "shell", .arguments_json = "not-json" },
+        .{ .id = "m15", .name = "shell", .arguments_json = "[]" },
+        .{ .id = "m16", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"tty\":true,\"tty\":false}" },
+        .{ .id = "m17", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        .{ .id = "m18", .name = "monitor", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}" },
+        .{ .id = "m19", .name = "unknown", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}" },
     };
     for (rejected) |call| {
         try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, call, cwd));
     }
+
     var custom = test_builtin_tools.shell;
     custom.captured_command_action = "exec";
     const custom_tools = [_]tool_dispatch.Tool{custom};
     try std.testing.expect(!try isDirectReadOnlyShellRun(.{ .tools = &custom_tools }, arena, .{
-        .id = "m15",
+        .id = "m20",
         .name = "shell",
         .arguments_json = "{\"action\":\"exec\",\"command\":\"pwd\"}",
     }, cwd));
+}
+
+const direct_read_only_shell_fuzz_buffer_bytes = 512;
+
+fn formatStructuredShellArgs(
+    arena: Allocator,
+    action: ?[]const u8,
+    command: ?[]const u8,
+    tty_mode: u8,
+    bg_mode: u8,
+) std.Io.Writer.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var first = true;
+    try out.writer.writeByte('{');
+    if (action) |val| {
+        first = false;
+        try out.writer.writeAll("\"action\":");
+        try text_utils.writeJsonCompact(val, &out.writer);
+    }
+    if (command) |val| {
+        if (!first) try out.writer.writeByte(',');
+        first = false;
+        try out.writer.writeAll("\"command\":");
+        try text_utils.writeJsonCompact(val, &out.writer);
+    }
+    const flag_literals = [_]?[]const u8{ null, "false", "null", "true", "\"false\"", "1" };
+    if (flag_literals[tty_mode % flag_literals.len]) |lit| {
+        if (!first) try out.writer.writeByte(',');
+        first = false;
+        try out.writer.print("\"tty\":{s}", .{lit});
+    }
+    if (flag_literals[bg_mode % flag_literals.len]) |lit| {
+        if (!first) try out.writer.writeByte(',');
+        try out.writer.print("\"background\":{s}", .{lit});
+    }
+    try out.writer.writeByte('}');
+    return out.written();
+}
+
+fn fuzzDirectReadOnlyShellRun(cwd: []const u8, smith: *std.testing.Smith) anyerror!void {
+    if (comptime !builtin_tools_built or host_target.is_wasm) return;
+    var buffer: [direct_read_only_shell_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var monitor_tool = test_builtin_tools.shell;
+    monitor_tool.name = "monitor";
+    var custom_exec = test_builtin_tools.shell;
+    custom_exec.name = "custom_exec";
+    custom_exec.captured_command_action = "exec";
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, monitor_tool, custom_exec, test_builtin_tools.read_file };
+    const registry: tool_dispatch.Registry = .{ .tools = &tools };
+
+    const raw_names = [_][]const u8{ "shell", "monitor", "custom_exec", "read_file", "unknown" };
+    const selector = if (input.len > 0) input[0] else 0;
+    const flags = if (input.len > 1) input[1] else 0;
+    const raw_args = if (input.len > 1) input[1..] else input;
+    const raw_name = raw_names[selector % raw_names.len];
+    const raw_allowed = try isDirectReadOnlyShellRun(registry, arena, .{
+        .id = "raw",
+        .name = raw_name,
+        .arguments_json = raw_args,
+    }, cwd);
+    if (!std.mem.eql(u8, raw_name, "shell")) {
+        try std.testing.expect(!raw_allowed);
+    }
+
+    const body = if (input.len > 2) input[2..] else "";
+    const split = std.mem.findScalar(u8, body, 0) orelse @min(body.len, 16);
+    const fuzz_action = body[0..split];
+    const fuzz_cmd = if (split < body.len and body[split] == 0) body[split + 1 ..] else body[split..];
+
+    const mutating = [_][]const u8{
+        "touch x",
+        "rm -rf x",
+        "npm install",
+        "git push",
+        "echo hi > out",
+        "pwd && touch x",
+        "$(pwd)",
+    };
+    const action_mode = (selector >> 3) % 6;
+    const action: ?[]const u8 = switch (action_mode) {
+        0 => "run",
+        1 => "interact",
+        2 => "stop",
+        3 => "",
+        4 => null,
+        else => if (std.unicode.utf8ValidateSlice(fuzz_action)) fuzz_action else "invalid",
+    };
+    const cmd_mode = flags & 0x0f;
+    const command: ?[]const u8 = switch (cmd_mode) {
+        0...6 => mutating[cmd_mode],
+        7 => "pwd",
+        8 => "ls",
+        9 => null,
+        10 => "   ",
+        else => if (std.unicode.utf8ValidateSlice(fuzz_cmd)) fuzz_cmd else "touch bad",
+    };
+    const tty_mode = (flags >> 4) % 6;
+    const bg_mode = ((selector >> 6) + (flags >> 6)) % 6;
+    const args_json = try formatStructuredShellArgs(arena, action, command, tty_mode, bg_mode);
+    const allowed = try isDirectReadOnlyShellRun(registry, arena, .{
+        .id = "s",
+        .name = raw_name,
+        .arguments_json = args_json,
+    }, cwd);
+
+    const action_is_run = action != null and std.mem.eql(u8, action.?, "run");
+    const flags_ok = tty_mode <= 2 and bg_mode <= 2;
+    const known_mutating = cmd_mode <= 6 or cmd_mode == 9 or cmd_mode == 10 or
+        (cmd_mode > 10 and !std.unicode.utf8ValidateSlice(fuzz_cmd));
+    if (!std.mem.eql(u8, raw_name, "shell") or !action_is_run or !flags_ok or known_mutating) {
+        try std.testing.expect(!allowed);
+    }
+    if (allowed) {
+        try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, .{ .id = "m", .name = "monitor", .arguments_json = args_json }, cwd));
+        const tty_true = try formatStructuredShellArgs(arena, "run", command, 3, 0);
+        try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, .{ .id = "t", .name = "shell", .arguments_json = tty_true }, cwd));
+        const bg_true = try formatStructuredShellArgs(arena, "run", command, 0, 3);
+        try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, .{ .id = "b", .name = "shell", .arguments_json = bg_true }, cwd));
+        const interact = try formatStructuredShellArgs(arena, "interact", command, 0, 0);
+        try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, .{ .id = "i", .name = "shell", .arguments_json = interact }, cwd));
+        const stop = try formatStructuredShellArgs(arena, "stop", command, 0, 0);
+        try std.testing.expect(!try isDirectReadOnlyShellRun(registry, arena, .{ .id = "x", .name = "shell", .arguments_json = stop }, cwd));
+    }
+}
+
+test "scoped_rules_direct_read_only_shell: isDirectReadOnlyShellRun stays fail-closed without panics or leaks on fuzzed input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(cwd);
+    try std.testing.fuzz(cwd, fuzzDirectReadOnlyShellRun, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00{\"action\":\"run\",\"command\":\"pwd\"}",
+            "\x00\x37run\x00pwd",
+        }) ++ @import("fuzz_corpus").scoped_rules_direct_read_only_shell.*),
+    });
+}
+
+test "scoped_rules_direct_read_only_shell: every saved input starts with its length" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").scoped_rules_direct_read_only_shell, direct_read_only_shell_fuzz_buffer_bytes);
 }

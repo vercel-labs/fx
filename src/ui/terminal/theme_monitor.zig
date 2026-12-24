@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("clipboard_protocol.zig");
+const cursor_probe = @import("cursor_probe.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const image_protocol = @import("image_protocol.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -189,6 +190,11 @@ pub const Monitor = struct {
     /// composer-to-decision transitions so a late `";22c"` tail enters
     /// fail-closed `orphan_csi` instead of approving a later prompt (`RULES.md` R4.1).
     abandoned_private_csi: bool = false,
+    /// Same fail-closed provenance as `abandoned_private_csi`, scoped strictly
+    /// to a tagged private DECXCPR prefix deferred while `cursor_probe` was
+    /// waiting so completing that reply later clears only its own marker without
+    /// discarding an unrelated stalled DA1/DECRPM/DEC-2031 prefix (`RULES.md` R4.1).
+    abandoned_private_csi_from_cursor_probe: bool = false,
     /// Latched while an expected OSC 11 reply (`\x1b]1...`) or post-cap tail is
     /// actively holding bytes so a focused decision/auth surface blocks
     /// affirmative submits until the reply completes cleanly (uncorrupted
@@ -304,6 +310,7 @@ pub const Monitor = struct {
     /// tagging our fence reply against stale external DA1 replies (R4.1).
     decision_fence_decrpm_confirmed: bool = false,
     clipboard_reply_expected: bool = false,
+    private_cursor_reply_expected: bool = false,
     /// The image query waits for its answer (`expectImageReply`). A
     /// terminal that does not draw images never answers, so this can stay
     /// set; it only makes Alt+_ wait out the reply's idle timeout.
@@ -757,6 +764,14 @@ pub const Monitor = struct {
 
     pub fn expectClipboardReply(self: *Monitor, expected: bool) void {
         self.clipboard_reply_expected = expected;
+    }
+
+    pub fn expectPrivateCursorReply(self: *Monitor, expected: bool) void {
+        self.private_cursor_reply_expected = expected;
+    }
+
+    pub fn clearCursorProbeAbandonedPrivateCsi(self: *Monitor) void {
+        self.abandoned_private_csi_from_cursor_probe = false;
     }
 
     /// Records that a write containing a DA1 (`CSI c`) query succeeded in this
@@ -1525,8 +1540,9 @@ pub const Monitor = struct {
     }
 
     pub fn takeAbandonedPrivateCsi(self: *Monitor) bool {
-        const abandoned = self.abandoned_private_csi;
+        const abandoned = self.abandoned_private_csi or self.abandoned_private_csi_from_cursor_probe;
         self.abandoned_private_csi = false;
+        self.abandoned_private_csi_from_cursor_probe = false;
         return abandoned;
     }
 
@@ -1616,9 +1632,13 @@ pub const Monitor = struct {
                 {
                     self.osc11_lone_esc_at_ms = now_ms;
                 }
-                if ((candidate.len >= 3 and std.mem.startsWith(u8, candidate, "\x1b[?")) or
-                    (candidate.len == 2 and std.mem.eql(u8, candidate, "\x1b[") and self.da1_received < self.da1_sent))
-                {
+                if (candidate.len >= 3 and std.mem.startsWith(u8, candidate, "\x1b[?")) {
+                    if (self.private_cursor_reply_expected and cursor_probe.isTaggedPrivateResponsePrefix(candidate)) {
+                        self.abandoned_private_csi_from_cursor_probe = true;
+                    } else {
+                        self.abandoned_private_csi = true;
+                    }
+                } else if (candidate.len == 2 and std.mem.eql(u8, candidate, "\x1b[") and self.da1_received < self.da1_sent) {
                     self.abandoned_private_csi = true;
                 }
                 if ((candidate.len >= 3 or (candidate.len == 2 and self.osc11_unanswered)) and
@@ -1994,12 +2014,16 @@ pub const Monitor = struct {
         // reply. Bare 2-byte `\x1b[` + arrow (`candidate_len == 3`) and
         // single-read non-private CSI (`\x1b[200~`, `\x1b[I`/`\x1b[O`, CSI-u)
         // stay trusted (`RULES.md` R3.8, R4.1).
+        const candidate = self.candidate[begin..self.candidate_len];
+        const is_expected_private_cpr = self.private_cursor_reply_expected and
+            self.candidate_synthetic_prefix_len == 0 and
+            cursor_probe.isTaggedPrivateResponse(candidate);
         const is_private_csi_or_control_prefix = self.candidate_len >= 4 and self.candidate[0] == 0x1b and
             ((self.candidate[1] == '[' and self.candidate[2] == '?') or
                 self.candidate[1] == ']' or
                 self.candidate[1] == 'P');
-        const was_reply_prefix = self.candidate_held_for_expected_reply or
-            is_private_csi_or_control_prefix or
+        const was_reply_prefix = (!is_expected_private_cpr and
+            (self.candidate_held_for_expected_reply or is_private_csi_or_control_prefix)) or
             (self.candidate_held_across_gap and self.candidate_len >= 4 and self.candidate[0] == 0x1b);
         forwarded.replay_prefix_len = if (was_reply_prefix and self.candidate_synthetic_prefix_len == 0 and len > 0)
             len - 1
@@ -2010,7 +2034,7 @@ pub const Monitor = struct {
         {
             self.osc11_lone_esc_at_ms = self.candidate_started_ms;
         }
-        if (self.candidate_len >= 4) {
+        if (self.candidate_len >= 4 and !is_expected_private_cpr) {
             const prefix = self.candidate[0 .. self.candidate_len - 1];
             if (std.mem.startsWith(u8, prefix, "\x1b[?")) {
                 self.abandoned_private_csi = true;
@@ -4174,5 +4198,92 @@ test "dribbled OSC 11 reply absorbs 1-byte and 2-byte chunks across concurrent k
         const br = monitor.feed(']', 1_120);
         try std.testing.expect(br == .forward);
         try std.testing.expectEqualStrings("]", br.forward.slice());
+    }
+}
+
+test "expected DECXCPR forward preserves provenance for unsolicited, split, and non-tagged CSI" {
+    const feedAll = struct {
+        fn run(monitor: *Monitor, bytes: []const u8, now_ms: i64) ?ForwardBytes {
+            var last: ?ForwardBytes = null;
+            for (bytes) |b| {
+                switch (monitor.feedWithSurface(b, now_ms, true)) {
+                    .pending => {},
+                    .forward => |fwd| last = fwd,
+                    else => unreachable,
+                }
+            }
+            return last;
+        }
+    }.run;
+
+    // 1. Expected single-read tagged DECXCPR (even while DA1 is expected) stays trusted and clean.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        monitor.expectPrivateCursorReply(true);
+        const fwd = feedAll(&monitor, "\x1b[?3;1R", 10).?;
+        try std.testing.expectEqualStrings("\x1b[?3;1R", fwd.slice());
+        try std.testing.expectEqual(@as(u8, 0), fwd.replay_prefix_len);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 2. Unsolicited tagged DECXCPR stays untrusted and abandoned.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        const fwd = feedAll(&monitor, "\x1b[?3;1R", 10).?;
+        try std.testing.expectEqual(@as(u8, 6), fwd.replay_prefix_len);
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 3. Non-tagged private CSI stays untrusted even while expecting DECXCPR.
+    for ([_][]const u8{ "\x1b[?3;3R", "\x1b[?3;21R", "\x1b[?997;31n" }) |seq| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(true);
+        const fwd = feedAll(&monitor, seq, 10).?;
+        try std.testing.expectEqual(@as(u8, @intCast(seq.len - 1)), fwd.replay_prefix_len);
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 4. Split expected DECXCPR (< 75 ms) keeps replay_prefix_len across the gap but does not set abandoned.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(true);
+        try std.testing.expect(feedAll(&monitor, "\x1b[?3;", 10) == null);
+        monitor.noteDeliveryEnd();
+        const fwd = feedAll(&monitor, "1R", 35).?;
+        try std.testing.expectEqual(@as(u8, 6), fwd.replay_prefix_len);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 5. Timed-out expected DECXCPR prefix stays fail-closed until cleared, without clearing unrelated abandoned CSI.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(true);
+        try std.testing.expect(feedAll(&monitor, "\x1b[?3;", 10) == null);
+        monitor.poll(10 + response_idle_timeout_ms);
+        try std.testing.expect(monitor.abandoned_private_csi_from_cursor_probe);
+        try std.testing.expect(!monitor.abandoned_private_csi);
+        monitor.clearCursorProbeAbandonedPrivateCsi();
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+
+        // Without clear, takeAbandonedPrivateCsi returns true (fail-closed).
+        while (monitor.takeDeferredByte()) |_| _ = monitor.consumeDeferredInputDispatch();
+        try std.testing.expect(feedAll(&monitor, "\x1b[?3;", 200) == null);
+        monitor.poll(200 + response_idle_timeout_ms);
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+
+        // Unrelated stalled DEC-2031 survives clearCursorProbeAbandonedPrivateCsi.
+        while (monitor.takeDeferredByte()) |_| _ = monitor.consumeDeferredInputDispatch();
+        monitor.expectPrivateCursorReply(false);
+        try std.testing.expect(feedAll(&monitor, "\x1b[?997;", 400) == null);
+        monitor.poll(400 + response_idle_timeout_ms);
+        monitor.clearCursorProbeAbandonedPrivateCsi();
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
     }
 }

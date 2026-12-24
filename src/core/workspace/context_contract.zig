@@ -53,10 +53,9 @@ pub const OwnedActiveRootRule = struct {
     }
 };
 
-const reused_rule_marker_prefix = "\" same-as=\"";
-const elided_read_rule_text = "Already read in full above; these rules apply to this scope.";
+const reused_root_marker = "\" same-as=\"AGENTS.md\">";
 
-fn writeScopedRulePrefix(
+pub fn writeReusedRootHeader(
     writer: *std.Io.Writer,
     workspace_root: []const u8,
     source: []const u8,
@@ -66,68 +65,20 @@ fn writeScopedRulePrefix(
     try model_context_encoding.writeScalar(writer, pathing.workspaceRelative(workspace_root, source));
     try writer.writeAll("\" scope=\"");
     try model_context_encoding.writeScalar(writer, pathing.workspaceRelative(workspace_root, scope));
+    try writer.writeAll(reused_root_marker);
 }
 
-pub fn writeReusedRuleHeader(
-    writer: *std.Io.Writer,
-    workspace_root: []const u8,
-    source: []const u8,
-    scope: []const u8,
-    target_rel: []const u8,
-) std.Io.Writer.Error!void {
-    try writeScopedRulePrefix(writer, workspace_root, source, scope);
-    try writer.writeAll(reused_rule_marker_prefix);
-    try model_context_encoding.writeScalar(writer, target_rel);
-    try writer.writeAll("\">");
-}
-
-/// Returns the borrowed `same-as` target attribute for `source` inside
-/// `note_text`, or null when `note_text` does not carry a reused-rule header
-/// for `source`.
-pub fn noteReusedTargetForSource(
+pub fn noteReusedRootForSource(
     arena: Allocator,
     workspace_root: []const u8,
     note_text: []const u8,
     source: []const u8,
-) Allocator.Error!?[]const u8 {
-    if (std.mem.find(u8, note_text, reused_rule_marker_prefix) == null) return null;
-    const scope = std.Io.Dir.path.dirname(source) orelse return null;
-    var prefix: std.Io.Writer.Allocating = .init(arena);
-    writeScopedRulePrefix(&prefix.writer, workspace_root, source, scope) catch return error.OutOfMemory;
-    prefix.writer.writeAll(reused_rule_marker_prefix) catch return error.OutOfMemory;
-    const start = std.mem.find(u8, note_text, prefix.written()) orelse return null;
-    const value_start = start + prefix.written().len;
-    const value_end = std.mem.findScalarPos(u8, note_text, value_start, '"') orelse return null;
-    if (value_end + 1 >= note_text.len or note_text[value_end + 1] != '>') return null;
-    return note_text[value_start..value_end];
-}
-
-/// Replaces the body of a full scoped-rules block for `source` in `note_text`
-/// with a one-line pointer when the same step already read that file in full.
-/// `same-as=` headers are unaffected, and rule bodies cannot spoof tags because
-/// writers escape them via `model_context_encoding.writeCarriedEscaped`.
-/// Returns `note_text` unchanged if no matching full block exists; otherwise an
-/// owned slice allocated in `arena`.
-pub fn elideScopedRuleBody(
-    arena: Allocator,
-    workspace_root: []const u8,
-    note_text: []const u8,
-    source: []const u8,
-) Allocator.Error![]const u8 {
-    const scope = std.Io.Dir.path.dirname(source) orelse return note_text;
-    var open: std.Io.Writer.Allocating = .init(arena);
-    writeScopedRulePrefix(&open.writer, workspace_root, source, scope) catch return error.OutOfMemory;
-    open.writer.writeAll("\">\n") catch return error.OutOfMemory;
-    const open_tag = open.written();
-    const close_tag = "\n</" ++ model_context_encoding.scoped_rules_tag ++ ">";
-    const start = std.mem.find(u8, note_text, open_tag) orelse return note_text;
-    const body_start = start + open_tag.len;
-    const body_end = std.mem.findPos(u8, note_text, body_start, close_tag) orelse return note_text;
-    return std.mem.concat(arena, u8, &.{
-        note_text[0..body_start],
-        elided_read_rule_text,
-        note_text[body_end..],
-    });
+) Allocator.Error!bool {
+    if (std.mem.find(u8, note_text, reused_root_marker) == null) return false;
+    const scope = std.Io.Dir.path.dirname(source) orelse return false;
+    var expected: std.Io.Writer.Allocating = .init(arena);
+    writeReusedRootHeader(&expected.writer, workspace_root, source, scope) catch return error.OutOfMemory;
+    return std.mem.find(u8, note_text, expected.written()) != null;
 }
 
 pub const Limits = struct {
@@ -445,9 +396,6 @@ pub const LaterContextInput = struct {
     /// Active workspace root `<project-rules>` file currently in context when
     /// unambiguously active and permitted. Null falls back to full delivery.
     active_root: ?ActiveRootRule = null,
-    /// Previously delivered full-body in-workspace scoped rule files eligible
-    /// for non-chained `same-as=` reuse (checked after `active_root`).
-    reusable_rules: []const ActiveRootRule = &.{},
     /// Sources being replaced after an earlier saved note went stale; they
     /// send their full body instead of referencing the active root.
     replaced_sources: []const []const u8 = &.{},
@@ -472,7 +420,6 @@ pub const HeldRule = struct {
     text: ?[]const u8,
     content_sha256: ?ContentSha256 = null,
     root_ref: RootReference = .none,
-    reused_from: ?[]const u8 = null,
 };
 
 /// The rule files a turn checks against the copies the conversation holds.
@@ -489,14 +436,13 @@ pub const RuleUpdateInput = struct {
     outside_read_policy: ?InstructionReadPolicy = null,
 };
 
-/// A rule file's text as fx read it now. Owns `path`, `text`, and `reused_from`.
+/// A rule file's text as fx read it now. Owns `path` and `text`.
 pub const RuleCopy = struct {
     path: []u8,
     stamp: u64,
     text: ?[]u8 = null,
     content_sha256: ?ContentSha256 = null,
     root_ref: RootReference = .none,
-    reused_from: ?[]u8 = null,
 };
 
 /// What a turn tells the model about changed rule files. The caller must call
@@ -542,8 +488,8 @@ pub const ProviderContext = struct {
     /// gather when its full file was validated and rendered in context.
     active_root: ?OwnedActiveRootRule = null,
     /// True only when a non-initial selection emitted exclusively `same-as=`
-    /// references to already-delivered rules with zero omissions or drops.
-    /// Defaults to false so mock providers setting `content` stay fail-closed.
+    /// references to the active root with zero omissions or drops. Defaults to
+    /// false so mock providers setting `content` stay fail-closed.
     reused_only: bool = false,
 
     pub fn deinit(self: *ProviderContext, alloc: Allocator) void {
@@ -637,11 +583,6 @@ pub const DeliveryState = struct {
         self.* = .{};
     }
 
-    pub fn clearEvaluatedEndpoints(self: *DeliveryState, alloc: Allocator) void {
-        for (self.evaluated_endpoints.items) |endpoint| alloc.free(endpoint);
-        self.evaluated_endpoints.clearRetainingCapacity();
-    }
-
     pub fn commit(self: *DeliveryState, alloc: Allocator, selected: *ProviderContext) Allocator.Error!void {
         try self.delivered_sources.ensureUnusedCapacity(alloc, selected.delivered_sources.len);
         try self.evaluated_endpoints.ensureUnusedCapacity(alloc, selected.evaluated_endpoints.len);
@@ -679,6 +620,10 @@ pub const TransientContextInput = struct {
     host_workspace: ?HostWorkspaceContext = null,
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
+    /// True when the run still offers `ask_user_question` despite being
+    /// noninteractive (such as a subagent routing questions to its parent),
+    /// so the "no question UI" runtime note is omitted.
+    questions_answerable: bool = false,
     permission_mode: types.PermissionMode,
     model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent
@@ -816,7 +761,6 @@ fn freeRuleCopies(alloc: Allocator, copies: []RuleCopy) void {
     for (copies) |copy| {
         alloc.free(copy.path);
         if (copy.text) |text| alloc.free(text);
-        if (copy.reused_from) |reused_from| alloc.free(reused_from);
     }
     if (copies.len > 0) alloc.free(copies);
 }
@@ -1538,45 +1482,10 @@ test "an instruction file's stamp follows a symlink to its rules and reads a hos
     try std.testing.expectEqual(@as(u64, 0), (InstructionFiles{ .host_unreadable = {} }).sourceStamp(alloc, link));
 }
 
-test "scoped rules gate: reused rule header, elideScopedRuleBody, hasUnseenRules, and clearEvaluatedEndpoints" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var header: std.Io.Writer.Allocating = .init(arena);
-    try writeReusedRuleHeader(&header.writer, "/w", "/w/pkg2/AGENTS.md", "/w/pkg2", "pkg/AGENTS.md");
-    try std.testing.expectEqualStrings(
-        "<" ++ model_context_encoding.scoped_rules_tag ++ " from=\"pkg2/AGENTS.md\" scope=\"pkg2\" same-as=\"pkg/AGENTS.md\">",
-        header.written(),
-    );
-    try std.testing.expectEqualStrings(
-        "pkg/AGENTS.md",
-        (try noteReusedTargetForSource(arena, "/w", header.written(), "/w/pkg2/AGENTS.md")).?,
-    );
-    try std.testing.expectEqual(@as(?[]const u8, null), try noteReusedTargetForSource(arena, "/w", header.written(), "/w/other/AGENTS.md"));
-
-    const full_note = "Preface.\n\n<" ++ model_context_encoding.scoped_rules_tag ++ " from=\"sub/AGENTS.md\" scope=\"sub\">\nSECRET_LINE\n</" ++ model_context_encoding.scoped_rules_tag ++ ">\nfooter note";
-    const elided = try elideScopedRuleBody(arena, "/w", full_note, "/w/sub/AGENTS.md");
-    try std.testing.expect(std.mem.find(u8, elided, "SECRET_LINE") == null);
-    try std.testing.expect(std.mem.find(u8, elided, elided_read_rule_text) != null);
-    try std.testing.expect(std.mem.find(u8, elided, "Preface.") != null);
-    try std.testing.expect(std.mem.find(u8, elided, "footer note") != null);
-
-    const same_as_note = "<" ++ model_context_encoding.scoped_rules_tag ++ " from=\"sub/AGENTS.md\" scope=\"sub\" same-as=\"AGENTS.md\">\nKeep.\n</" ++ model_context_encoding.scoped_rules_tag ++ ">";
-    const untouched = try elideScopedRuleBody(arena, "/w", same_as_note, "/w/sub/AGENTS.md");
-    try std.testing.expectEqualStrings(same_as_note, untouched);
-
+test "scoped rules gate: ProviderContext.hasUnseenRules respects content and reused_only" {
     var dummy = "x".*;
     try std.testing.expect(!(ProviderContext{}).hasUnseenRules());
+    try std.testing.expect(!(ProviderContext{ .reused_only = true }).hasUnseenRules());
     try std.testing.expect((ProviderContext{ .content = &dummy }).hasUnseenRules());
     try std.testing.expect(!(ProviderContext{ .content = &dummy, .reused_only = true }).hasUnseenRules());
-
-    var state: DeliveryState = .{};
-    defer state.deinit(alloc);
-    try state.delivered_sources.append(alloc, try alloc.dupe(u8, "/w/sub/AGENTS.md"));
-    try state.evaluated_endpoints.append(alloc, try alloc.dupe(u8, "/w/sub"));
-    state.clearEvaluatedEndpoints(alloc);
-    try std.testing.expectEqual(@as(usize, 0), state.evaluated_endpoints.items.len);
-    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
 }
