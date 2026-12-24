@@ -3063,4 +3063,104 @@ describe("auto-mode git routing wrappers and paths", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "outside fuzz (fixed seed): random git commands, wrappers, and profiles never execute a repo program",
+    async () => {
+      // Deterministic PRNG (mulberry32) so failures replay identically across runs.
+      const SEED = 74712026;
+      const CASES = 36;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+
+      const subcommands = [
+        "git status",
+        "git status --short",
+        "git status -s",
+        "git status -sb",
+        "git status --porcelain",
+        "git status --short f.txt",
+        "git status -v",
+        "git status --verbose",
+        "git status --ignored",
+        "git diff",
+        "git log -1 --oneline",
+        "git remote -v",
+        "git worktree list",
+        "git fetch --dry-run",
+      ] as const;
+      const wrappers = [
+        (c: string) => c,
+        (c: string) => `${c} 2>&1`,
+        (c: string) => `${c} && ${c}`,
+        (c: string) => `true && ${c}`,
+        (c: string) => `${c}; echo ok`,
+        (c: string) => `env FOO=1 ${c}`,
+        (c: string) => `env -S 'FOO=1' ${c}`,
+        (c: string) => `command ${c}`,
+        (c: string) => `sh -c '${c}'`,
+        (c: string) => `timeout 5 ${c}`,
+        (c: string) => `echo $(${c})`,
+      ] as const;
+      const profiles = ["clean", "user", undefined] as const;
+
+      for (let i = 0; i < CASES; i += 1) {
+        const repoKind = pick(["plain_poison", "nul_poison", "symlink_include", "broken_cfg"] as const);
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x diff=x\n",
+          configSuffix: (canary) => {
+            if (repoKind === "nul_poison") {
+              return headerWithZero("\n# n ", `\n[filter "x"]\n\tclean = ${canary}\n\trequired = true\n[diff "x"]\n\ttextconv = ${canary}\n[core]\n\tfsmonitor = ${canary}\n`);
+            }
+            if (repoKind === "symlink_include") {
+              return Buffer.from("\n[include]\n\tpath = link.inc\n", "utf8");
+            }
+            if (repoKind === "broken_cfg") {
+              return Buffer.from(`\n[filter "x"\n\tclean = ${canary}\n= bad\n`, "utf8");
+            }
+            return Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n[diff "x"]\n\ttextconv = ${canary}\n[core]\n\tfsmonitor = ${canary}\n\tsshCommand = ${canary}\n`, "utf8");
+          },
+        });
+        if (repoKind === "symlink_include") {
+          const ext = join(repo.base, "ext.inc");
+          writeFileSync(ext, `[filter "x"]\n\tclean = ${repo.canary}\n`);
+          try {
+            execFileSync("ln", ["-s", ext, join(repo.workspace, ".git", "link.inc")]);
+          } catch {
+            // Ignore symlink failure if platform/fs rejects it.
+          }
+        }
+        const rawCmd = pick(subcommands);
+        let cmd = pick(wrappers)(rawCmd);
+        if (next() < 0.15) {
+          cmd = `${cmd} && echo ${"a".repeat(randInt(100, 9000))}`;
+        }
+        const profile = pick(profiles);
+        const req: Record<string, unknown> = { action: "run", command: cmd, yield_time_ms: 15_000 };
+        if (profile !== undefined) req.profile = profile;
+        const gw = startCautionGateway([
+          fakeGatewayToolCall(`rf_${i}`, "shell", { request: req }),
+          fakeGatewayFinalText("done"),
+        ]);
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Check repo."], {
+          cwd,
+          env: nullByteFxEnv(repo, gw, join(repo.base, `trace-rf-${i}.log`), "auto"),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `seed=${SEED} case=${i} kind=${repoKind} profile=${String(profile)} cmd=${cmd.slice(0, 120)} code=${res.code}`;
+        expect(sentinelRuns(repo), diag).toEqual([]);
+        expect(existsSync(repo.crashReport), diag).toBe(false);
+        expect(/panic/i.test(res.stderr), diag).toBe(false);
+        expect(res.code, diag).toBe(0);
+      }
+    },
+    TIMEOUT * 3,
+  );
 });
