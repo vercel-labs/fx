@@ -304,7 +304,7 @@ pub fn InterruptRuntime(comptime App: type) type {
         /// instance's own.
         fn traceSubagentId(agent: *AppAgent) u64 {
             if (comptime !@hasField(AppAgent, "child_run")) return 0;
-            const run = agent.child_run orelse return 0;
+            const run = if (agent.child_run) |*current| current else return 0;
             return run.subagent_id;
         }
 

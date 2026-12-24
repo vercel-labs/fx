@@ -1475,8 +1475,20 @@ fn refreshFxLoginCredentialSteps(
             return error.FxLoginAccountChanged;
         }
     }
+    const old_login = mutation.oldLoginCheck(session);
+    if (old_login.use == .changed) {
+        step.* = .account;
+        sign_in_trace.record(.refresh, true, "mode={t} outcome=old_login_changed step=account", .{mode});
+        return error.OldFxLoginChanged;
+    }
     if (expected_team) |expected| {
-        if (!teamMatchesExpected(session.team_id, session.team_slug, expected)) {
+        const effective_team_matches = if (old_login.keep_team) |*kept| blk: {
+            if (kept.id == null and kept.slug == null) break :blk false;
+            const kept_id = if (kept.id) |*value| value.slice() else null;
+            const kept_slug = if (kept.slug) |*value| value.slice() else null;
+            break :blk teamMatchesExpected(kept_id, kept_slug, expected);
+        } else teamMatchesExpected(session.team_id, session.team_slug, expected);
+        if (!effective_team_matches) {
             step.* = .account;
             sign_in_trace.record(.refresh, true, "mode={t} outcome=team_changed step=account", .{mode});
             return error.CredentialAuthorityChanged;
@@ -1487,13 +1499,8 @@ fn refreshFxLoginCredentialSteps(
     // The issuer's userinfo endpoint, from the discovery a renewal makes.
     var userinfo: UserInfoEndpoint = .{};
     defer userinfo.deinit(alloc);
-    const old_login = mutation.oldLoginCheck(session);
     switch (old_login.use) {
-        .use => {},
-        .changed => {
-            sign_in_trace.record(.refresh, true, "mode={t} outcome=old_login_changed step=account", .{mode});
-            return error.OldFxLoginChanged;
-        },
+        .use, .changed => {},
         .verify => if (!old_login.learn) {
             step.* = .account;
             if (session.expired(io_mod.milliTimestamp())) {
@@ -4292,6 +4299,59 @@ test "a refused account check renews once and checks again, also on a plain read
     try std.testing.expectEqualStrings("rotated-access", credential.token);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
     try std.testing.expectEqual(@as(usize, 2), issuer.token_calls);
+}
+
+test "refreshFxLoginCredentialWith checks old_login before expected_team when an older fx moves auth.json" {
+    const alloc = std.testing.allocator;
+    // 1. Unlearned legacy binding whose auth.json moves to team_b reports OldFxLoginChanged with 0 issuer calls.
+    {
+        var fixture = try installOldFxRecord(alloc, "team_a");
+        defer fixture.deinit();
+        try writeOldFxRecord(&fixture, "init-access", "init-refresh", "team_a");
+        var binding: oauth_session.RouteBinding = .init();
+        var initial = (try loadFxLoginCredentialWith(alloc, oauth_transport.unavailable_provider, &binding)).?;
+        defer initial.deinit(alloc);
+        try writeOldFxRecord(&fixture, "other-access", "other-refresh", "team_b");
+        var issuer: OldLoginIssuer = .{};
+        try std.testing.expectError(
+            error.OldFxLoginChanged,
+            refreshFxLoginCredentialWith(alloc, issuer.provider(), null, "team_a", initial.token, true, &binding),
+        );
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    }
+    // 2. Learned legacy binding moved to team_b for the same account keeps team_a; wrong expected_team fails closed with 0 calls.
+    {
+        var fixture = try installOldFxRecord(alloc, "team_a");
+        defer fixture.deinit();
+        var binding: oauth_session.RouteBinding = .init();
+        var issuer: OldLoginIssuer = .{};
+        try learnOldAccount(&issuer, &binding);
+        try writeOldFxRecord(&fixture, "team-b-access", "team-b-refresh", "team_b");
+        const calls_before = issuer.token_calls;
+        try std.testing.expectError(
+            error.CredentialAuthorityChanged,
+            refreshFxLoginCredentialWith(alloc, issuer.provider(), null, "team_c", "stale", true, &binding),
+        );
+        try std.testing.expectEqual(calls_before, issuer.token_calls);
+
+        var credential = (try refreshFxLoginCredentialWith(alloc, issuer.provider(), null, "team_a", "stale", true, &binding)).?;
+        defer credential.deinit(alloc);
+        try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
+    }
+    // 3. Learned legacy binding moved to team_b for another account reports OldFxLoginChanged.
+    {
+        var fixture = try installOldFxRecord(alloc, "team_a");
+        defer fixture.deinit();
+        var binding: oauth_session.RouteBinding = .init();
+        var issuer: OldLoginIssuer = .{};
+        try learnOldAccount(&issuer, &binding);
+        try writeOldFxRecord(&fixture, "y-access", "y-refresh", "team_b");
+        issuer.account = "user_y";
+        try std.testing.expectError(
+            error.OldFxLoginChanged,
+            refreshFxLoginCredentialWith(alloc, issuer.provider(), null, "team_a", "stale", true, &binding),
+        );
+    }
 }
 
 test "a read after a 401 renews a token userinfo refuses, then keeps the chat's team" {
