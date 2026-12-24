@@ -643,6 +643,72 @@ describe("Google provider (Gemini API key)", () => {
       }, TIMEOUT * 2);
     }
 
+    test("in a random, cut, or split reply never crashes fx, leaks the key, or blames an image Google did not name", async () => {
+      const seed = 7496;
+      const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+      const messages = [
+        "Image input modality is not enabled for this model.", "Request contains an invalid argument.", "Invalid value for thinking_level: high",
+        "Input blocked: jailbreak.", "Das ging schief: \u4e16\u754c \u{1f680} \u0000\u001b[31m", "",
+      ];
+      const codes = ["invalid_request", "safety", "image_safety", "parameter_unknown", "something_new", 400, null];
+      const one = async (run: number) => {
+        // mulberry32, so a failing run repeats from its number.
+        let state = seed + run * 7919;
+        const random = (below: number) => {
+          state = (state + 0x6d2b79f5) | 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) % below;
+        };
+        const pick = <T,>(values: readonly T[]): T => values[random(values.length)]!;
+        let named = false;
+        const f = createGeminiFixture(() => {
+          const message = pick(messages);
+          named ||= message.startsWith("Image input");
+          const error = { code: pick(codes), message: `${message} ${TEST_API_KEY}` };
+          const http = random(2) === 0;
+          let bytes = Buffer.from(http ? JSON.stringify({ error }) : formatSse([
+            ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_random", status: "in_progress", object: "interaction", model: MODEL } }],
+            ...(random(2) ? [["error", { event_type: "error", error }] as SseEvent] : []),
+            ["step.start", { event_type: "step.start", index: 0, step: { type: pick(["model_output", "thought", "something_new"]) } }],
+            ["step.delta", { event_type: "step.delta", index: 0, delta: { type: pick(["text", "something_new"]), text: "\u4e16\u754c \u{1f680}" } }],
+            ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_random", status: pick(["completed", "failed", "something_new"]), errors: [error] } }],
+          ]));
+          if (random(2)) bytes = bytes.subarray(0, random(bytes.length + 1));
+          if (random(4) === 0) bytes[random(Math.max(1, bytes.length))] = random(256);
+          const sizes = [1, 2, 3, 7, 64, 1024];
+          const body = new ReadableStream({
+            start(controller) {
+              for (let at = 0; at < bytes.length;) {
+                const size = pick(sizes);
+                controller.enqueue(bytes.subarray(at, at + size));
+                at += size;
+              }
+              controller.close();
+            },
+          });
+          return new Response(body, { status: http ? pick([400, 404, 409, 413, 422]) : 200, headers: { "content-type": http ? "application/json" : "text/event-stream" } });
+        });
+        const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--image", image, "whats this ?"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+        const shown = result.stdout + result.stderr;
+        const saved = collectFilesRecursively(f.fxHome).map((path) => readFileSync(path, "latin1")).join("");
+        return {
+          run,
+          ended: result.code === 0 || result.code === 1,
+          crashed: /panic|Segmentation/.test(shown),
+          leaked: (shown + saved).includes(TEST_API_KEY),
+          blamed: !named && shown.includes(NAMED),
+          tooMany: f.requests.length > 4,
+        };
+      };
+      const good = { ended: true, crashed: false, leaked: false, blamed: false, tooMany: false };
+      for (let run = 0; run < 90; run += 3) {
+        for (const { run: number, ...outcome } of await Promise.all([one(run), one(run + 1), one(run + 2)])) {
+          expect({ number, ...outcome }).toEqual({ number, ...good });
+        }
+      }
+    }, TIMEOUT * 2);
+
     test("that Google calls too large goes again with fewer images", async () => {
       const f = createGeminiFixture((_request, index) => index === 0
         ? refused("invalid_request", "Request payload size exceeds the limit: 20971520 bytes.")()
