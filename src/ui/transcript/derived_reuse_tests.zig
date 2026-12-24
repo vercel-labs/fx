@@ -5,7 +5,6 @@ const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
-const resume_projection = @import("resume_projection.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const types = @import("../../core/shared/types.zig");
 
