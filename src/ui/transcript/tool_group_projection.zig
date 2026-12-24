@@ -320,7 +320,7 @@ fn stoppedQuestionRow(alloc: std.mem.Allocator, detail: ?*const ToolDetailRecord
     const record = detail orelse return null;
     if (record.outcome != .failed) return null;
     if (!record.stopped_question) {
-        if (!std.mem.eql(u8, record.result orelse return null, session_adapter.unfinished_tool_output)) return null;
+        if (!session_adapter.isUnfinishedToolOutput(record.result orelse return null)) return null;
     }
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
@@ -354,6 +354,12 @@ test "a question fx stopped before the person answered says so after a resume" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     try std.testing.expectEqualStrings("● Couldn't ask you · fx stopped", std.mem.trim(u8, text, "\n"));
+
+    // A session an earlier fx saved holds that fx's words for the answer.
+    details[0].result = @constCast("fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.");
+    const earlier = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(earlier);
+    try std.testing.expectEqualStrings("● Couldn't ask you · fx stopped", std.mem.trim(u8, earlier, "\n"));
 
     // A question that failed another way keeps core's row.
     details[0].result = @constCast("{\"error\":\"no terminal to ask in\"}");
@@ -6506,7 +6512,7 @@ fn mcpResultServer(scratch: std.mem.Allocator, record: *const ToolDetailRecord) 
 
 pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolDetailRecord) void {
     const res = detail.result orelse return;
-    if (std.mem.eql(u8, res, session_adapter.unfinished_tool_output)) {
+    if (session_adapter.isUnfinishedToolOutput(res)) {
         detail.stopped_question = true;
     }
     if (toolbox.isCall(detail.tool_name)) detail.toolbox_entry = toolbox.resultKind(res) orelse detail.toolbox_entry;
