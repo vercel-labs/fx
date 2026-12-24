@@ -10,7 +10,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -222,6 +222,15 @@ export function evaluateExpectations(
   return checks;
 }
 
+/** A scenario file can come from someone else, so its files stay inside the workspace. */
+function workspaceFilePath(workspace: string, rel: string): string {
+  const path = resolve(workspace, rel);
+  if (!path.startsWith(workspace + sep)) {
+    throw new Error(`Workspace file ${JSON.stringify(rel)} is outside the workspace.`);
+  }
+  return path;
+}
+
 export async function runScenario(scenario: Scenario, opts: RunScenarioOptions = {}): Promise<ScenarioReport> {
   const mode = parseSandboxMode(opts.mode ?? scenario.defaultMode, "mode");
   if (mode === "live" && opts.confirmLive !== true) {
@@ -246,12 +255,6 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
   const traceLogPath = join(rootDir, "fx-trace.log");
   mkdirSync(ws, { recursive: true });
   mkdirSync(pkiDir, { recursive: true });
-
-  for (const [rel, content] of Object.entries(scenario.client.workspaceFiles ?? {})) {
-    const full = join(ws, rel);
-    mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, content, "utf8");
-  }
 
   let upstream: FakeUpstream | null = null;
   let proxy: ChaosProxy | null = null;
@@ -302,6 +305,14 @@ export async function runScenario(scenario: Scenario, opts: RunScenarioOptions =
   let savedTraceReport: string | null = null;
 
   try {
+    const workspaceFiles = Object.entries(scenario.client.workspaceFiles ?? {}).map(
+      ([rel, content]) => [workspaceFilePath(ws, rel), content] as const,
+    );
+    for (const [path, content] of workspaceFiles) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content, "utf8");
+    }
+
     if (mode === "fake-tls") {
       const pki = makeSandboxCa(pkiDir, ["ai-gateway.vercel.sh", "*.vercel.sh", "model.test"]);
       caPath = pki.caPath;

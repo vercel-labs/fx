@@ -99,23 +99,27 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
     }
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
-    const level = effort_fields(metadata, request.provider_options.reasoning);
+    var outbound = request;
+    if (outbound.provider_options.reasoning) |effort| {
+        if (effort.isDefault()) outbound.provider_options.reasoning = null;
+    }
+    const level = effort_fields(metadata, outbound.provider_options.reasoning);
     return switch (definition.protocol) {
-        .@"openai-chat-completions" => codec.build_request(alloc, request, .{
+        .@"openai-chat-completions" => codec.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .output_limit_field = if (metadata) |known| known.output_limit_field orelse .max_tokens else .max_tokens,
             .request_fields = request_fields,
             .effort_fields = level,
         }),
-        .@"openai-responses" => responses.build_request(alloc, request, .{
+        .@"openai-responses" => responses.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .request_fields = request_fields,
             .effort_fields = level,
             .include_reasoning = declares_efforts(metadata),
         }),
-        .@"anthropic-messages" => anthropic_messages.build_request(alloc, request, .{
+        .@"anthropic-messages" => anthropic_messages.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .request_fields = request_fields,
@@ -154,7 +158,7 @@ fn declares_efforts(metadata: ?definitions.ModelMetadata) bool {
 fn effort_fields(metadata: ?definitions.ModelMetadata, effort: ?types.ReasoningEffort) ?request_fragment.Fragment {
     const known = metadata orelse return null;
     const chosen = effort orelse return null;
-    const level = known.effort(chosen.label()) orelse return null;
+    const level = known.effort(chosen.gatewayValue() orelse return null) orelse return null;
     return level.fields;
 }
 
@@ -202,6 +206,36 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
     defer alloc.free(stripped);
     try std.testing.expect(std.mem.find(u8, stripped, "reasoning_details") == null);
     try std.testing.expect(request.messages[0].provider_replay.?.parts_json.ptr == replay.parts_json.ptr);
+}
+
+test "chat completions adapter clears auto reasoning across all protocols" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{
+        \\  "chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "chathi":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"model_metadata":{"model":{"reasoning_efforts":{"high":{"reasoning_effort":"high"}}}}},
+        \\  "resp":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "anth":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}
+        \\}
+    );
+    defer registry.deinit(alloc);
+    const base: streams.RequestData = .{
+        .model = "model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+        .tool_choice = .none,
+        .provider_options = .{},
+    };
+    var auto_req = base;
+    auto_req.provider_options.reasoning = types.ReasoningEffort.auto;
+    for ([_][]const u8{ "chat", "chathi", "resp", "anth" }) |name| {
+        const def = registry.get(name).?;
+        const omitted = try build_for(def, alloc, base);
+        defer alloc.free(omitted);
+        const with_auto = try build_for(def, alloc, auto_req);
+        defer alloc.free(with_auto);
+        try std.testing.expectEqualStrings(omitted, with_auto);
+    }
+    try std.testing.expect(effort_fields(registry.get("chathi").?.metadata_for("model"), types.ReasoningEffort.auto) == null);
 }
 
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !streams.Result {

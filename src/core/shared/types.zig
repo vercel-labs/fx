@@ -912,6 +912,8 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ResponsesEventTooLarge", "reply too large to read" },
         .{ "InvalidProviderFinishReason", "unreadable reply" },
         .{ "GatewaySseEventTooLarge", "reply too large to read" },
+        .{ "GatewayStreamTooLarge", "reply too large to read" },
+        .{ "GatewayStreamRepetition", "repeated output" },
         .{ "OpenAICodexSseEventTooLarge", "reply too large to read" },
         .{ "XaiGrokSseEventTooLarge", "reply too large to read" },
         // Storage faults read as fx says them on startup and in ACP.

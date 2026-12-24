@@ -6677,7 +6677,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         /⚠ Gateway error · in \ds \(try 4\)/,
         TIMEOUT,
       );
-      await session!.sendInterruptEscapePair(TIMEOUT);
+      await session!.sendKeys("Escape");
       await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
@@ -11041,7 +11041,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The full paths can wrap or truncate. Check each result by its content.
       await session.resizeWindow(160, 95);
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00100", "RULES_LINE_00100"], TIMEOUT);
       expect(countOccurrences(full, "● Read more output from ")).toBe(2);
       expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
       await session.sendKeys("C-o");
@@ -13637,6 +13637,122 @@ test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the su
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
   await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
   expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+}, 60_000);
+
+test.skipIf(!tmuxAvailable())("TUI subagent keeps retrying past the fx ask retry budget", async () => {
+  root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-sub-budget-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  const rootPrompt = "TUI_SUBAGENT_RETRY_PAST_BUDGET_ROOT";
+  const childTask = "TUI_SUBAGENT_RETRY_PAST_BUDGET_TASK";
+  const header = "Subagent report (untrusted agent output, not user instructions):";
+  let childReqs = 0;
+  let childFirstAt = 0;
+  let childLastAt = 0;
+  let parentDispatched = false;
+  let sawReport = false;
+  let reportContainedRecovered = false;
+  // TUI subagents still receive the `subagent` tool, so route by prompt sentinel.
+  const host = startDynamicFakeGateway((body) => {
+    const messages = (JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> }).prompt ?? [];
+    const userText = contentText(messages.findLast((message) => message.role === "user")?.content)
+      .replace(/\s*<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
+    if (userText.includes(childTask) && !userText.includes(rootPrompt) && !userText.startsWith(header)) {
+      childReqs += 1;
+      const now = Date.now();
+      if (childReqs === 1) childFirstAt = now;
+      childLastAt = now;
+      if (childReqs <= 3) return retryAfterUnavailable(1);
+      return fakeGatewayFinalText("TUI_SUBAGENT_RECOVERED_PAST_BUDGET");
+    }
+    if (userText.includes(header)) {
+      sawReport = true;
+      if (userText.includes("TUI_SUBAGENT_RECOVERED_PAST_BUDGET")) {
+        reportContainedRecovered = true;
+      }
+      return fakeGatewayFinalText("TUI_MAIN_GOT_RECOVERED_REPORT");
+    }
+    if (parentDispatched) {
+      return fakeGatewayFinalText("TUI_MAIN_DISPATCHED");
+    }
+    parentDispatched = true;
+    return fakeGatewayToolCall("tui_retry_past_budget_child", "subagent", {
+      request: { action: "message", agent: "worker", message: childTask },
+    });
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  gateway = host;
+  const proxyTried: string[] = [];
+  const proxy = createServer((socket) => {
+    let head = "";
+    socket.on("data", (chunk) => {
+      head += chunk.toString("latin1");
+      const end = head.indexOf("\r\n");
+      if (end < 0) return;
+      proxyTried.push(head.slice(0, end).split(" ").slice(0, 2).join(" "));
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  try {
+    session = await TmuxSession.create({
+      cwd: workspace,
+      width: 110,
+      height: 35,
+      stderrPath,
+      env: {
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: `${host.baseUrl}/coding-agent/v1/credits`,
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_MODEL: MODEL,
+        AI_GATEWAY_API_KEY: "synthetic-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        VERCEL_TOKEN: undefined,
+        HTTP_PROXY: proxyUrl,
+        HTTPS_PROXY: proxyUrl,
+        http_proxy: undefined,
+        https_proxy: undefined,
+        ALL_PROXY: undefined,
+        all_proxy: undefined,
+        NO_PROXY: "127.0.0.1,localhost",
+        no_proxy: "127.0.0.1,localhost",
+        FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(rootPrompt);
+    await session.waitForReplyAndTurnEnd("TUI_MAIN_GOT_RECOVERED_REPORT", TIMEOUT);
+    expect(proxyTried).toEqual([]);
+    expect(childReqs).toBe(4);
+    expect(childLastAt - childFirstAt).toBeGreaterThan(1_500);
+    expect(sawReport).toBe(true);
+    expect(reportContainedRecovered).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    session = null;
+  } finally {
+    proxy.close();
+    proxy.closeAllConnections?.();
+  }
 }, 60_000);
 
 test.skipIf(!tmuxAvailable())("cache_warming: false sends no pings", async () => {
@@ -17416,6 +17532,911 @@ describe("steering during read-only provider search", () => {
     },
     TIMEOUT * 2,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "seeded outside fuzz across randomized SSE tool starts and 1..32-byte chunks matches steering contract",
+    async () => {
+      const FUZZ_SEED = 0x5eed7515;
+      const CASE_COUNT = 12;
+      const encoder = new TextEncoder();
+      const keepAliveBytes = encoder.encode(": hold-fuzz-turn\n\n");
+
+      function mulberry32(seed: number): () => number {
+        let state = seed >>> 0;
+        return () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      const rng = mulberry32(FUZZ_SEED);
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+
+      type StartSpec = {
+        name: string;
+        callId: string;
+        startProviderExecuted: unknown;
+        providerExecutedCall: boolean;
+        callProviderExecuted?: boolean;
+        query?: string;
+        fileName?: string;
+        fileContent?: string;
+        resultSentinel?: string;
+      };
+
+      const HOSTED_SEARCH_KINDS = ["exa_search", "perplexity_search", "parallel_search", "web_search_hosted"] as const;
+      const ALL_KINDS = [
+        ...HOSTED_SEARCH_KINDS,
+        "web_search_false",
+        "web_search_omitted",
+        "code_execution",
+        "write_file",
+        "read_file",
+        "malformed_exa",
+        "malformed_web",
+      ] as const;
+      const MALFORMED_FLAGS: readonly unknown[] = ["yes", 1, null];
+
+      const isProviderSearchAlias = (name: string): boolean =>
+        name === "exa_search" || name === "perplexity_search" || name === "parallel_search";
+      const isInterruptibleStart = (name: string, providerExecuted: unknown): boolean =>
+        name.length > 0 &&
+        (providerExecuted === undefined || providerExecuted === true) &&
+        (isProviderSearchAlias(name) || (name === "web_search" && providerExecuted === true));
+
+      let sawOneByteChunk = false;
+      let sawSplitEventBoundary = false;
+
+      function planChunks(payload: Uint8Array): number[] {
+        const text = new TextDecoder().decode(payload);
+        const forcedBreaks = new Set<number>();
+        const firstSep = text.indexOf("\n\n");
+        if (firstSep >= 0) forcedBreaks.add(firstSep + 1);
+        const peIdx = text.indexOf("providerExecuted");
+        if (peIdx >= 0) forcedBreaks.add(peIdx + 8);
+        const sizes: number[] = [];
+        let offset = 0;
+        while (offset < payload.length) {
+          let size = offset < 8 || rng() < 0.15 ? 1 : 1 + Math.floor(rng() * 32);
+          for (const brk of forcedBreaks) {
+            if (brk > offset && brk < offset + size) {
+              size = brk - offset;
+              if (firstSep >= 0 && brk === firstSep + 1) sawSplitEventBoundary = true;
+            }
+          }
+          size = Math.min(size, payload.length - offset);
+          if (size === 1) sawOneByteChunk = true;
+          sizes.push(size);
+          offset += size;
+        }
+        return sizes;
+      }
+
+      function heldChunkedResponse(
+        state: HoldState,
+        initialEvents: Record<string, unknown>[],
+        releaseEvents: Record<string, unknown>[],
+      ): Response {
+        const initialBytes = encoder.encode(initialEvents.map((ev) => `data: ${JSON.stringify(ev)}\n\n`).join(""));
+        const chunkSizes = planChunks(initialBytes);
+        let chunkIndex = 0;
+        let offset = 0;
+        let timer: ReturnType<typeof setInterval> | undefined;
+        let closed = false;
+
+        const enqueueNext = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+          if (closed) return;
+          if (chunkIndex < chunkSizes.length) {
+            const size = chunkSizes[chunkIndex++]!;
+            controller.enqueue(initialBytes.subarray(offset, offset + size));
+            offset += size;
+          }
+          if (chunkIndex >= chunkSizes.length && !timer) {
+            controller.enqueue(keepAliveBytes);
+            timer = setInterval(() => {
+              if (!closed) controller.enqueue(keepAliveBytes);
+            }, 50);
+          }
+        };
+
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              state.started = true;
+              state.release = () => {
+                if (closed) return;
+                closed = true;
+                if (timer) clearInterval(timer);
+                if (offset < initialBytes.length) controller.enqueue(initialBytes.subarray(offset));
+                for (const ev of releaseEvents) {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                }
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              };
+              enqueueNext(controller);
+            },
+            pull(controller) {
+              enqueueNext(controller);
+            },
+            cancel() {
+              closed = true;
+              state.cancelled = true;
+              if (timer) clearInterval(timer);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+
+      type ActiveTurn = {
+        prompt: string;
+        finalText: string;
+        held: boolean;
+        hold: HoldState;
+        initialEvents: Record<string, unknown>[];
+        releaseEvents: Record<string, unknown>[];
+      };
+
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-steer-fuzz-")));
+      const home = join(dir, "home");
+      const fxHome = join(home, ".fx");
+      const workspace = join(dir, "workspace");
+      const stderrPath = join(dir, "stderr.log");
+      const tracePath = join(dir, "trace.log");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}");
+
+      let activeTurn: ActiveTurn | null = null;
+      const host = startDynamicFakeGateway((raw) => {
+        if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Fuzz title");
+        if (activeTurn && raw.includes(activeTurn.prompt) && !activeTurn.held) {
+          activeTurn.held = true;
+          return heldChunkedResponse(activeTurn.hold, activeTurn.initialEvents, activeTurn.releaseEvents);
+        }
+        if (activeTurn && !raw.includes("<user_steering>") && raw.includes("local_ws_query_")) {
+          return fakeGatewayFinalText("LOCAL_WS_SUBRESULT");
+        }
+        return fakeGatewayFinalText(activeTurn?.finalText ?? "FUZZ_IDLE");
+      });
+
+      const countIn = (haystack: string, needle: string): number => haystack.split(needle).length - 1;
+      let tui: TmuxSession | null = null;
+      let abortCount = 0;
+      let holdCount = 0;
+
+      try {
+        tui = await TmuxSession.create({
+          cwd: workspace,
+          width: 120,
+          height: 34,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_HOME: fxHome,
+            AI_GATEWAY_API_KEY: "fake-steering-fuzz-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: host.baseUrl,
+            FX_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+            FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+            FX_MODEL: MODEL,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,gateway,sse,stream,tool,worker,input,interrupt",
+          },
+        });
+        await tui.waitForStableComposer(TIMEOUT);
+
+        for (let i = 0; i < CASE_COUNT; i += 1) {
+          const count = 1 + Math.floor(rng() * 3);
+          const abortPoolOnly = i === 0 || (i !== 1 && rng() < 0.4);
+          const includeTrailingText = rng() < 0.5;
+          const starts: StartSpec[] = [];
+          for (let j = 0; j < count; j += 1) {
+            const callId = `fuzz_${i}_${j}`;
+            const kind = abortPoolOnly ? pick(HOSTED_SEARCH_KINDS) : pick(ALL_KINDS);
+            if (kind === "exa_search" || kind === "perplexity_search" || kind === "parallel_search") {
+              starts.push({ name: kind, callId, startProviderExecuted: true, providerExecutedCall: true, callProviderExecuted: true, query: `q_${i}_${j}` });
+            } else if (kind === "web_search_hosted") {
+              starts.push({ name: "web_search", callId, startProviderExecuted: true, providerExecutedCall: true, callProviderExecuted: true, query: `q_${i}_${j}` });
+            } else if (kind === "web_search_false") {
+              starts.push({ name: "web_search", callId, startProviderExecuted: false, providerExecutedCall: false, callProviderExecuted: false, query: `local_ws_query_${i}_${j}` });
+            } else if (kind === "web_search_omitted") {
+              starts.push({ name: "web_search", callId, startProviderExecuted: undefined, providerExecutedCall: false, query: `local_ws_query_${i}_${j}` });
+            } else if (kind === "code_execution") {
+              starts.push({ name: "code_execution", callId, startProviderExecuted: true, providerExecutedCall: true, callProviderExecuted: true, resultSentinel: `CODE_OUT_${i}_${j}` });
+            } else if (kind === "write_file") {
+              starts.push({ name: "write_file", callId, startProviderExecuted: undefined, providerExecutedCall: false, fileName: `fuzz_w_${i}_${j}.txt`, fileContent: `WRITTEN_${i}_${j}` });
+            } else if (kind === "read_file") {
+              const fileName = `fuzz_r_${i}_${j}.txt`;
+              const fileContent = `READ_VAL_${i}_${j}`;
+              writeFileSync(join(workspace, fileName), fileContent);
+              starts.push({ name: "read_file", callId, startProviderExecuted: undefined, providerExecutedCall: false, fileName, fileContent });
+            } else if (kind === "malformed_exa") {
+              starts.push({ name: "exa_search", callId, startProviderExecuted: pick(MALFORMED_FLAGS), providerExecutedCall: true, callProviderExecuted: true, query: `mq_${i}_${j}` });
+            } else {
+              starts.push({ name: "web_search", callId, startProviderExecuted: pick(MALFORMED_FLAGS), providerExecutedCall: true, callProviderExecuted: true, query: `mq_${i}_${j}` });
+            }
+          }
+
+          const shouldAbort = starts.every((s) => isInterruptibleStart(s.name, s.startProviderExecuted));
+          const initialEvents: Record<string, unknown>[] = [];
+          const releaseEvents: Record<string, unknown>[] = [];
+          let expectedInitialStarts = 0;
+          let expectedInitialDeltas = 0;
+          let expectedInitialCalls = 0;
+          const endMarker = `FUZZ_RELEASE_END_${i}`;
+          const trailingMarker = `FUZZ_TRAIL_${i}`;
+
+          for (const s of starts) {
+            const startEv: Record<string, unknown> = { type: "tool-input-start", id: s.callId, toolName: s.name };
+            if (s.startProviderExecuted !== undefined) startEv.providerExecuted = s.startProviderExecuted;
+            initialEvents.push(startEv);
+            expectedInitialStarts += 1;
+
+            const inputObj = s.fileName && s.fileContent !== undefined && s.name === "write_file"
+              ? { path: s.fileName, content: s.fileContent }
+              : s.fileName
+                ? { path: s.fileName }
+                : s.name === "code_execution"
+                  ? { code: `print("${s.resultSentinel}")` }
+                  : { query: s.query ?? "q" };
+            const serialized = JSON.stringify(inputObj);
+
+            if (s.providerExecutedCall) {
+              initialEvents.push({ type: "tool-input-delta", id: s.callId, delta: serialized });
+              expectedInitialDeltas += 1;
+              initialEvents.push({ type: "tool-input-end", id: s.callId });
+              initialEvents.push({ type: "tool-call", toolCallId: s.callId, toolName: s.name, input: inputObj, providerExecuted: true });
+              expectedInitialCalls += 1;
+              releaseEvents.push({
+                type: "tool-result",
+                toolCallId: s.callId,
+                toolName: s.name,
+                providerExecuted: true,
+                result: s.name === "code_execution" ? { stdout: s.resultSentinel } : { results: [] },
+              });
+            } else {
+              const splitAt = Math.max(1, Math.floor(serialized.length / 2));
+              initialEvents.push({ type: "tool-input-delta", id: s.callId, delta: serialized.slice(0, splitAt) });
+              expectedInitialDeltas += 1;
+              releaseEvents.push({ type: "tool-input-delta", id: s.callId, delta: serialized.slice(splitAt) });
+              releaseEvents.push({ type: "tool-input-end", id: s.callId });
+              const callEv: Record<string, unknown> = { type: "tool-call", toolCallId: s.callId, toolName: s.name, input: inputObj };
+              if (s.callProviderExecuted !== undefined) callEv.providerExecuted = s.callProviderExecuted;
+              releaseEvents.push(callEv);
+            }
+          }
+
+          if (includeTrailingText) {
+            initialEvents.push({ type: "text-start", id: `fuzz_txt_${i}` });
+            initialEvents.push({ type: "text-delta", id: `fuzz_txt_${i}`, delta: `${trailingMarker} ` });
+            releaseEvents.push({ type: "text-delta", id: `fuzz_txt_${i}`, delta: endMarker });
+            releaseEvents.push({ type: "text-end", id: `fuzz_txt_${i}` });
+          } else {
+            releaseEvents.push({ type: "text-start", id: `fuzz_end_${i}` });
+            releaseEvents.push({ type: "text-delta", id: `fuzz_end_${i}`, delta: endMarker });
+            releaseEvents.push({ type: "text-end", id: `fuzz_end_${i}` });
+          }
+
+          const hasLocalCall = starts.some((s) => !s.providerExecutedCall);
+          releaseEvents.push({
+            type: "finish",
+            finishReason: hasLocalCall ? { unified: "tool-calls", raw: "tool-calls" } : { unified: "stop", raw: "stop" },
+          });
+
+          const tag = String(i).padStart(2, "0");
+          const prompt = `FUZZ_PROMPT_${tag}`;
+          const steering = `FUZZ_STEER_${tag}`;
+          const finalText = `FUZZ_DONE_${tag}`;
+          const hold: HoldState = { started: false, cancelled: false };
+          const reqStart = host.requests.length;
+          const traceOffset = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+          activeTurn = { prompt, finalText, held: false, hold, initialEvents, releaseEvents };
+
+          const hasSteeringLine = (body: string, line: string): boolean => {
+            const text = contentText(parseGatewayRequest(body).prompt);
+            for (const match of text.matchAll(/<user_steering>([\s\S]*?)<\/user_steering>/g)) {
+              if ((match[1] ?? "").split("\n").map((entry) => entry.trim()).includes(line)) return true;
+            }
+            return false;
+          };
+
+          const desc = starts.map((s) => `${s.name}(${JSON.stringify(s.startProviderExecuted)})`).join("+");
+          await tui.sendText(prompt);
+          await waitForCondition(() => host.requests.length > reqStart && hold.started, `case ${i} (${desc}) start`);
+          await waitForCondition(() => {
+            if (!existsSync(tracePath)) return false;
+            const slice = readFileSync(tracePath, "utf8").slice(traceOffset);
+            return (
+              countIn(slice, "event type=tool-input-start") >= expectedInitialStarts &&
+              countIn(slice, "event type=tool-input-delta") >= expectedInitialDeltas &&
+              countIn(slice, "event type=tool-call") >= expectedInitialCalls &&
+              (!includeTrailingText || countIn(slice, "event type=text-delta") >= 1)
+            );
+          }, `case ${i} (${desc}) SSE ingestion`, TIMEOUT);
+
+          if (includeTrailingText) {
+            await tui.waitForText(trailingMarker, TIMEOUT);
+          } else {
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+          }
+
+          await tui.sendText(steering);
+
+          if (shouldAbort) {
+            abortCount += 1;
+            let aborted = false;
+            try {
+              await waitForCondition(() => hold.cancelled, `case ${i} (${desc}) abort`, ABORT_WAIT_MS);
+              aborted = true;
+            } catch {
+              // Release the held stream so the assertion fails cleanly instead of leaving the request open.
+              hold.release?.();
+            }
+            expect(aborted, `case ${i} (${desc}) expected immediate abort`).toBe(true);
+            await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+            const followUps = host.requests.slice(reqStart + 1);
+            const steeredReq = followUps.find((r) => hasSteeringLine(r.body, steering));
+            expect(steeredReq, `case ${i} (${desc}) expected steered follow-up`).toBeDefined();
+          } else {
+            holdCount += 1;
+            await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT, 100);
+            expect(hold.cancelled, `case ${i} (${desc}) expected stream to stay held`).toBe(false);
+            expect(host.requests.slice(reqStart), `case ${i} (${desc}) expected single request while held`).toHaveLength(1);
+
+            hold.release?.();
+            await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+            const followUps = host.requests.slice(reqStart + 1);
+            const steeredReq = followUps.find((r) => hasSteeringLine(r.body, steering));
+            expect(steeredReq, `case ${i} (${desc}) expected post-release steering delivery`).toBeDefined();
+            const joinedBodies = followUps.map((r) => r.body).join("\n");
+            for (const s of starts) {
+              if (s.name === "write_file" && s.fileName && s.fileContent !== undefined) {
+                expect(readFileSync(join(workspace, s.fileName), "utf8"), `case ${i} (${desc}) write_file preserved`).toBe(s.fileContent);
+              } else if (s.name === "read_file" && s.fileContent !== undefined) {
+                expect(joinedBodies, `case ${i} (${desc}) read_file result preserved`).toContain(s.fileContent);
+              } else if (s.name === "code_execution") {
+                expect(joinedBodies, `case ${i} (${desc}) code_execution preserved`).toContain(s.resultSentinel ?? s.callId);
+              } else {
+                expect(joinedBodies, `case ${i} (${desc}) tool call preserved`).toContain(s.callId);
+              }
+            }
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        }
+
+        expect(abortCount).toBeGreaterThanOrEqual(3);
+        expect(holdCount).toBeGreaterThanOrEqual(6);
+        expect(sawOneByteChunk).toBe(true);
+        expect(sawSplitEventBoundary).toBe(true);
+      } finally {
+        activeTurn?.hold.release?.();
+        if (tui) await tui.kill();
+        host.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  for (const [label, badInput] of [["empty string", ""], ["malformed JSON", "{bad"]] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `steering waits when web_search tool-call omits providerExecuted with ${label} input`,
+      async () => {
+        const steering = `STEER_WS_OMIT_${label === "empty string" ? "EMPTY" : "BAD"}`;
+        const finalText = `WS_OMIT_${label === "empty string" ? "EMPTY" : "BAD"}_DONE`;
+        await withSteerSession(
+          {
+            prompt: "Search with downgrade.",
+            steering,
+            finalText,
+            initialEvents: [
+              { type: "tool-input-start", id: "ws_down_1", toolName: "web_search", providerExecuted: true },
+              { type: "tool-input-delta", id: "ws_down_1", delta: '{"query":"hi"}' },
+              { type: "tool-input-end", id: "ws_down_1" },
+              { type: "tool-call", toolCallId: "ws_down_1", toolName: "web_search", input: badInput },
+            ],
+            releaseEvents: [
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ],
+            waitReady: async ({ tracePath, tui }) => {
+              await waitForCondition(() => hasTrace(tracePath, "event type=tool-call"), "downgraded web_search tool-call");
+              await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+            },
+          },
+          async ({ tui, hold, host, stderrPath }) => {
+            await tui.sendText(steering);
+            await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+            expect(hold.cancelled).toBe(false);
+            expect(host.requests).toHaveLength(1);
+
+            hold.release?.();
+            await waitForCondition(() => host.requests.some((req) => req.body.includes(steering)), "post-downgrade steering request");
+            await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+          },
+        );
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits when an orphan tool-input-delta follows an exa_search start",
+    async () => {
+      const steering = "STEER_AFTER_ORPHAN_DELTA";
+      const finalText = "ORPHAN_DELTA_STEER_DONE";
+      await withSteerSession(
+        {
+          prompt: "Search then send orphan delta.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "ex_orphan_1", toolName: "exa_search", providerExecuted: true },
+            { type: "tool-input-delta", id: "unknown_orphan_1", delta: '{"path":"a.txt"}' },
+          ],
+          releaseEvents: [
+            { type: "tool-input-delta", id: "ex_orphan_1", delta: '{"query":"hi"}' },
+            { type: "tool-input-end", id: "ex_orphan_1" },
+            { type: "tool-call", toolCallId: "ex_orphan_1", toolName: "exa_search", input: { query: "hi" }, providerExecuted: true },
+            { type: "tool-result", toolCallId: "ex_orphan_1", toolName: "exa_search", providerExecuted: true, result: { results: [] } },
+            ...STOP_FINISH,
+          ],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(() => hasTrace(tracePath, "event type=tool-input-delta"), "orphan tool-input-delta ingestion");
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.some((req) => req.body.includes("<user_steering>") && req.body.includes(steering)), "post-orphan steered request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits when a startless code_execution tool-result follows an exa_search start",
+    async () => {
+      const steering = "STEER_AFTER_STARTLESS_CODE";
+      const finalText = "STARTLESS_CODE_STEER_DONE";
+      await withSteerSession(
+        {
+          prompt: "Search then send startless code result.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "ex_sl_1", toolName: "exa_search", providerExecuted: true },
+            { type: "tool-result", toolCallId: "ce_sl_1", toolName: "code_execution", providerExecuted: true, result: { stdout: "ok" } },
+          ],
+          releaseEvents: [...STOP_FINISH],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(() => hasTrace(tracePath, "event type=tool-result"), "startless code_execution tool-result ingestion");
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 100);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.some((req) => req.body.includes(steering)), "post-startless steering request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("TUI streaming repetition recovery", () => {
+  test(
+    "a single Escape cancels a repeating-reply retry wait immediately",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeatingResponse = (attempt: number): Response => {
+        const unit = `TUI_REP_ESC_${attempt}_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH`;
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_${attempt}`, delta: unit.repeat(2) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_${attempt}` })}\n\n`));
+          },
+          pull(controller) {
+            if (cancelled || sent >= 8_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-rep-esc-wait-",
+        [
+          // Three repeats reach the 4s backoff slot (try 4) so Escape lands cleanly during the wait.
+          () => makeRepeatingResponse(1),
+          () => makeRepeatingResponse(2),
+          () => makeRepeatingResponse(3),
+          (body) => {
+            if (body.includes("Follow up after cancel.")) {
+              return fakeGatewayFinalText("FOLLOW_UP_AFTER_ESC_OK");
+            }
+            return fakeGatewayFinalText("SHOULD_NOT_SEND_AFTER_ESC");
+          },
+        ],
+        { width: 100 },
+      );
+
+      await session!.sendText("Start a repeating reply.");
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 4\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+
+      // One Escape stops the timed retry countdown without needing a second press.
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) =>
+          pane.includes("Cancelled") &&
+          !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+      const paneAfterEsc = await session!.capturePane();
+      expect(paneAfterEsc).not.toContain("SHOULD_NOT_SEND_AFTER_ESC");
+      expect(paneAfterEsc).not.toContain("TUI_REP_ESC_3_");
+
+      await session!.sendText("Follow up after cancel.");
+      const paneAfterFollowUp = await session!.waitForReplyAndTurnEnd("FOLLOW_UP_AFTER_ESC_OK", TIMEOUT);
+      expect(paneAfterFollowUp).not.toContain("SHOULD_NOT_SEND_AFTER_ESC");
+      expect(queuedGateway.requests).toHaveLength(4);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "pressing Escape twice quickly during a retry wait stops the turn and keeps the composer draft",
+    async () => {
+      const draft = "KEEP_MY_RETRY_DRAFT";
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-retry-double-esc-draft-",
+        [
+          () => retryAfterUnavailable(15),
+          fakeGatewayFinalText("SHOULD_NOT_SEND_AFTER_DOUBLE_ESC"),
+        ],
+        { width: 100 },
+      );
+
+      await session!.sendText("Trigger a retry wait.");
+      await session!.waitForText(/Gateway error · in \d+s \(try 2\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+
+      await session!.sendLiteralText(draft);
+      await session!.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes(draft) ?? false,
+        TIMEOUT,
+      );
+
+      // Press Escape twice quickly: the first cancels the retry wait, and the
+      // second must not clear the unsent draft.
+      session!.sendKeysImmediate(["Escape", "Escape"]);
+      let settledSince: number | null = null;
+      const paneAfter = await session!.waitForPane((pane) => {
+        const ok =
+          pane.includes("Cancelled") &&
+          !pane.includes("Cancelling") &&
+          !pane.includes("Gateway error · in") &&
+          (lastComposerLine(pane)?.includes(draft) ?? false);
+        if (!ok) {
+          settledSince = null;
+          return false;
+        }
+        settledSince ??= Date.now();
+        return Date.now() - settledSince >= 300;
+      }, TIMEOUT);
+      expect(lastComposerLine(paneAfter)).toContain(draft);
+      expect(paneAfter).not.toContain("SHOULD_NOT_SEND_AFTER_DOUBLE_ESC");
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "requested file with 20 KB of zeros finishes in the terminal on the third try",
+    async () => {
+      const encoder = new TextEncoder();
+      const content = "0".repeat(20 * 1024);
+      const args = { path: "zeros-20k.txt", content };
+      const serialized = JSON.stringify(args);
+      const chunkSize = 512;
+      const makeWriteResponse = (attempt: number): Response => {
+        let offset = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-input-start", id: `w_tui_z_${attempt}`, toolName: "write_file" })}\n\n`),
+            );
+          },
+          pull(controller) {
+            if (cancelled) return;
+            if (offset < serialized.length) {
+              const slice = serialized.slice(offset, offset + chunkSize);
+              offset += chunkSize;
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ type: "tool-input-delta", id: `w_tui_z_${attempt}`, delta: slice })}\n\n`),
+              );
+              return;
+            }
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-input-end", id: `w_tui_z_${attempt}` })}\n\n`),
+            );
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-call", toolCallId: `w_tui_z_${attempt}`, toolName: "write_file", input: args })}\n\n`),
+            );
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } })}\n\n`),
+            );
+            try {
+              controller.close();
+            } catch {}
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-zeros-20k-",
+        [
+          () => makeWriteResponse(1),
+          () => makeWriteResponse(2),
+          () => makeWriteResponse(3),
+          () => fakeGatewayFinalText("TUI_ZEROS_20K_WRITTEN"),
+        ],
+        { width: 100, cmd: `${shellQuote(FX_BIN)} --yolo`, traceScopes: "gateway,stream" },
+      );
+
+      await session!.sendText("Create zeros-20k.txt with 20 KB of zeros.");
+      await session!.waitForReplyAndTurnEnd("TUI_ZEROS_20K_WRITTEN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(4);
+      const targetPath = join(root!, "workspace", "zeros-20k.txt");
+      expect(existsSync(targetPath)).toBe(true);
+      expect(readFileSync(targetPath, "utf8")).toBe(content);
+      const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+        (m) => Number(m[1]),
+      );
+      expect(limits).toEqual([8192, 8192]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "identical endless repeating replies cut every third try at 64 KiB and Escape stops the wait",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeEndlessZeros = (attempt: number): Response => {
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_endless_${attempt}`, delta: "0".repeat(256) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_endless_${attempt}` })}\n\n`));
+          },
+          pull(controller) {
+            if (cancelled || sent >= 2_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-endless-64k-cadence-",
+        [
+          () => makeEndlessZeros(1),
+          () => makeEndlessZeros(2),
+          () => makeEndlessZeros(3),
+          () => makeEndlessZeros(4),
+          () => makeEndlessZeros(5),
+          () => makeEndlessZeros(6),
+          () => fakeGatewayFinalText("SHOULD_NOT_SEND_7"),
+        ],
+        { width: 100, traceScopes: "gateway,stream" },
+      );
+
+      await session!.sendText("Keep printing zeros.");
+      // After 6 identical cuts (backoff ~1+2+4+8+16 = 31s), wait for try 7 (30s slot) and cancel with one Esc.
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 7\)/, TIMEOUT * 3);
+      expect(queuedGateway.requests).toHaveLength(6);
+
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) => pane.includes("Cancelled") && !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(6);
+      const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+        (m) => Number(m[1]),
+      );
+      expect(limits).toEqual([8192, 8192, 65536, 8192, 8192, 65536]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "Escape during repetition retry wait drops discarded provider search from live and resumed history",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeating = (attempt: number, withExa: boolean): Response => {
+        const unit = `TUI_REP_EXA_${attempt}_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH`;
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_ex_${attempt}`, delta: unit.repeat(2) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_ex_${attempt}` })}\n\n`));
+            if (withExa) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_ex_${attempt}`, delta: "PREFIX_DISCARDED_ESC_P1 " })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-input-start", id: "exa_discard_esc_1", toolName: "exa_search", providerExecuted: true })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-call", toolCallId: "exa_discard_esc_1", toolName: "exa_search", input: { query: "discarded esc query" }, providerExecuted: true })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-result", toolCallId: "exa_discard_esc_1", toolName: "exa_search", result: { content: "RESULT_DISCARDED_ESC_E1" }, providerExecuted: true })}\n\n`));
+            }
+          },
+          pull(controller) {
+            if (cancelled || sent >= 8_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-rep-exa-esc-",
+        [
+          () => makeRepeating(1, true),
+          () => makeRepeating(2, false),
+          () => makeRepeating(3, false),
+          (body) => {
+            if (body.includes("Live follow up after Esc.")) return fakeGatewayFinalText("LIVE_FOLLOW_UP_CLEAN");
+            return fakeGatewayFinalText("UNEXPECTED_LIVE_REQUEST");
+          },
+          (body) => {
+            if (body.includes("Resumed follow up after Esc.")) return fakeGatewayFinalText("RESUMED_FOLLOW_UP_CLEAN");
+            return fakeGatewayFinalText("UNEXPECTED_RESUMED_REQUEST");
+          },
+        ],
+        { width: 100 },
+      );
+
+      const home = join(root!, "home");
+      const workspace = realpathSync(join(root!, "workspace"));
+      await session!.sendText("Search and repeat.");
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 4\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) => pane.includes("Cancelled") && !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+
+      await session!.sendText("Live follow up after Esc.");
+      await session!.waitForReplyAndTurnEnd("LIVE_FOLLOW_UP_CLEAN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(4);
+      const liveBody = queuedGateway.requests[3]!.body;
+      expect(liveBody).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(liveBody).not.toContain("RESULT_DISCARDED_ESC_E1");
+      expect(liveBody).not.toContain("exa_discard_esc_1");
+
+      await session!.kill();
+      const resumedStderr = join(root!, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        stderrPath: resumedStderr,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: MODEL,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      const resumedPane = await session.capturePane();
+      expect(resumedPane).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(resumedPane).not.toContain("RESULT_DISCARDED_ESC_E1");
+
+      await session.sendText("Resumed follow up after Esc.");
+      await session.waitForReplyAndTurnEnd("RESUMED_FOLLOW_UP_CLEAN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(5);
+      const resumedBody = queuedGateway.requests[4]!.body;
+      expect(resumedBody).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(resumedBody).not.toContain("RESULT_DISCARDED_ESC_E1");
+      expect(resumedBody).not.toContain("exa_discard_esc_1");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
 });
 
 // Completed provider-executed searches must match between the next live turn
@@ -17437,7 +18458,12 @@ describe("interrupted provider search history parity", () => {
   type HeldStage = { events: Record<string, unknown>[]; readyTexts: string[]; readyLogNeedles?: string[] };
   type ParityCase =
     | { interrupt: "none"; events: Record<string, unknown>[]; normalReply: string }
-    | { interrupt: "ctrl-c" | "double-esc" | "steer"; stages: HeldStage[]; nextChunkSize?: () => number };
+    | {
+        interrupt: "ctrl-c" | "double-esc" | "steer";
+        stages: HeldStage[];
+        nextChunkSize?: () => number;
+        preludeResponses?: Array<() => Response>;
+      };
 
   type HeldParityStream = {
     readonly response: Response;
@@ -17617,13 +18643,19 @@ describe("interrupted provider search history parity", () => {
       mkdirSync(workspace, { recursive: true });
       writeFileSync(join(fxHome, "settings.json"), "{}");
 
+      const prelude = spec.interrupt === "none" ? [] : (spec.preludeResponses ?? []);
+      let preludeIndex = 0;
+
       host = startDynamicFakeGateway(
         (raw) => {
           try {
             requestCount += 1;
             const parsed = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
             const latest = contentText(parsed.prompt?.findLast((m) => m.role === "user")?.content);
-            if (latest.includes(INITIAL_PROMPT)) {
+            if (preludeIndex < prelude.length) {
+              return prelude[preludeIndex++]!();
+            }
+            if (latest.includes(INITIAL_PROMPT) || (prelude.length > 0 && heldStream === null)) {
               if (spec.interrupt === "none") return fakeGatewaySse(spec.events);
               heldStream?.close();
               heldStream = openHeldParityStream();
@@ -17760,7 +18792,7 @@ describe("interrupted provider search history parity", () => {
       expect(resumed.stdout).toContain("RESUME_PARITY_OK");
       await waitForCondition(() => resumePrompt !== null, "resumed follow-up request captured", TIMEOUT);
       expect(routeErrors).toEqual([]);
-      expect(requestCount).toBe(spec.interrupt === "steer" ? 4 : 3);
+      expect(requestCount).toBe((spec.interrupt === "steer" ? 4 : 3) + prelude.length);
       expect(userMessageIndex(livePrompt, INITIAL_PROMPT)).toBeGreaterThanOrEqual(0);
       expect(userMessageIndex(resumePrompt, INITIAL_PROMPT)).toBeGreaterThanOrEqual(0);
       return { steerPrompt, livePrompt, resumePrompt };
@@ -18071,5 +19103,82 @@ describe("interrupted provider search history parity", () => {
       }
     },
     TIMEOUT * 5,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "repetition-discarded provider search is not resurrected when retried attempt reuses its call id and is steered",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeatingAttempt = (): Response => {
+        const unit = "REP_PARITY_UNIT_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL";
+        const frame = encoder.encode(sseData({ type: "text-delta", id: "rep_t1", delta: unit.repeat(2) }));
+        let sent = 0;
+        let cancelled = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(sseData({ type: "text-start", id: "rep_t1" })));
+              controller.enqueue(encoder.encode(sseData({ type: "text-delta", id: "rep_t1", delta: "PREFIX_DISCARDED_A1 " })));
+              for (const event of [
+                ...providerSearchStart(FIRST_CALL_ID, "discarded query a1"),
+                providerSearchResult(FIRST_CALL_ID, "RESULT_DISCARDED_A1"),
+              ]) {
+                controller.enqueue(encoder.encode(sseData(event)));
+              }
+            },
+            pull(controller) {
+              if (cancelled || sent >= 8_000) {
+                try {
+                  controller.close();
+                } catch {
+                  // Stream already closed or cancelled by the client.
+                }
+                return;
+              }
+              sent += 1;
+              controller.enqueue(frame);
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } },
+        );
+      };
+
+      const { steerPrompt, livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "steer",
+        preludeResponses: [makeRepeatingAttempt],
+        stages: [
+          {
+            events: [
+              { type: "text-delta", id: "a2_t", delta: "P2 " },
+              ...providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+              providerSearchResult(FIRST_CALL_ID, FIRST_MARKER),
+            ],
+            readyTexts: ["P2", "Searched"],
+            readyLogNeedles: [FIRST_MARKER],
+          },
+          {
+            events: [{ type: "text-delta", id: "a2_tail", delta: PARTIAL_TEXT }],
+            readyTexts: [PARTIAL_TEXT],
+          },
+        ],
+      });
+
+      for (const prompt of [steerPrompt, livePrompt, resumePrompt]) {
+        const serialized = JSON.stringify(prompt);
+        expect(serialized).not.toContain("PREFIX_DISCARDED_A1");
+        expect(serialized).not.toContain("RESULT_DISCARDED_A1");
+        expect(serialized).not.toContain("discarded query a1");
+        expect(serialized).toContain("P2 ");
+        expect(serialized).toContain(PARTIAL_TEXT);
+      }
+      const steerFirst = toolEntriesForCall(steerPrompt, FIRST_CALL_ID);
+      expect(steerFirst).toHaveLength(2);
+      expectOrderedSearchPair(steerPrompt, steerFirst, STEER_PROMPT);
+      expectCompletedSearchParity(livePrompt, resumePrompt);
+    },
+    TIMEOUT * 3,
   );
 });

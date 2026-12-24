@@ -315,6 +315,18 @@ pub const TurnFinalizationGuard = struct {
         prepared.* = undefined;
     }
 
+    /// Frees and clears recorded searches and their saved prefixes after the
+    /// session log discards the open turn's running calls on a stream-guard
+    /// abort. Keeps `emitted_assistants`, which tracks committed `.assistant`
+    /// pieces still present in the turn log.
+    pub fn clearRecordedSearches(self: *TurnFinalizationGuard) void {
+        if (comptime !track_recorded_searches) return;
+        const alloc = self.lease_allocator;
+        for (self.recorded_searches.calls.items) |call| types.freeToolCall(alloc, call);
+        self.recorded_searches.calls.clearRetainingCapacity();
+        self.recorded_searches.clearPrefixes(alloc);
+    }
+
     /// Clears saved assistant prefixes when `execution` advances the emitted
     /// `.assistant` event count, matching session replay (`session_adapter.zig`).
     pub fn noteEmittedAssistants(self: *TurnFinalizationGuard, execution: types.ExecutionMemory) void {
