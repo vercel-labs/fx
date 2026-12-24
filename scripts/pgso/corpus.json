@@ -455,6 +455,18 @@
       ],
       "test_file": "tui-terminal-replies-composer.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-session-usage-sync",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-usage-sync.test.ts"
+      ],
+      "test_file": "session-usage-sync.test.ts",
+      "requires_tmux": false
     }
   ],
   "pr_ci_only_scenarios": [

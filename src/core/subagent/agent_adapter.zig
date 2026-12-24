@@ -741,6 +741,7 @@ fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.T
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .sync_session_log = if (context.turn.child != null) syncSessionLog else null,
         .turn_cancel = turn_cancel,
     };
 }
@@ -917,6 +918,24 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(lookups, fixture.lookups);
     try std.testing.expectEqual(@as(usize, 1), fixture.resolutions);
     try std.testing.expectEqual(@as(usize, 0), fixture.fetches);
+    // CLI/ACP subagents wire `sync_session_log` to `child.syncWritten()` (D126);
+    // hosted subagents with no child session leave it null.
+    const sync_fn = deps.sync_session_log orelse return error.TestUnexpectedResult;
+    try child.beginTurn();
+    try child.recordUsage(.{ .usage = .{ .input_tokens = 9 } });
+    const io = io_mod.getIo();
+    child.handle.inner.sync_mutex.lockUncancelable(io);
+    const before_sync = child.handle.inner.synced_seq;
+    child.handle.inner.sync_mutex.unlock(io);
+    try std.testing.expect(before_sync < child.last_seq);
+    try sync_fn(deps.ctx);
+    child.handle.inner.sync_mutex.lockUncancelable(io);
+    const after_sync = child.handle.inner.synced_seq;
+    child.handle.inner.sync_mutex.unlock(io);
+    try std.testing.expect(after_sync >= child.last_seq);
+    turn.child = null;
+    defer turn.child = child;
+    try std.testing.expect(runtimeDeps(&context, null).sync_session_log == null);
 }
 
 fn takeChildSteeringBoundary(
@@ -1360,6 +1379,11 @@ fn recordUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
     try child.recordUsage(reply);
+}
+
+fn syncSessionLog(raw: *anyopaque) anyerror!void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    try context.turn.child.?.syncWritten();
 }
 
 /// Saves a recovery status in the child's own log, as the root saves its
