@@ -17,7 +17,9 @@ import {
   rmSync,
   symlinkSync,
   truncateSync,
+  watch,
   writeFileSync,
+  type FSWatcher,
 } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -20203,6 +20205,374 @@ test("main's own quiet command gets the notice and no relay, since main has no p
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90_000);
+
+const FAST_RELAY_QUIET_MS = 400;
+const ACTIVE_RELAY_QUIET_MS = 500;
+
+function countTraceLines(tracePath: string, pattern: RegExp): number {
+  if (!existsSync(tracePath)) return 0;
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => pattern.test(line)).length;
+}
+
+/** Pair a shell run with a trailing `true` so the 10 s solo-run yield floor does
+ * not stretch `yieldTimeMs` in fast quiet-relay tests. */
+function pairedShellRun(callId: string, command: string, yieldTimeMs: number): Response {
+  return fakeGatewaySse([
+    {
+      type: "tool-call",
+      toolCallId: callId,
+      toolName: "shell",
+      input: { request: { action: "run", command, profile: "clean", yield_time_ms: yieldTimeMs } },
+    },
+    {
+      type: "tool-call",
+      toolCallId: `${callId}-trail`,
+      toolName: "shell",
+      input: { request: { action: "run", command: "true", profile: "clean" } },
+    },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function waitForFileCreated(dir: string, name: string, watchers: Set<FSWatcher>, signal: AbortSignal): Promise<void> {
+  const full = join(dir, name);
+  if (existsSync(full) || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      signal.removeEventListener("abort", finish);
+      watcher.close();
+      watchers.delete(watcher);
+      resolve();
+    };
+    const watcher = watch(dir, () => {
+      if (existsSync(full)) finish();
+    });
+    watchers.add(watcher);
+    signal.addEventListener("abort", finish, { once: true });
+    if (existsSync(full)) finish();
+  });
+}
+
+async function runIdleQuietRelayReportCase(report: "never" | "final" | "every_turn") {
+  const root = createFixtureRoot(`quiet-relay-${report}`);
+  const tracePath = join(root.root, "trace.log");
+  const marker = `QUIET-${report.toUpperCase()}-READY`;
+  const failures: string[] = [];
+  let resolveMainWaitIssued!: () => void;
+  const mainWaitIssued = new Promise<void>((resolve) => {
+    resolveMainWaitIssued = resolve;
+  });
+  let resolveMainRelayArrived!: () => void;
+  const mainRelayArrived = new Promise<void>((resolve) => {
+    resolveMainRelayArrived = resolve;
+  });
+  const state = {
+    childRunQuietMs: -1,
+    childRunNotice: "",
+    waitResult: "",
+    relays: [] as string[],
+    reportSeen: false,
+  };
+  const fail = (why: string): Response => {
+    failures.push(why);
+    return fakeGatewayFinalText(`QUIET-REPORT-FAIL ${why}`);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isSubagentRequest(body, "worker")) {
+      if (hasCurrentToolResult(body, "child-stop")) return fakeGatewayFinalText(`QUIET-${report}-CHILD-DONE`);
+      if (hasCurrentToolResult(body, "child-run")) {
+        const result = shellResult(body, "child-run");
+        if (result.state !== "running" || !result.session_id) return fail(`child run: ${JSON.stringify(result)}`);
+        state.childRunQuietMs = result.quiet_ms ?? -1;
+        state.childRunNotice = result.quiet_notice ?? "";
+        if (report !== "never" && countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /) > 0) {
+          await mainRelayArrived;
+        }
+        return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: result.session_id } });
+      }
+      await mainWaitIssued;
+      return pairedShellRun("child-run", `sh -c 'printf ${marker}; exec sleep 60'`, 1_200);
+    }
+    const relaysInBody = quietRelays(body);
+    if (relaysInBody.length > state.relays.length) {
+      state.relays = relaysInBody;
+      resolveMainRelayArrived();
+    }
+    if (hasToolResultAnywhere(body, "main-wait") && !state.waitResult) {
+      state.waitResult = toolResultOutput(body, "main-wait");
+    }
+    const latest = latestUserMessage(body);
+    if (latest.includes(REPORT_HEADER)) {
+      state.reportSeen = true;
+      return fakeGatewayFinalText(`QUIET-${report}-REPORT-SEEN`);
+    }
+    if (isQuietRelay(latest)) return fakeGatewayFinalText(`QUIET-${report}-NOTE-SEEN`);
+    if (hasToolResultAnywhere(body, "main-wait")) return fakeGatewayFinalText(`QUIET-${report}-MAIN-DONE`);
+    if (hasToolResultAnywhere(body, "main-message")) {
+      resolveMainWaitIssued();
+      return fakeGatewayToolCall("main-wait", "subagent", { request: { action: "wait" } });
+    }
+    return fakeGatewayToolCall("main-message", "subagent", {
+      request: { action: "message", agent: "worker", message: "Run the silent step.", report },
+    });
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start worker on the silent step."], {
+      cwd: root.workspace,
+      env: {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_TEST_SHELL_QUIET_NOTICE_MS: String(FAST_RELAY_QUIET_MS),
+        FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
+      },
+      timeoutMs: 30_000,
+    });
+    const context = relayContext(result, tracePath);
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    expect(failures, context).toEqual([]);
+    expect(result.code, context).toBe(0);
+    expect(state.childRunQuietMs, context).toBeGreaterThanOrEqual(FAST_RELAY_QUIET_MS);
+    expect(state.childRunNotice, context).toContain("still working or has hung");
+    expect(trace, context).toContain("event=quiet_crossing");
+    return { state, trace, tracePath, context };
+  } finally {
+    resolveMainWaitIssued();
+    resolveMainRelayArrived();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+test("a quiet subagent with report never skips the relay and logs quiet_note_dropped", async () => {
+  const { state, trace, context } = await runIdleQuietRelayReportCase("never");
+  expect(state.relays.length, context).toBe(0);
+  expect(state.reportSeen, context).toBe(false);
+  expect(state.waitResult, context).toContain("ended without a report");
+  expect(trace, context).not.toContain("event=quiet_note_posted");
+  expect(trace, context).toContain("event=quiet_note_dropped");
+}, 45_000);
+
+test("a quiet idle subagent with report final still relays a quiet notice to main", async () => {
+  const { state, trace, context } = await runIdleQuietRelayReportCase("final");
+  expect(state.relays.length, context).toBe(1);
+  expect(state.relays[0], context).toContain('"agent":"worker"');
+  expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
+  expect(state.reportSeen, context).toBe(true);
+  expect(trace, context).toContain("event=quiet_note_posted");
+  expect(trace, context).not.toContain("event=quiet_note_dropped");
+}, 45_000);
+
+test("a quiet idle subagent with report every_turn still relays a quiet notice to main", async () => {
+  const { state, trace, context } = await runIdleQuietRelayReportCase("every_turn");
+  expect(state.relays.length, context).toBe(1);
+  expect(state.relays[0], context).toContain('"agent":"worker"');
+  expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
+  expect(state.reportSeen, context).toBe(true);
+  expect(trace, context).toContain("event=quiet_note_posted");
+  expect(trace, context).not.toContain("event=quiet_note_dropped");
+}, 45_000);
+
+async function runActiveThenIdleQuietRelayCase(opts: {
+  label: string;
+  script: string;
+  expectNotice: string;
+  checkSecondIdleWait: boolean;
+}) {
+  const root = createFixtureRoot(`quiet-relay-${opts.label}`);
+  const tracePath = join(root.root, "trace.log");
+  const goIdlePath = join(root.workspace, "go-idle");
+  const idledPath = join(root.workspace, "idled");
+  const activityPath = join(root.workspace, "activity.bin");
+  const scriptPath = join(root.workspace, "activity.py");
+  writeFileSync(scriptPath, `${opts.script}\n`);
+  const command = `python3 ${JSON.stringify(scriptPath)} ${JSON.stringify(goIdlePath)} ${JSON.stringify(idledPath)} ${JSON.stringify(activityPath)}`;
+  const watchers = new Set<FSWatcher>();
+  const abort = new AbortController();
+  const failures: string[] = [];
+  let resolveMainWaitIssued!: () => void;
+  const mainWaitIssued = new Promise<void>((resolve) => {
+    resolveMainWaitIssued = resolve;
+  });
+  let resolveMainRelayArrived!: () => void;
+  const mainRelayArrived = new Promise<void>((resolve) => {
+    resolveMainRelayArrived = resolve;
+  });
+  const state = {
+    runResult: null as ShellResult | null,
+    postedBeforeIdle: -1,
+    mainRelaysBeforeIdle: -1,
+    mainWaitReturnedBeforeIdle: false,
+    postedAfterIdle1: -1,
+    mainRelaysAfterIdle1: -1,
+    postedAfterIdle2: -1,
+    waitResult: "",
+    relays: [] as string[],
+    reportSeen: false,
+  };
+  const fail = (why: string): Response => {
+    failures.push(why);
+    return fakeGatewayFinalText(`QUIET-ACTIVE-FAIL ${why}`);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isSubagentRequest(body, "worker")) {
+      const session = hasToolResultAnywhere(body, "child-run") ? shellResult(body, "child-run").session_id : undefined;
+      if (hasCurrentToolResult(body, "child-stop")) return fakeGatewayFinalText("QUIET-ACTIVE-CHILD-DONE");
+      if (hasCurrentToolResult(body, "child-wait-2")) {
+        state.postedAfterIdle2 = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+        return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
+      }
+      if (hasCurrentToolResult(body, "child-wait-1")) {
+        state.postedAfterIdle1 = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+        if (state.postedAfterIdle1 > 0) await mainRelayArrived;
+        state.mainRelaysAfterIdle1 = state.relays.length;
+        if (opts.checkSecondIdleWait && state.postedAfterIdle1 === 1) {
+          return fakeGatewayToolCall("child-wait-2", "shell", {
+            request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
+          });
+        }
+        return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
+      }
+      if (hasCurrentToolResult(body, "child-barrier")) {
+        // The command is still active here (go-idle has not been written yet).
+        state.postedBeforeIdle = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+        state.mainRelaysBeforeIdle = state.relays.length;
+        state.mainWaitReturnedBeforeIdle = state.waitResult.length > 0;
+        if (state.postedBeforeIdle > 0 || state.mainRelaysBeforeIdle > 0) {
+          // Stop cleanly right away once an active-phase relay is already observed.
+          return fakeGatewayToolCall("child-stop", "shell", { request: { action: "stop", session_id: session } });
+        }
+        writeFileSync(goIdlePath, "1");
+        await waitForFileCreated(root.workspace, "idled", watchers, abort.signal);
+        // Let the child park inside time.sleep before starting the idle interact wait.
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "child-park",
+            toolName: "shell",
+            input: { request: { action: "run", command: "sleep 0.2", profile: "clean", yield_time_ms: 2_000 } },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "child-wait-1",
+            toolName: "shell",
+            input: { request: { action: "interact", session_id: session, yield_time_ms: 5_000 } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (hasCurrentToolResult(body, "child-run")) {
+        const result = shellResult(body, "child-run");
+        if (result.state !== "running" || !result.session_id) return fail(`child run: ${JSON.stringify(result)}`);
+        state.runResult = result;
+        return pairedShellRun("child-barrier", "sleep 0.2", 2_000);
+      }
+      await mainWaitIssued;
+      return pairedShellRun("child-run", command, 1_500);
+    }
+    const relaysInBody = quietRelays(body);
+    if (relaysInBody.length > state.relays.length) {
+      state.relays = relaysInBody;
+      resolveMainRelayArrived();
+    }
+    if (hasToolResultAnywhere(body, "main-wait") && !state.waitResult) {
+      state.waitResult = toolResultOutput(body, "main-wait");
+    }
+    const latest = latestUserMessage(body);
+    if (latest.includes(REPORT_HEADER)) {
+      state.reportSeen = true;
+      return fakeGatewayFinalText("QUIET-ACTIVE-REPORT-SEEN");
+    }
+    if (isQuietRelay(latest)) return fakeGatewayFinalText("QUIET-ACTIVE-NOTE-SEEN");
+    if (hasToolResultAnywhere(body, "main-wait")) return fakeGatewayFinalText("QUIET-ACTIVE-MAIN-DONE");
+    if (hasToolResultAnywhere(body, "main-message")) {
+      resolveMainWaitIssued();
+      return fakeGatewayToolCall("main-wait", "subagent", { request: { action: "wait" } });
+    }
+    return fakeGatewayToolCall("main-message", "subagent", {
+      request: { action: "message", agent: "worker", message: "Run the active quiet step.", report: "final" },
+    });
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start worker on the active quiet step."], {
+      cwd: root.workspace,
+      env: {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_TEST_SHELL_QUIET_NOTICE_MS: String(ACTIVE_RELAY_QUIET_MS),
+        FX_TRACE_SCOPES: RELAY_TRACE_SCOPES,
+      },
+      timeoutMs: opts.checkSecondIdleWait ? 120_000 : 90_000,
+    });
+    const context = relayContext(result, tracePath);
+    const totalPosted = countTraceLines(tracePath, /\[mailbox\] event=quiet_note_posted /);
+    expect(failures, context).toEqual([]);
+    expect(result.code, context).toBe(0);
+    expect(state.runResult?.state, context).toBe("running");
+    expect(state.runResult?.quiet_ms ?? 0, context).toBeGreaterThanOrEqual(ACTIVE_RELAY_QUIET_MS);
+    expect(state.runResult?.quiet_notice ?? "", context).toContain("still active");
+    expect(state.runResult?.quiet_notice ?? "", context).toContain(opts.expectNotice);
+    expect(state.postedBeforeIdle, context).toBe(0);
+    expect(state.mainRelaysBeforeIdle, context).toBe(0);
+    expect(state.mainWaitReturnedBeforeIdle, context).toBe(false);
+    expect(state.postedAfterIdle1, context).toBe(1);
+    expect(state.mainRelaysAfterIdle1, context).toBe(1);
+    if (opts.checkSecondIdleWait) expect(state.postedAfterIdle2, context).toBe(1);
+    expect(state.waitResult, context).toContain("A report or message arrived. It follows this result.");
+    expect(state.relays.length, context).toBe(1);
+    expect(totalPosted, context).toBe(1);
+    expect(state.reportSeen, context).toBe(true);
+  } finally {
+    abort.abort();
+    for (const watcher of watchers) watcher.close();
+    watchers.clear();
+    resolveMainWaitIssued();
+    resolveMainRelayArrived();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+test("a quiet CPU-active subagent suppresses the relay while busy and relays once after going idle", async () => {
+  await runActiveThenIdleQuietRelayCase({
+    label: "cpu-active",
+    script: [
+      "import os, sys, time",
+      "go_idle, idled = sys.argv[1], sys.argv[2]",
+      "while not os.path.exists(go_idle):",
+      "    sum(range(10000))",
+      "open(idled, 'w').close()",
+      "time.sleep(180)",
+    ].join("\n"),
+    expectNotice: "using CPU",
+    checkSecondIdleWait: true,
+  });
+}, 150_000);
+
+test("a quiet file-writing subagent suppresses the relay while busy and relays once after going idle", async () => {
+  await runActiveThenIdleQuietRelayCase({
+    label: "write-active",
+    script: [
+      "import os, sys, time",
+      "go_idle, idled, target = sys.argv[1], sys.argv[2], sys.argv[3]",
+      "with open(target, 'wb', 0) as handle:",
+      "    while not os.path.exists(go_idle):",
+      "        handle.seek(0)",
+      "        handle.write(b'x' * 65536)",
+      "        os.fsync(handle.fileno())",
+      "        time.sleep(0.08)",
+      "open(idled, 'w').close()",
+      "time.sleep(180)",
+    ].join("\n"),
+    expectNotice: "writing files",
+    checkSecondIdleWait: false,
+  });
+}, 120_000);
 
 test("a subagent started with its own model names that child model in its turn context", async () => {
   const root = createFixtureRoot("subagent-own-model");
