@@ -597,8 +597,8 @@ test "fork menu asks about the subagents under the row below the newest prompt w
 test "the fork question's hint keeps its keys at every width (D97)" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, text: []const u8 }{
-        .{ .width = 80, .text = "enter yes     n or esc no" },
-        .{ .width = 24, .text = "enter yes  n or esc no" },
+        .{ .width = 80, .text = "enter yes   n or esc no" },
+        .{ .width = 22, .text = "enter yes  n or esc no" },
         .{ .width = 16, .text = "enter y  esc n" },
         .{ .width = 9, .text = "enter esc" },
     };
@@ -871,12 +871,14 @@ test "fork menu aligns two-digit numbers and handles wide, combining, and escape
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, max_inline_rows));
 }
 
-test "fork menu narrow hint keeps fork at 32 columns and reaches compact fork variant" {
+test "fork menu uses a shorter hint when the full hint stops fitting" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, expected: []const u8 }{
-        .{ .width = 80, .expected = "↑↓ navigate     enter fork     esc close" },
+        .{ .width = 80, .expected = "↑↓ navigate   enter fork   esc close" },
+        .{ .width = 36, .expected = "↑↓ navigate   enter fork   esc close" },
+        .{ .width = 35, .expected = "↑↓ navigate  enter fork  esc close" },
         .{ .width = 34, .expected = "↑↓ navigate  enter fork  esc close" },
-        .{ .width = 32, .expected = "↑↓ move  enter fork  esc" },
+        .{ .width = 33, .expected = "↑↓ move  enter fork  esc" },
         .{ .width = 21, .expected = "enter fork  esc close" },
         .{ .width = 9, .expected = "enter esc" },
     };

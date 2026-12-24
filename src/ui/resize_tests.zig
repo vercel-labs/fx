@@ -10492,7 +10492,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
-    try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
+    try expectGridContains(&h, "↑↓ navigate   enter use   esc close");
 
     input.picker.draft.slash_completion_index = 6;
     h.frame_redraw = true;

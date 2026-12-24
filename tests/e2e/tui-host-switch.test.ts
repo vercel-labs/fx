@@ -1503,7 +1503,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("esc back", 10_000);
         await session.sendKeys("BSpace");
         await session.sendKeys("Down");
-        await session.waitForText("enter switch     delete close     esc back", 10_000);
+        await session.waitForText("enter switch   delete close   esc back", 10_000);
         await session.sendKeys("BSpace");
         await session.waitForText("press delete again to close this subagent", 10_000);
         await session.sendKeys("Up");
@@ -1834,7 +1834,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendKeys("Down");
           await session.waitForText("esc back", 10_000);
           await session.sendKeys("Down");
-          await session.waitForText("enter switch     delete close     esc back", 10_000);
+          await session.waitForText("enter switch   delete close   esc back", 10_000);
           await session.sendKeys("DC");
           await session.waitForText("press delete again to close this subagent", 10_000);
           await session.sendKeys("DC");
@@ -4527,7 +4527,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(menuShown(list, "agents", 2)).toBe(true);
         // Main's row stays first and selected, above a working child.
         expectRowOrder(list, mainRow(), subagentRow("reviewer"));
-        expect(list).toContain("\u2191\u2193 preview     enter switch     esc back");
+        expect(list).toContain("\u2191\u2193 preview   enter switch   esc back");
         expect(list).not.toContain("delete close");
         await session.sendKeys("Escape");
         reviewer.release();
@@ -5260,7 +5260,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await waitForSelectedRow(session, "reviewer");
           await session.sendKeys("Down");
           const moved = await waitForSelectedRow(session, "tester");
-          expect(moved).toContain("enter switch     delete close     esc back");
+          expect(moved).toContain("enter switch   delete close   esc back");
           // Each move shows the agent it lands on: tester is on screen now.
           const onTester = await session.waitForPane((pane) => pane.includes("\u2503 ORDER_TEST_TASK") && pane.includes(LIST_HINT), 10_000);
           expect(onTester).not.toContain("ORDER_MAIN_IDLE");
@@ -5447,7 +5447,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // shows whether Delete armed anything.
         await session.sendKeys("BSpace");
         await session.sendKeys("Down");
-        const working = await session.waitForText("enter switch     delete close     esc back", 10_000);
+        const working = await session.waitForText("enter switch   delete close   esc back", 10_000);
         // Behind the list is main's conversation, whose row names the
         // reviewer it started, or the highlighted reviewer's, which starts
         // with that message; which one shows first depends on timing.
@@ -5866,12 +5866,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await waitForSelectedRow(session, "tester");
         await session.sendKeys("Down");
         await waitForSelectedRow(session, "reviewer");
-        await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_REVIEW") && pane.includes("enter switch     delete close     esc back"), 10_000);
+        await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_REVIEW") && pane.includes("enter switch   delete close   esc back"), 10_000);
         await session.sendKeys("BSpace");
         await session.waitForText("press delete again to close this subagent", 10_000);
         // Any other key keeps it, and its warning goes at once.
         await session.sendKeys("Tab");
-        await session.waitForText("enter switch     delete close     esc back", 10_000);
+        await session.waitForText("enter switch   delete close   esc back", 10_000);
         // Kitty-encoded Backspace also preserves the two-press confirmation.
         await session.sendLiteral("\x1b[127u");
         await session.waitForText("press delete again to close this subagent", 10_000);
@@ -5887,7 +5887,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("press delete again to close this subagent", 10_000);
         await session.sendKeys("BSpace");
         const closed = await session.waitForPane((pane) => !subagentRow("tester").test(pane) && pane.includes("esc back"), 15_000);
-        expect(closed).toContain("\u2191\u2193 preview     enter switch     esc back");
+        expect(closed).toContain("\u2191\u2193 preview   enter switch   esc back");
         await waitForSelectedRow(session, "main");
         expect(closed).not.toContain("delete close");
         expect(await session.captureFullScrollback()).not.toContain("for good");

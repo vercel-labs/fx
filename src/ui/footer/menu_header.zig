@@ -16,6 +16,7 @@ const gap = "  ";
 /// Between the title and the first tab, whose own cell makes the gap the same as
 /// between two tabs.
 pub const title_separator = " ";
+pub const tab_gap_cells = 2;
 const ellipsis = "…";
 /// How much of the tab after the active one stays in view, `…` included.
 const next_tab_peek = 4;
@@ -145,7 +146,7 @@ const Strip = struct {
 
 /// A tab's name and the cell on each side of it.
 pub fn tabWidth(label: []const u8) usize {
-    return label.len + 2;
+    return label.len + tab_gap_cells;
 }
 
 /// Tab labels are fx's own ASCII names. The active tab's brackets take its

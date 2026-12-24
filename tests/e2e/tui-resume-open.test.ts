@@ -900,7 +900,7 @@ test.skipIf(!tmuxAvailable())(
       active = await openPickerOnAllFolders(fixture);
       await active.sendKeys("Enter");
       const asked = await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
-      expect(stripAnsi(asked)).toContain("enter restart there     n open here     esc back");
+      expect(stripAnsi(asked)).toContain("enter restart there   n open here   esc back");
       // Nothing moved the session while the person chooses.
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
 
@@ -1357,7 +1357,7 @@ test.skipIf(!tmuxAvailable())(
       const newer = await saveSessionIn(fixture, fixture.other, "OTHER_START");
       active = await launchResumeInOther(fixture);
       const asked = await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
-      expect(stripAnsi(asked)).toContain("enter restart there     n open here     esc back");
+      expect(stripAnsi(asked)).toContain("enter restart there   n open here   esc back");
       expect(stripAnsi(asked)).toContain("OTHER_START");
       // Nothing moved the session while the person chooses.
       expect(folderOf(await sessionFolders(fixture), fixture.id)).toBe(fixture.first);

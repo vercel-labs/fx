@@ -909,6 +909,10 @@ pub fn composeResumeMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bo
 /// fx's hint line: the widest of `variants` that fits, or the warning that
 /// a second Ctrl+C exits.
 pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8) !std.ArrayList(u8) {
+    return composeHintLayoutRow(alloc, width, ctrl_c_pending, fitHintLayout(variants, width));
+}
+
+fn composeHintLayoutRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, layout: HintLayout) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     if (ctrl_c_pending) {
@@ -918,28 +922,23 @@ pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
         return row;
     }
     try row.appendSlice(alloc, ui_render.dim_style);
-    var words = std.mem.splitScalar(u8, widestFittingHint(variants, width), ' ');
+    var words: HintWords = .init(layout);
     var left = width;
-    var bright = false;
-    var first = true;
+    var key_colored = false;
     while (left > 0) {
-        const word = words.next() orelse break;
-        if (!first) {
-            try row.append(alloc, ' ');
-            left -= 1;
-        }
-        first = false;
-        if (word.len == 0 or left == 0) continue;
-        const is_key = isMenuHintKey(word);
-        if (bright != is_key) {
-            bright = is_key;
+        const segment = words.next() orelse break;
+        const gap: u16 = @intCast(@min(segment.gap, left));
+        try row.appendNTimes(alloc, ' ', gap);
+        left -= gap;
+        if (left == 0) break;
+        const is_key = isMenuHintKey(segment.word);
+        if (key_colored != is_key) {
+            key_colored = is_key;
             try row.appendSlice(alloc, ui_render.reset_style);
-            try row.appendSlice(alloc, if (bright) ui_render.shortcut_key_style else ui_render.dim_style);
+            try row.appendSlice(alloc, if (is_key) ui_render.shortcut_key_style else ui_render.dim_style);
         }
-        try row_text.appendClipped(alloc, &row, word, left);
-        const cells = display_width.visibleWidth(word);
-        if (cells >= left) break;
-        left -= @intCast(cells);
+        try row_text.appendClipped(alloc, &row, segment.word, left);
+        left -= @intCast(@min(display_width.visibleWidth(segment.word), left));
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -980,6 +979,51 @@ fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
         if (display_width.visibleWidth(candidate) <= width) return candidate;
     }
     return variants[variants.len - 1];
+}
+
+const HintLayout = struct {
+    text: []const u8,
+    group_gap: u8 = 2,
+
+    fn cellWidth(self: HintLayout) usize {
+        var words: HintWords = .init(self);
+        var cells: usize = 0;
+        while (words.next()) |segment| cells += segment.gap + display_width.visibleWidth(segment.word);
+        return cells;
+    }
+};
+
+const HintWords = struct {
+    words: std.mem.TokenIterator(u8, .scalar),
+    group_gap: u8,
+
+    fn init(layout: HintLayout) HintWords {
+        return .{ .words = std.mem.tokenizeScalar(u8, layout.text, ' '), .group_gap = layout.group_gap };
+    }
+
+    fn next(self: *HintWords) ?struct { word: []const u8, gap: usize } {
+        const previous_end = self.words.index;
+        const word = self.words.next() orelse return null;
+        const gap = if (previous_end == 0) 0 else self.words.index - word.len - previous_end;
+        return .{ .word = word, .gap = if (gap > 1) self.group_gap else gap };
+    }
+};
+
+fn findFittingHintLayout(variants: []const []const u8, width: u16) ?HintLayout {
+    if (variants.len == 0) return null;
+    const wide: HintLayout = .{ .text = variants[0], .group_gap = 3 };
+    if (wide.cellWidth() <= width) return wide;
+    for (variants) |candidate| {
+        const tight: HintLayout = .{ .text = candidate };
+        if (tight.cellWidth() <= width) return tight;
+    }
+    return null;
+}
+
+fn fitHintLayout(variants: []const []const u8, width: u16) HintLayout {
+    return findFittingHintLayout(variants, width) orelse .{
+        .text = if (variants.len == 0) "" else variants[variants.len - 1],
+    };
 }
 
 /// `models_open`: the model list under the Model row is open, and Tab
@@ -1182,7 +1226,7 @@ fn expectPlainMenuHint(row: []const u8, width: u16, expected: []const u8) !void 
 test "slash menu hint keeps navigation and selection controls width safe" {
     var wide = try composeSlashMenuHintRow(std.testing.allocator, 80);
     defer wide.deinit(std.testing.allocator);
-    try expectPlainMenuHint(wide.items, 80, "↑↓ navigate     enter use     esc close");
+    try expectPlainMenuHint(wide.items, 80, "↑↓ navigate   enter use   esc close");
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(wide.items) <= 80);
 
     var narrow = try composeSlashMenuHintRow(std.testing.allocator, 12);
@@ -1194,6 +1238,9 @@ test "slash menu hint keeps navigation and selection controls width safe" {
 test "slash and effort menu hints keep 'use' while it fits and reach every variant" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, hint: []const u8 }{
+        .{ .width = 35, .hint = "↑↓ navigate   enter use   esc close" },
+        .{ .width = 34, .hint = "↑↓ navigate  enter use  esc close" },
+        .{ .width = 33, .hint = "↑↓ navigate  enter use  esc close" },
         .{ .width = 32, .hint = "↑↓ move  enter use  esc" },
         .{ .width = 23, .hint = "↑↓ move  enter use  esc" },
         .{ .width = 22, .hint = "enter use  esc close" },

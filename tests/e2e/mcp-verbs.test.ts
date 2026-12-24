@@ -1671,7 +1671,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("enter confirm     esc cancel", 5_000);
+    await tui.waitForText(/enter confirm {2,3}esc cancel/, 5_000);
     // A paste starts and pauses in transit, longer than a stall and a late
     // rest together: the pause is the input.
     await tui.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", "78"]);
@@ -1757,7 +1757,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("Approve proj for this project? It runs:", 5_000);
     await tui.waitForText("node proj.js --port 4100", 5_000);
-    await tui.waitForText("enter confirm     esc cancel", 5_000);
+    await tui.waitForText(/enter confirm {2,3}esc cancel/, 5_000);
     await tui.sendLiteral("n");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
     expect(await tui.capturePane()).not.toContain("Approved proj");
@@ -1765,7 +1765,7 @@ describe("/mcp in the shell", () => {
     // Confirmed, it runs `/mcp approve proj`. The menu shows the result, so
     // the conversation doesn't repeat it.
     await tui.sendKeys("Enter");
-    await tui.waitForText("enter confirm     esc cancel", 5_000);
+    await tui.waitForText(/enter confirm {2,3}esc cancel/, 5_000);
     await tui.sendKeys("Enter");
     // The reload follows, and the screen with it.
     // Approve leaves the choices once the reload lands; Reject stays.
@@ -1784,7 +1784,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     // It asks on Remove's own row, with its answers; the hint line says its keys.
     await tui.waitForText("  Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
-    await tui.waitForText("←→ choose     enter confirm     esc cancel", 5_000);
+    await tui.waitForText(/←→ choose {2,3}enter confirm {2,3}esc cancel/, 5_000);
     // → chooses no, and Enter on no keeps the server.
     await tui.sendKeys("Right Enter");
     await tui.waitForText("  Remove        /mcp remove --global web", 5_000);
@@ -1872,14 +1872,14 @@ describe("/mcp in the shell", () => {
       await tui.sendKeys(down);
       await tui.sendKeys("Enter");
       await tui.waitForText(asked, 5_000);
-      await tui.waitForText("←→ choose  enter confirm  esc cancel", 5_000);
+      await tui.waitForText(/←→ choose {2,3}enter confirm {2,3}esc cancel/, 5_000);
       expect(await tui.capturePane()).not.toContain("↑↓");
       // Up and Down leave yes chosen; → chooses no, and Enter on no keeps proj.
       await tui.sendKeys("Up Down Right Enter");
       await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
       // Esc cancels, too.
       await tui.sendKeys("Enter");
-      await tui.waitForText("←→ choose  enter confirm  esc cancel", 5_000);
+      await tui.waitForText(/←→ choose {2,3}enter confirm {2,3}esc cancel/, 5_000);
       await tui.sendKeys("Escape");
       await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
       await tui.sendKeys("Escape");

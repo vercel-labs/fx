@@ -8401,7 +8401,7 @@ tmuxTest(
     await session!.waitForPane((pane) => pane.includes("esc back") && rowAt(pane, "beta") >= 0 && rowAt(pane, "beta") < rowAt(pane, "alpha"), TIMEOUT);
     await session!.sendKeys("Down");
     await session!.sendKeys("Down");
-    await session!.waitForText("enter switch     delete close     esc back", TIMEOUT);
+    await session!.waitForText(/enter switch {2,3}delete close {2,3}esc back/, TIMEOUT);
     await session!.sendKeys("DC");
     await session!.waitForText("press delete again to close this subagent", TIMEOUT);
     await session!.sendKeys("DC");
