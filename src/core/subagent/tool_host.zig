@@ -13367,7 +13367,7 @@ fn writeTeam(writer: *std.Io.Writer, rows: []const TeamRow, max_listed: usize) s
         try writer.print("\n- {s}: {s}", .{ row.name, row.state });
         if (row.outcome) |outcome| {
             try writer.print(", last work {s}", .{outcome});
-            if (row.failure) |reason| if (reason.len > 0) try writer.print(" ({s})", .{reason});
+            if (row.failure) |reason| try writer.print(" ({s})", .{reason});
         }
         try writer.writeByte('.');
         if (row.purpose) |purpose| try writer.print(" For: {s}", .{purpose});
