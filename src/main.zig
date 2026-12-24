@@ -5509,6 +5509,11 @@ const App = struct {
         return AgentsAppRuntime.workingCount(self);
     }
 
+    /// How many hidden subagents retry a failed request, with a compact cause.
+    pub fn hiddenSubagentsRetrying(self: *App) app_agents_runtime.RetryingSummary {
+        return AgentsAppRuntime.hiddenSubagentsRetrying(self);
+    }
+
     /// The activity row while the agent on screen waits on its subagents.
     pub fn subagentWaitStatus(self: *App) app_agents_runtime.SubagentWait {
         return AgentsAppRuntime.subagentWaitStatus(self);

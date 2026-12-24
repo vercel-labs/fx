@@ -36,7 +36,7 @@ const watchMs = Number(option("watch-ms", "2500"));
 const quietMs = Number(option("quiet-ms", "600"));
 const specDir = join(TLA_ROOT, "agents_menu", "spec");
 
-type Frame = { shown: Record<string, "working" | "idle">; order: string[]; rank: Record<string, number> };
+type Frame = { shown: Record<string, "working" | "retrying" | "idle">; order: string[]; rank: Record<string, number> };
 
 function shuffled<T>(items: T[], random: () => number): T[] {
   const out = [...items];

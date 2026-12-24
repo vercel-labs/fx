@@ -512,8 +512,25 @@ pub const max_static_status_activity_rows: u16 = 3;
 /// hidden subagents that work and the monitors of the agent on screen.
 pub const BackgroundWork = struct {
     working_subagents: usize = 0,
+    retrying_subagents: usize = 0,
+    retrying_cause: []const u8 = "",
     monitors: usize = 0,
     reminders: usize = 0,
+};
+
+/// Sliced parts of the idle "waiting on ..." activity row so narrow rows drop
+/// hint, clock, cause, and prefix cleanly without cutting mid-clause.
+pub const WaitLabel = struct {
+    base: []const u8 = "",
+    retrying_count: usize = 0,
+    cause: []const u8 = "",
+    after: []const u8 = "",
+    clock: []const u8 = "",
+    hint: []const u8 = "",
+
+    pub fn isEmpty(self: WaitLabel) bool {
+        return self.base.len == 0;
+    }
 };
 
 pub const RenderContext = struct {
@@ -625,7 +642,7 @@ pub const RenderContext = struct {
     /// The activity row while the agent on screen is idle and its own
     /// subagents or active monitors still run, such as "• waiting on 1 monitor
     /// (18m42s) · ↓ to view".
-    subagent_wait: []const u8 = "",
+    subagent_wait: WaitLabel = .{},
     /// When `subagent_wait`'s clock started, 0 without one; its bullet blinks
     /// in step with that clock's seconds.
     subagent_wait_since_ms: i64 = 0,
@@ -1109,30 +1126,102 @@ pub fn frameOwnedActivityProjection(
     }
     if (compaction != .none) return compaction;
     const turn = turnActivityProjection(buf, shell, ctx);
-    if (turn == .none and ctx.subagent_wait.len > 0) {
-        return fitWaitStatusLabel(ctx.subagent_wait, shell.layout.cols);
+    if (turn == .none and !ctx.subagent_wait.isEmpty()) {
+        return fitWaitStatusLabel(buf, ctx.subagent_wait, shell.layout.cols);
     }
     return turn;
 }
 
-/// Narrow rows drop the key hint first, and then the elapsed clock if still
-/// wider than `cols` (for example a mixed subagent + monitor label at 40 cols),
-/// rather than wrapping onto a second row.
-fn fitWaitStatusLabel(label: []const u8, cols: u16) ActivityProjection {
-    if (cols == 0 or fitsColumns(label, cols)) {
-        return .{ .turn_thinking = .{ .label = label, .tone = .live } };
+fn balanceParensPrefix(text: []const u8) []const u8 {
+    var trimmed = std.mem.trimEnd(u8, text, " ");
+    while (trimmed.len > 0) {
+        var open: usize = 0;
+        var close: usize = 0;
+        for (trimmed) |c| {
+            if (c == '(') open += 1 else if (c == ')') close += 1;
+        }
+        if (open == close) return trimmed;
+        const ch: u8 = if (open > close) '(' else ')';
+        const cut = std.mem.findScalarLast(u8, trimmed, ch) orelse break;
+        trimmed = std.mem.trimEnd(u8, trimmed[0..cut], " ");
     }
-    const without_hint = if (std.mem.find(u8, label, " · ")) |end| label[0..end] else label;
-    if (fitsColumns(without_hint, cols)) {
-        return .{ .turn_thinking = .{ .label = without_hint, .tone = .live } };
-    }
-    const without_clock = if (std.mem.find(u8, without_hint, " (")) |end| without_hint[0..end] else without_hint;
+    return trimmed;
+}
+
+fn formatWaitLabel(
+    buf: []u8,
+    label: WaitLabel,
+    include_prefix: bool,
+    cause: []const u8,
+    add_ellipsis: bool,
+    include_clock: bool,
+    include_hint: bool,
+) ?[]const u8 {
+    var writer: std.Io.Writer = .fixed(buf);
     const prefix = "• waiting on ";
-    const compact = if (!fitsColumns(without_clock, cols) and std.mem.startsWith(u8, without_clock, prefix))
-        without_clock[prefix.len..]
+    const base = if (!include_prefix and std.mem.startsWith(u8, label.base, prefix))
+        label.base[prefix.len..]
     else
-        without_clock;
-    return .{ .turn_thinking = .{ .label = compact, .tone = .live } };
+        label.base;
+    writer.writeAll(base) catch return null;
+    if (label.retrying_count > 0) {
+        writer.print(" ({d} retrying", .{label.retrying_count}) catch return null;
+        if (cause.len > 0) {
+            writer.writeAll(" · ") catch return null;
+            writer.writeAll(cause) catch return null;
+            if (add_ellipsis) writer.writeAll("…") catch return null;
+        }
+        writer.writeByte(')') catch return null;
+    }
+    writer.writeAll(label.after) catch return null;
+    if (include_clock) writer.writeAll(label.clock) catch return null;
+    if (include_hint) writer.writeAll(label.hint) catch return null;
+    return writer.buffered();
+}
+
+/// Drop ladder into `buf` (clamped to `buf.len`): hint, clock, truncated cause
+/// with ellipsis and balanced parens, cause, then prefix.
+fn fitWaitStatusLabel(buf: []u8, label: WaitLabel, cols: u16) ActivityProjection {
+    const steps = [_]struct { cause: []const u8, clock: bool, hint: bool }{
+        .{ .cause = label.cause, .clock = true, .hint = true },
+        .{ .cause = label.cause, .clock = true, .hint = false },
+        .{ .cause = label.cause, .clock = false, .hint = false },
+    };
+    for (steps) |step| {
+        if (formatWaitLabel(buf, label, true, step.cause, false, step.clock, step.hint)) |out| {
+            if (cols == 0 or fitsColumns(out, cols)) {
+                return .{ .turn_thinking = .{ .label = out, .tone = .live } };
+            }
+        }
+    }
+    if (label.retrying_count > 0 and label.cause.len > 0 and cols > 0) {
+        if (formatWaitLabel(buf, label, true, "", false, false, false)) |frame| {
+            const overhead = display_width.visibleWidthIgnoringAnsi(frame) + display_width.visibleWidth(" · …");
+            if (cols > overhead) {
+                const room = cols - overhead;
+                const raw_prefix = display_width.prefixByWidthIgnoringAnsi(label.cause, room);
+                const balanced = balanceParensPrefix(raw_prefix);
+                if (balanced.len > 0) {
+                    if (formatWaitLabel(buf, label, true, balanced, true, false, false)) |out| {
+                        if (fitsColumns(out, cols)) {
+                            return .{ .turn_thinking = .{ .label = out, .tone = .live } };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (formatWaitLabel(buf, label, true, "", false, false, false)) |no_cause| {
+        if (cols == 0 or fitsColumns(no_cause, cols)) {
+            return .{ .turn_thinking = .{ .label = no_cause, .tone = .live } };
+        }
+    }
+    if (formatWaitLabel(buf, label, false, "", false, false, false)) |compact| {
+        return .{ .turn_thinking = .{ .label = compact, .tone = .live } };
+    }
+    const clamped = text_utils.utf8PrefixByBytes(label.base, buf.len);
+    @memcpy(buf[0..clamped.len], clamped);
+    return .{ .turn_thinking = .{ .label = buf[0..clamped.len], .tone = .live } };
 }
 
 fn fitsColumns(label: []const u8, cols: u16) bool {
@@ -1261,14 +1350,14 @@ pub fn waitHoldsRow(ctx: RenderContext) bool {
 /// Whether the activity row is the "waiting on ..." one: nothing of
 /// the agent's own turn is going on or still being written out.
 fn subagentWaitShown(ctx: RenderContext) bool {
-    return ctx.subagent_wait.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
+    return !ctx.subagent_wait.isEmpty() and !ctx.stream.active and !ctx.pending_prompt_activity and
         !ctx.writing_response and !ctx.completed_assistant_presentation_tail;
 }
 
-/// Whether the activity row displays a wait label that already counts active
-/// monitors, so the hint row omits its duplicate monitor count.
-pub fn monitorWaitShown(ctx: RenderContext, approval_active: bool) bool {
-    if (!ctx.monitor_wait_active or !subagentWaitShown(ctx)) return false;
+/// Whether the activity row currently displays the "waiting on ..." label
+/// rather than a higher-priority approval, question, compaction, or status row.
+pub fn subagentWaitRowShown(ctx: RenderContext, approval_active: bool) bool {
+    if (!subagentWaitShown(ctx)) return false;
     if (approval_active or ctx.question != null) return false;
     if (waitRow(ctx) != .none) return false;
     switch (ctx.activity) {
@@ -1279,6 +1368,12 @@ pub fn monitorWaitShown(ctx: RenderContext, approval_active: bool) bool {
         if (op.visible(ctx.now_ms)) return false;
     }
     return true;
+}
+
+/// Whether the activity row displays a wait label that already counts active
+/// monitors, so the hint row omits its duplicate monitor count.
+fn monitorWaitShown(ctx: RenderContext, approval_active: bool) bool {
+    return ctx.monitor_wait_active and subagentWaitRowShown(ctx, approval_active);
 }
 
 fn turnActivityProjection(
@@ -1533,7 +1628,7 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     var buf: [256]u8 = undefined;
     try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
 
-    ctx.subagent_wait = "• waiting on 3 subagents · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 3 subagents", .hint = " · ↓ to view" };
     const waiting = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
     try std.testing.expectEqualStrings("• waiting on 3 subagents · ↓ to view", waiting.label);
     try std.testing.expectEqual(ActivityProjection.Tone.live, waiting.tone);
@@ -1675,7 +1770,7 @@ test "a waiting row never leaves its bullet to the animation phase" {
     var rows: [4]RenderContext = @splat(base);
     // A prompt that waits to start, after an idle subagent wait.
     rows[0].pending_prompt_activity = true;
-    rows[0].subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    rows[0].subagent_wait = .{ .base = "• waiting on 1 subagent", .hint = " · ↓ to view" };
     rows[0].subagent_wait_since_ms = now_ms - 2_300;
     rows[0].waiting_clock = .{ .started_ms = now_ms - 100 };
     // A waiting row in the first and the second half of one of its seconds,
@@ -2066,7 +2161,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
         .has_api_key = true,
         .model = "gpt-5.1",
         .input = &input,
-        .subagent_wait = "• waiting on 1 monitor (18m42s) · ↓ to view",
+        .subagent_wait = .{ .base = "• waiting on 1 monitor", .clock = " (18m42s)", .hint = " · ↓ to view" },
         .subagent_wait_since_ms = 10_000,
         .monitor_wait_active = true,
         .now_ms = 10_200,
@@ -2088,7 +2183,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(single_40) <= 40);
 
     // Mixed label drops key hint at 48 cols, and drops clock too at 40 cols so it stays on one row.
-    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 1 subagent", .after = " and 1 monitor", .clock = " (18m42s)", .hint = " · ↓ to view" };
     shell.layout.cols = 80;
     try std.testing.expectEqualStrings(
         "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view",
@@ -2104,7 +2199,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     try std.testing.expectEqualStrings("• waiting on 1 subagent and 1 monitor", mixed_40);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(mixed_40) <= 40);
 
-    ctx.subagent_wait = "• waiting on 12 subagents and 16 monitors (18m42s) · ↓ to view";
+    ctx.subagent_wait = .{ .base = "• waiting on 12 subagents", .after = " and 16 monitors", .clock = " (18m42s)", .hint = " · ↓ to view" };
     const large = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
     try std.testing.expectEqualStrings("12 subagents and 16 monitors", large);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(large) <= 40);
@@ -2121,4 +2216,34 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
     var with_error = ctx;
     with_error.activity = .{ .turn_thinking = .{ .label = "Request failed", .tone = .danger } };
     try std.testing.expect(!monitorWaitShown(with_error, false));
+}
+
+test "live retrying: WaitLabel drop ladder preserves balanced parens and clamps to buf" {
+    var buf: [256]u8 = undefined;
+    const label: WaitLabel = .{
+        .base = "• waiting on 1 subagent",
+        .retrying_count = 1,
+        .cause = "local-long-retry-provider (timeout detail)",
+        .clock = " (12s)",
+        .hint = " · ↓ to view",
+    };
+    try std.testing.expectEqualStrings(
+        "• waiting on 1 subagent (1 retrying · local-long-retry-provider (timeout detail)) (12s) · ↓ to view",
+        fitWaitStatusLabel(&buf, label, 140).turn_thinking.label,
+    );
+    // Drop hint, then clock, then truncate cause keeping balanced parens.
+    const no_hint = fitWaitStatusLabel(&buf, label, 90).turn_thinking.label;
+    try std.testing.expect(std.mem.find(u8, no_hint, "to view") == null);
+    try std.testing.expect(std.mem.endsWith(u8, no_hint, "(12s)"));
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(no_hint) <= 90);
+
+    const cut = fitWaitStatusLabel(&buf, label, 68).turn_thinking.label;
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(cut) <= 68);
+    try std.testing.expect(std.mem.count(u8, cut, "(") == std.mem.count(u8, cut, ")"));
+    try std.testing.expect(std.mem.find(u8, cut, "1 retrying") != null);
+
+    // Tiny output buffer clamps safely without panic.
+    var tiny: [12]u8 = undefined;
+    const clamped = fitWaitStatusLabel(&tiny, label, 200).turn_thinking.label;
+    try std.testing.expect(clamped.len <= tiny.len);
 }

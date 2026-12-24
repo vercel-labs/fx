@@ -280,6 +280,7 @@ pub fn run(
 ) execution.ServiceError!execution.RunOutcome {
     var arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer mem_utils.deinit_arena(arena_state);
+    defer turn.workerRuntime().clearRecoveryStatus();
     const arena = arena_state.allocator();
     var routed_credential: ?credentials.Credential = null;
     defer if (routed_credential) |*credential| credential.deinit(turn.alloc);
@@ -1453,6 +1454,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().setRecoveryStatus(status);
     context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
@@ -1476,6 +1478,7 @@ fn captureHttpError(
 
 fn pushLiveEvent(raw: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    if (event == .clear_route_recovery_status) context.turn.workerRuntime().clearRecoveryStatus();
     if (event == .turn_phase_update) if (context.turn.live_metrics) |metrics| {
         metrics.notePhase(event.turn_phase_update.step_id, event.turn_phase_update.phase, io_mod.awakeMilliTimestamp());
     };

@@ -1102,6 +1102,13 @@ pub fn Runtime(comptime App: type) type {
                         else => {},
                     }
                 }
+                if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoveryStatus") and @hasDecl(@TypeOf(agent.worker), "clearRecoveryStatus")) {
+                    switch (event) {
+                        .route_recovery_status => |status| agent.worker.setRecoveryStatus(status.*),
+                        .clear_route_recovery_status => agent.worker.clearRecoveryStatus(),
+                        else => {},
+                    }
+                }
             }
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
                 const owned = try worker_runtime.dupeWorkerEvent(std.heap.c_allocator, event);
@@ -4536,6 +4543,23 @@ test "core.app_worker_runtime clear_route_recovery_status clears recovery_sign_i
     try std.testing.expect(app.agent().worker.recoverySignInWaiting());
     try Runtime(FakeApp).pushEvent(&app, app.agent(), .clear_route_recovery_status);
     try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
+}
+
+test "live retrying: pushEvent updates WorkerRuntime liveRecovery and ignores safety_review" {
+    const LiveApp = struct {
+        const Agent = struct { worker: worker_runtime.WorkerRuntime = .{} };
+        main_agent: Agent = .{},
+    };
+    var app: LiveApp = .{};
+    defer app.main_agent.worker.deinit(std.heap.c_allocator);
+    const waiting: types.RouteRecoveryStatus = .{ .kind = .waiting, .failure = .rate_limited };
+    try Runtime(LiveApp).pushEvent(&app, &app.main_agent, .{ .route_recovery_status = &waiting });
+    try std.testing.expectEqualStrings("Rate limited", app.main_agent.worker.liveRecovery().?.retrying.slice());
+    try Runtime(LiveApp).pushEvent(&app, &app.main_agent, .clear_route_recovery_status);
+    try std.testing.expect(app.main_agent.worker.liveRecovery() == null);
+    const review: types.RouteRecoveryStatus = .{ .kind = .waiting, .safety_review = true, .failure = .server };
+    try Runtime(LiveApp).pushEvent(&app, &app.main_agent, .{ .route_recovery_status = &review });
+    try std.testing.expect(app.main_agent.worker.liveRecovery() == null);
 }
 
 test "core.app_worker_runtime assistant chunk trace is metadata only" {

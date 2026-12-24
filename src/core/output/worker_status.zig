@@ -110,6 +110,14 @@ pub const State = union(enum) {
         };
     }
 
+    /// Live recovery state for the shown status row, excluding `safety_review`.
+    pub fn liveRecovery(self: *const State) ?types.LiveRecovery {
+        return switch (self.*) {
+            .route_recovery => |*status| types.LiveRecovery.fromStatus(status.status),
+            .none, .api => null,
+        };
+    }
+
     /// Whether Enter on an empty composer answers the wait shown, which
     /// resends the request. A daily limit or monthly allowance takes no
     /// resend: only its own picker, a switch, or Esc ends it
@@ -280,4 +288,20 @@ test "Enter answers a wait for the user, but not a daily limit, which takes no r
         // Esc still ends every wait for the user.
         try std.testing.expectEqual(case.status != null and case.status.?.kind == .need_user, state.waitsForUser());
     }
+}
+
+test "live retrying: State.liveRecovery tracks retrying/need_user while keeping waitsForUser narrow" {
+    var state: State = .none;
+    try std.testing.expect(state.liveRecovery() == null);
+    state.set_route_recovery(.{ .kind = .waiting, .failure = .server });
+    try std.testing.expect(!state.waitsForUser());
+    try std.testing.expectEqualStrings("Gateway error", state.liveRecovery().?.retrying.slice());
+
+    state.set_route_recovery(.{ .kind = .waiting, .safety_review = true, .failure = .server });
+    try std.testing.expect(!state.waitsForUser());
+    try std.testing.expect(state.liveRecovery() == null);
+
+    state.set_route_recovery(.{ .kind = .need_user, .need = .rejected });
+    try std.testing.expect(state.waitsForUser());
+    try std.testing.expectEqual(types.LiveRecovery.need_user, state.liveRecovery().?);
 }

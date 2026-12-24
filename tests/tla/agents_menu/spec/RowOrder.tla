@@ -41,6 +41,8 @@
 \*                                          EndIsOfAppliedTurn
 \*   restart_forgets a restart shows every row idle, so a failed or stopped
 \*                   row reads as done once fx runs again   RestartKeepsLabel
+\*   retry_sorts     a retrying row sorts in its own tier above working rows,
+\*                   so backoff/resend jitters the list     NoJitterOnRetry
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
@@ -75,24 +77,30 @@ EndLabel(s) == IF end[s] = "done" THEN "idle" ELSE end[s]
 \* working, until its reply is in the history.
 Label(s) ==
     IF phase[s] = "idle" THEN EndLabel(s)
+    ELSE IF phase[s] = "retrying" THEN "retrying"
     ELSE IF phase[s] = "working" \/ Mutation # "worker_flag" THEN "working"
     ELSE EndLabel(s)
 
+Active(s) == Label(s) \in {"working", "retrying"}
+
 Shown == [s \in Subs |-> Label(s)]
 
-\* a is listed above b: working rows first in start order, then the rest by
-\* newest reply, the earlier starter first among equals, whatever each one's
-\* end.
+\* a is listed above b: active (working or retrying) rows first in start order,
+\* then the rest by newest reply, the earlier starter first among equals,
+\* whatever each one's end.
 AboveAsIdle(a, b) ==
-    IF Label(a) = "working" /\ Label(b) # "working" THEN TRUE
-    ELSE IF Label(a) # "working" /\ Label(b) = "working" THEN FALSE
-    ELSE IF Label(a) = "working" THEN Rank(a) < Rank(b)
+    IF Active(a) /\ ~Active(b) THEN TRUE
+    ELSE IF ~Active(a) /\ Active(b) THEN FALSE
+    ELSE IF Active(a) THEN Rank(a) < Rank(b)
     ELSE reply[a] > reply[b] \/ (reply[a] = reply[b] /\ Rank(a) < Rank(b))
 
-\* The planted bug: a failed or stopped row sorts below an idle one.
+\* Planted bugs: end_sorts puts failed/stopped below idle; retry_sorts splits
+\* retrying out of the working tier.
 Above(a, b) ==
     IF Mutation = "end_sorts" /\ Label(a) = "idle" /\ Label(b) \in {"failed", "stopped"} THEN TRUE
     ELSE IF Mutation = "end_sorts" /\ Label(a) \in {"failed", "stopped"} /\ Label(b) = "idle" THEN FALSE
+    ELSE IF Mutation = "retry_sorts" /\ Label(a) = "retrying" /\ Label(b) = "working" THEN TRUE
+    ELSE IF Mutation = "retry_sorts" /\ Label(a) = "working" /\ Label(b) = "retrying" THEN FALSE
     ELSE AboveAsIdle(a, b)
 
 Perms == {f \in [1..N -> Subs] : \A i, j \in 1..N : i # j => f[i] # f[j]}
@@ -119,10 +127,22 @@ Start(s) ==
     /\ act' = "start"
     /\ UNCHANGED <<reply, clock, end, ending>>
 
+StartRetry(s) ==
+    /\ phase[s] = "working"
+    /\ phase' = [phase EXCEPT ![s] = "retrying"]
+    /\ act' = "retry"
+    /\ UNCHANGED <<reply, clock, end, ending>>
+
+EndRetry(s) ==
+    /\ phase[s] = "retrying"
+    /\ phase' = [phase EXCEPT ![s] = "working"]
+    /\ act' = "resume"
+    /\ UNCHANGED <<reply, clock, end, ending>>
+
 \* Its worker ends the turn, as `how`: the flag clears. The reply is not in
 \* the history, and the end is not recorded.
 WorkerFinish(s, how) ==
-    /\ phase[s] = "working"
+    /\ phase[s] \in {"working", "retrying"}
     /\ phase' = [phase EXCEPT ![s] = "ended"]
     /\ ending' = [ending EXCEPT ![s] = how]
     /\ act' = "finish"
@@ -158,7 +178,7 @@ Restart ==
     /\ UNCHANGED <<reply, clock>>
 
 Next ==
-    \/ \E s \in Subs : Start(s) \/ Apply(s) \/ (\E how \in Ends : WorkerFinish(s, how))
+    \/ \E s \in Subs : Start(s) \/ StartRetry(s) \/ EndRetry(s) \/ Apply(s) \/ (\E how \in Ends : WorkerFinish(s, how))
     \/ Restart
 
 Spec == Init /\ [][Next]_vars
@@ -167,18 +187,18 @@ Spec == Init /\ [][Next]_vars
 \* Invariants
 
 TypeOK ==
-    /\ phase \in [Subs -> {"idle", "working", "ended"}]
+    /\ phase \in [Subs -> {"idle", "working", "retrying", "ended"}]
     /\ reply \in [Subs -> 0..MaxReplies]
     /\ clock \in 0..MaxReplies
     /\ end \in [Subs -> Ends]
     /\ ending \in [Subs -> Ends]
-    /\ act \in {"init", "start", "finish", "apply", "restart"}
+    /\ act \in {"init", "start", "retry", "resume", "finish", "apply", "restart"}
     /\ Order \in Perms
 
-\* A row that does not show working, whether it shows idle, failed, or
-\* stopped, has its finished turn applied: its place already goes by its
+\* A row that does not show working or retrying, whether it shows idle, failed,
+\* or stopped, has its finished turn applied: its place already goes by its
 \* newest reply.
-IdleRowIsApplied == \A s \in Subs : Label(s) # "working" => phase[s] = "idle"
+IdleRowIsApplied == \A s \in Subs : ~Active(s) => phase[s] = "idle"
 
 ----
 \* Action properties
@@ -204,5 +224,8 @@ EndIsOfAppliedTurn ==
 \* worked reads as stopped, as the report to its parent says it was cancelled.
 RestartKeepsLabel ==
     [][act' = "restart" =>
-        \A s \in Subs : Shown'[s] = IF Shown[s] = "working" THEN "stopped" ELSE Shown[s]]_vars
+        \A s \in Subs : Shown'[s] = IF Shown[s] \in {"working", "retrying"} THEN "stopped" ELSE Shown[s]]_vars
+
+\* Entering or leaving an automatic retry never moves any row in the list.
+NoJitterOnRetry == [][act' \in {"retry", "resume"} => Order' = Order]_vars
 ====
