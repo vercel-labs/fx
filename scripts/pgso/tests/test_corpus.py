@@ -74,6 +74,7 @@ VERIFICATION_E2E_TESTS = (
     "control-file-permissions.test.ts",
     "tui-theme-hold.test.ts",
     "tui-terminal-replies-composer.test.ts",
+    "session-usage-sync.test.ts",
     "model-catalog-cache.test.ts",
 )
 
@@ -86,6 +87,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "host-managed-auth.test.ts",
     "file-tool-permissions.test.ts",
     "gateway-stream-lifecycle.test.ts",
+    "subagent-retry-budget.test.ts",
     "session-title.test.ts",
     "vision-route-fake-gateway.test.ts",
     "acp.test.ts",
@@ -980,7 +982,7 @@ class PgsoCorpusTests(unittest.TestCase):
                 with self.assertRaisesRegex(PgsoError, pattern):
                     load_corpus(self.write_manifest(payload), repo_root=self.root)
 
-    def test_load_rejects_workload_in_verification_duplicate_and_unclassified(self) -> None:
+    def test_load_allows_verification_workload_and_rejects_pr_ci_only_duplicate_and_unclassified(self) -> None:
         self.create_workload_file("demo.ts")
 
         with self.subTest(case="workload in verification"):
@@ -988,10 +990,47 @@ class PgsoCorpusTests(unittest.TestCase):
             verification = payload["verification_scenarios"]
             assert isinstance(verification, list)
             verification.append(self.workload_scenario("demo.ts"))
-            with self.assertRaisesRegex(PgsoError, "only supported in training scenarios"):
+            loaded = load_corpus(self.write_manifest(payload), repo_root=self.root)
+            self.assertEqual((), loaded.training_workload_files)
+            self.assertEqual(("demo.ts",), tuple(s.workload_file for s in loaded.verification_scenarios))
+            self.assertEqual("workload", loaded.verification_scenarios[0].kind)
+            self.assertIn(loaded.verification_scenarios[0], loaded.candidate_scenarios)
+
+        with self.subTest(case="verification workload rejects profile_runs > 1"):
+            payload = self.manifest()
+            verification = payload["verification_scenarios"]
+            assert isinstance(verification, list)
+            verification.append(self.workload_scenario("demo.ts", profile_runs=2))
+            with self.assertRaisesRegex(PgsoError, "profile_runs is only supported"):
                 load_corpus(self.write_manifest(payload), repo_root=self.root)
 
-        with self.subTest(case="duplicate workload"):
+        with self.subTest(case="verification direct command rejects profile_runs > 1"):
+            payload = self.manifest()
+            verification = payload["verification_scenarios"]
+            assert isinstance(verification, list)
+            verification.append(
+                {
+                    "name": "verify-direct-version",
+                    "argv": ["{binary}", "--version"],
+                    "cwd": ".",
+                    "requires_tmux": False,
+                    "timeout_seconds": 60,
+                    "profile_runs": 2,
+                }
+            )
+            scenarios = payload["scenarios"]
+            assert isinstance(scenarios, list)
+            scenarios.append(self.workload_scenario("demo.ts"))
+            with self.assertRaisesRegex(PgsoError, "profile_runs is only supported"):
+                load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        with self.subTest(case="workload in pr_ci_only"):
+            payload = self.manifest()
+            payload["pr_ci_only_scenarios"] = [self.workload_scenario("demo.ts")]
+            with self.assertRaisesRegex(PgsoError, "only supported in training and verification scenarios"):
+                load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        with self.subTest(case="duplicate workload in training"):
             payload = self.manifest()
             scenarios = payload["scenarios"]
             assert isinstance(scenarios, list)
@@ -999,6 +1038,18 @@ class PgsoCorpusTests(unittest.TestCase):
             second = self.workload_scenario("demo.ts")
             second["name"] = "workload-demo-copy"
             scenarios.extend([first, second])
+            with self.assertRaisesRegex(PgsoError, "duplicate corpus workload file"):
+                load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        with self.subTest(case="duplicate workload across training and verification"):
+            payload = self.manifest()
+            scenarios = payload["scenarios"]
+            verification = payload["verification_scenarios"]
+            assert isinstance(scenarios, list) and isinstance(verification, list)
+            scenarios.append(self.workload_scenario("demo.ts"))
+            copy = self.workload_scenario("demo.ts")
+            copy["name"] = "verify-workload-demo"
+            verification.append(copy)
             with self.assertRaisesRegex(PgsoError, "duplicate corpus workload file"):
                 load_corpus(self.write_manifest(payload), repo_root=self.root)
 
