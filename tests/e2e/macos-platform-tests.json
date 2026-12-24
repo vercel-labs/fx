@@ -8,6 +8,7 @@
   "process-alive.test.ts",
   "runner.test.ts",
   "sandbox-provider.test.ts",
+  "session-usage-sync.test.ts",
   "sessions.test.ts",
   "tmux-helpers.test.ts",
   "tui-auth-source-selection.test.ts",

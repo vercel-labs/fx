@@ -1544,7 +1544,7 @@ pub fn Runtime(comptime App: type) type {
             const monitor_abandoned = monitor.takeAbandonedControlString();
             const clipboard_abandoned = reader.takeAbandonedOsc();
             const csi_abandoned = monitor.takeAbandonedPrivateCsi() or
-                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final;
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
             if (monitor_abandoned == null and !clipboard_abandoned and !csi_abandoned) return;
             if (monitor_abandoned != null or clipboard_abandoned) {
                 const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
@@ -1610,6 +1610,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn pollThemeMonitor(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
             if (monitor.due(now) and terminalInputWaiting(app)) return;
             monitor.poll(now);
             noteThemeMonitorHeldDecisionInput(app);
@@ -1659,6 +1660,10 @@ pub fn Runtime(comptime App: type) type {
                 {
                     rt.terminal_theme_monitor.abandoned_private_csi = true;
                     rt.terminal_action_decoder.orphan_csi.ended_without_final = false;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+                } else if (rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe) {
+                    rt.terminal_theme_monitor.abandoned_private_csi_from_cursor_probe = true;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
                 }
                 if (rt.terminal_action_decoder.orphan_control_string.active) {
                     rt.terminal_theme_monitor.noteAbandonedControlString("\x1b]11;");
@@ -5932,6 +5937,15 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                     return;
                 }
+                // A request waiting on a timed retry countdown ends on one Esc
+                // so the user can stop a repeating or failing retry immediately.
+                if (recoveryWaitsForRetry(app)) {
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .esc });
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "recovery_waiting");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
                 const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
@@ -6002,6 +6016,12 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        /// Whether the status row shows a timed retry countdown for a failed model request.
+        fn recoveryWaitsForRetry(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().waitsForRetry();
         }
 
         fn recoveryTakesContinue(app: *App) bool {
@@ -22714,6 +22734,51 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
     }
 }
 
+test "a single Escape cancels a timed retry countdown immediately without cancelling safety review or active retries" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { status: types.RouteRecoveryStatus, cancels_on_first: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .failure = .dropped, .text = types.testRecoveryText("The model repeated itself · retrying in 4s (try 2)") }, .cancels_on_first = true },
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .cancels_on_first = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .failure = .dropped, .own_resend = true, .text = types.testRecoveryText("The model repeated itself · retrying (try 2)") }, .cancels_on_first = false },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(case.status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expectEqual(case.cancels_on_first, app.agent().worker.cancel_requested);
+        if (!case.cancels_on_first) {
+            try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+            try std.testing.expect(app.agent().worker.cancel_requested);
+        }
+    }
+}
+
+test "two quick Escapes during a retry wait cancel the turn without clearing the composer draft" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_still_active| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(.{
+            .kind = .waiting,
+            .attempt = 1,
+            .failure = .dropped,
+            .text = types.testRecoveryText("The model repeated itself · in 4s (try 2)"),
+        });
+        try app.input_runtime.textReplacementState().replace(alloc, "keep this draft");
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), second_still_active, 101);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "automatic compaction cancellation is silent only while compaction is active" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |settled| {
@@ -31574,6 +31639,7 @@ fn feedThroughThemeMonitorAt(app: *RoutingFakeApp, bytes: []const u8, now_ms: i6
     defer app.test_clock_ms = prev_clock;
     const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
     for (bytes) |byte| {
+        monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
         Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
         const decision_focused = Runtime(RoutingFakeApp).decisionSurfaceFocusedForThemeMonitor(app);
         switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
@@ -32844,5 +32910,63 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
                 }
             }
         }
+    }
+}
+
+test "expected single-read DECXCPR on approval allows first key while unsolicited or split latches guard" {
+    const alloc = std.testing.allocator;
+
+    // 1. Expected single-read DECXCPR pair leaves no guard and allows immediate Once '1'.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.decision_cpr_fence_committed = true;
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R", 50);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+        try feedThroughThemeMonitorAt(&app, "1", 60);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+    }
+
+    // 2. Unsolicited DECXCPR pair while idle latches guard and Enter never approves.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R\r", 50);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 3. Split expected DECXCPR across a read gap on a focused approval still latches guard before Enter.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;", 50);
+        try feedThroughThemeMonitorAt(&app, "1R\x1b[?3;2R\r", 70);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
     }
 }
