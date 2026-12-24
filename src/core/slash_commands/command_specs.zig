@@ -2,6 +2,7 @@ const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
+const packed_blob = @import("../shared/packed_blob.zig");
 
 /// A completion for a command's arguments that only the running app knows,
 /// such as a server name.
@@ -344,8 +345,12 @@ const PackedOption = struct {
     }
 };
 
+fn emptyBlob() []const u8 {
+    return "";
+}
+
 pub const PackedOptionList = struct {
-    blob: []const u8 = "",
+    blob_fn: *const fn () []const u8 = emptyBlob,
     items: []const PackedOption = &.{},
 
     pub const empty: PackedOptionList = .{};
@@ -354,20 +359,20 @@ pub const PackedOptionList = struct {
         return self.items.len;
     }
 
-    pub fn flag(self: PackedOptionList, index: usize) []const u8 {
-        return self.items[index].flag.slice(self.blob);
+    pub noinline fn flag(self: PackedOptionList, index: usize) []const u8 {
+        return self.items[index].flag.slice(self.blob_fn());
     }
 
-    pub fn description(self: PackedOptionList, index: usize) []const u8 {
-        return self.items[index].description.slice(self.blob);
+    pub noinline fn description(self: PackedOptionList, index: usize) []const u8 {
+        return self.items[index].description.slice(self.blob_fn());
     }
 
-    pub fn replacement(self: PackedOptionList, index: usize) ?[]const u8 {
-        return self.items[index].replacement.optional(self.blob);
+    pub noinline fn replacement(self: PackedOptionList, index: usize) ?[]const u8 {
+        return self.items[index].replacement.optional(self.blob_fn());
     }
 
-    pub fn valuesBytes(self: PackedOptionList, index: usize) []const u8 {
-        return self.items[index].values.slice(self.blob);
+    pub noinline fn valuesBytes(self: PackedOptionList, index: usize) []const u8 {
+        return self.items[index].values.slice(self.blob_fn());
     }
 
     pub fn hidden(self: PackedOptionList, index: usize) bool {
@@ -405,11 +410,11 @@ pub fn packOptions(comptime docs: []const OptionDoc) PackedOptionList {
         const final_blob = buf[0..used].*;
         const final_items = items;
         break :blk struct {
-            const blob = final_blob;
+            const Blob = packed_blob.LazyBlob(&final_blob);
             const list = final_items;
         };
     };
-    return .{ .blob = &Storage.blob, .items = &Storage.list };
+    return .{ .blob_fn = Storage.Blob.get, .items = &Storage.list };
 }
 
 pub const PackedSubcommand = struct {
@@ -493,7 +498,10 @@ pub const PackedRange = struct {
 };
 
 pub const TopLevelRegistry = struct {
+    /// Uncompressed dispatch blob holding only command tokens and aliases,
+    /// so CLI token dispatch never decompresses help text.
     blob: []const u8 = "",
+    help_blob_fn: *const fn () []const u8 = emptyBlob,
     specs: []const PackedTopLevelSpec = &.{},
     options: []const PackedOption = &.{},
     subcommands: []const PackedSubcommand = &.{},
@@ -506,6 +514,10 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_child_cooperation: bool = false,
+
+    pub noinline fn helpBlob(self: TopLevelRegistry) []const u8 {
+        return self.help_blob_fn();
+    }
 
     pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
         return packCatalog(spec, .{}).registry;
@@ -521,7 +533,7 @@ pub const TopLevelRegistry = struct {
     }
 
     pub fn specOptions(self: TopLevelRegistry, spec: PackedTopLevelSpec) PackedOptionList {
-        return .{ .blob = self.blob, .items = self.options[spec.options_start..][0..spec.options_len] };
+        return .{ .blob_fn = self.help_blob_fn, .items = self.options[spec.options_start..][0..spec.options_len] };
     }
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
@@ -529,8 +541,9 @@ pub const TopLevelRegistry = struct {
         // `current`, `info`, and `status` are the session command's last
         // subcommands, so leaving them out takes no copy.
         if (self.exclude_child_cooperation and spec.kind == .session) {
+            const help_blob = self.helpBlob();
             while (subcommands.len > 0) {
-                const last = subcommands[subcommands.len - 1].name(self.blob);
+                const last = subcommands[subcommands.len - 1].name(help_blob);
                 if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
                 subcommands = subcommands[0 .. subcommands.len - 1];
             }
@@ -539,7 +552,7 @@ pub const TopLevelRegistry = struct {
     }
 
     pub fn subcommandOptions(self: TopLevelRegistry, sub: PackedSubcommand) PackedOptionList {
-        return .{ .blob = self.blob, .items = self.options[sub.options_start..][0..sub.options_len] };
+        return .{ .blob_fn = self.help_blob_fn, .items = self.options[sub.options_start..][0..sub.options_len] };
     }
 
     pub fn subcommandChildren(self: TopLevelRegistry, sub: PackedSubcommand) []const PackedSubcommand {
@@ -551,7 +564,7 @@ pub const TopLevelRegistry = struct {
     }
 
     pub fn optionRange(self: TopLevelRegistry, range: PackedRange) PackedOptionList {
-        return .{ .blob = self.blob, .items = self.options[range.start..][0..range.len] };
+        return .{ .blob_fn = self.help_blob_fn, .items = self.options[range.start..][0..range.len] };
     }
 };
 
@@ -633,6 +646,8 @@ pub fn packCatalog(
     const built = comptime blk: {
         @setEvalBranchQuota(10_000_000);
         const cap = catalogCapacity(spec, extra_options);
+        var dispatch_buf: [cap.bytes]u8 = undefined;
+        var dispatch_len: usize = 0;
         var blob_buf: [cap.bytes]u8 = undefined;
         var blob_len: usize = 0;
         var opt_buf: [cap.options]PackedOption = undefined;
@@ -719,8 +734,8 @@ pub fn packCatalog(
             const opt_range = helper.internOptionList(&blob_buf, &blob_len, &opt_buf, &opt_len, item.options);
             const sub_range = helper.internSubcommands(&blob_buf, &blob_len, &opt_buf, &opt_len, &sub_buf, &sub_len, item.subcommands);
             specs_arr[i] = .{
-                .token = internBytes(&blob_buf, &blob_len, item.token),
-                .aliases = internWordSlice(&blob_buf, &blob_len, item.aliases),
+                .token = internBytes(&dispatch_buf, &dispatch_len, item.token),
+                .aliases = internWordSlice(&dispatch_buf, &dispatch_len, item.aliases),
                 .usage = internBytes(&blob_buf, &blob_len, item.usage),
                 .summary = internBytes(&blob_buf, &blob_len, item.summary),
                 .help_title = internOptionalBytes(&blob_buf, &blob_len, item.help_title),
@@ -784,6 +799,7 @@ pub fn packCatalog(
             @field(extra_ranges, field_name) = helper.internOptionList(&blob_buf, &blob_len, &opt_buf, &opt_len, list);
         }
 
+        const final_dispatch_blob = dispatch_buf[0..dispatch_len].*;
         const final_blob = blob_buf[0..blob_len].*;
         const final_opts = opt_buf[0..opt_len].*;
         const final_subs = sub_buf[0..sub_len].*;
@@ -795,7 +811,8 @@ pub fn packCatalog(
         const final_resources = resources_arr;
         const final_extra = extra_ranges;
         break :blk struct {
-            const blob = final_blob;
+            const dispatch_blob = final_dispatch_blob;
+            const HelpBlob = packed_blob.LazyBlob(&final_blob);
             const specs = final_specs;
             const options = final_opts;
             const subcommands = final_subs;
@@ -813,7 +830,8 @@ pub fn packCatalog(
 
     return .{
         .registry = .{
-            .blob = &built.blob,
+            .blob = &built.dispatch_blob,
+            .help_blob_fn = built.HelpBlob.get,
             .specs = &built.specs,
             .options = &built.options,
             .subcommands = &built.subcommands,
@@ -918,7 +936,7 @@ pub const SlashRegistry = struct {
         token: []const u8,
     };
 
-    blob: []const u8 = "",
+    blob_fn: *const fn () []const u8 = emptyBlob,
     commands: []const PackedSlashSpec = &.{},
     hide_monitor: bool = false,
     /// Argument completions the app supplies at run time, one group per
@@ -952,11 +970,11 @@ pub const SlashRegistry = struct {
             const final_blob = buf[0..used].*;
             const final_items = items;
             break :blk struct {
-                const blob = final_blob;
+                const Blob = packed_blob.LazyBlob(&final_blob);
                 const list = final_items;
             };
         };
-        return .{ .blob = &Storage.blob, .commands = &Storage.list };
+        return .{ .blob_fn = Storage.Blob.get, .commands = &Storage.list };
     }
 
     pub fn withoutMonitorInMenu(self: SlashRegistry) SlashRegistry {
@@ -972,20 +990,20 @@ pub const SlashRegistry = struct {
         return self.hide_monitor and spec.kind == .monitor;
     }
 
-    pub fn commandText(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
-        return spec.command.slice(self.blob);
+    pub noinline fn commandText(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
+        return spec.command.slice(self.blob_fn());
     }
 
-    pub fn aliasesBytes(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
-        return spec.aliases.slice(self.blob);
+    pub noinline fn aliasesBytes(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
+        return spec.aliases.slice(self.blob_fn());
     }
 
-    pub fn helpEntry(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
-        return spec.help_entry.optional(self.blob);
+    pub noinline fn helpEntry(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
+        return spec.help_entry.optional(self.blob_fn());
     }
 
-    pub fn completionDescription(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
-        return spec.completion_description.optional(self.blob);
+    pub noinline fn completionDescription(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
+        return spec.completion_description.optional(self.blob_fn());
     }
 
     pub fn lookup(self: SlashRegistry, command: []const u8) ?*const PackedSlashSpec {
@@ -1051,7 +1069,7 @@ fn childChatSlashRegistry(
             else => {},
         }
     }
-    return .{ .blob = registry.blob, .commands = storage[0..count] };
+    return .{ .blob_fn = registry.blob_fn, .commands = storage[0..count] };
 }
 
 pub const HelpMenu = struct {
@@ -1158,9 +1176,10 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
     try out.writer.writeAll(version);
     try writeStyleEnd(&out.writer, style);
     try out.writer.writeByte('\n');
-    try writeWrappedStyledLine(&out.writer, "", "", registry.description.slice(registry.blob), width, style, .muted);
+    const help_blob = registry.helpBlob();
+    try writeWrappedStyledLine(&out.writer, "", "", registry.description.slice(help_blob), width, style, .muted);
     try out.writer.writeByte('\n');
-    try writeWrappedStyledLine(&out.writer, "", "", registry.interactive_hint.slice(registry.blob), width, style, .muted);
+    try writeWrappedStyledLine(&out.writer, "", "", registry.interactive_hint.slice(help_blob), width, style, .muted);
 
     try writeSectionHeading(&out.writer, style, "Usage:");
     try writeWrappedStyledLine(&out.writer, "  ", "  ", "fx [flags]", width, style, .syntax);
@@ -1177,24 +1196,24 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
 
     try writeSectionHeading(&out.writer, style, "Flags:");
     for (registry.flags) |flag| {
-        try writeTopLevelFlag(&out.writer, registry.blob, flag, flag_usage_width, width, style);
+        try writeTopLevelFlag(&out.writer, help_blob, flag, flag_usage_width, width, style);
     }
     try out.writer.writeByte('\n');
 
     try writeStyled(&out.writer, style, .heading, "Examples:");
     try out.writer.writeByte('\n');
     for (registry.examples) |example| {
-        try writeTopLevelExample(&out.writer, registry.blob, example, width, style);
+        try writeTopLevelExample(&out.writer, help_blob, example, width, style);
     }
 
-    var notes_iter: PackedLineIter = .{ .bytes = registry.notes.slice(registry.blob) };
+    var notes_iter: PackedLineIter = .{ .bytes = registry.notes.slice(help_blob) };
     while (notes_iter.next()) |note| {
         try writeWrappedStyledLine(&out.writer, "", "", note, width, style, .muted);
     }
 
     try out.writer.writeByte('\n');
     for (registry.resources) |resource| {
-        try writeTopLevelResource(&out.writer, registry.blob, resource, resource_label_width, width, style);
+        try writeTopLevelResource(&out.writer, help_blob, resource, resource_label_width, width, style);
     }
 
     return try out.toOwnedSlice();
@@ -1202,16 +1221,17 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
 
 pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, kind: TopLevelKind) ![]u8 {
     const spec = topLevelSpec(registry, kind);
+    const help_blob = registry.helpBlob();
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
     try out.writer.writeAll("fx ");
-    try out.writer.writeAll(spec.help_title.optional(registry.blob) orelse spec.token.slice(registry.blob));
+    try out.writer.writeAll(spec.help_title.optional(help_blob) orelse spec.token.slice(registry.blob));
     try out.writer.writeAll("\n\n");
-    try out.writer.writeAll(spec.summary.slice(registry.blob));
+    try out.writer.writeAll(spec.summary.slice(help_blob));
     try out.writer.writeAll("\n\nUsage:\n");
     try out.writer.writeAll("  fx ");
-    try out.writer.writeAll(spec.usage.slice(registry.blob));
+    try out.writer.writeAll(spec.usage.slice(help_blob));
     try out.writer.writeByte('\n');
 
     const subs = registry.specSubcommands(spec);
@@ -1239,7 +1259,7 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
         }
     }
 
-    const details_bytes = spec.details.slice(registry.blob);
+    const details_bytes = spec.details.slice(help_blob);
     if (details_bytes.len > 0) {
         try out.writer.writeByte('\n');
         var lines: PackedLineIter = .{ .bytes = details_bytes };
@@ -1254,11 +1274,12 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
 
 /// The widest `prefix usage` among the rows `writeSubcommandRows` prints.
 fn subcommandUsageWidth(registry: TopLevelRegistry, subcommands: []const PackedSubcommand, prefix_len: usize) usize {
+    const help_blob = registry.helpBlob();
     var width: usize = 0;
     for (subcommands) |sub| {
-        const usage = sub.usage.slice(registry.blob);
+        const usage = sub.usage.slice(help_blob);
         if (sub.description.len > 0) width = @max(width, prefix_len + usage.len);
-        width = @max(width, subcommandUsageWidth(registry, registry.subcommandChildren(sub), prefix_len + sub.name(registry.blob).len + 1));
+        width = @max(width, subcommandUsageWidth(registry, registry.subcommandChildren(sub), prefix_len + sub.name(help_blob).len + 1));
     }
     return width;
 }
@@ -1266,20 +1287,21 @@ fn subcommandUsageWidth(registry: TopLevelRegistry, subcommands: []const PackedS
 /// One row per word that has a description, then its own words prefixed
 /// with it, so `trust` lists `trust approve NAME`.
 fn writeSubcommandRows(writer: *std.Io.Writer, registry: TopLevelRegistry, subcommands: []const PackedSubcommand, prefix: []const u8, width: usize) std.Io.Writer.Error!void {
+    const help_blob = registry.helpBlob();
     for (subcommands) |sub| {
-        const usage = sub.usage.slice(registry.blob);
+        const usage = sub.usage.slice(help_blob);
         if (sub.description.len > 0) {
             try writer.writeAll("  ");
             try writer.writeAll(prefix);
             try writer.writeAll(usage);
             try writePadding(writer, width - prefix.len - usage.len + 2);
-            try writer.writeAll(sub.description.slice(registry.blob));
+            try writer.writeAll(sub.description.slice(help_blob));
             try writer.writeByte('\n');
         }
         const children = registry.subcommandChildren(sub);
         if (children.len > 0) {
             var buffer: [128]u8 = undefined;
-            const nested = std.mem.print(&buffer, "{s}{s} ", .{ prefix, sub.name(registry.blob) }) catch prefix;
+            const nested = std.mem.print(&buffer, "{s}{s} ", .{ prefix, sub.name(help_blob) }) catch prefix;
             try writeSubcommandRows(writer, registry, children, nested, width);
         }
     }
@@ -1385,7 +1407,7 @@ fn helpCatalogSpecMatch(registry: SlashRegistry, spec: PackedSlashSpec, query: [
 const help_field_limit = 16;
 
 pub fn topLevelUsage(registry: TopLevelRegistry, kind: TopLevelKind) []const u8 {
-    return topLevelSpec(registry, kind).usage.slice(registry.blob);
+    return topLevelSpec(registry, kind).usage.slice(registry.helpBlob());
 }
 
 pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]const u8 {
@@ -2324,9 +2346,10 @@ fn maxTopLevelFlagUsageWidth(registry: TopLevelRegistry) usize {
 }
 
 fn maxTopLevelResourceLabelWidth(registry: TopLevelRegistry) usize {
+    const help_blob = registry.helpBlob();
     var width: usize = 0;
     for (registry.resources) |resource| {
-        width = @max(width, display_width.visibleWidth(resource.label.slice(registry.blob)));
+        width = @max(width, display_width.visibleWidth(resource.label.slice(help_blob)));
     }
     return width;
 }
@@ -2336,8 +2359,9 @@ fn writeTopLevelHelpEntry(writer: *std.Io.Writer, registry: TopLevelRegistry, en
     if (entry.kind) |kind| {
         if (topLevelSpec(registry, kind).hidden_from_top_level_help) return;
     }
-    const usage = entry.usage.slice(registry.blob);
-    const summary = entry.summary.optional(registry.blob) orelse topLevelSpec(registry, entry.kind.?).summary.slice(registry.blob);
+    const help_blob = registry.helpBlob();
+    const usage = entry.usage.slice(help_blob);
+    const summary = entry.summary.optional(help_blob) orelse topLevelSpec(registry, entry.kind.?).summary.slice(help_blob);
     const padding = usage_width - usage.len + 2;
     var prefix_buf: [128]u8 = undefined;
     var continuation_buf: [96]u8 = undefined;
@@ -3256,7 +3280,7 @@ test "top-level help renders every visible command token" {
         if (spec.hidden_from_top_level_help) continue;
         try std.testing.expect(topLevelHelpContainsCommandToken(text, spec.token.slice(registry.blob)));
     }
-    var notes: PackedLineIter = .{ .bytes = registry.notes.slice(registry.blob) };
+    var notes: PackedLineIter = .{ .bytes = registry.notes.slice(registry.helpBlob()) };
     while (notes.next()) |note| {
         try std.testing.expect(std.mem.find(u8, text, note) != null);
     }
