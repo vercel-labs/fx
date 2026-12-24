@@ -1,5 +1,6 @@
 const file_links = @import("../../core/file_links/file_links.zig");
 const std = @import("std");
+const host_target = @import("../../core/hosts/target.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -18,6 +19,7 @@ const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
@@ -1575,7 +1577,7 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
 /// `values`, each as `jsonField` reads it. A web search reads its query and
 /// its sites on each render, so an object with no "request" field, as most
 /// are, is read in one scan; any other object is read once for each key.
-fn jsonFields(scratch: std.mem.Allocator, json: []const u8, keys: []const []const u8, values: []?JsonField) void {
+noinline fn jsonFields(scratch: std.mem.Allocator, json: []const u8, keys: []const []const u8, values: []?JsonField) void {
     plainObjectFields(scratch, json, keys, values) catch {
         for (keys, values) |key, *value| value.* = jsonField(scratch, json, key);
     };
@@ -6974,7 +6976,8 @@ fn collectStoryRetries(
         if (record.outcome == .deferred) continue;
         // A retry must not remove a failure that already has its own child row,
         // but a failed subagent message keeps its row and still counts its tries.
-        if (record.compact_row_shown and storyCallFailed(record) and !isSubagentMessage(scratch, record)) {
+        const keeps_message = isSubagentMessage(scratch, record);
+        if (record.compact_row_shown and storyCallFailed(record) and !keeps_message) {
             failed_run.clearRetainingCapacity();
             continue;
         }
@@ -7093,7 +7096,7 @@ fn collectStoryRows(
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, null);
-        const subagent: ?*const ToolDetailRecord = blk: {
+        const subagent: ?*const ToolDetailRecord = if (comptime host_target.is_wasm) null else blk: {
             const record = detail orelse break :blk null;
             if (record.activity_kind != .subagent or record.subagent_report) break :blk null;
             break :blk record;
@@ -7372,7 +7375,7 @@ fn liveTargetIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailReco
     if (record.outcome != null) return identity;
     // A streaming `subagent` call keeps the agent core named with it while
     // its arguments arrive in any order, so its row does not move later.
-    if (storyHasArgs(record) and !(record.streaming and std.mem.eql(u8, record.tool_name, "subagent"))) return identity;
+    if (storyHasArgs(record) and !(record.streaming and record.activity_kind == .subagent)) return identity;
     const target = record.live_target orelse return identity;
     switch (identity.kind) {
         .single => {
@@ -7435,6 +7438,7 @@ fn joinedNote(scratch: std.mem.Allocator, row: *const StoryRow) ![]const u8 {
 /// Whether a call is main's message to a subagent, not a report, wait, or
 /// status.
 noinline fn isSubagentMessage(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    if (comptime host_target.is_wasm) return false;
     if (record.activity_kind != .subagent or record.subagent_report) return false;
     return std.mem.eql(u8, storyArgString(scratch, record, "action") orelse "", "message");
 }
@@ -7446,11 +7450,22 @@ fn knownSubagentAction(scratch: std.mem.Allocator, record: *const ToolDetailReco
         null;
 }
 
+noinline fn jsonNonEmptyString(field: ?JsonField) bool {
+    return switch (field orelse return false) {
+        .string => |text| text.len > 0,
+        else => false,
+    };
+}
+
 fn subagentSettingNames(scratch: std.mem.Allocator, record: *const ToolDetailRecord) tooling_presentation.SubagentSettingNames {
+    const json = record.arguments_json orelse return .{};
+    const keys = [_][]const u8{ "profile", "model", "effort" };
+    var values: [3]?JsonField = undefined;
+    jsonFields(scratch, json, &keys, &values);
     return .{
-        .profile = storyArgString(scratch, record, "profile") != null,
-        .model = storyArgString(scratch, record, "model") != null,
-        .effort = storyArgString(scratch, record, "effort") != null,
+        .profile = jsonNonEmptyString(values[0]),
+        .model = jsonNonEmptyString(values[1]),
+        .effort = jsonNonEmptyString(values[2]),
     };
 }
 
@@ -7750,7 +7765,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     const reason = if (!says_why)
         ""
     else if (skip_status_reason)
-        try storyFailureReason(scratch, row.detail) orelse ""
+        try storyFailureReason(scratch, row.detail) orelse "request refused"
     else if (failed_change)
         try changeFailureReason(scratch, row.detail, split_failure)
     else if (split_failure) |split|
@@ -8237,21 +8252,46 @@ fn splitFailedPhrase(phrase: []const u8, detail: ?*const ToolDetailRecord) ?Spli
 /// The most bytes of a failure's reason line, before the row clips it.
 const story_reason_max_bytes = 160;
 
-fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?[]const u8 {
+noinline fn subagentFailureReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (record.outcome != .failed or record.activity_kind != .subagent or record.subagent_report) return null;
+    const action = storyArgString(scratch, record, "action") orelse "";
+    if (action.len > 0 and !std.mem.eql(u8, action, "message")) return null;
+    const result = record.result orelse return null;
+    if (jsonField(scratch, result, "error_code")) |field| switch (field) {
+        .string => |code| if (code.len > 0) {
+            const copy = try scratch.dupe(u8, tooling_presentation.subagentRefusalCause(code, subagentSettingNames(scratch, record)));
+            std.mem.replaceScalar(u8, copy, '_', ' ');
+            return copy;
+        },
+        else => {},
+    };
+    if (action.len == 0) {
+        if (std.mem.find(u8, result, "\"failure\":") != null or
+            std.mem.find(u8, result, "Tool arguments were not valid JSON.") != null)
+            return tooling_presentation.malformed_arguments_reason;
+        if (std.mem.find(u8, result, "Tool arguments must be a JSON object. The call was not executed.") != null)
+            return tooling_presentation.non_object_arguments_reason;
+    }
+    const line: ?[]const u8 = blk: {
+        const plain_line = firstNonEmptyLine(result);
+        const field = jsonObjectField(scratch, result, "result") catch break :blk plain_line;
+        if (field) |value| switch (value) {
+            .string => |text| if (firstNonEmptyLine(text)) |line_text| break :blk line_text,
+            else => {},
+        };
+        break :blk null;
+    };
+    const text = line orelse return null;
+    const safe = try storySafeLine(scratch, firstSentence(text), story_reason_max_bytes);
+    return if (safe.len == 0) null else safe;
+}
+
+noinline fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?[]const u8 {
     const record = detail orelse return null;
     if (!storyCallFailed(detail)) return null;
     if (record.failure_reason) |reason| return try scratch.dupe(u8, reason);
-    const subagent_message = isSubagentMessage(scratch, record);
-    if (subagent_message and record.outcome == .failed) {
-        if (record.result) |result| {
-            if (jsonField(scratch, result, "error_code")) |field| switch (field) {
-                .string => |code| if (code.len > 0) {
-                    return try scratch.dupe(u8, tooling_presentation.subagentRefusalCause(code, subagentSettingNames(scratch, record)));
-                },
-                else => {},
-            };
-        }
-    }
+    if (try subagentFailureReason(scratch, record)) |reason| return reason;
 
     const is_command = record.activity_kind == .command;
     const line: ?[]const u8 = if (record.result) |result| blk: {
@@ -8264,12 +8304,6 @@ fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailReco
             const field = jsonObjectField(scratch, result, field_name) catch break :blk plain_line;
             if (field) |value| switch (value) {
                 .string => |text| break :blk if (std.mem.eql(u8, field_name, "output_delta")) verdictLine(text, programs) else firstNonEmptyLine(text),
-                else => {},
-            };
-        }
-        if (subagent_message) {
-            if (jsonObjectField(scratch, result, "result") catch null) |value| switch (value) {
-                .string => |text| if (firstNonEmptyLine(text)) |line_text| break :blk line_text,
                 else => {},
             };
         }
@@ -8619,7 +8653,7 @@ fn writeGroupBlock(
             tally.timed_out_rows += 1;
         } else if (row.message_refused or callFailed(row.detail)) {
             tally.failed_rows += 1;
-            if (callFailed(row.detail)) {
+            if (!row.message_refused or callFailed(row.detail)) {
                 row.ends_turn = status_indices.len > 0 and row.status_index == status_indices[status_indices.len - 1] and
                     callEndsTurn(entries, std.mem.max(usize, status_indices));
             }
@@ -18912,10 +18946,399 @@ fn skipFileLink(text: []const u8, index: *usize) enum { none, open, close } {
 /// reads as empty.
 const tool_story_rows_buffer_bytes = 2048;
 
+const subagent_fuzz_agents = [_][]const u8{
+    "reviewer",
+    "alpha",
+    "long_agent_name_abcdefghijklmnopqrstuvwxyz0123456789",
+    "审查者",
+    "worker😀",
+};
+
+const SubagentFuzzMeta = struct {
+    valid_args: bool = false,
+    action: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+    failed_message: bool = false,
+    no_action_reason: ?[]const u8 = null,
+};
+
+fn fuzzMessageText(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    const pieces = [_][]const u8{ "QUARTZ", "ZEPHYR", "VIOLET", "COBALT", "EMBER", "日本語", "😀😀", "DELTA" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const piece_count = 1 + fuzz.byte() % 4;
+    for (0..piece_count) |piece| {
+        if (piece > 0) try out.writer.writeByte(' ');
+        if (fuzz.byte() % 4 == 0) {
+            const chars = 1 + fuzz.byte() % 8;
+            for (0..chars) |_| {
+                const b = fuzz.byte() % 36;
+                try out.writer.writeByte(if (b < 26) 'A' + b else '0' + (b - 26));
+            }
+        } else try out.writer.writeAll(pieces[fuzz.byte() % pieces.len]);
+    }
+    return out.written();
+}
+
+fn fuzzResultText(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    const words = [_][]const u8{ "plain", "failure", "second", "line", "retry", "later", "no", "code", "here", "model", "unavailable" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const word_count = 1 + fuzz.byte() % 4;
+    for (0..word_count) |word| {
+        if (word > 0) try out.writer.writeByte(' ');
+        try out.writer.writeAll(words[fuzz.byte() % words.len]);
+        if (word + 1 == word_count and fuzz.byte() % 2 == 0) try out.writer.writeAll(". next sentence");
+    }
+    return out.written();
+}
+
+fn fuzzErrorCode(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    const codes = [_][]const u8{
+        "unknown_model",                             "child_busy", "invalid_json", "profile_unavailable", "override_after_create",
+        "new_code",                                  "queue_full", "invalid_enum", "child_failed",        "child_lost",
+        "not_a_code",                                "Bad_code",   "code1",        "",                    "with-dash",
+        "this_code_is_longer_than_thirty_two_bytes",
+    };
+    if (fuzz.byte() % 4 != 0) return codes[fuzz.byte() % codes.len];
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const len = fuzz.byte() % 41;
+    for (0..len) |_| {
+        const b = fuzz.byte();
+        try out.writer.writeByte(if (b % 5 == 0) "A1- _x"[b % 6] else if (b % 2 == 0) 'a' + (b % 26) else '_');
+    }
+    return out.written();
+}
+
+fn fuzzSubagentArgs(
+    arena: std.mem.Allocator,
+    fuzz: *StoryFuzzBytes,
+    action: ?[]const u8,
+    agent: ?[]const u8,
+    message: ?[]const u8,
+    allow_wrap: bool,
+) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const wrap = allow_wrap and fuzz.byte() % 8 == 0;
+    if (wrap) try out.writer.writeAll("{\"request\":");
+    try out.writer.writeByte('{');
+    var comma = false;
+    if (action) |value| {
+        try out.writer.writeAll("\"action\":");
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+        comma = true;
+    }
+    if (agent) |value| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.writeAll("\"agent\":");
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+        comma = true;
+    }
+    if (message) |value| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.writeAll("\"message\":");
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+        comma = true;
+    }
+    const extras = [_][]const u8{ "profile", "model", "effort", "extra" };
+    const extra_count = fuzz.byte() % 4;
+    for (extras[0..extra_count]) |key| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.print("\"{s}\":", .{key});
+        switch (fuzz.byte() % 4) {
+            0 => try out.writer.writeAll("null"),
+            1 => try out.writer.print("{d}", .{fuzz.byte()}),
+            2 => try out.writer.writeAll("[\"x\",1]"),
+            else => {
+                const value = if (fuzz.byte() % 2 == 0) "alpha" else "high";
+                text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+            },
+        }
+        comma = true;
+    }
+    try out.writer.writeByte('}');
+    if (wrap) try out.writer.writeByte('}');
+    return out.written();
+}
+
+fn fuzzWrongArgs(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeByte('{');
+    var comma = false;
+    const fields = [_][]const u8{ "action", "agent", "message", "agents", "profile" };
+    const field_count = 1 + fuzz.byte() % fields.len;
+    for (fields[0..field_count]) |field| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.print("\"{s}\":", .{field});
+        switch (fuzz.byte() % 7) {
+            0 => try out.writer.writeAll("null"),
+            1 => try out.writer.print("{d}", .{fuzz.byte()}),
+            2 => try out.writer.writeAll("true"),
+            3 => try out.writer.writeAll("[\"message\",2]"),
+            4 => try out.writer.writeAll("{\"x\":1}"),
+            5 => text_utils.writeJsonCompact(if (std.mem.eql(u8, field, "action")) "message" else "reviewer", &out.writer) catch return error.OutOfMemory,
+            else => text_utils.writeJsonCompact("", &out.writer) catch return error.OutOfMemory,
+        }
+        comma = true;
+    }
+    try out.writer.writeByte('}');
+    return out.written();
+}
+
+fn fuzzFailureResult(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) !?[]const u8 {
+    switch (fuzz.byte() % 8) {
+        0 => return null,
+        1 => return @as(?[]const u8, try fuzzResultText(arena, fuzz)),
+        6 => return @as(?[]const u8, fuzz.chunk(80)),
+        else => {},
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("{\"ok\":false");
+    if (fuzz.byte() % 3 != 0) {
+        try out.writer.writeAll(",\"result\":");
+        if (fuzz.byte() % 6 == 0) {
+            try out.writer.print("{d}", .{fuzz.byte()});
+        } else {
+            const text = try fuzzResultText(arena, fuzz);
+            text_utils.writeJsonCompact(text, &out.writer) catch return error.OutOfMemory;
+        }
+    }
+    const shape = fuzz.byte() % 6;
+    if (shape != 0) {
+        try out.writer.writeAll(",\"error_code\":");
+        if (shape <= 3) {
+            const code = try fuzzErrorCode(arena, fuzz);
+            text_utils.writeJsonCompact(code, &out.writer) catch return error.OutOfMemory;
+        } else switch (shape) {
+            4 => try out.writer.writeAll("null"),
+            5 => try out.writer.writeAll("[1,2]"),
+            else => try out.writer.print("{d}", .{fuzz.byte()}),
+        }
+    }
+    if (fuzz.byte() % 4 == 0) try out.writer.writeAll(",\"extra\":true");
+    try out.writer.writeByte('}');
+    const full = out.written();
+    if (fuzz.byte() % 3 == 0 and full.len > 1) {
+        const cut = fuzz.byte() % full.len;
+        return @as(?[]const u8, full[0..cut]);
+    }
+    return @as(?[]const u8, full);
+}
+
+fn messageLeaksReason(meta: *const SubagentFuzzMeta, result: ?[]const u8, reason: []const u8) bool {
+    const message = meta.message orelse return false;
+    const agent = meta.agent orelse return false;
+    if (message.len < 4) return false;
+    var at: usize = 0;
+    while (at + 4 <= message.len) : (at += 1) {
+        const piece = message[at .. at + 4];
+        if (std.mem.find(u8, reason, piece) == null) continue;
+        if (std.mem.find(u8, agent, piece) != null) continue;
+        if (result) |text| if (std.mem.find(u8, text, piece) != null) continue;
+        var allowed = false;
+        for (subagent_fuzz_agents) |name| if (std.mem.find(u8, name, piece) != null) {
+            allowed = true;
+            break;
+        };
+        if (!allowed) return true;
+    }
+    return false;
+}
+
+/// Makes random groups of subagent calls, live and saved, and checks that a
+/// failed message row always names a cause, shows no piece of the message
+/// that is not also in its result or agent name, and counts arrived messages.
+fn checkSubagentStoryRows(input: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fuzz: StoryFuzzBytes = .{ .bytes = input };
+    const max_calls = 8;
+    var entries: [max_calls]TranscriptEntry = undefined;
+    var details: [max_calls]ToolDetailRecord = undefined;
+    var meta: [max_calls]SubagentFuzzMeta = undefined;
+    for (0..max_calls) |index| meta[index] = .{};
+    const count = 6 + fuzz.byte() % 3;
+    const arrived_agent = "arrived";
+    const arrived_count = 1 + fuzz.byte() % 2;
+    const slot_failed_live = count - 3;
+    const slot_failed_saved = count - 2;
+    const slot_preparing = count - 1;
+    const slot_no_action = count - 4;
+    const actions = [_][]const u8{ "message", "close", "stop", "wait", "status", "approve", "deny", "inspect", "run", "" };
+    const outcomes = [_]?types.ToolOutcomeKind{ null, .completed, .failed, .denied, .cancelled, .deferred };
+    for (0..count) |index| {
+        const entry_id: u32 = @intCast(index + 1);
+        var detail: ToolDetailRecord = .{ .entry_id = entry_id, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .outcome = .completed };
+        var call_meta: SubagentFuzzMeta = .{};
+        const status: []const u8 = if (index < arrived_count) blk: {
+            const msg = try fuzzMessageText(arena, &fuzz);
+            detail.arguments_json = @constCast(try fuzzSubagentArgs(arena, &fuzz, "message", arrived_agent, msg, false));
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            detail.origin = if (fuzz.byte() % 2 == 0) .live else .recorded;
+            call_meta = .{ .valid_args = true, .action = "message", .agent = arrived_agent, .message = msg };
+            break :blk try arena.print("● sent to {s} · {s}\n", .{ arrived_agent, msg });
+        } else if (index == slot_failed_live or index == slot_failed_saved) blk: {
+            const live = index == slot_failed_live;
+            const agent = subagent_fuzz_agents[fuzz.byte() % subagent_fuzz_agents.len];
+            const msg = try fuzzMessageText(arena, &fuzz);
+            detail.arguments_json = @constCast(try fuzzSubagentArgs(arena, &fuzz, "message", agent, msg, false));
+            detail.outcome = .failed;
+            detail.origin = if (live) .live else .recorded;
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            if (live) {
+                detail.failure_reason = switch (fuzz.byte() % 4) {
+                    0 => null,
+                    1 => @constCast("unknown model"),
+                    2 => @constCast("different settings"),
+                    else => @constCast("request refused"),
+                };
+            } else {
+                detail.result = @constCast(try fuzzFailureResult(arena, &fuzz));
+            }
+            call_meta = .{ .valid_args = true, .action = "message", .agent = agent, .message = msg, .failed_message = true };
+            break :blk try arena.print("● {s} failed · {s}\n", .{ agent, msg });
+        } else if (index == slot_no_action) blk: {
+            const choice = fuzz.byte() % 3;
+            const result = if (choice == 0)
+                "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"subagent\",\"message\":\"Tool arguments ended before the JSON was complete, so fx did not run the call.\",\"details\":{\"failure\":\"truncated\"}}}"
+            else if (choice == 1)
+                "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"subagent\",\"message\":\"Tool arguments must be a JSON object. The call was not executed.\"}}"
+            else
+                "{\"ok\":false,\"result\":\"action is required\",\"error_code\":\"missing_field\"}";
+            detail.arguments_json = @constCast("{}");
+            detail.outcome = .failed;
+            detail.origin = .recorded;
+            detail.result = @constCast(result);
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            call_meta = .{ .no_action_reason = if (choice == 0) "invalid JSON arguments" else if (choice == 1) "non-object arguments" else "missing field" };
+            break :blk "● Failed subagent\n";
+        } else if (index == slot_preparing) blk: {
+            const msg = try fuzzMessageText(arena, &fuzz);
+            detail.arguments_json = @constCast(try fuzzSubagentArgs(arena, &fuzz, "message", arrived_agent, msg, false));
+            detail.outcome = null;
+            detail.streaming = true;
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            break :blk try arena.print("● Preparing a request for {s}\n", .{arrived_agent});
+        } else blk: {
+            const action = if (fuzz.byte() % 8 == 0) null else actions[fuzz.byte() % actions.len];
+            const valid_agent = subagent_fuzz_agents[fuzz.byte() % subagent_fuzz_agents.len];
+            const agent: ?[]const u8 = if (fuzz.byte() % 10 == 0) null else valid_agent;
+            const msg: ?[]const u8 = if (action) |value| (if (std.mem.eql(u8, value, "message")) try fuzzMessageText(arena, &fuzz) else null) else null;
+            var valid_args = false;
+            var args_json: ?[]const u8 = null;
+            switch (fuzz.byte() % 8) {
+                0 => {},
+                1 => args_json = try arena.dupe(u8, fuzz.chunk(80)),
+                2, 5 => {
+                    args_json = try fuzzSubagentArgs(arena, &fuzz, action, agent, msg, true);
+                    valid_args = action != null and agent != null and msg != null;
+                },
+                3 => args_json = try fuzzWrongArgs(arena, &fuzz),
+                4 => {
+                    const full_args = try fuzzSubagentArgs(arena, &fuzz, action, agent, msg, false);
+                    const cut = if (full_args.len == 0) 0 else fuzz.byte() % full_args.len;
+                    args_json = full_args[0..cut];
+                },
+                else => args_json = try fuzzSubagentArgs(arena, &fuzz, if (fuzz.byte() % 2 == 0) action else null, agent, msg, true),
+            }
+            const outcome = if (valid_args) outcomes[fuzz.byte() % outcomes.len] else outcomes[fuzz.byte() % 2 * 2]; // null or failed
+            detail.arguments_json = @constCast(args_json);
+            detail.outcome = outcome;
+            detail.origin = if (fuzz.byte() % 2 == 0) .live else .recorded;
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            if (action) |value| if (std.mem.eql(u8, value, "message") and outcome == .failed) {
+                if (detail.origin == .live) {
+                    detail.failure_reason = if (fuzz.byte() % 2 == 0) @constCast("request refused") else null;
+                } else detail.result = @constCast(try fuzzFailureResult(arena, &fuzz));
+                if (valid_args and agent != null and msg != null) {
+                    call_meta = .{ .valid_args = true, .action = "message", .agent = agent, .message = msg, .failed_message = true };
+                }
+            };
+            if (valid_args) call_meta = .{ .valid_args = true, .action = action, .agent = agent, .message = msg };
+            const name = agent orelse valid_agent;
+            const preview = msg orelse "work";
+            if (action) |value| {
+                if (std.mem.eql(u8, value, "message")) {
+                    if (outcome == .failed) break :blk try arena.print("● {s} failed · {s}\n", .{ name, preview });
+                    if (outcome == .completed) break :blk try arena.print("● sent to {s} · {s}\n", .{ name, preview });
+                    if (outcome == null) break :blk try arena.print("● Preparing a request for {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "close")) {
+                    break :blk try arena.print("● closed {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "stop")) {
+                    break :blk try arena.print("● stopped {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "wait")) {
+                    break :blk try arena.print("● waited for {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "status")) {
+                    break :blk try arena.print("● checked {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "approve")) {
+                    break :blk try arena.print("● approved {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "deny")) {
+                    break :blk try arena.print("● denied {s}\n", .{name});
+                }
+            }
+            if (outcome == .failed) break :blk try arena.print("● {s} failed · {s}\n", .{ name, preview });
+            if (outcome == .cancelled) break :blk try arena.print("● {s} cancelled\n", .{name});
+            if (outcome == .denied) break :blk try arena.print("● {s} denied\n", .{name});
+            if (outcome == null) break :blk try arena.print("● Preparing a request for {s}\n", .{name});
+            break :blk try arena.print("● {s} completed\n", .{name});
+        };
+        entries[index] = rowsEntryForTest(entry_id, status);
+        details[index] = detail;
+        meta[index] = call_meta;
+    }
+    const text = try groupTextForTest(alloc, entries[0..count], details[0..count]);
+    defer alloc.free(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var checked_failed = false;
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "Couldn't message ") == null and std.mem.find(u8, line, "Message not sent to ") == null) continue;
+        const sep = std.mem.find(u8, line, " · ") orelse {
+            std.debug.print("failed message row has no cause: {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ line, input, text });
+            return error.TestUnexpectedResult;
+        };
+        const reason = line[sep + 3 ..];
+        if (reason.len == 0) {
+            std.debug.print("failed message row has an empty cause: {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ line, input, text });
+            return error.TestUnexpectedResult;
+        }
+        checked_failed = true;
+        for (meta[0..count], 0..) |*call, index| {
+            if (!call.failed_message) continue;
+            if (messageLeaksReason(call, details[index].result, reason)) {
+                std.debug.print("message text leaked into reason: {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ line, input, text });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try std.testing.expect(checked_failed);
+    for (meta[0..count]) |call| if (call.no_action_reason) |reason| {
+        const want = try arena.print("Failed subagent · {s}", .{reason});
+        if (std.mem.find(u8, text, want) == null) {
+            std.debug.print("no-action cause missing, want '{s}':\nINPUT: {any}\nTEXT:\n{s}\n", .{ want, input, text });
+            return error.TestUnexpectedResult;
+        }
+    };
+    const prepare = try arena.print("Preparing a request for {s}", .{arrived_agent});
+    const note = try arena.print("{d} completed", .{arrived_count});
+    var saw_preparing = false;
+    var all_lines = std.mem.splitScalar(u8, text, '\n');
+    while (all_lines.next()) |line| {
+        if (std.mem.find(u8, line, prepare) == null) continue;
+        saw_preparing = true;
+        if (std.mem.find(u8, line, note) == null) {
+            std.debug.print("arrived count wrong, want '{s}': {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ note, line, input, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(saw_preparing);
+}
+
 fn fuzzStoryRows(_: void, smith: *std.testing.Smith) !void {
     var buffer: [tool_story_rows_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkStoryRows(buffer[0..len]);
+    try checkSubagentStoryRows(buffer[0..len]);
 }
 
 test "story rows fit the width and stay plain text for fuzzed arguments and output" {
@@ -22042,7 +22465,7 @@ test "a refused subagent message cause distinguishes a profile from other settin
         const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\"}", .failed, rows_unknown_code_result, null)};
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expect(std.mem.find(u8, text, "request refused") != null);
+        try std.testing.expect(std.mem.find(u8, text, "new code") != null);
     }
     {
         const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}", .failed, "{\"ok\":false,\"result\":\"No code here.\"}", null)};
@@ -22637,5 +23060,69 @@ test "painted failed subagent messages keep the same try count as unpainted ones
         defer alloc.free(text);
         errdefer std.debug.print("painted read:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+    }
+}
+
+test "a failed subagent call without an action shows its result code or argument error live and saved" {
+    const alloc = std.testing.allocator;
+    const diagnostic = try types.ToolArgumentDiagnostic.diagnose(alloc, "{\"action\":\"message\",\"agent\":");
+    const malformed = try tool_result_errors.malformedToolArgumentsJson(alloc, "subagent", diagnostic);
+    defer alloc.free(malformed);
+    const malformed_no_diag = try tool_result_errors.malformedToolArgumentsJson(alloc, "subagent", null);
+    defer alloc.free(malformed_no_diag);
+    const non_object = try tool_result_errors.nonObjectToolArgumentsJson(alloc, "subagent");
+    defer alloc.free(non_object);
+    const missing = "{\"ok\":false,\"result\":\"action is required\",\"error_code\":\"missing_field\"}";
+    for ([_]struct { status: []const u8, args: []const u8, result: []const u8, want: []const u8 }{
+        .{ .status = "● Failed subagent: invalid JSON arguments\n", .args = "{\"action\":\"message\",\"agent\":", .result = malformed, .want = "Failed subagent · invalid JSON arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = malformed, .want = "Failed subagent · invalid JSON arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = malformed_no_diag, .want = "Failed subagent · invalid JSON arguments" },
+        .{ .status = "● Failed subagent: non-object arguments\n", .args = "[]", .result = non_object, .want = "Failed subagent · non-object arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = non_object, .want = "Failed subagent · non-object arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = missing, .want = "Failed subagent · missing field" },
+    }) |case| {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, case.status)};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = @constCast(case.args),
+            .result = @constCast(case.result),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("case {s}:\n{s}\n", .{ case.want, text });
+        try std.testing.expect(std.mem.find(u8, text, case.want) != null);
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● couldn't close reviewer\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"reviewer\"}"),
+            .result = @constCast(missing),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("close:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "missing field") == null);
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed notes.txt\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("read_file"),
+            .activity_kind = .read,
+            .arguments_json = @constCast("{\"path\":\"notes.txt\"}"),
+            .result = @constCast(malformed),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("read:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "invalid JSON arguments") == null);
     }
 }

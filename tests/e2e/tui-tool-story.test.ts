@@ -6287,3 +6287,510 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 2,
 );
+
+
+type FuzzCall = {
+  id: string;
+  kind: string;
+  input: unknown;
+  action: string | null;
+  agentKey: string | null;
+  isMessage: boolean;
+  messageText?: string;
+  marker?: string;
+};
+
+type FuzzResult = { raw: string; json?: Record<string, unknown> };
+
+const FUZZ_FIXED_SEEDS = [0x5eed1224, 0x5eed1225, 0x5eed1226] as const;
+
+function fuzzSeeds(): number[] {
+  const raw = process.env.FX_ROWS_FUZZ_SEED;
+  if (raw === undefined || raw.trim() === "") return [...FUZZ_FIXED_SEEDS];
+  const value = Number(raw);
+  if (!Number.isInteger(value)) throw new Error(`FX_ROWS_FUZZ_SEED must be an integer, got ${raw}`);
+  return [value >>> 0];
+}
+
+function fuzzRng(seed: number) {
+  let state = seed >>> 0 || 0x9e3779b9;
+  return {
+    next(): number {
+      state ^= state << 13;
+      state >>>= 0;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      state >>>= 0;
+      return state;
+    },
+    int(bound: number): number {
+      return this.next() % bound;
+    },
+    pick<T>(items: readonly T[]): T {
+      return items[this.int(items.length)]!;
+    },
+  };
+}
+
+function fuzzCall(id: string, kind: string, input: unknown, marker?: string): FuzzCall {
+  let action: string | null = null;
+  let agentKey: string | null = null;
+  let isMessage = false;
+  let messageText: string | undefined;
+  if (typeof input === "string") {
+    if (/"action"\s*:\s*"message"/.test(input)) isMessage = true;
+    messageText = input;
+  } else if (input && typeof input === "object" && !Array.isArray(input)) {
+    const obj = input as Record<string, unknown>;
+    if (typeof obj.action === "string") action = obj.action;
+    if (typeof obj.agent === "string" && obj.agent.length > 0) agentKey = obj.agent;
+    if (action === "message") isMessage = true;
+    if (typeof obj.message === "string") messageText = obj.message;
+    else if (obj.message && typeof obj.message === "object") messageText = JSON.stringify(obj.message);
+  }
+  return { id, kind, input, action, agentKey, isMessage, messageText, marker };
+}
+
+function fuzzMessage(marker: string, tail?: string): string {
+  return `Task: ${marker} ${tail ?? "do the next step"}.`;
+}
+
+function fuzzBuildCategory(kind: string, index: number, rng: ReturnType<typeof fuzzRng>, marker: string, open: string): FuzzCall {
+  const id = `fuzz_cat_${index}`;
+  const msg = fuzzMessage(marker);
+  switch (kind) {
+    case "valid_open":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { report: "never" }), marker);
+    case "valid_new":
+      return fuzzCall(id, kind, rowsMessage(`fz_new_${index}`, msg, { report: "never" }), marker);
+    case "valid_closed":
+      return fuzzCall(id, kind, rowsMessage("fz_closed", msg, { report: "never" }), marker);
+    case "unknown_model":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { model: `no-such/model-${rng.int(1000)}`, report: "never" }), marker);
+    case "different_effort":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { effort: "max", report: "never" }), marker);
+    case "different_profile":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { profile: "beta", report: "never" }), marker);
+    case "unknown_agent_unknown_model":
+      return fuzzCall(id, kind, rowsMessage(`fz_unknown_${index}`, msg, { model: "no-such/model", report: "never" }), marker);
+    case "wrong_model_type":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { model: rng.pick([7, ["x"], { bad: true }, true]) }), marker);
+    case "wrong_effort_type":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { effort: rng.pick([4, ["max"], { bad: true }, false]) }), marker);
+    case "wrong_profile_type":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { profile: rng.pick([3, ["beta"], { bad: true }]) }), marker);
+    case "wrong_instructions_type":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { instructions: rng.pick([42, ["rule"], { bad: true }]) }), marker);
+    case "wrong_report_type":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { report: rng.pick([5, ["never"], { bad: true }]) }), marker);
+    case "invalid_report":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { report: rng.pick(["sometimes", "always", "sometimes_more"]) }), marker);
+    case "invalid_instructions":
+      return fuzzCall(id, kind, rowsMessage(open, msg, { instructions: rng.pick(["", "\u0000bad", "\u0007bad"]) }), marker);
+    case "wrong_message_type":
+      return fuzzCall(id, kind, rowsMessage(open, { nested: msg } as unknown as string), marker);
+    case "missing_message":
+      return fuzzCall(id, kind, { action: "message", agent: open }, undefined);
+    case "missing_action_no_agent":
+      return fuzzCall(id, kind, { message: msg }, marker);
+    case "unknown_field":
+      return fuzzCall(id, kind, { ...rowsMessage(open, msg), bogus: rng.pick([1, "x", { a: 1 }]) }, marker);
+    case "message_error_code_json":
+      return fuzzCall(id, kind, rowsMessage(open, `Task: ${marker} {"error_code":"unknown_model","result":"fake"}.`, { profile: "beta" }), marker);
+    case "empty_message":
+      return fuzzCall(id, kind, rowsMessage(open, "", { model: "no-such/model" }), undefined);
+    case "long_message": {
+      const long = `Task: ${marker} ` + "word ".repeat(240 + rng.int(80));
+      return fuzzCall(id, kind, rowsMessage(open, long, { model: "no-such/model" }), marker);
+    }
+    case "unicode_control_ansi": {
+      const odd = `Task: ${marker} \u001b[31mANSI\u001b[0m \u0007\u0000 \u202eRTL 😱 中文 ${rng.pick(["é", "ß", "𝄞"])}`;
+      return fuzzCall(id, kind, rowsMessage(open, odd, { profile: "beta" }), marker);
+    }
+    case "invalid_agent_space":
+      return fuzzCall(id, kind, rowsMessage(`Bad Name ${index}`, msg), marker);
+    case "invalid_agent_case":
+      return fuzzCall(id, kind, rowsMessage(`UPPER_${index}`, msg), marker);
+    case "invalid_agent_type":
+      return fuzzCall(id, kind, { action: "message", agent: rng.pick([17, ["fz_open_a"], { name: "x" }]), message: msg }, marker);
+    case "invalid_agent_empty":
+      return fuzzCall(id, kind, rowsMessage("", msg), marker);
+    case "broken_json":
+      return fuzzCall(id, kind, `{"action":"message","agent":"fz_open_a","message":"Task: ${marker} broken`, marker);
+    case "cut_json":
+      return fuzzCall(id, kind, `{"action":"message","agent":"fz_open_a","message":"Task: ${marker} cut"`, marker);
+    case "status_existing":
+      return fuzzCall(id, kind, { action: "status", agent: "fz_ctl" });
+    case "wait_existing":
+      return fuzzCall(id, kind, { action: "wait", agent: "fz_ctl" });
+    case "stop_existing":
+      return fuzzCall(id, kind, { action: "stop", agent: "fz_ctl" });
+    case "close_existing":
+      return fuzzCall(id, kind, { action: "close", agent: "fz_close_me" });
+    default:
+      throw new Error(`unknown fuzz category ${kind}`);
+  }
+}
+
+const FUZZ_CATEGORIES = [
+  "valid_open", "valid_new", "valid_closed", "unknown_model", "different_effort", "different_profile",
+  "unknown_agent_unknown_model", "wrong_model_type", "wrong_effort_type", "wrong_profile_type",
+  "wrong_instructions_type", "wrong_report_type", "invalid_report", "invalid_instructions",
+  "wrong_message_type", "missing_message", "missing_action_no_agent", "unknown_field",
+  "message_error_code_json", "empty_message", "long_message", "unicode_control_ansi",
+  "invalid_agent_space", "invalid_agent_case", "invalid_agent_type", "invalid_agent_empty",
+  "broken_json", "cut_json", "status_existing", "wait_existing", "stop_existing", "close_existing",
+] as const;
+
+const FUZZ_GROUPS = 6;
+const FUZZ_CALLS_PER_GROUP = 9;
+
+function fuzzBuildGroups(seed: number) {
+  const rng = fuzzRng(seed);
+  const categories = [...FUZZ_CATEGORIES];
+  for (let i = categories.length - 1; i > 0; i -= 1) {
+    const j = rng.int(i + 1);
+    [categories[i], categories[j]] = [categories[j]!, categories[i]!];
+  }
+  for (let i = 0; i < 36 - FUZZ_CATEGORIES.length; i += 1) categories.push(rng.pick(FUZZ_CATEGORIES));
+  const flowActions = ["status", "stop", "wait", "status", "stop", "wait"] as const;
+  const groups: FuzzCall[][] = [];
+  let seq = 0;
+  for (let g = 0; g < FUZZ_GROUPS; g += 1) {
+    const flow = `fz_flow_${g % 2 === 0 ? "a" : "b"}`;
+    const calls: FuzzCall[] = [];
+    const marker0 = `FZM${seed.toString(36).toUpperCase()}P${seq++}`;
+    calls.push(fuzzCall(`fuzz_g${g}_p0`, "flow_refuse_profile", rowsMessage(flow, fuzzMessage(marker0, "profile change"), { profile: "beta", report: "never" }), marker0));
+    calls.push(fuzzCall(`fuzz_g${g}_p1`, "flow_follow", { action: flowActions[g]!, agent: flow }));
+    const marker2 = `FZM${seed.toString(36).toUpperCase()}P${seq++}`;
+    calls.push(fuzzCall(`fuzz_g${g}_p2`, "flow_refuse_model", rowsMessage(flow, fuzzMessage(marker2, "model change"), { model: "no-such/model", report: "never" }), marker2));
+    for (let i = 0; i < FUZZ_CALLS_PER_GROUP - 3; i += 1) {
+      const kind = categories[g * (FUZZ_CALLS_PER_GROUP - 3) + i]!;
+      const marker = `FZM${seed.toString(36).toUpperCase()}C${seq++}`;
+      const open = rng.pick(["fz_open_a", "fz_open_b"]);
+      calls.push(fuzzBuildCategory(kind, seq, rng, marker, open));
+    }
+    groups.push(calls);
+  }
+  return groups;
+}
+
+function fuzzGatewayResponse(calls: readonly FuzzCall[]): Response {
+  const events: object[] = [];
+  for (const call of calls) {
+    const text = typeof call.input === "string" ? call.input : JSON.stringify(call.input);
+    events.push({ type: "tool-input-start", id: call.id, toolName: "subagent" });
+    events.push({ type: "tool-input-delta", id: call.id, delta: text });
+    events.push({ type: "tool-input-end", id: call.id });
+  }
+  for (const call of calls) events.push({ type: "tool-call", toolCallId: call.id, toolName: "subagent", input: call.input });
+  events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+  return fakeGatewaySse(events);
+}
+
+function fuzzOutputText(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (Array.isArray(output)) return output.map(fuzzOutputText).join("");
+  if (output && typeof output === "object") {
+    const obj = output as Record<string, unknown>;
+    return [fuzzOutputText(obj.text), fuzzOutputText(obj.value), fuzzOutputText(obj.content)].join("");
+  }
+  return "";
+}
+
+function fuzzParseResults(prompt: StoryPrompt): Map<string, FuzzResult> {
+  const results = new Map<string, FuzzResult>();
+  for (const message of prompt) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content as Array<Record<string, unknown>>) {
+      if (!part || part.type !== "tool-result") continue;
+      const id = String(part.toolCallId ?? "");
+      const raw = fuzzOutputText(part.output) || (typeof part.result === "string" ? part.result : JSON.stringify(part));
+      let parsed: Record<string, unknown> | undefined;
+      try {
+        const value = JSON.parse(raw);
+        if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+      } catch {
+        parsed = undefined;
+      }
+      results.set(id, { raw, json: parsed });
+    }
+  }
+  return results;
+}
+
+function fuzzResultOk(result: FuzzResult): boolean {
+  return result.json?.ok === true;
+}
+
+function fuzzCauseForCode(code: string, call: FuzzCall): string {
+  if (code === "override_after_create") {
+    const obj = call.input && typeof call.input === "object" && !Array.isArray(call.input) ? (call.input as Record<string, unknown>) : {};
+    const named = (key: string) => typeof obj[key] === "string" && (obj[key] as string).length > 0;
+    return named("profile") && !named("model") && !named("effort") ? "different profile" : "different settings";
+  }
+  const special: Record<string, string> = {
+    invalid_json: "invalid request",
+    host_unavailable: "subagents unavailable",
+    caller_unavailable: "not allowed",
+    child_busy: "instructions refused",
+    child_closing: "subagent closing",
+    child_unavailable: "subagent unavailable",
+    child_not_persistent: "not persistent",
+    child_cancelled: "cancelled",
+    child_restarting: "fx restarting",
+    state_unavailable: "unavailable",
+    operation_conflict: "conflicting retry",
+    queue_full: "queue full",
+    no_parent: "parent unavailable",
+    host_failure: "host failure",
+    feedback_capacity: "unread messages",
+    start_failed: "start failed",
+    profile_unavailable: "unknown profile",
+    ambiguous_model: "ambiguous model",
+    unknown_model: "unknown model",
+    feedback_not_applied: "not applied",
+    child_result_unavailable: "no result",
+    child_failed: "subagent failed",
+    child_interrupted: "interrupted",
+    child_lost: "subagent lost",
+    invalid_field_type: "invalid field",
+    invalid_enum: "invalid action",
+  };
+  if (special[code]) return special[code]!;
+  if (code.length === 0 || code.length > 32 || !/^[a-z_]+$/.test(code)) return "request refused";
+  return code.split("_").join(" ");
+}
+
+function fuzzSuffix(row: string): string {
+  const at = row.lastIndexOf(" · ");
+  return at < 0 ? "" : row.slice(at + 3).trim();
+}
+
+function fuzzGroupRows(screen: string, promptMarker: string): string[] {
+  const lines = paneLines(screen);
+  const start = lines.findLastIndex((line) => line.includes(promptMarker));
+  if (start < 0) return [];
+  const rows: string[] = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i]!.trimEnd();
+    if (/^┃/.test(line)) break;
+    if (/^(●|├|└) /.test(line)) rows.push(line);
+  }
+  return rows;
+}
+
+type FuzzAgentState = {
+  msgFailed: boolean;
+  row1Failed: boolean;
+  seenFailedMessage: boolean;
+  followupFailed: boolean;
+  lastRefused?: FuzzCall;
+  lastRefusedResult?: FuzzResult;
+};
+
+function fuzzCheckGroup(screen: string, group: number, calls: readonly FuzzCall[], results: Map<string, FuzzResult>, markers: Map<string, string>, descriptor: string) {
+  const prompt = `ROWS_FUZZ_G${group}`;
+  const rows = fuzzGroupRows(screen, prompt);
+  expect(rows.length, `${descriptor}: no rows for group ${group}:\n${paneLines(screen).join("\n")}`).toBeGreaterThan(0);
+  const toolText = toolRowLines(screen).join("\n");
+  for (const marker of markers.keys()) {
+    if (toolText.includes(marker)) {
+      throw new Error(`${descriptor}: showed message marker ${marker} from ${markers.get(marker)} in tool rows:\n${toolText}`);
+    }
+  }
+  expect(screen.toLowerCase(), `${descriptor}: panic or internal error on screen`).not.toMatch(/\bpanic\b|internal error/);
+
+  const states = new Map<string, FuzzAgentState>();
+  const genericMessageCauses = new Map<string, number>();
+  const genericUncodedMessages: FuzzCall[] = [];
+  let genericFailed = 0;
+  for (const call of calls) {
+    const result = results.get(call.id);
+    expect(result, `${descriptor}: missing tool result for ${call.id} (${call.kind})`).toBeDefined();
+    const failed = !fuzzResultOk(result!);
+    if (call.agentKey === null) {
+      if (failed) genericFailed += 1;
+      if (failed && (call.isMessage || call.kind === "missing_action_no_agent")) {
+        const code = typeof result!.json?.error_code === "string" ? result!.json.error_code : "";
+        if (code.length > 0) {
+          const cause = fuzzCauseForCode(code, call);
+          genericMessageCauses.set(cause, (genericMessageCauses.get(cause) ?? 0) + 1);
+        } else {
+          genericUncodedMessages.push(call);
+        }
+      }
+      continue;
+    }
+    let state = states.get(call.agentKey);
+    if (!state) {
+      state = { msgFailed: false, row1Failed: false, seenFailedMessage: false, followupFailed: false };
+      states.set(call.agentKey, state);
+    }
+    if (call.action === "message") {
+      state.msgFailed = failed;
+      state.row1Failed = failed;
+      if (failed) {
+        state.seenFailedMessage = true;
+        state.lastRefused = call;
+        state.lastRefusedResult = result;
+      }
+    } else if (call.action && ["status", "close", "stop", "wait", "approve", "deny"].includes(call.action)) {
+      if (state.seenFailedMessage) state.followupFailed = failed;
+      else {
+        state.row1Failed = failed;
+        state.msgFailed = false;
+      }
+    } else {
+      state.row1Failed = state.msgFailed || failed;
+    }
+  }
+
+  let expectedFailed = genericFailed;
+  for (const state of states.values()) expectedFailed += (state.row1Failed ? 1 : 0) + (state.followupFailed ? 1 : 0);
+  const failedMatch = rows.join("\n").match(/\b(\d+) failed\b/);
+  const shownFailed = failedMatch ? Number(failedMatch[1]) : 0;
+  expect(shownFailed, `${descriptor}: failed rows expected ${expectedFailed}:\n${rows.join("\n")}`).toBe(expectedFailed);
+
+  const expectedCauses = new Map<string, number>(genericMessageCauses);
+  const uncodedMessages: FuzzCall[] = [...genericUncodedMessages];
+  for (const state of states.values()) {
+    if (!state.msgFailed || !state.lastRefused || !state.lastRefusedResult) continue;
+    const code = typeof state.lastRefusedResult.json?.error_code === "string" ? state.lastRefusedResult.json.error_code : "";
+    if (code.length === 0) {
+      if (state.lastRefused.isMessage) uncodedMessages.push(state.lastRefused);
+      continue;
+    }
+    const cause = fuzzCauseForCode(code, state.lastRefused);
+    expectedCauses.set(cause, (expectedCauses.get(cause) ?? 0) + 1);
+  }
+  const failedRows = rows.filter((row) => /not sent|couldn't|failed/i.test(row) && /^(?:├|└) /.test(row));
+  for (const [cause, count] of expectedCauses) {
+    const matching = failedRows.filter((row) => fuzzSuffix(row) === cause);
+    expect(matching.length, `${descriptor}: expected latest cause '${cause}' for ${count} agent row(s):\n${rows.join("\n")}`).toBeGreaterThanOrEqual(count);
+  }
+  if (uncodedMessages.length > 0) {
+    const codedCauses = new Set(expectedCauses.keys());
+    const suffixes = failedRows.map((row) => fuzzSuffix(row)).filter((suffix) => {
+      if (suffix.length === 0 || codedCauses.has(suffix)) return false;
+      const lower = suffix.toLowerCase();
+      for (const marker of markers.keys()) if (lower.includes(marker.toLowerCase())) return false;
+      return true;
+    });
+    expect(suffixes.length, `${descriptor}: uncoded refused messages need causes after ' · ':\n${rows.join("\n")}`).toBeGreaterThanOrEqual(uncodedMessages.length);
+    for (const call of uncodedMessages) {
+      const message = (call.messageText ?? "").toLowerCase();
+      const valid = suffixes.some((suffix) => !message.includes(suffix.toLowerCase()));
+      expect(valid, `${descriptor}: cause for uncoded message ${call.kind} ${call.id} must not come from its text:\n${rows.join("\n")}`).toBe(true);
+    }
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "subagent message rows: fuzz random and broken subagent messages show causes without message text",
+  async () => {
+    for (const seed of fuzzSeeds()) {
+    const groups = fuzzBuildGroups(seed);
+    const allMarkers = new Map<string, string>();
+    for (const group of groups) for (const call of group) if (call.marker) allMarkers.set(call.marker, `${call.kind} ${call.id}`);
+    const markerList = [...allMarkers.keys()];
+    let currentCall = "setup";
+    try {
+      const root = rowsRoot();
+      rowsProfile(root, "alpha");
+      rowsProfile(root, "beta");
+      const resultsByGroup = new Map<number, Map<string, FuzzResult>>();
+      const sent = new Set<number>();
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes("You are the subagent")) return fakeGatewayFinalText("FUZZ_CHILD");
+        const prompt = storyPrompt(body);
+        const user = latestUserText(prompt);
+        if (user.includes("ROWS_FUZZ_SETUP")) {
+          const step = toolResultsAfter(prompt, "ROWS_FUZZ_SETUP");
+          if (step === 0) {
+            const agents = ["fz_open_a", "fz_open_b", "fz_flow_a", "fz_flow_b", "fz_closed", "fz_close_me", "fz_ctl"];
+            return storyReply({ calls: agents.map((agent) => ({
+              name: "subagent",
+              input: rowsMessage(agent, `First ${agent}`, { model: FAKE_GATEWAY_MODEL, effort: "low", profile: "alpha", report: "never" }),
+            })) });
+          }
+          if (step === 7) return fakeGatewayToolCall("fuzz_setup_close", "subagent", { action: "close", agent: "fz_closed" });
+          return fakeGatewayFinalText("FUZZ_SETUP_DONE");
+        }
+        for (let g = 0; g < FUZZ_GROUPS; g += 1) {
+          if (!user.includes(`ROWS_FUZZ_G${g}`)) continue;
+          currentCall = `group ${g} gateway`;
+          if (!sent.has(g)) {
+            sent.add(g);
+            return fuzzGatewayResponse(groups[g]!);
+          }
+          resultsByGroup.set(g, fuzzParseResults(prompt));
+          return fakeGatewayFinalText(`FUZZ_GROUP_DONE_${g}`);
+        }
+        if (user.includes("ROWS_FUZZ_NEXT")) return fakeGatewayFinalText("FUZZ_NEXT_OK");
+        if (user.includes("ROWS_FUZZ_AFTER_RESUME")) return fakeGatewayFinalText("FUZZ_AFTER_RESUME_OK");
+        return fakeGatewayFinalText("FUZZ_UNEXPECTED");
+      });
+      gateways.push(gateway);
+      const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 200, height: 160 });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("ROWS_FUZZ_SETUP");
+      await session.waitForReplyAndTurnEnd("FUZZ_SETUP_DONE", TIMEOUT);
+      for (let g = 0; g < FUZZ_GROUPS; g += 1) {
+        currentCall = `send group ${g}`;
+        await session.sendText(`ROWS_FUZZ_G${g}`);
+        const pane = await session.waitForReplyAndTurnEnd(`FUZZ_GROUP_DONE_${g}`, TIMEOUT);
+        currentCall = `check group ${g} live`;
+        const results = resultsByGroup.get(g);
+        expect(results, `seed ${seed}: no captured results for group ${g}`).toBeDefined();
+        fuzzCheckGroup(pane, g, groups[g]!, results!, allMarkers, `seed ${seed} live group ${g}`);
+      }
+      currentCall = "live next prompt";
+      await session.sendText("ROWS_FUZZ_NEXT");
+      const liveNext = await session.waitForReplyAndTurnEnd("FUZZ_NEXT_OK", TIMEOUT);
+      const liveFull = await session.captureFullScrollback();
+      fuzzCheckGroup(liveNext, FUZZ_GROUPS - 1, groups[FUZZ_GROUPS - 1]!, resultsByGroup.get(FUZZ_GROUPS - 1)!, allMarkers, `seed ${seed} live after next`);
+      const liveRowsText = toolRowLines(liveFull).join("\n");
+      for (const marker of markerList) {
+        if (liveRowsText.includes(marker)) {
+          currentCall = `marker ${allMarkers.get(marker)}`;
+          throw new Error(`seed ${seed}: live scrollback showed message marker ${marker} from ${allMarkers.get(marker)}`);
+        }
+      }
+      expect(liveFull.toLowerCase(), `seed ${seed}: panic or internal error on live screen`).not.toMatch(/\bpanic\b|internal error/);
+
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+      currentCall = "resume";
+      const resumed = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 200, height: 160 });
+      sessions.push(resumed);
+      await resumed.waitForText("FUZZ_NEXT_OK", TIMEOUT);
+      const resumedPane = await resumed.waitForComposer(TIMEOUT);
+      const resumedFull = await resumed.captureFullScrollback();
+      for (let g = 0; g < FUZZ_GROUPS; g += 1) {
+        currentCall = `check group ${g} resume`;
+        fuzzCheckGroup(resumedFull, g, groups[g]!, resultsByGroup.get(g)!, allMarkers, `seed ${seed} resume group ${g}`);
+      }
+      const resumeRowsText = toolRowLines(resumedFull).join("\n");
+      for (const marker of markerList) {
+        if (resumeRowsText.includes(marker)) {
+          currentCall = `resume marker ${allMarkers.get(marker)}`;
+          throw new Error(`seed ${seed}: resumed scrollback showed message marker ${marker} from ${allMarkers.get(marker)}`);
+        }
+      }
+      expect(resumedFull.toLowerCase(), `seed ${seed}: panic or internal error on resumed screen`).not.toMatch(/\bpanic\b|internal error/);
+      expect(resumedPane.toLowerCase(), `seed ${seed}: panic or internal error on resumed pane`).not.toMatch(/\bpanic\b|internal error/);
+
+      currentCall = "after resume prompt";
+      await resumed.sendText("ROWS_FUZZ_AFTER_RESUME");
+      const afterResume = await resumed.waitForReplyAndTurnEnd("FUZZ_AFTER_RESUME_OK", TIMEOUT);
+      expect(afterResume.toLowerCase(), `seed ${seed}: panic or internal error after resume prompt`).not.toMatch(/\bpanic\b|internal error/);
+    } catch (err) {
+      console.error(`ROWS_FUZZ_FAIL seed=${seed} call=${currentCall}`);
+      throw err;
+    }
+    }
+  },
+  TIMEOUT * 6,
+);
