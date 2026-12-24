@@ -40,6 +40,7 @@
   { "file": "permission-errors.test.ts", "weight": 6 },
   { "file": "prompt-history.test.ts", "weight": 11 },
   { "file": "session-recovery.test.ts", "weight": 21 },
+  { "file": "session-usage-sync.test.ts", "weight": 25 },
   { "file": "sessions.test.ts", "weight": 326 },
   { "file": "session-title.test.ts", "weight": 21 },
   { "file": "tmux-helpers.test.ts", "weight": 73 },

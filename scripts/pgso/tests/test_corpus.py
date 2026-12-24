@@ -74,6 +74,7 @@ VERIFICATION_E2E_TESTS = (
     "control-file-permissions.test.ts",
     "tui-theme-hold.test.ts",
     "tui-terminal-replies-composer.test.ts",
+    "session-usage-sync.test.ts",
 )
 
 PR_CI_ONLY_E2E_TESTS = (
