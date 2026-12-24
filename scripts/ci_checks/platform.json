@@ -453,6 +453,7 @@
         "src/tools/web/url_policy.zig",
         "src/ui/assistant/pacer.zig",
         "src/ui/footer/mcp_host_menu_presentation.zig",
+        "src/ui/footer/render_input.zig",
         "src/ui/render_engine/assistant_wrap.zig",
         "src/ui/render_engine/transcript_blocks.zig",
         "src/ui/resize_tests.zig",
@@ -1744,6 +1745,20 @@
         "zig-test": "linux_proc_parse"
       },
       "why": "Fuzz target linux_proc_parse covering src/core/execution/process_tree.zig."
+    },
+    "fuzz:live_retrying_cause": {
+      "covers": [
+        "src/core/shared/types.zig",
+        "src/ui/footer/render_input.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/live_retrying_cause/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "live_retrying_cause"
+      },
+      "why": "Fuzz target live_retrying_cause covering src/core/shared/types.zig and src/ui/footer/render_input.zig."
     },
     "fuzz:live_tool_rows": {
       "covers": [

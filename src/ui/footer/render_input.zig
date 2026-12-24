@@ -2247,3 +2247,167 @@ test "live retrying: WaitLabel drop ladder preserves balanced parens and clamps 
     const clamped = fitWaitStatusLabel(&tiny, label, 200).turn_thinking.label;
     try std.testing.expect(clamped.len <= tiny.len);
 }
+
+/// The most bytes `fuzzLiveRetryingCause` reads for its raw cause input.
+/// A saved input past it replays as empty.
+const live_retrying_cause_buffer_bytes: usize = 384;
+
+fn expectSafeCauseText(text: []const u8) !void {
+    try std.testing.expect(text.len <= types.SafeCause.max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    var view = std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        try std.testing.expect(cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp <= 0x9f));
+    }
+}
+
+fn fuzzLiveRetryingCause(_: void, smith: *std.testing.Smith) anyerror!void {
+    const Status = types.RouteRecoveryStatus;
+    const FailureKind = @typeInfo(@FieldType(Status, "failure")).optional.child;
+    const kind_values = std.enums.values(Status.Kind);
+    const failure_values = std.enums.values(FailureKind);
+
+    var raw_buf: [live_retrying_cause_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const kind = kind_values[smith.index(kind_values.len)];
+    const failure_idx = smith.index(failure_values.len + 1);
+    const failure: ?FailureKind = if (failure_idx == failure_values.len) null else failure_values[failure_idx];
+    const safety_review = smith.value(bool);
+    const cause_len = smith.value(u8);
+    const cols = smith.valueRangeAtMost(u16, 0, 200);
+    const buf_len: usize = smith.valueRangeAtMost(u16, 0, 256);
+    const retrying_count: usize = smith.valueRangeAtMost(u8, 0, 12);
+    const inject_offset = smith.value(u16);
+    const use_bearer = smith.value(bool);
+
+    const safe = types.SafeCause.init(raw);
+    try expectSafeCauseText(safe.slice());
+    if (raw.len == 0) try std.testing.expectEqual(@as(usize, 0), safe.len);
+
+    // Planted secret surrounded by spaces is masked even amid ANSI/UTF-8 noise.
+    const secret_sk = "sk-proj-" ++ "RetryFuzzSecret9876543210abcdef";
+    const secret_sk_probe = "RetryFuzzSecret";
+    const secret_bearer = "Bearer " ++ "retry-fuzz-bearer-123456";
+    const secret_bearer_probe = "retry-fuzz-bearer";
+    const secret = if (use_bearer) secret_bearer else secret_sk;
+    const probe = if (use_bearer) secret_bearer_probe else secret_sk_probe;
+    const inject_pos: usize = if (raw.len == 0) 0 else @as(usize, inject_offset) % (raw.len + 1);
+    var planted_buf: [live_retrying_cause_buffer_bytes + 64]u8 = undefined;
+    var planted_len: usize = 0;
+    @memcpy(planted_buf[planted_len..][0..inject_pos], raw[0..inject_pos]);
+    planted_len += inject_pos;
+    planted_buf[planted_len] = ' ';
+    planted_len += 1;
+    @memcpy(planted_buf[planted_len..][0..secret.len], secret);
+    planted_len += secret.len;
+    planted_buf[planted_len] = ' ';
+    planted_len += 1;
+    const tail = raw[inject_pos..];
+    @memcpy(planted_buf[planted_len..][0..tail.len], tail);
+    planted_len += tail.len;
+    const planted_safe = types.SafeCause.init(planted_buf[0..planted_len]);
+    try expectSafeCauseText(planted_safe.slice());
+    if (std.mem.find(u8, raw, probe) == null) {
+        try std.testing.expect(std.mem.find(u8, planted_safe.slice(), probe) == null);
+    }
+
+    var text: @FieldType(Status, "text") = .{};
+    const text_len = @min(raw.len, text.bytes.len);
+    @memcpy(text.bytes[0..text_len], raw[0..text_len]);
+    text.len = @intCast(text_len);
+    const status: Status = .{
+        .kind = kind,
+        .text = text,
+        .cause_len = cause_len,
+        .failure = failure,
+        .safety_review = safety_review,
+    };
+    const live = types.LiveRecovery.fromStatus(status);
+    if (safety_review) {
+        try std.testing.expect(live == null);
+    } else switch (kind) {
+        .waiting, .retrying => {
+            const cause = live.?.retrying;
+            try expectSafeCauseText(cause.slice());
+            if (cause_len > 0 and cause_len <= text_len) {
+                const expected = types.SafeCause.init(raw[0..cause_len]);
+                try std.testing.expectEqualStrings(expected.slice(), cause.slice());
+            } else if (cause_len <= text_len and text_len > 0 and !std.mem.eql(u8, raw[0..text_len], "Recovering")) {
+                try std.testing.expectEqual(@as(usize, 0), cause.len);
+            }
+        },
+        .need_user => {
+            try std.testing.expectEqual(types.LiveRecovery.need_user, live.?);
+            try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(types.LiveRecovery, "need_user")));
+        },
+        .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => {
+            try std.testing.expect(live == null);
+        },
+    }
+
+    var review_status = status;
+    review_status.safety_review = true;
+    try std.testing.expect(types.LiveRecovery.fromStatus(review_status) == null);
+
+    var need_status = status;
+    need_status.safety_review = false;
+    need_status.kind = .need_user;
+    try std.testing.expectEqual(types.LiveRecovery.need_user, types.LiveRecovery.fromStatus(need_status).?);
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(types.LiveRecovery, "need_user")));
+
+    const balanced_safe = balanceParensPrefix(safe.slice());
+    try std.testing.expect(std.mem.startsWith(u8, safe.slice(), balanced_safe));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(balanced_safe));
+    try std.testing.expectEqual(std.mem.count(u8, balanced_safe, "("), std.mem.count(u8, balanced_safe, ")"));
+    try std.testing.expect(!std.mem.endsWith(u8, balanced_safe, " "));
+
+    const balanced_raw = balanceParensPrefix(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, balanced_raw));
+    try std.testing.expectEqual(std.mem.count(u8, balanced_raw, "("), std.mem.count(u8, balanced_raw, ")"));
+
+    const label: WaitLabel = .{
+        .base = "• waiting on 1 subagent",
+        .retrying_count = retrying_count,
+        .cause = safe.slice(),
+        .clock = " (12s)",
+        .hint = " · ↓ to view",
+    };
+    var out_storage: [256]u8 = undefined;
+    const out_buf = out_storage[0..buf_len];
+    const projected = fitWaitStatusLabel(out_buf, label, cols).turn_thinking.label;
+    try std.testing.expect(projected.len <= out_buf.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(projected));
+    for (projected) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    if (cols > 0 and std.mem.find(u8, projected, " · ") != null) {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(projected) <= cols);
+    }
+    const cause_balanced = std.mem.count(u8, safe.slice(), "(") == std.mem.count(u8, safe.slice(), ")");
+    if (cause_balanced) {
+        try std.testing.expectEqual(std.mem.count(u8, projected, "("), std.mem.count(u8, projected, ")"));
+    } else if (cols > 0 and std.mem.find(u8, projected, "…)") != null and std.mem.find(u8, safe.slice(), "…") == null) {
+        try std.testing.expectEqual(std.mem.count(u8, projected, "("), std.mem.count(u8, projected, ")"));
+    }
+}
+
+test "live_retrying_cause: SafeCause, LiveRecovery.fromStatus, and WaitLabel stay bounded, masked, and balanced on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        fuzz_seed.sequence(.{ "", 0, 0, 0, 0, 0, 0, 0, 0, 0 }),
+        fuzz_seed.sequence(.{ "Gateway error · in 5s (try 2)", 0, 3, 0, 13, 60, 256, 1, 4, 0 }),
+        fuzz_seed.sequence(.{ "Recovering", 0, 4, 0, 0, 80, 128, 2, 0, 1 }),
+        fuzz_seed.sequence(.{ "\x1b[31merr\r\n(((detail\x7f\xc2\x9b", 1, 0, 0, 200, 48, 96, 1, 5, 0 }),
+        fuzz_seed.sequence(.{ "provider (timeout detail (nested", 1, 1, 0, 32, 54, 120, 3, 10, 1 }),
+        fuzz_seed.sequence(.{ "Signed in · retrying (try 2)", 1, 3, 0, 0, 40, 24, 1, 0, 0 }),
+        fuzz_seed.sequence(.{ "café — 中文字 \xff\xfe", 2, 2, 0, 12, 30, 12, 1, 3, 0 }),
+        fuzz_seed.sequence(.{ "review detail", 0, 3, 1, 13, 100, 256, 1, 2, 1 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzLiveRetryingCause, &seeds);
+    try std.testing.fuzz({}, fuzzLiveRetryingCause, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").live_retrying_cause.*),
+    });
+}
+
+test "every saved input of the live_retrying_cause fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").live_retrying_cause, live_retrying_cause_buffer_bytes);
+}

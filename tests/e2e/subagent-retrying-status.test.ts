@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { type AddressInfo, createServer, type Server } from "node:net";
+import { type AddressInfo, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx, runTeardown } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { parseCompleteJsonlLines } from "./saved-sessions";
@@ -353,6 +354,614 @@ describe("fx ask subagent live retrying status", () => {
           bodyFailed,
         );
       }
+    },
+    TIMEOUT_MS,
+  );
+
+  test(
+    "outside fuzz (fixed seed 0x7516f00d): fake gateway sends random split retry/need_user responses with secrets and ANSI without crash, hang, lost text, or secret leak",
+    async () => {
+      const FUZZ_SEED = 0x7516f00d;
+      const SECRET_KEY_BODY = "RetryFuzzSecret9876543210abcdef";
+      const SECRET_KEY = `sk-proj-${SECRET_KEY_BODY}`;
+      const SECRET_BEARER_BODY = "retry-fuzz-bearer-123456";
+      const SECRET_BEARER = `Bearer ${SECRET_BEARER_BODY}`;
+      const SECRET_PROBES = [SECRET_KEY, SECRET_KEY_BODY, SECRET_BEARER, SECRET_BEARER_BODY];
+      const ESC = "\x1b";
+
+      function mulberry32(seed: number): () => number {
+        let state = seed >>> 0;
+        return () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function pick<T>(rng: () => number, items: readonly T[]): T {
+        return items[Math.floor(rng() * items.length)]!;
+      }
+
+      function shuffle<T>(rng: () => number, items: T[]): T[] {
+        for (let i = items.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = items[i]!;
+          items[i] = items[j]!;
+          items[j] = tmp;
+        }
+        return items;
+      }
+
+      function hasBalancedParens(text: string): boolean {
+        let depth = 0;
+        for (const ch of text) {
+          if (ch === "(") depth += 1;
+          else if (ch === ")") {
+            depth -= 1;
+            if (depth < 0) return false;
+          }
+        }
+        return depth === 0;
+      }
+
+      function decodeChunked(buf: Buffer): { done: boolean; body: Buffer } {
+        const parts: Buffer[] = [];
+        let offset = 0;
+        while (true) {
+          const lineEnd = buf.indexOf("\r\n", offset, "latin1");
+          if (lineEnd < 0) return { done: false, body: Buffer.alloc(0) };
+          const sizeHex = buf.subarray(offset, lineEnd).toString("latin1").split(";")[0]!.trim();
+          const size = Number.parseInt(sizeHex, 16);
+          if (!Number.isFinite(size) || size < 0) return { done: true, body: Buffer.concat(parts) };
+          offset = lineEnd + 2;
+          if (size === 0) {
+            if (buf.length < offset + 2) return { done: false, body: Buffer.alloc(0) };
+            return { done: true, body: Buffer.concat(parts) };
+          }
+          if (buf.length < offset + size + 2) return { done: false, body: Buffer.alloc(0) };
+          parts.push(buf.subarray(offset, offset + size));
+          offset += size + 2;
+        }
+      }
+
+      function parseHttpRequest(buf: Buffer): { method: string; path: string; body: string } | null {
+        const headEnd = buf.indexOf("\r\n\r\n", 0, "latin1");
+        if (headEnd < 0) return null;
+        const headerLines = buf.subarray(0, headEnd).toString("latin1").split("\r\n");
+        const [method = "", target = "/"] = (headerLines[0] ?? "").split(" ");
+        const headers: Record<string, string> = {};
+        for (const line of headerLines.slice(1)) {
+          const colon = line.indexOf(":");
+          if (colon < 0) continue;
+          headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+        }
+        const rest = buf.subarray(headEnd + 4);
+        let rawBody: Buffer;
+        if (headers["transfer-encoding"]?.toLowerCase().includes("chunked")) {
+          const decoded = decodeChunked(rest);
+          if (!decoded.done) return null;
+          rawBody = decoded.body;
+        } else {
+          const contentLength = Number.parseInt(headers["content-length"] ?? "0", 10);
+          const need = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0;
+          if (rest.length < need) return null;
+          rawBody = rest.subarray(0, need);
+        }
+        const bodyBuf = headers["content-encoding"]?.toLowerCase() === "gzip" ? gunzipSync(rawBody) : rawBody;
+        const path = target.split("?")[0] ?? "/";
+        return { method, path, body: bodyBuf.toString("utf8") };
+      }
+
+      function sseBytes(events: object[]): Buffer {
+        return Buffer.from(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`, "utf8");
+      }
+
+      function rawHttp(status: number, reason: string, headers: Record<string, string>, body: Buffer, omitLength = false): Buffer {
+        const lines = [`HTTP/1.1 ${status} ${reason}`];
+        for (const [key, value] of Object.entries(headers)) lines.push(`${key}: ${value}`);
+        if (!omitLength) lines.push(`content-length: ${body.length}`);
+        lines.push("connection: close", "", "");
+        return Buffer.concat([Buffer.from(lines.join("\r\n"), "latin1"), body]);
+      }
+
+      function writeFragmented(
+        socket: Socket,
+        raw: Buffer,
+        chunkSeed: number,
+        errors: string[],
+        destroyAfterBytes?: number,
+        onDone?: () => void,
+      ): void {
+        const chunkRng = mulberry32(chunkSeed);
+        const limit = destroyAfterBytes === undefined ? raw.length : Math.min(raw.length, destroyAfterBytes);
+        let offset = 0;
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          onDone?.();
+        };
+        const pump = () => {
+          if (socket.destroyed || !socket.writable) {
+            finish();
+            return;
+          }
+          try {
+            if (offset >= limit) {
+              if (destroyAfterBytes !== undefined) {
+                socket.destroy();
+                finish();
+              } else {
+                socket.end(() => finish());
+              }
+              return;
+            }
+            const step = 1 + Math.floor(chunkRng() * 13);
+            const end = Math.min(limit, offset + step);
+            socket.write(raw.subarray(offset, end));
+            offset = end;
+            setImmediate(pump);
+          } catch (err) {
+            errors.push(`writeFragmented: ${String(err)}`);
+            try {
+              socket.destroy();
+            } catch {}
+            finish();
+          }
+        };
+        setImmediate(pump);
+      }
+
+      type RawReply = { raw: Buffer; chunkSeed: number; destroyAfterBytes?: number; onDone?: () => void };
+
+      async function startRawSplitGateway(
+        onPost: (path: string, body: string) => Promise<RawReply>,
+        errors: string[],
+      ) {
+        const sockets = new Set<Socket>();
+        let stopped = false;
+        const server = createServer((socket) => {
+          if (stopped) {
+            socket.destroy();
+            return;
+          }
+          sockets.add(socket);
+          socket.setNoDelay(true);
+          let buf = Buffer.alloc(0);
+          let handled = false;
+          socket.on("error", () => {});
+          socket.on("close", () => sockets.delete(socket));
+          socket.on("data", (chunk) => {
+            if (handled || stopped) return;
+            try {
+              buf = Buffer.concat([buf, chunk]);
+              const req = parseHttpRequest(buf);
+              if (!req) return;
+              handled = true;
+              if (req.path === "/coding-agent/v1/models") {
+                const body = Buffer.from(JSON.stringify({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] }), "utf8");
+                writeFragmented(socket, rawHttp(200, "OK", { "content-type": "application/json" }, body), 0x11, errors);
+                return;
+              }
+              if (req.method !== "POST") {
+                writeFragmented(socket, rawHttp(404, "Not Found", { "content-type": "text/plain" }, Buffer.from("not found")), 0x12, errors);
+                return;
+              }
+              onPost(req.path, req.body).then(
+                (reply) => {
+                  if (stopped || socket.destroyed) {
+                    reply.onDone?.();
+                    return;
+                  }
+                  writeFragmented(socket, reply.raw, reply.chunkSeed, errors, reply.destroyAfterBytes, reply.onDone);
+                },
+                (err) => {
+                  errors.push(`onPost: ${String(err)}`);
+                  try {
+                    socket.destroy();
+                  } catch {}
+                },
+              );
+            } catch (err) {
+              errors.push(`socket.data: ${String(err)}`);
+              try {
+                socket.destroy();
+              } catch {}
+            }
+          });
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = (server.address() as AddressInfo).port;
+        return {
+          baseUrl: `http://127.0.0.1:${port}`,
+          chatUrl: `http://127.0.0.1:${port}/v4/ai/language-model`,
+          stop() {
+            stopped = true;
+            for (const socket of sockets) {
+              try {
+                socket.destroy();
+              } catch {}
+            }
+            sockets.clear();
+            server.close();
+          },
+        };
+      }
+
+      function childRecoveryObserved(fxHome: string): boolean {
+        const sessionsDir = join(fxHome, "sessions", "v2");
+        if (!existsSync(sessionsDir)) return false;
+        try {
+          for (const id of readdirSync(sessionsDir)) {
+            const logPath = join(sessionsDir, id, "log.jsonl");
+            if (!existsSync(logPath)) continue;
+            const lines = parseCompleteJsonlLines<Record<string, any>>(readFileSync(logPath, "utf8"));
+            if (lines.length === 0 || lines[0]?.role === "root") continue;
+            for (let i = lines.length - 1; i >= 0; i -= 1) {
+              const line = lines[i]!;
+              if (line.kind === "item" && line.type === "model_recovery") {
+                const data = typeof line.data === "string" ? safeJsonParse(line.data) : line.data;
+                if (typeof data?.state === "string") return true;
+                break;
+              }
+            }
+            if (lines.some((line) => line.kind === "item" && (line.type === "turn_end" || line.type === "error"))) return true;
+          }
+        } catch {
+          return false;
+        }
+        return false;
+      }
+
+      type FaultSpec =
+        | { kind: "http_retry"; status: 503 | 502 | 500 | 429; retryAfter: string | null }
+        | { kind: "tcp_drop" }
+        | { kind: "malformed_sse" }
+        | { kind: "empty_sse" }
+        | { kind: "http_400" };
+
+      type TrialSpec = {
+        id: number;
+        fault: FaultSpec;
+        noise: string;
+        faultChunkSeed: number;
+        recoverChunkSeed: number;
+        mainChunkSeed: number;
+        expectRecover: boolean;
+      };
+
+      const rng = mulberry32(FUZZ_SEED);
+      const retryAfterChoices: Array<string | null> = shuffle(rng, ["1", "2", "0", null]);
+      const retryStatuses: Array<503 | 502 | 500 | 429> = shuffle(rng, [503, 502, 500, 429]);
+      const baseFaults: FaultSpec[] = [
+        ...retryStatuses.map((status, idx) => ({ kind: "http_retry" as const, status, retryAfter: retryAfterChoices[idx]! })),
+        { kind: "tcp_drop" },
+        { kind: "malformed_sse" },
+        { kind: "empty_sse" },
+        { kind: "http_400" },
+        { kind: "http_retry", status: pick(rng, [503, 502, 500, 429]), retryAfter: pick(rng, ["1", "0", null]) },
+        pick<FaultSpec>(rng, [
+          { kind: "tcp_drop" },
+          { kind: "malformed_sse" },
+          { kind: "empty_sse" },
+        ]),
+      ];
+      shuffle(rng, baseFaults);
+
+      const noiseTokens = [
+        `${ESC}[31m`,
+        `${ESC}]0;pwn\x07`,
+        "\r\n",
+        "café",
+        "中文字",
+        "(((",
+        ")((",
+        SECRET_KEY,
+        SECRET_BEARER,
+      ];
+      const trials: TrialSpec[] = baseFaults.map((fault, id) => {
+        const parts: string[] = [SECRET_KEY, SECRET_BEARER, `${ESC}[31m`, "((("];
+        const extra = 2 + Math.floor(rng() * 4);
+        for (let i = 0; i < extra; i += 1) parts.push(pick(rng, noiseTokens));
+        shuffle(rng, parts);
+        return {
+          id,
+          fault,
+          noise: parts.join(" "),
+          faultChunkSeed: Math.floor(rng() * 0xffffffff) >>> 0,
+          recoverChunkSeed: Math.floor(rng() * 0xffffffff) >>> 0,
+          mainChunkSeed: Math.floor(rng() * 0xffffffff) >>> 0,
+          expectRecover: fault.kind !== "http_400",
+        };
+      });
+
+      const httpReason = (status: number) =>
+        status === 503
+          ? "Service Unavailable"
+          : status === 502
+            ? "Bad Gateway"
+            : status === 500
+              ? "Internal Server Error"
+              : status === 429
+                ? "Too Many Requests"
+                : "Bad Request";
+
+      async function runTrial(spec: TrialSpec) {
+        const home = createIsolatedTestHome();
+        const fxHome = join(home, ".fx");
+        const workspace = mkdtempSync(join(tmpdir(), `fx-retry-fuzz-${spec.id}-`));
+        mkdirSync(fxHome, { recursive: true });
+        writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+
+        const proxy = await WatchProxy.start();
+        const abort = new AbortController();
+        const workerFaultSent = deferred();
+        const workerReady = deferred();
+        const statusQueried = deferred();
+        const gatewayErrors: string[] = [];
+        const allBodies: string[] = [];
+        const sentinel = `RETRY_FUZZ_KEEP_${spec.id}`;
+        const expectedWorkerText = `café — 中文字 ${sentinel} … fin`;
+        const promptTag = `RETRY_FUZZ_PROMPT_${spec.id}`;
+
+        let workerCalls = 0;
+        let mainSeq = 0;
+        let statusDuring = "";
+        let reportText = "";
+        let bodyFailed = false;
+
+        const nextMainReply = (events: object[]): RawReply => {
+          mainSeq += 1;
+          return {
+            raw: rawHttp(200, "OK", { "content-type": "text/event-stream" }, sseBytes(events)),
+            chunkSeed: (spec.mainChunkSeed + mainSeq) >>> 0,
+          };
+        };
+
+        const gateway = await startRawSplitGateway(async (_path, body) => {
+          allBodies.push(body);
+          const child = subagentName(body);
+          if (child === "worker") {
+            workerCalls += 1;
+            if (workerCalls === 1) {
+              const f = spec.fault;
+              if (f.kind === "http_retry") {
+                const headers: Record<string, string> = { "content-type": "application/json" };
+                if (f.retryAfter !== null) headers["retry-after"] = f.retryAfter;
+                const payload = Buffer.from(JSON.stringify({ error: { message: `fault ${spec.noise}` } }), "utf8");
+                return {
+                  raw: rawHttp(f.status, httpReason(f.status), headers, payload),
+                  chunkSeed: spec.faultChunkSeed,
+                  onDone: () => workerFaultSent.resolve(),
+                };
+              }
+              if (f.kind === "http_400") {
+                const payload = Buffer.from(
+                  JSON.stringify({ error: { type: "invalid_request_error", message: `refused ${spec.noise}` } }),
+                  "utf8",
+                );
+                return {
+                  raw: rawHttp(400, "Bad Request", { "content-type": "application/json" }, payload),
+                  chunkSeed: spec.faultChunkSeed,
+                  onDone: () => workerFaultSent.resolve(),
+                };
+              }
+              if (f.kind === "tcp_drop") {
+                const partial = Buffer.from(
+                  `data: {"type":"stream-start","warnings":[]}\n\ndata: {"type":"text-delta","id":"w0","delta":"${spec.noise.replace(/[\x00-\x1f"\\]/g, " ")}`,
+                  "utf8",
+                );
+                const full = rawHttp(200, "OK", { "content-type": "text/event-stream" }, partial, true);
+                const cut = Math.max(full.length - 12, 1);
+                return {
+                  raw: full,
+                  chunkSeed: spec.faultChunkSeed,
+                  destroyAfterBytes: cut,
+                  onDone: () => workerFaultSent.resolve(),
+                };
+              }
+              if (f.kind === "malformed_sse") {
+                const bad = Buffer.from(`data: {not-json ${spec.noise}\n\n`, "utf8");
+                return {
+                  raw: rawHttp(200, "OK", { "content-type": "text/event-stream" }, bad),
+                  chunkSeed: spec.faultChunkSeed,
+                  onDone: () => workerFaultSent.resolve(),
+                };
+              }
+              return {
+                raw: rawHttp(200, "OK", { "content-type": "text/event-stream" }, Buffer.alloc(0)),
+                chunkSeed: spec.faultChunkSeed,
+                onDone: () => workerFaultSent.resolve(),
+              };
+            }
+            if (!spec.expectRecover) {
+              return {
+                raw: rawHttp(
+                  200,
+                  "OK",
+                  { "content-type": "text/event-stream" },
+                  sseBytes([
+                    { type: "text-delta", id: "w_unexp", delta: "UNEXPECTED_RETRY" },
+                    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+                  ]),
+                ),
+                chunkSeed: spec.recoverChunkSeed,
+              };
+            }
+            workerReady.resolve();
+            await statusQueried.promise;
+            return {
+              raw: rawHttp(
+                200,
+                "OK",
+                { "content-type": "text/event-stream" },
+                sseBytes([
+                  { type: "text-delta", id: `w_${spec.id}`, delta: expectedWorkerText },
+                  { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+                ]),
+              ),
+              chunkSeed: spec.recoverChunkSeed,
+            };
+          }
+
+          const isMain = promptMessages(body).some(
+            (message) => message.role === "user" && stripContextUpdates(partText(message.content)).includes(promptTag),
+          );
+          if (!isMain) {
+            return nextMainReply([
+              { type: "text-delta", id: "other", delta: "OTHER" },
+              { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+            ]);
+          }
+
+          if (latestUserText(body).includes(REPORT_HEAD)) {
+            reportText = latestUserText(body);
+            statusQueried.resolve();
+            return nextMainReply([
+              { type: "text-delta", id: `m_rec_${spec.id}`, delta: `RECOVERED ${sentinel}` },
+              { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+            ]);
+          }
+          if (hasToolResult(body, "m_stop")) {
+            return nextMainReply([
+              { type: "text-delta", id: `m_stop_${spec.id}`, delta: `STOPPED_${spec.id}` },
+              { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+            ]);
+          }
+          if (!hasToolResult(body, "m_w")) {
+            return nextMainReply([
+              {
+                type: "tool-call",
+                toolCallId: "m_w",
+                toolName: "subagent",
+                input: { request: { action: "message", agent: "worker", message: `TASK_${spec.id}` } },
+              },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          if (!hasToolResult(body, "m_status")) {
+            await workerReady.promise;
+            return nextMainReply([
+              { type: "tool-call", toolCallId: "m_status", toolName: "subagent", input: { request: { action: "status" } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          statusDuring ||= subagentToolResultText(body, "m_status");
+          statusQueried.resolve();
+          if (!spec.expectRecover && /worker:\s*(waiting for the user|retrying|working)/i.test(statusDuring)) {
+            return nextMainReply([
+              { type: "tool-call", toolCallId: "m_stop", toolName: "subagent", input: { request: { action: "stop", agent: "worker" } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          return nextMainReply([
+            { type: "text-delta", id: `m_wait_${spec.id}`, delta: `WAIT_${spec.id}` },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ]);
+        }, gatewayErrors);
+
+        const watchRecovery = (async () => {
+          await workerFaultSent.promise;
+          try {
+            await waitForCondition(() => workerCalls >= 2 || childRecoveryObserved(fxHome), 6_000, 20, abort.signal);
+          } catch {}
+          workerReady.resolve();
+        })();
+
+        try {
+          const result = await runFx(["ask", "--json", "--full-access", "--no-color", promptTag], {
+            cwd: workspace,
+            timeoutMs: 30_000,
+            env: {
+              HOME: home,
+              FX_HOME: fxHome,
+              AI_GATEWAY_API_KEY: "synthetic-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              VERCEL_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+              FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_SOUND: "0",
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_E2E_DISABLE_DOTENV: "1",
+              FX_HERDR: "0",
+              NO_COLOR: "1",
+              HTTP_PROXY: proxy.url,
+              HTTPS_PROXY: proxy.url,
+              http_proxy: undefined,
+              https_proxy: undefined,
+              ALL_PROXY: undefined,
+              all_proxy: undefined,
+              NO_PROXY: undefined,
+              no_proxy: undefined,
+            },
+          });
+
+          const tag = `trial=${spec.id} fault=${JSON.stringify(spec.fault)} status=${JSON.stringify(statusDuring)}`;
+          expect(gatewayErrors, tag).toEqual([]);
+          expect(proxy.tried, tag).toEqual([]);
+          expect(result.timedOut, tag).toBe(false);
+          expect(result.code, `${tag}\nstderr=${result.stderr}\nstdout=${result.stdout}`).toBe(0);
+          expect(result.stderr, tag).not.toMatch(/panic:|reached unreachable code|SIGSEGV|SIGABRT/i);
+
+          const joinedBodies = allBodies.join("\n");
+          for (const probe of SECRET_PROBES) {
+            expect(statusDuring, `${tag} status leaked secret`).not.toContain(probe);
+            expect(joinedBodies, `${tag} request body leaked secret`).not.toContain(probe);
+            expect(result.stdout, `${tag} stdout leaked secret`).not.toContain(probe);
+            expect(result.stderr, `${tag} stderr leaked secret`).not.toContain(probe);
+          }
+          expect(statusDuring, `${tag} status leaked ESC`).not.toContain(ESC);
+          expect(result.stdout, `${tag} stdout leaked ESC`).not.toContain(ESC);
+
+          let sawRetrying = false;
+          for (const line of statusDuring.split("\n")) {
+            if (/worker:\s*retrying\b/i.test(line)) {
+              sawRetrying = true;
+              expect(hasBalancedParens(line), `${tag} unbalanced parens: ${line}`).toBe(true);
+            }
+          }
+
+          if (spec.expectRecover) {
+            expect(workerCalls, tag).toBeGreaterThanOrEqual(2);
+            expect(reportText, `${tag} missing recovered text`).toContain(expectedWorkerText);
+            expect(result.stdout, `${tag} missing sentinel`).toContain(sentinel);
+          }
+
+          return sawRetrying;
+        } catch (err) {
+          bodyFailed = true;
+          throw err;
+        } finally {
+          abort.abort();
+          workerFaultSent.resolve();
+          workerReady.resolve();
+          statusQueried.resolve();
+          await watchRecovery.catch(() => {});
+          await runTeardown(
+            [
+              ["gateway.stop", () => gateway.stop()],
+              ["proxy.stop", () => proxy.stop()],
+              ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+              ["rmSync(workspace)", () => rmSync(workspace, { recursive: true, force: true })],
+            ],
+            bodyFailed,
+          );
+        }
+      }
+
+      const outcomes: boolean[] = [];
+      for (let i = 0; i < trials.length; i += 5) {
+        const wave = trials.slice(i, i + 5);
+        outcomes.push(...(await Promise.all(wave.map(runTrial))));
+      }
+      expect(outcomes.filter(Boolean).length).toBeGreaterThanOrEqual(5);
     },
     TIMEOUT_MS,
   );

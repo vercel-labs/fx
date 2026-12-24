@@ -163,6 +163,7 @@ test {
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
+    _ = @import("ui/footer/render_input.zig");
     _ = @import("ui/input/terminal_action_decoder.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
