@@ -7064,3 +7064,156 @@ test "scoped rules gate: sibling and nested reuse, intervening override, reused_
     try std.testing.expect(std.mem.find(u8, edit_upd.content.?, "PKG_EDITED_V2") != null);
     try std.testing.expect(std.mem.find(u8, edit_upd.content.?, "SIBLING_SHARED_RULE") != null);
 }
+
+const scoped_rules_trimmed_sha256_buffer_bytes: usize = 8192;
+
+fn isTrimByte(byte: u8) bool {
+    return switch (byte) {
+        ' ', '\t', '\r', '\n' => true,
+        else => false,
+    };
+}
+
+fn hasOverflowInteriorWhitespace(bytes: []const u8) bool {
+    comptime std.debug.assert(std.mem.eql(u8, trim_chars, " \t\r\n"));
+    const trimmed = std.mem.trim(u8, bytes, trim_chars);
+    var run: usize = 0;
+    for (trimmed) |byte| {
+        if (isTrimByte(byte)) {
+            run += 1;
+            if (run > TrimmedSha256.inline_ws_bytes) return true;
+        } else {
+            run = 0;
+        }
+    }
+    return false;
+}
+
+fn checkTrimmedSha256Splits(
+    payload: []const u8,
+    expected: context_contract.ContentSha256,
+    expected_has_content: bool,
+    splits: []const usize,
+    file: *std.Io.File,
+) !void {
+    var hasher: TrimmedSha256 = .{};
+    var prev: usize = 0;
+    for (splits) |pos| {
+        try hasher.updateChunk(payload[prev..pos], prev, file);
+        prev = pos;
+    }
+    try hasher.updateChunk(payload[prev..payload.len], prev, file);
+    try std.testing.expectEqual(expected_has_content, hasher.has_content);
+    try std.testing.expectEqual(expected, hasher.finalResult());
+}
+
+fn fuzzScopedRulesTrimmedSha256(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var raw_buf: [scoped_rules_trimmed_sha256_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+
+    var control: []const u8 = &.{};
+    var base_payload: []const u8 = "";
+    var expand_ws = false;
+    var expand_mode: u8 = 0;
+    var expand_shift: usize = 0;
+    if (raw.len >= 1) {
+        const split_count: usize = @min(@as(usize, raw[0] & 0x0f), raw.len - 1);
+        expand_ws = (raw[0] & 0x10) != 0 and raw.len > 1;
+        expand_mode = (raw[0] >> 5) & 0x03;
+        expand_shift = (raw[0] >> 7) & 0x01;
+        control = raw[1 .. 1 + split_count];
+        base_payload = raw[1 + split_count ..];
+    }
+
+    var owned_payload: ?[]u8 = null;
+    defer if (owned_payload) |buf| alloc.free(buf);
+    var expand_at: ?usize = null;
+    const payload: []const u8 = if (expand_ws) blk: {
+        const ws_len: usize = switch (expand_mode) {
+            0 => TrimmedSha256.inline_ws_bytes,
+            1 => TrimmedSha256.inline_ws_bytes + 1,
+            2 => TrimmedSha256.inline_ws_bytes + 17,
+            else => TrimmedSha256.inline_ws_bytes * 2 + 3,
+        };
+        const selector: usize = if (control.len > 0) control[control.len - 1] else raw[0];
+        const insert_at: usize = selector % (base_payload.len + 1);
+        expand_at = insert_at;
+        const buf = try alloc.alloc(u8, base_payload.len + ws_len);
+        owned_payload = buf;
+        @memcpy(buf[0..insert_at], base_payload[0..insert_at]);
+        for (buf[insert_at..][0..ws_len], 0..) |*slot, i| {
+            slot.* = trim_chars[(i *% 3 +% i / 7 +% expand_shift) % trim_chars.len];
+        }
+        @memcpy(buf[insert_at + ws_len ..], base_payload[insert_at..]);
+        break :blk buf;
+    } else base_payload;
+
+    const trimmed = std.mem.trim(u8, payload, trim_chars);
+    var expected: context_contract.ContentSha256 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(trimmed, &expected, .{});
+    const expected_has_content = trimmed.len > 0;
+
+    var slice_hasher: TrimmedSha256 = .{};
+    slice_hasher.updateSlice(payload);
+    try std.testing.expectEqual(expected_has_content, slice_hasher.has_content);
+    try std.testing.expectEqual(expected, slice_hasher.finalResult());
+
+    const need_file = hasOverflowInteriorWhitespace(payload);
+    var tmp = if (need_file) std.testing.tmpDir(.{}) else null;
+    defer if (tmp) |*t| t.cleanup();
+    // `TrimmedSha256.flushPending` returns before touching `file` unless an
+    // interior whitespace run exceeds `inline_ws_bytes`.
+    var backing_file: std.Io.File = undefined;
+    if (tmp) |*t| {
+        try writeTestFile(t.dir, "AGENTS.md", payload);
+        backing_file = try t.dir.openFile(io_mod.getIo(), "AGENTS.md", .{});
+    }
+    defer if (need_file) backing_file.close(io_mod.getIo());
+
+    var splits_buf: [15]usize = undefined;
+    for (control, 0..) |byte, i| {
+        splits_buf[i] = (@as(usize, byte) * (payload.len + 1)) / 256;
+    }
+    const splits = splits_buf[0..control.len];
+    const asc = struct {
+        fn lessThan(_: void, a: usize, b: usize) bool {
+            return a < b;
+        }
+    }.lessThan;
+    sort_utils.sort(usize, splits, {}, asc);
+
+    try checkTrimmedSha256Splits(payload, expected, expected_has_content, splits, &backing_file);
+    try checkTrimmedSha256Splits(payload, expected, expected_has_content, &.{}, &backing_file);
+
+    if (expand_at) |insert_at| {
+        const edge_splits = [_]usize{
+            insert_at,
+            @min(insert_at + TrimmedSha256.inline_ws_bytes - 1, payload.len),
+            @min(insert_at + TrimmedSha256.inline_ws_bytes, payload.len),
+            @min(insert_at + TrimmedSha256.inline_ws_bytes + 1, payload.len),
+        };
+        try checkTrimmedSha256Splits(payload, expected, expected_has_content, &edge_splits, &backing_file);
+    }
+}
+
+test "scoped rules gate: TrimmedSha256 matches whole-slice trimmed SHA-256 across arbitrary chunk splits for fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzScopedRulesTrimmedSha256, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x02\x00\x01   \t\r\n  ",
+            "\x00hello",
+            "\x03\x10\x60\xd0  \talpha \n beta\r\n ",
+            "\x02\x00\x00  a  ",
+            "\x11\x01ab",
+            "\x34\x10\x40\x80\x04HEADTAIL",
+            "\x52\x01\x00   \t\n",
+            "\x72\x01\x02x  ",
+            "\x72\x01\x00  x",
+        }) ++ @import("fuzz_corpus").scoped_rules_trimmed_sha256.*),
+    });
+}
+
+test "scoped rules gate: every saved input of the scoped_rules_trimmed_sha256 fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").scoped_rules_trimmed_sha256, scoped_rules_trimmed_sha256_buffer_bytes);
+}

@@ -22894,4 +22894,327 @@ describe("scoped rules execution gate", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("deterministic seeded sequences preserve scoped rules gating and reuse across nested trees", async () => {
+    let state = 0x5eed7417 >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const nextInt = (max: number): number => nextU32() % max;
+    const pick = <T>(items: readonly T[]): T => items[nextInt(items.length)]!;
+
+    const wsPads = ["", " ", "\t", "\n", "\r\n", "  \t\n", "\r\n  ", " \t \r\n "] as const;
+    const wrapWs = (body: string): string => `${pick(wsPads)}${body}${pick(wsPads)}`;
+    const isStrictAncestor = (anc: string, dir: string): boolean =>
+      anc === "" ? dir !== "" : dir.startsWith(`${anc}/`);
+    const isAncestorOrEqual = (anc: string, dir: string): boolean =>
+      anc === dir || isStrictAncestor(anc, dir);
+    const nonRootChain = (dir: string): string[] => {
+      const parts = dir.split("/");
+      const out: string[] = [];
+      for (let i = 0; i < parts.length; i += 1) out.push(parts.slice(0, i + 1).join("/"));
+      return out;
+    };
+
+    type OpKind = "read" | "pwd" | "ls" | "write" | "edit" | "touch";
+    type PlannedOp = {
+      id: string;
+      dir: string;
+      kind: OpKind;
+      call: ToolCallSpec;
+      expectedDeferred: boolean;
+      expectedReusableDirs: string[];
+      expectedUnseenDistinctDirs: string[];
+      artifactRel?: string;
+      expectedContent?: string;
+      expectedEditAfter?: string;
+      isRetry: boolean;
+    };
+
+    const failures: string[] = [];
+    const opCounts: Record<OpKind, number> = { read: 0, pwd: 0, ls: 0, write: 0, edit: 0, touch: 0 };
+    let deferredMutations = 0;
+    let retriedMutations = 0;
+    let reusedImmediateMutations = 0;
+    let readOnlyOnUnseen = 0;
+
+    const trialCount = 12;
+    for (let trial = 0; trial < trialCount; trial += 1) {
+      const root = createFixtureRoot(`gate-seeded-${trial}`);
+      const tracePath = join(root.root, "trace.log");
+      const rootRule = `SCOPED_SEED_ROOT_${trial}`;
+      const sharedRule = `SCOPED_SEED_SHARED_${trial}`;
+      writeFileSync(join(root.workspace, "AGENTS.md"), wrapWs(rootRule));
+
+      const candidateDirs = ["a", "b", "c", "a/d", "a/e", "b/f", "c/g", "a/d/h", "b/f/i"];
+      const dirs: string[] = ["a", "b", "c"];
+      for (const extra of candidateDirs.slice(3)) {
+        const parent = extra.slice(0, extra.lastIndexOf("/"));
+        if (dirs.includes(parent) && (dirs.length < 6 || nextInt(10) < 6)) dirs.push(extra);
+      }
+
+      const ruleBodyByDir = new Map<string, string | null>();
+      let distinctSeq = 0;
+      const distinctBody = (): string => `SCOPED_SEED_DIST_${trial}_${distinctSeq++}`;
+      const rootDupDir = dirs[nextInt(3)]!;
+      const siblingSharedDirs = dirs.filter((d) => !d.includes("/") && d !== rootDupDir);
+      const sharedFirst = siblingSharedDirs[0]!;
+      const sharedSecond = siblingSharedDirs[1]!;
+
+      for (const dir of dirs) {
+        if (dir === rootDupDir) {
+          ruleBodyByDir.set(dir, rootRule);
+        } else if (dir === sharedFirst || (dir === sharedSecond && trial % 2 === 0)) {
+          ruleBodyByDir.set(dir, sharedRule);
+        } else {
+          const roll = nextInt(5);
+          if (roll === 0) ruleBodyByDir.set(dir, null);
+          else if (roll === 1) ruleBodyByDir.set(dir, rootRule);
+          else if (roll === 2) ruleBodyByDir.set(dir, sharedRule);
+          else ruleBodyByDir.set(dir, distinctBody());
+        }
+      }
+
+      const editVersion = new Map<string, number>();
+      const realByDir = new Map<string, string>();
+      for (const dir of dirs) {
+        const absDir = join(root.workspace, dir);
+        mkdirSync(absDir, { recursive: true });
+        realByDir.set(dir, realpathSync(absDir));
+        writeFileSync(join(absDir, "read.txt"), `read-${dir.replaceAll("/", "_")}-${trial}\n`);
+        writeFileSync(join(absDir, "edit.txt"), "before-0\n");
+        editVersion.set(dir, 0);
+        const body = ruleBodyByDir.get(dir);
+        if (body !== null && body !== undefined) {
+          writeFileSync(join(absDir, "AGENTS.md"), wrapWs(body));
+        } else if (nextInt(4) === 0) {
+          writeFileSync(join(absDir, "AGENTS.md"), " \t\r\n ");
+        }
+      }
+
+      const deliveredSources = new Set<string>([""]);
+      const fullDelivered = new Map<string, string>([["", rootRule]]);
+      const hasInterveningRule = (dir: string, stopDir: string): boolean => {
+        for (const anc of nonRootChain(dir)) {
+          if (anc === dir) break;
+          if (!isStrictAncestor(stopDir, anc)) continue;
+          const body = ruleBodyByDir.get(anc);
+          if (body !== null && body !== undefined) return true;
+        }
+        return false;
+      };
+      const canReuse = (dir: string, body: string): boolean => {
+        if (body === rootRule && !hasInterveningRule(dir, "")) return true;
+        for (const [refDir, refBody] of fullDelivered) {
+          if (refDir === "" || refBody !== body) continue;
+          const stopDir = isAncestorOrEqual(refDir, dir) ? refDir : "";
+          if (!hasInterveningRule(dir, stopDir)) return true;
+        }
+        return false;
+      };
+
+      const initialCount = 5 + nextInt(4);
+      const pendingTargets: Array<{ dir: string; kind: OpKind }> = [
+        { dir: rootDupDir, kind: pick(["write", "edit", "touch"] as const) },
+        { dir: sharedFirst, kind: trial % 2 === 0 ? "read" : pick(["write", "edit", "touch"] as const) },
+      ];
+      if (trial % 2 === 0) {
+        pendingTargets.push({ dir: sharedSecond, kind: pick(["write", "edit", "touch"] as const) });
+      }
+      const allKinds: readonly OpKind[] = ["read", "pwd", "ls", "write", "edit", "touch"];
+      while (pendingTargets.length < initialCount) {
+        pendingTargets.push({ dir: pick(dirs), kind: pick(allKinds) });
+      }
+      // Shuffle remaining entries after the guaranteed reuse/read probes.
+      for (let i = pendingTargets.length - 1; i > 0; i -= 1) {
+        const j = nextInt(i + 1);
+        if (trial % 2 === 0 && (i <= 2 || j <= 2)) continue;
+        const tmp = pendingTargets[i]!;
+        pendingTargets[i] = pendingTargets[j]!;
+        pendingTargets[j] = tmp;
+      }
+
+      const queue: Array<{ dir: string; kind: OpKind; isRetry: boolean; retryTag?: string }> = pendingTargets.map(
+        (entry) => ({ ...entry, isRetry: false }),
+      );
+      const executed: PlannedOp[] = [];
+      let callSeq = 0;
+
+      const buildOp = (item: { dir: string; kind: OpKind; isRetry: boolean; retryTag?: string }): PlannedOp => {
+        const id = item.retryTag ?? `t${trial}_c${callSeq++}`;
+        const unseen = nonRootChain(item.dir).filter((d) => {
+          const body = ruleBodyByDir.get(d);
+          return body !== null && body !== undefined && !deliveredSources.has(d);
+        });
+        const reusableDirs: string[] = [];
+        const unseenDistinctDirs: string[] = [];
+        for (const u of unseen) {
+          const body = ruleBodyByDir.get(u)!;
+          if (canReuse(u, body)) reusableDirs.push(u);
+          else unseenDistinctDirs.push(u);
+        }
+        const isMutating = item.kind === "write" || item.kind === "edit" || item.kind === "touch";
+        const expectedDeferred = isMutating && unseenDistinctDirs.length > 0;
+
+        let call: ToolCallSpec;
+        let artifactRel: string | undefined;
+        let expectedContent: string | undefined;
+        let expectedEditAfter: string | undefined;
+        if (item.kind === "read") {
+          call = { id, name: "read_file", input: { path: `${item.dir}/read.txt` } };
+        } else if (item.kind === "pwd") {
+          call = { id, name: "shell", input: { action: "run", cwd: item.dir, command: "pwd" } };
+        } else if (item.kind === "ls") {
+          call = { id, name: "shell", input: { action: "run", cwd: item.dir, command: "ls" } };
+        } else if (item.kind === "write") {
+          const name = `w-${id}.txt`;
+          artifactRel = `${item.dir}/${name}`;
+          expectedContent = `val-${id}\n`;
+          call = { id, name: "write_file", input: { path: artifactRel, content: expectedContent } };
+        } else if (item.kind === "edit") {
+          const ver = editVersion.get(item.dir)!;
+          const oldStr = `before-${ver}`;
+          const newStr = `before-${ver + 1}`;
+          artifactRel = `${item.dir}/edit.txt`;
+          expectedEditAfter = `${newStr}\n`;
+          call = { id, name: "edit_file", input: { path: artifactRel, old_string: oldStr, new_string: newStr } };
+        } else {
+          const name = `k-${id}.txt`;
+          artifactRel = `${item.dir}/${name}`;
+          call = { id, name: "shell", input: { action: "run", cwd: item.dir, command: `touch ${name}` } };
+        }
+        return {
+          id,
+          dir: item.dir,
+          kind: item.kind,
+          call,
+          expectedDeferred,
+          expectedReusableDirs: reusableDirs,
+          expectedUnseenDistinctDirs: unseenDistinctDirs,
+          artifactRel,
+          expectedContent,
+          expectedEditAfter,
+          isRetry: item.isRetry,
+        };
+      };
+
+      const verifyLastOp = (body: string, op: PlannedOp): void => {
+        const out = toolResultOutput(body, op.id);
+        const tag = `trial=${trial} ${op.id}(${op.kind} ${op.dir}${op.isRetry ? " retry" : ""})`;
+        if (op.expectedDeferred) {
+          deferredMutations += 1;
+          if (!out.startsWith(DEFERRED_NOTICE)) failures.push(`${tag}: expected deferral, got ${out.slice(0, 120)}`);
+          for (const d of op.expectedUnseenDistinctDirs) {
+            if (!out.includes(ruleBodyByDir.get(d)!)) failures.push(`${tag}: missing rule body for ${d}`);
+          }
+          if (op.kind === "write" || op.kind === "touch") {
+            if (existsSync(join(root.workspace, op.artifactRel!))) failures.push(`${tag}: mutated before retry`);
+          } else if (op.kind === "edit") {
+            const ver = editVersion.get(op.dir)!;
+            if (readFileSync(join(root.workspace, op.artifactRel!), "utf8") !== `before-${ver}\n`) {
+              failures.push(`${tag}: edited before retry`);
+            }
+          }
+        } else {
+          if (op.isRetry) retriedMutations += 1;
+          if (op.kind === "read" || op.kind === "pwd" || op.kind === "ls") {
+            if (op.expectedUnseenDistinctDirs.length > 0) readOnlyOnUnseen += 1;
+          } else if (op.expectedReusableDirs.length > 0) {
+            reusedImmediateMutations += 1;
+          }
+          if (out.includes(DEFERRED_NOTICE) || out.includes(PENDING_NOTICE)) {
+            failures.push(`${tag}: unexpectedly deferred`);
+          }
+          if (op.kind === "read") {
+            if (!out.includes(`read-${op.dir.replaceAll("/", "_")}-${trial}`)) {
+              failures.push(`${tag}: missing read_file content`);
+            }
+          } else if (op.kind === "pwd") {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes(realByDir.get(op.dir)!)) {
+              failures.push(`${tag}: bad pwd output`);
+            }
+          } else if (op.kind === "ls") {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !parsed.output_delta.includes("read.txt")) {
+              failures.push(`${tag}: bad ls output`);
+            }
+          } else if (op.kind === "write") {
+            const abs = join(root.workspace, op.artifactRel!);
+            if (!existsSync(abs) || readFileSync(abs, "utf8") !== op.expectedContent) {
+              failures.push(`${tag}: write_file did not apply`);
+            }
+          } else if (op.kind === "edit") {
+            const abs = join(root.workspace, op.artifactRel!);
+            if (readFileSync(abs, "utf8") !== op.expectedEditAfter) {
+              failures.push(`${tag}: edit_file did not apply`);
+            } else {
+              editVersion.set(op.dir, editVersion.get(op.dir)! + 1);
+            }
+          } else if (op.kind === "touch") {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.state !== "completed" || parsed.exit_code !== 0 || !existsSync(join(root.workspace, op.artifactRel!))) {
+              failures.push(`${tag}: touch did not apply`);
+            }
+          }
+          for (const d of op.expectedReusableDirs) {
+            if (!out.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}" same-as="`)) {
+              failures.push(`${tag}: missing same-as for ${d}`);
+            }
+          }
+        }
+        for (const d of op.expectedReusableDirs) deliveredSources.add(d);
+        for (const d of op.expectedUnseenDistinctDirs) {
+          deliveredSources.add(d);
+          fullDelivered.set(d, ruleBodyByDir.get(d)!);
+        }
+      };
+
+      const gateway = startGateGateway((body, step) => {
+        if (step > 0) {
+          const prev = executed[step - 1]!;
+          verifyLastOp(body, prev);
+          if (prev.expectedDeferred) {
+            queue.unshift({ dir: prev.dir, kind: prev.kind, isRetry: true, retryTag: `${prev.id}_r` });
+          }
+        }
+        const next = queue.shift();
+        if (!next) return fakeGatewayFinalText("done");
+        const op = buildOp(next);
+        opCounts[op.kind] += 1;
+        executed.push(op);
+        return toolBatch([op.call]);
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Execute seeded scoped-rules trial ${trial}.`],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code).toBe(0);
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        for (const op of executed) {
+          const deferredInTrace = trace.includes(`call_id=${op.id} name=${op.call.name} result_kind=context_deferred`);
+          if (deferredInTrace !== op.expectedDeferred) {
+            failures.push(`trial=${trial} ${op.id}: trace context_deferred=${deferredInTrace}, expected=${op.expectedDeferred}`);
+          }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+    expect(deferredMutations).toBeGreaterThanOrEqual(8);
+    expect(retriedMutations).toBe(deferredMutations);
+    expect(reusedImmediateMutations).toBeGreaterThanOrEqual(10);
+    expect(readOnlyOnUnseen).toBeGreaterThanOrEqual(6);
+    for (const kind of ["read", "pwd", "ls", "write", "edit", "touch"] as const) {
+      expect(opCounts[kind]).toBeGreaterThan(0);
+    }
+  }, 40_000);
 });
