@@ -328,7 +328,7 @@ pub const StreamChunkContext = struct {
     /// into `interrupted_source` or printing a restart banner. When accepted
     /// text was already emitted, signals an empty restart and fresh start so
     /// hosts drop any streamed preview before the next attempt or terminal end.
-    pub fn discardRepetitiveAttempt(self: *StreamChunkContext) !void {
+    pub noinline fn discardRepetitiveAttempt(self: *StreamChunkContext) !void {
         const had_accepted = self.accepted_source().len > 0;
         self.forgetAttemptText();
         try self.beginRecoveryAttempt();

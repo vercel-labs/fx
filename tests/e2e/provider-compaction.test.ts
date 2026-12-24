@@ -2478,7 +2478,7 @@ describe("provider compaction", () => {
     const head = `BEGIN_${tag}`, tail = ` END_${tag}`;
     const unit = " alpha_beta_gamma_delta_epsilon_0123456789.";
     const reps = Math.max(0, Math.ceil((targetBytes - head.length - tail.length) / unit.length));
-    return head + unit.repeat(reps) + tail;
+    return head + nonRepeatingText(unit.length * reps, 0, unit) + tail;
   };
 
   const hasOpenAiCompactionBlock = (message: Message | undefined): boolean =>

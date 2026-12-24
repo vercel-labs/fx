@@ -21898,3 +21898,151 @@ test "streaming repetition breaker: does not flush held imitated prefix and pres
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     }
 }
+
+test "streaming repetition breaker: discards saved running provider searches on abort and preserves reused call id on retry" {
+    const alloc = std.testing.allocator;
+    const session_adapter = @import("../../../session/session_adapter.zig");
+    const Recorder = struct {
+        var session: ?*session_adapter.Session = null;
+        var discard_count: usize = 0;
+        var prefix_buf: [128]u8 = @splat(0);
+        var prefix_len: usize = 0;
+        fn onPiece(progress: runtime_deps.TurnProgress) !void {
+            if (progress.discard_running) discard_count += 1;
+            if (progress.running_calls.len > 0) {
+                if (progress.running_assistant) |text| {
+                    prefix_len = @min(text.len, prefix_buf.len);
+                    @memcpy(prefix_buf[0..prefix_len], text[0..prefix_len]);
+                } else {
+                    prefix_len = 0;
+                }
+            }
+            if (session) |s| {
+                try s.appendProgressWithRecord(
+                    progress.user,
+                    progress.execution,
+                    progress.saved_execution,
+                    .{
+                        .calls = progress.running_calls,
+                        .assistant = progress.running_assistant,
+                        .discard = progress.discard_running,
+                    },
+                    progress.recovery_record,
+                );
+            }
+        }
+    };
+
+    for ([_]anyerror{ error.GatewayStreamRepetition, error.GatewayStreamTooLarge }) |guard_err| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var model = "test-model".*;
+        const saved = try session_adapter.Session.create(alloc, &store, "/tmp/ws", .ask, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        const id = try alloc.dupe(u8, saved.id());
+        defer alloc.free(id);
+        Recorder.session = saved;
+        Recorder.discard_count = 0;
+        Recorder.prefix_len = 0;
+        defer Recorder.session = null;
+
+        var e1_a1 = toolCall("e1", "exa_search", "{\"query\":\"first\"}");
+        e1_a1.provenance = .provider_executed;
+        e1_a1.provider_result = "{\"content\":\"DISCARDED_A1\"}";
+        var e1_a2 = toolCall("e1", "exa_search", "{\"query\":\"second\"}");
+        e1_a2.provenance = .provider_executed;
+        e1_a2.provider_result = "{\"content\":\"KEPT_A2\"}";
+        const a1_results = [_]ToolCall{e1_a1};
+        const a2_results = [_]ToolCall{e1_a2};
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"LONG_DISCARDED_PREFIX_FROM_ATTEMPT_ONE "},
+                .streamed_provider_results = &a1_results,
+                .stream_error_after_tool_starts = guard_err,
+            },
+            .{
+                // Shorter prefix than attempt 1 verifies `saved_search_text_len` was reset.
+                .chunks = &.{"P2 "},
+                .streamed_provider_results = &a2_results,
+                .stream_error_after_tool_starts = error.ConnectionResetByPeer,
+                .delivery_ambiguous = true,
+            },
+            .{ .content = "SHOULD_NOT_SEND_3" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorder.onPiece;
+        var fixture = PromptFixture{};
+        hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+        hooks.cancel_on_auto_retry_attempt = 2;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), Recorder.discard_count);
+        try std.testing.expectEqualStrings("P2 ", Recorder.prefix_buf[0..Recorder.prefix_len]);
+        saved.close();
+
+        const resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = id }, "/tmp/ws", .ask);
+        defer resumed.close();
+        var restored = try resumed.restore(alloc);
+        defer restored.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), restored.history.len);
+        const steps = restored.history[0].interrupted.execution.tool_steps;
+        try std.testing.expectEqual(@as(usize, 1), steps.len);
+        try std.testing.expectEqualStrings("P2 ", steps[0].assistant.?);
+        try std.testing.expectEqualStrings("e1", steps[0].tool_calls[0].id);
+        try std.testing.expectEqualStrings("{\"content\":\"KEPT_A2\"}", steps[0].tool_results[0].output);
+    }
+}
+
+test "streaming repetition breaker: resets streak, relaxation, and guidance after non-stream-guard in-step retries" {
+    const alloc = std.testing.allocator;
+    const rep_guidance = "Last reply repeated and was discarded.";
+    const same_fp: [32]u8 = @splat(0x5A);
+    const Tracker = struct {
+        var relaxed: [8]bool = @splat(false);
+        var count: usize = 0;
+        fn observe(req: agent_stream_provider.ModelRequest) !void {
+            relaxed[count] = req.relaxed_repetition_limit;
+            count += 1;
+        }
+    };
+    const cases = [_]FakeCompletion{
+        .{ .status = .internal_server_error, .retry_after_seconds = 0, .err_body = "{\"error\":{\"message\":\"boom\"}}" },
+        .{ .chunks = &.{"我会先检查锁文件和依赖清单。"}, .content = "我会先检查锁文件和依赖清单。" },
+        .{ .stream_error = error.ConnectionResetByPeer, .delivery_ambiguous = true },
+    };
+    for (cases) |third| {
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &.{"SAME_1"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+            .{ .chunks = &.{"SAME_2"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+            third,
+            .{ .chunks = &.{"SAME_4"}, .stream_error_after_chunks = error.GatewayStreamRepetition, .repetition_fingerprint = same_fp },
+            .{ .content = "DONE_RESET" },
+        };
+        Tracker.count = 0;
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.observe_request = Tracker.observe;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.prompt = @constCast("The lockfile is broken again.");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 5), Tracker.count);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, false, false }, Tracker.relaxed[0..5]);
+        try expectBodyContains(&gateway, 2, rep_guidance);
+        try expectBodyNotContains(&gateway, 3, rep_guidance);
+        try expectBodyContains(&gateway, 4, rep_guidance);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+}

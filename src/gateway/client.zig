@@ -7133,6 +7133,35 @@ fn consumeSseStreamTracedWithEarly(
     return consumeSseStreamBounded(alloc, reader, callback_ctx, on_content_chunk, on_tool_start, on_early_tool_start, on_reasoning_chunk, on_reasoning_start, on_tool_input_chunk, on_tool_input_progress, on_provider_tool_result, null, cancel_flag, resolved_model_trace, expected_provider_tool_name, content_capture_limit, max_sse_aggregate_bytes, progress_watch, conversation, key, requested_model, .{});
 }
 
+noinline fn checkRepetitionChannel(
+    channel: *sse.RepetitionChannel,
+    alloc: std.mem.Allocator,
+    delta: []const u8,
+    tag: u8,
+    repeat_limit: u32,
+    fingerprint_out: ?*?[32]u8,
+) error{ OutOfMemory, GatewayStreamRepetition }!void {
+    if (try channel.feedWithLimit(alloc, delta, repeat_limit)) {
+        if (fingerprint_out) |out| out.* = channel.cutFingerprint(tag);
+        return error.GatewayStreamRepetition;
+    }
+}
+
+noinline fn checkRepetitionSlice(
+    detector: *sse.RepetitionDetector,
+    alloc: std.mem.Allocator,
+    label: []const u8,
+    full: []const u8,
+    prev_len: usize,
+    repeat_limit: u32,
+    fingerprint_out: ?*?[32]u8,
+) error{ OutOfMemory, GatewayStreamRepetition }!void {
+    if (try detector.feedSliceWithLimit(alloc, full, prev_len, repeat_limit)) {
+        if (fingerprint_out) |out| out.* = detector.cutFingerprint('i', label, full, false);
+        return error.GatewayStreamRepetition;
+    }
+}
+
 fn consumeSseStreamBounded(
     alloc: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -7324,10 +7353,7 @@ fn consumeSseStreamBounded(
         } else if (std.mem.eql(u8, event_type, "text-delta")) {
             if (root.object.get("delta")) |delta_val| {
                 if (delta_val == .string and delta_val.string.len > 0) {
-                    if (try scope.text_repetition.feedWithLimit(alloc, delta_val.string, repeat_limit)) {
-                        if (repetition.fingerprint_out) |out| out.* = scope.text_repetition.cutFingerprint('t');
-                        return error.GatewayStreamRepetition;
-                    }
+                    try checkRepetitionChannel(&scope.text_repetition, alloc, delta_val.string, 't', repeat_limit, repetition.fingerprint_out);
                     try scope.content_buf.appendSlice(alloc, capturedText(delta_val.string, content_capture_limit, scope.content_buf.items.len));
                     on_content_chunk(callback_ctx, delta_val.string);
                 }
@@ -7337,10 +7363,7 @@ fn consumeSseStreamBounded(
         } else if (std.mem.eql(u8, event_type, "reasoning-delta")) {
             const delta = if (root.object.get("delta")) |value| if (value == .string) value.string else "" else "";
             if (delta.len > 0) {
-                if (try scope.reasoning_repetition.feedWithLimit(alloc, delta, repeat_limit)) {
-                    if (repetition.fingerprint_out) |out| out.* = scope.reasoning_repetition.cutFingerprint('r');
-                    return error.GatewayStreamRepetition;
-                }
+                try checkRepetitionChannel(&scope.reasoning_repetition, alloc, delta, 'r', repeat_limit, repetition.fingerprint_out);
                 if (reasoning_is_reply) {
                     try scope.content_buf.appendSlice(alloc, capturedText(delta, content_capture_limit, scope.content_buf.items.len));
                     on_content_chunk(callback_ctx, delta);
@@ -7399,10 +7422,7 @@ fn consumeSseStreamBounded(
                 if (delta_value != .string) continue;
                 const prev_len = record.arguments.items.len;
                 try record.arguments.appendSlice(alloc, delta_value.string);
-                if (try record.repetition.feedSliceWithLimit(alloc, record.arguments.items, prev_len, repeat_limit)) {
-                    if (repetition.fingerprint_out) |out| out.* = record.repetition.cutFingerprint('i', record.name.items, record.arguments.items, false);
-                    return error.GatewayStreamRepetition;
-                }
+                try checkRepetitionSlice(&record.repetition, alloc, record.name.items, record.arguments.items, prev_len, repeat_limit, repetition.fingerprint_out);
                 if (on_tool_input_chunk) |callback| callback(callback_ctx, delta_value.string);
                 if (on_tool_input_progress) |callback| callback(callback_ctx, record.id.items, record.arguments.items);
             } else {

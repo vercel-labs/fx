@@ -3067,6 +3067,10 @@ pub const Session = struct {
             self.alloc.free(entry.value_ptr.*);
         }
         self.stored_results.clearRetainingCapacity();
+        self.clearRunning();
+    }
+
+    fn clearRunning(self: *Session) void {
         for (self.running.keys()) |call_id| self.alloc.free(call_id);
         self.running.clearRetainingCapacity();
     }
@@ -3538,6 +3542,7 @@ pub const Session = struct {
         running: Running,
         record: types.RecoveryRecordWrite,
     ) !void {
+        if (comptime !durable_sessions_enabled) return;
         if (running.calls.len > 0 and write_test_controls.toolCallsWriteFails()) return error.NoSpaceLeft;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3603,6 +3608,10 @@ pub const Session = struct {
         // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
         var tail: std.ArrayList(sm.Event) = .empty;
         try self.appendRecoveryItems(a, &tail, record);
+        const discard_running = running.discard and self.turn_open and self.running.count() > 0;
+        if (discard_running) {
+            try tail.append(a, .{ .item = .{ .type = running_discarded_type, .data = "{}" } });
+        }
         if (!self.turn_open or write_start < pieces.encoded.len) {
             // A skip happens only before the first write, so `write_start` is 0 then.
             const written = try withoutSkipped(a, pieces.events, pieces.encoded, skip);
@@ -3619,6 +3628,7 @@ pub const Session = struct {
         } else if (tail.items.len > 0) {
             _ = try self.write(tail.items);
         }
+        if (discard_running) self.clearRunning();
         if (copies_cut) self.open_cut_copy = true;
         try self.saveRunning(a, running);
     }
@@ -4756,6 +4766,7 @@ pub const Session = struct {
     pub const Running = struct {
         calls: []const types.ToolCall = &.{},
         assistant: ?[]const u8 = null,
+        discard: bool = false,
     };
 
     /// Saves the calls not yet saved as running in the open turn, which the
@@ -9153,7 +9164,8 @@ fn isRunningProgressEntry(entry: sm.Entry) bool {
         else => return false,
     };
     return std.mem.eql(u8, piece.type, running_type) or
-        std.mem.eql(u8, piece.type, running_assistant_type);
+        std.mem.eql(u8, piece.type, running_assistant_type) or
+        std.mem.eql(u8, piece.type, running_discarded_type);
 }
 
 fn isTurnCompletedEntry(entry: sm.Entry) bool {
@@ -9178,6 +9190,7 @@ noinline fn replay(
     /// and each compaction's stored data where its line sits: `summary(data)`.
     sink: ReplaySink,
 ) !void {
+    if (comptime !durable_sessions_enabled) return;
     var builder = session_log.ConversationTurnBuilder.init(alloc);
     defer builder.deinit();
     var interrupted_item = false;
@@ -9315,6 +9328,13 @@ noinline fn replay(
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
                         const value = try decodePiece(ta, .assistant, try src.pieceData(ta, piece), .alloc_always);
                         try prefixes.append(ta, .{ .first = running.items.len, .text = value.assistant.text });
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, running_discarded_type)) {
+                        if (discardRunningItem(src, &builder, piece)) {
+                            running.clearRetainingCapacity();
+                            prefixes.clearRetainingCapacity();
+                        }
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, file_review_type)) {
@@ -10477,6 +10497,23 @@ fn savedExecutionOf(turn: types.HistoryTurn) ?types.ExecutionMemory {
 const running_type = "tool_running";
 /// The text of the message whose calls are running (D51).
 const running_assistant_type = "assistant_running";
+/// Marker `{}` inside an open turn that clears earlier `tool_running` and
+/// `assistant_running` items of a discarded attempt without closing the turn
+/// or changing the v2 event schema. Older releases skip unknown items
+/// (`pieceKind`), keeping the log readable (`RULES.md` R3.4, R3.5).
+const running_discarded_type = "tool_running_discarded";
+
+fn discardRunningItem(src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
+    if (builder.isIdle()) {
+        debug_trace.logf("session", "event=sessions_v2_tool_running_discarded_outside_turn session={s} dropped=tool_running_discarded", .{src.id});
+        return false;
+    }
+    if (!std.mem.eql(u8, piece.data, "{}")) {
+        debug_trace.logf("session", "event=sessions_v2_tool_running_discarded_invalid session={s} bytes={d} dropped=tool_running_discarded", .{ src.id, piece.data.len });
+        return false;
+    }
+    return true;
+}
 /// The recovery module's record for the turn's model request in flight,
 /// `{"record":"<64 hex digits>"}`, or `{"record":null}` once the request's
 /// response is complete. A launch that finds a turn a crash ended reads
@@ -30585,4 +30622,135 @@ test "appendProgress piece digest resists wyhash secret-zeroing collisions" {
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+}
+
+test "discarding running calls clears prior tool_running and assistant_running on cancel, crash, and reused call id" {
+    const alloc = testing.allocator;
+    const makeSearch = struct {
+        fn build(id: []const u8, result_json: []const u8) types.ToolCall {
+            var call: types.ToolCall = .{
+                .id = id,
+                .name = "exa_search",
+                .arguments_json = "{\"query\":\"q\"}",
+                .provenance = .provider_executed,
+                .provider_result = result_json,
+            };
+            _ = &call;
+            return call;
+        }
+    }.build;
+
+    // 1. Discard when empty writes no marker; discard after saving e1 drops e1/P1 on crash,
+    //    preserving an earlier committed step sh0.
+    {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var model = "m".*;
+        const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+        const id = try alloc.dupe(u8, s.id());
+        defer alloc.free(id);
+        const user: types.UserTurn = .{ .text = @constCast("find docs") };
+        try s.appendProgress(user, .{}, .{ .discard = true });
+        try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, running_discarded_type));
+
+        const sh0: types.ToolCall = .{ .id = "sh0", .name = "shell", .arguments_json = "{}" };
+        var sh0_calls = [_]types.ToolCall{sh0};
+        var sh0_results = [_]types.PersistedToolResult{.{
+            .tool_call_id = @constCast("sh0"),
+            .tool_name = @constCast("shell"),
+            .status = .success,
+            .output = @constCast("ok"),
+            .output_bytes = 2,
+            .stored_output_bytes = 2,
+        }};
+        var prior_steps = [_]types.ToolExecutionStep{.{
+            .assistant = @constCast("ran sh0"),
+            .tool_calls = &sh0_calls,
+            .tool_results = &sh0_results,
+        }};
+        try s.appendProgress(user, .{}, .{ .calls = &.{sh0}, .assistant = "ran sh0" });
+        const e1 = makeSearch("e1", "{\"content\":\"DISCARDED_A1\"}");
+        try s.appendProgress(user, .{ .tool_steps = &prior_steps }, .{ .calls = &.{e1}, .assistant = "PREFIX_A1" });
+        try s.appendProgress(user, .{ .tool_steps = &prior_steps }, .{ .discard = true });
+        // Second discard after clearing writes nothing extra.
+        try s.appendProgress(user, .{ .tool_steps = &prior_steps }, .{ .discard = true });
+        try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, running_discarded_type));
+        s.close();
+
+        const r = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+        defer r.close();
+        var restored = try r.restore(alloc);
+        defer restored.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), restored.history.len);
+        const turn = restored.history[0].interrupted;
+        try testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try testing.expectEqualStrings("sh0", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+
+    // 2. Discard then explicit cancel commits no discarded e1/P1.
+    {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var model = "m".*;
+        const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+        const id = try alloc.dupe(u8, s.id());
+        defer alloc.free(id);
+        const user: types.UserTurn = .{ .text = @constCast("cancel me") };
+        const e1 = makeSearch("e1", "{\"content\":\"DISCARDED_CANCEL\"}");
+        try s.appendProgress(user, .{}, .{ .calls = &.{e1}, .assistant = "PREFIX_CANCEL" });
+        try s.appendProgress(user, .{}, .{ .discard = true });
+        try s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
+        s.close();
+
+        const r = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+        defer r.close();
+        var restored = try r.restore(alloc);
+        defer restored.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), restored.history.len);
+        try testing.expectEqual(@as(usize, 0), restored.history[0].interrupted.execution.tool_steps.len);
+    }
+
+    // 3. Discard then reusing the same call id e1 on attempt 2 keeps attempt 2's e1 and prefix.
+    {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var model = "m".*;
+        const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+        const id = try alloc.dupe(u8, s.id());
+        defer alloc.free(id);
+        const user: types.UserTurn = .{ .text = @constCast("reuse e1") };
+        const e1_a1 = makeSearch("e1", "{\"content\":\"OLD_A1\"}");
+        const e1_a2 = makeSearch("e1", "{\"content\":\"NEW_A2\"}");
+        try s.appendProgress(user, .{}, .{ .calls = &.{e1_a1}, .assistant = "LONG_PREFIX_FROM_ATTEMPT_1" });
+        try s.appendProgress(user, .{}, .{ .discard = true });
+        try s.appendProgress(user, .{}, .{ .calls = &.{e1_a2}, .assistant = "P2" });
+        s.close();
+
+        const r = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+        defer r.close();
+        var restored = try r.restore(alloc);
+        defer restored.deinit(alloc);
+        const turn = restored.history[0].interrupted;
+        try testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try testing.expectEqualStrings("P2", turn.execution.tool_steps[0].assistant.?);
+        try testing.expectEqualStrings("e1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try testing.expectEqualStrings("{\"content\":\"NEW_A2\"}", turn.execution.tool_steps[0].tool_results[0].output);
+    }
+
+    // 4. Outside-turn and malformed tool_running_discarded markers are rejected without clearing.
+    {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var builder = session_log.ConversationTurnBuilder.init(alloc);
+        defer builder.deinit();
+        const src: Source = .{ .store = &t.store, .id = "s-invalid" };
+        try testing.expect(!discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
+        try builder.begin(.{ .text = "hi" });
+        try testing.expect(!discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{\"x\":1}" }));
+        try testing.expect(discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
+    }
 }

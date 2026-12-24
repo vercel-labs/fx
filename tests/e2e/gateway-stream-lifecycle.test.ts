@@ -23172,4 +23172,190 @@ describe("streaming repetition breaker", () => {
       gateway.stop();
     }
   }, LONG_TEST_TIMEOUT_MS);
+
+  test("discarded repetitive attempt clears saved provider search on SIGKILL resume and keeps reused call id from retry", async () => {
+    const unit = makeUnit("REP_EXA_KILL_", 64);
+    const makeExaThenRepeat = (prefix: string, resultText: string, attempt: number): Response =>
+      createPacedSseStream({
+        opening: [
+          { type: "text-start", id: `t_exa_${attempt}` },
+          { type: "text-delta", id: `t_exa_${attempt}`, delta: prefix },
+          { type: "tool-input-start", id: "exa_reused_e1", toolName: "exa_search", providerExecuted: true },
+          { type: "tool-call", toolCallId: "exa_reused_e1", toolName: "exa_search", input: { query: resultText }, providerExecuted: true },
+          { type: "tool-result", toolCallId: "exa_reused_e1", toolName: "exa_search", result: { content: resultText }, providerExecuted: true },
+        ],
+        totalChunks: 4_000,
+        frameAt: () => sseFrame({ type: "text-delta", id: `t_exa_${attempt}`, delta: unit.repeat(4) }),
+        closing: [],
+      }).response;
+
+    // Case 1: attempt 1 completes exa_search e1 with prefix P1, then hits repetition;
+    // SIGKILL while attempt 2 is held must not resurrect P1 or e1 on --resume.
+    {
+      const root = createFixtureRoot("rep-exa-kill-drop");
+      const tracePath = join(root.root, "trace.log");
+      let attempt2Arrived!: () => void;
+      const arrived = new Promise<void>((resolve) => { attempt2Arrived = resolve; });
+      let releaseHeld: (() => void) | null = null;
+      const held = new Promise<void>((resolve) => { releaseHeld = resolve; });
+      let req = 0;
+      const gateway = startRepetitionGateway(async () => {
+        req += 1;
+        if (req === 1) return makeExaThenRepeat("PREFIX_DISCARDED_KILL_P1 ", "RESULT_DISCARDED_KILL_E1", 1);
+        if (req === 2) {
+          attempt2Arrived();
+          await held;
+          return fakeGatewayFinalText("LATE_HELD_2");
+        }
+        return fakeGatewayFinalText("RESUMED_CLEAN_OK");
+      });
+      try {
+        const env = repetitionEnv(root, gateway, tracePath);
+        const proc = bunSpawnFx(["ask", "--yolo", "--json", "Search for release status."], {
+          cwd: root.workspace,
+          env: fxChildEnv(env),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        await arrived;
+        proc.kill("SIGKILL");
+        await proc.exited;
+        releaseHeld?.();
+        const sessionId = onlySessionId(root.home);
+        const resumed = await runFx(["ask", "--yolo", "--json", "--resume", sessionId, "Continue cleanly."], {
+          cwd: root.workspace,
+          env,
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        expect(resumed.code, resumed.stderr).toBe(0);
+        const resumeBody = gateway.requests[2]!.body;
+        expect(resumeBody).not.toContain("PREFIX_DISCARDED_KILL_P1");
+        expect(resumeBody).not.toContain("RESULT_DISCARDED_KILL_E1");
+        expect(resumeBody).not.toContain("exa_reused_e1");
+        expect(parseAskJson(resumed.stdout).final_output).toBe("RESUMED_CLEAN_OK");
+      } finally {
+        releaseHeld?.();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    // Case 2: attempt 2 reuses the same call id e1 with a new result and is SIGKILLed;
+    // --resume must keep attempt 2's e1 and prefix, not attempt 1's discarded e1.
+    {
+      const root = createFixtureRoot("rep-exa-kill-reuse");
+      const tracePath = join(root.root, "trace.log");
+      let attempt2Arrived!: () => void;
+      const arrived = new Promise<void>((resolve) => { attempt2Arrived = resolve; });
+      let releaseStream: (() => void) | null = null;
+      const holdStream = new Promise<void>((resolve) => { releaseStream = resolve; });
+      let req = 0;
+      const gateway = startRepetitionGateway(() => {
+        req += 1;
+        if (req === 1) return makeExaThenRepeat("PREFIX_OLD_A1 ", "RESULT_OLD_A1", 1);
+        if (req === 2) {
+          attempt2Arrived();
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(sseFrame({ type: "text-start", id: "t_exa_2" }));
+                controller.enqueue(sseFrame({ type: "text-delta", id: "t_exa_2", delta: "PREFIX_NEW_A2 " }));
+                controller.enqueue(sseFrame({ type: "tool-input-start", id: "exa_reused_e1", toolName: "exa_search", providerExecuted: true }));
+                controller.enqueue(sseFrame({ type: "tool-call", toolCallId: "exa_reused_e1", toolName: "exa_search", input: { query: "RESULT_NEW_A2" }, providerExecuted: true }));
+                controller.enqueue(sseFrame({ type: "tool-result", toolCallId: "exa_reused_e1", toolName: "exa_search", result: { content: "RESULT_NEW_A2" }, providerExecuted: true }));
+                await holdStream;
+                try {
+                  controller.close();
+                } catch {}
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return fakeGatewayFinalText("RESUMED_REUSED_OK");
+      });
+      try {
+        const env = repetitionEnv(root, gateway, tracePath);
+        const proc = bunSpawnFx(["ask", "--yolo", "--json", "Search again for release status."], {
+          cwd: root.workspace,
+          env: fxChildEnv(env),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        await arrived;
+        const sessionId = onlySessionId(root.home);
+        const logPath = join(sessionDir(root.home, sessionId), "log.jsonl");
+        await waitUntil(() => existsSync(logPath) && readFileSync(logPath, "utf8").includes("RESULT_NEW_A2"), 10_000);
+        proc.kill("SIGKILL");
+        await proc.exited;
+        releaseStream?.();
+        const resumed = await runFx(["ask", "--yolo", "--json", "--resume", sessionId, "Continue with new search."], {
+          cwd: root.workspace,
+          env,
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        expect(resumed.code, resumed.stderr).toBe(0);
+        const resumeBody = gateway.requests[2]!.body;
+        expect(resumeBody).not.toContain("PREFIX_OLD_A1");
+        expect(resumeBody).not.toContain("RESULT_OLD_A1");
+        expect(resumeBody).toContain("PREFIX_NEW_A2");
+        expect(resumeBody).toContain("RESULT_NEW_A2");
+        expect(parseAskJson(resumed.stdout).final_output).toBe("RESUMED_REUSED_OK");
+      } finally {
+        releaseStream?.();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, LONG_TEST_TIMEOUT_MS);
+
+  test("non-stream-guard retry resets 64 KiB relaxation and ephemeral repetition guidance", async () => {
+    const unit = makeUnit("REP_RESET_RETRY_", 64);
+    const makeRepeat = (attempt: number): Response =>
+      createPacedSseStream({
+        opening: [{ type: "text-start", id: `t_rst_${attempt}` }],
+        totalChunks: 4_000,
+        frameAt: () => sseFrame({ type: "text-delta", id: `t_rst_${attempt}`, delta: unit.repeat(4) }),
+        closing: [],
+      }).response;
+
+    for (const kind of ["response_language", "http_500"] as const) {
+      const root = createFixtureRoot(`rep-reset-${kind}`);
+      const tracePath = join(root.root, "trace.log");
+      let req = 0;
+      const gateway = startRepetitionGateway(() => {
+        req += 1;
+        if (req === 1 || req === 2 || req === 4) return makeRepeat(req);
+        if (req === 3) {
+          if (kind === "response_language") {
+            return fakeGatewayFinalText("こんにちは。これは英語の質問に対する日本語の応答です。ファイルを確認して結果を詳しく説明します。ありがとうございます。");
+          }
+          return unavailableResponse("0");
+        }
+        return fakeGatewayFinalText(`DONE_AFTER_${kind.toUpperCase()}`);
+      });
+      try {
+        const env = { ...repetitionEnv(root, gateway, tracePath), FX_TEST_RECOVERY_RETRY_BUDGET_MS: "35000" };
+        const result = await runFx(
+          ["ask", "--yolo", "--json", "--no-save", "Please explain in English how this repository builds and runs tests."],
+          { cwd: root.workspace, env, timeoutMs: LONG_STEP_TIMEOUT_MS },
+        );
+        expect(result.code, `${kind}: ${result.stderr}`).toBe(0);
+        expect(gateway.requestCount(), kind).toBe(5);
+        const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+          (m) => Number(m[1]),
+        );
+        expect(limits, kind).toEqual([8192, 8192, 8192]);
+        expect(gateway.requests[2]!.body, kind).toContain("Last reply repeated and was discarded.");
+        expect(gateway.requests[3]!.body, kind).not.toContain("Last reply repeated and was discarded.");
+        expect(gateway.requests[3]!.body, kind).not.toContain("pieces under 8 KiB");
+        expect(parseAskJson(result.stdout).final_output, kind).toBe(`DONE_AFTER_${kind.toUpperCase()}`);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, LONG_TEST_TIMEOUT_MS);
 });

@@ -17114,4 +17114,122 @@ describe.skipIf(!tmuxAvailable())("TUI streaming repetition recovery", () => {
     },
     TIMEOUT * 4,
   );
+
+  test(
+    "Escape during repetition retry wait drops discarded provider search from live and resumed history",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeating = (attempt: number, withExa: boolean): Response => {
+        const unit = `TUI_REP_EXA_${attempt}_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH`;
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_ex_${attempt}`, delta: unit.repeat(2) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_ex_${attempt}` })}\n\n`));
+            if (withExa) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_ex_${attempt}`, delta: "PREFIX_DISCARDED_ESC_P1 " })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-input-start", id: "exa_discard_esc_1", toolName: "exa_search", providerExecuted: true })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-call", toolCallId: "exa_discard_esc_1", toolName: "exa_search", input: { query: "discarded esc query" }, providerExecuted: true })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-result", toolCallId: "exa_discard_esc_1", toolName: "exa_search", result: { content: "RESULT_DISCARDED_ESC_E1" }, providerExecuted: true })}\n\n`));
+            }
+          },
+          pull(controller) {
+            if (cancelled || sent >= 8_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-rep-exa-esc-",
+        [
+          () => makeRepeating(1, true),
+          () => makeRepeating(2, false),
+          () => makeRepeating(3, false),
+          (body) => {
+            if (body.includes("Live follow up after Esc.")) return fakeGatewayFinalText("LIVE_FOLLOW_UP_CLEAN");
+            return fakeGatewayFinalText("UNEXPECTED_LIVE_REQUEST");
+          },
+          (body) => {
+            if (body.includes("Resumed follow up after Esc.")) return fakeGatewayFinalText("RESUMED_FOLLOW_UP_CLEAN");
+            return fakeGatewayFinalText("UNEXPECTED_RESUMED_REQUEST");
+          },
+        ],
+        { width: 100 },
+      );
+
+      const home = join(root!, "home");
+      const workspace = realpathSync(join(root!, "workspace"));
+      await session!.sendText("Search and repeat.");
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 4\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) => pane.includes("Cancelled") && !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+
+      await session!.sendText("Live follow up after Esc.");
+      await session!.waitForReplyAndTurnEnd("LIVE_FOLLOW_UP_CLEAN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(4);
+      const liveBody = queuedGateway.requests[3]!.body;
+      expect(liveBody).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(liveBody).not.toContain("RESULT_DISCARDED_ESC_E1");
+      expect(liveBody).not.toContain("exa_discard_esc_1");
+
+      await session!.kill();
+      const resumedStderr = join(root!, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        stderrPath: resumedStderr,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: MODEL,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      const resumedPane = await session.capturePane();
+      expect(resumedPane).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(resumedPane).not.toContain("RESULT_DISCARDED_ESC_E1");
+
+      await session.sendText("Resumed follow up after Esc.");
+      await session.waitForReplyAndTurnEnd("RESUMED_FOLLOW_UP_CLEAN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(5);
+      const resumedBody = queuedGateway.requests[4]!.body;
+      expect(resumedBody).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(resumedBody).not.toContain("RESULT_DISCARDED_ESC_E1");
+      expect(resumedBody).not.toContain("exa_discard_esc_1");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
 });

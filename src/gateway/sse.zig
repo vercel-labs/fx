@@ -103,7 +103,7 @@ pub const Reader = struct {
         return null;
     }
 
-    fn consume(self: *Reader, source: *std.Io.Reader, count: usize) Error!void {
+    noinline fn consume(self: *Reader, source: *std.Io.Reader, count: usize) Error!void {
         if (self.max_total_bytes) |limit| {
             if (count > limit - self.total_bytes) return error.StreamTooLarge;
             self.total_bytes += count;
@@ -154,6 +154,8 @@ pub const RepetitionDetector = struct {
     pub const window_bytes: usize = 16 * 1024;
     pub const max_period_bytes: usize = 8 * 1024;
     const hash_window_bytes: usize = 32;
+    const ring_index_mask: u64 = window_bytes - 1;
+    const slice_index_mask: u64 = std.math.maxInt(u64);
 
     pub const Options = struct {
         relaxed: bool = false,
@@ -206,7 +208,7 @@ pub const RepetitionDetector = struct {
         return self.feedSliceWithLimit(alloc, full, prev_len, min_repeat_bytes);
     }
 
-    pub fn feedSliceWithLimit(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize, repeat_limit: u32) std.mem.Allocator.Error!bool {
+    pub noinline fn feedSliceWithLimit(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize, repeat_limit: u32) std.mem.Allocator.Error!bool {
         std.debug.assert(prev_len <= full.len);
         if (full.len < min_channel_bytes) return false;
         const start = if (self.last_pos == null) blk: {
@@ -219,7 +221,7 @@ pub const RepetitionDetector = struct {
             break :blk 0;
         } else prev_len;
         for (start..full.len) |idx| {
-            if (self.step(full[idx], full, false, repeat_limit)) return true;
+            if (self.step(full[idx], full, slice_index_mask, repeat_limit)) return true;
         }
         return false;
     }
@@ -230,14 +232,18 @@ pub const RepetitionDetector = struct {
     /// no hashing cost and chunking differences produce the same digest.
     pub noinline fn cutFingerprint(self: *const RepetitionDetector, channel_tag: u8, label: []const u8, buf: []const u8, is_ring: bool) [32]u8 {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(&.{channel_tag});
-        hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, label.len)));
+        var head_buf: [9]u8 = undefined;
+        head_buf[0] = channel_tag;
+        std.mem.writeInt(u64, head_buf[1..9], label.len, .little);
+        hasher.update(&head_buf);
         hasher.update(label);
-        hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, self.total_bytes)));
-        hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u16, self.active_period)));
+        var meta_buf: [10]u8 = undefined;
+        std.mem.writeInt(u64, meta_buf[0..8], self.total_bytes, .little);
+        std.mem.writeInt(u16, meta_buf[8..10], self.active_period, .little);
+        hasher.update(&meta_buf);
         const keep: usize = @intCast(@min(self.total_bytes, window_bytes));
         if (is_ring) {
-            const head: usize = @intCast((self.total_bytes - keep) & (window_bytes - 1));
+            const head: usize = @intCast((self.total_bytes - keep) & ring_index_mask);
             const first = @min(keep, window_bytes - head);
             hasher.update(buf[head .. head + first]);
             if (first < keep) hasher.update(buf[0 .. keep - first]);
@@ -250,17 +256,16 @@ pub const RepetitionDetector = struct {
         return out;
     }
 
-    inline fn byteAt(buf: []const u8, comptime is_ring: bool, pos: u64) u8 {
-        const index: usize = if (is_ring) @intCast(pos & (window_bytes - 1)) else @intCast(pos);
-        return buf[index];
+    inline fn byteAt(buf: []const u8, index_mask: u64, pos: u64) u8 {
+        return buf[@intCast(pos & index_mask)];
     }
 
-    inline fn step(self: *RepetitionDetector, byte: u8, buf: []const u8, comptime is_ring: bool, repeat_limit: u32) bool {
+    noinline fn step(self: *RepetitionDetector, byte: u8, buf: []const u8, index_mask: u64, repeat_limit: u32) bool {
         const pos = self.total_bytes;
         const end_pos = pos + 1;
         self.total_bytes = end_pos;
         if (pos >= hash_window_bytes) {
-            self.hash -%= @as(u64, byteAt(buf, is_ring, pos - hash_window_bytes)) *% hash_base_pow;
+            self.hash -%= @as(u64, byteAt(buf, index_mask, pos - hash_window_bytes)) *% hash_base_pow;
         }
         self.hash = self.hash *% hash_base +% byte;
         self.scan_budget = @min(max_scan_budget, self.scan_budget + scan_budget_per_byte);
@@ -274,7 +279,7 @@ pub const RepetitionDetector = struct {
 
         if (self.active_period != 0) {
             if (comptime builtin.is_test) self.comparisons += 1;
-            if (byte == byteAt(buf, is_ring, pos - self.active_period)) {
+            if (byte == byteAt(buf, index_mask, pos - self.active_period)) {
                 self.active_run +|= 1;
             } else {
                 self.active_period = 0;
@@ -288,7 +293,7 @@ pub const RepetitionDetector = struct {
                 var matched: usize = 0;
                 while (matched < hash_window_bytes) : (matched += 1) {
                     if (comptime builtin.is_test) self.comparisons += 1;
-                    if (byteAt(buf, is_ring, pos - matched) != byteAt(buf, is_ring, pos - matched - dist)) break;
+                    if (byteAt(buf, index_mask, pos - matched) != byteAt(buf, index_mask, pos - matched - dist)) break;
                 }
                 self.scan_budget -|= @intCast(matched + @intFromBool(matched < hash_window_bytes));
                 if (matched == hash_window_bytes) {
@@ -296,7 +301,7 @@ pub const RepetitionDetector = struct {
                     while (matched < max_back and self.scan_budget > 0) {
                         self.scan_budget -= 1;
                         if (comptime builtin.is_test) self.comparisons += 1;
-                        if (byteAt(buf, is_ring, pos - matched) != byteAt(buf, is_ring, pos - matched - dist)) break;
+                        if (byteAt(buf, index_mask, pos - matched) != byteAt(buf, index_mask, pos - matched - dist)) break;
                         matched += 1;
                     }
                     self.active_period = @intCast(dist);
@@ -331,7 +336,7 @@ pub const RepetitionChannel = struct {
         return self.feedWithLimit(alloc, delta, RepetitionDetector.min_repeat_bytes);
     }
 
-    pub fn feedWithLimit(self: *RepetitionChannel, alloc: std.mem.Allocator, delta: []const u8, repeat_limit: u32) std.mem.Allocator.Error!bool {
+    pub noinline fn feedWithLimit(self: *RepetitionChannel, alloc: std.mem.Allocator, delta: []const u8, repeat_limit: u32) std.mem.Allocator.Error!bool {
         if (delta.len == 0) return false;
         const ring = self.ring orelse blk: {
             const allocated = try alloc.create([RepetitionDetector.window_bytes]u8);
@@ -349,18 +354,18 @@ pub const RepetitionChannel = struct {
             try self.detector.allocTable(alloc);
             self.buffered = 0;
             for (0..buffered) |idx| {
-                _ = self.detector.step(ring[idx], ring, true, repeat_limit);
+                _ = self.detector.step(ring[idx], ring, RepetitionDetector.ring_index_mask, repeat_limit);
             }
         }
         for (delta) |byte| {
-            const pos: usize = @intCast(self.detector.total_bytes & (RepetitionDetector.window_bytes - 1));
+            const pos: usize = @intCast(self.detector.total_bytes & RepetitionDetector.ring_index_mask);
             ring[pos] = byte;
-            if (self.detector.step(byte, ring, true, repeat_limit)) return true;
+            if (self.detector.step(byte, ring, RepetitionDetector.ring_index_mask, repeat_limit)) return true;
         }
         return false;
     }
 
-    pub noinline fn cutFingerprint(self: *const RepetitionChannel, channel_tag: u8) [32]u8 {
+    pub fn cutFingerprint(self: *const RepetitionChannel, channel_tag: u8) [32]u8 {
         return self.detector.cutFingerprint(channel_tag, "", self.ring.?[0..], true);
     }
 };

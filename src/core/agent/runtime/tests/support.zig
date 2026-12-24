@@ -1029,6 +1029,8 @@ pub const FakeAgentRuntimeDeps = struct {
     record_save_count: usize = 0,
     record_saves_at_hold: usize = 0,
     checkpoints_at_hold: usize = 0,
+    /// Optional hook invoked for each `appendSessionLogPiece` call after it is accepted.
+    on_turn_piece: ?*const fn (progress: runtime_deps.TurnProgress) anyerror!void = null,
     /// Returned by every session writer check; null confirms the writer.
     session_writer_error: ?anyerror = null,
     session_writer_checks: usize = 0,
@@ -1651,6 +1653,7 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.SessionCommitFailed;
         }
         self.session_log_pieces += 1;
+        if (self.on_turn_piece) |hook| try hook(progress);
         self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;

@@ -7189,6 +7189,30 @@ fn saveRunningCalls(
     });
 }
 
+/// Marks earlier `tool_running` and `assistant_running` entries of the open v2
+/// turn as discarded before retrying a stream-guard abort, so cancellation,
+/// crashes, or reused call IDs never resurrect a dropped attempt's searches.
+noinline fn discardRunningCalls(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+) !void {
+    // libfx hosts (`fx-core.wasm`, `fx-term.wasm`, Node addon) never enable `session_log_turns`.
+    if (comptime build_options.libfx) return;
+    if (deps.append_turn_piece == null or !deps.session_log_turns) return;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer mem_utils.deinit_arena(scratch);
+    const arena = scratch.allocator();
+    const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
+    try appendTurnPiece(deps, finalization, .{
+        .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .execution = try finalization.persistedExecution(arena, execution),
+        .saved_execution = finalization.savedExecution(execution),
+        .discard_running = true,
+    });
+}
+
 /// Streams one main-model completion, then has the host confirm it still
 /// owns the session, so no tool call runs in a session another process
 /// took over. A lost writer fails like the stream itself, through the same
@@ -9641,6 +9665,7 @@ fn onRequiredVisionStreamToolStart(
 
 const ProviderEventContext = struct {
     saved_search_text_len: usize = 0,
+    saved_running_search: bool = false,
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
     messages: []const ChatMessage,
@@ -9675,15 +9700,18 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     };
     // A crash can precede the reply's finish. The running record is only
     // a fallback: the finished step supersedes it by call ID (D28).
-    if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
-        var saved = call;
-        saved.provider_result = prepared.model_output;
-        const text = stream.raw_text.items;
-        const prefix = if (text.len > ctx.saved_search_text_len) text else null;
-        if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
-            ctx.saved_search_text_len = text.len;
-        } else |err| {
-            debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+    if (comptime !build_options.libfx) {
+        if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
+            var saved = call;
+            saved.provider_result = prepared.model_output;
+            const text = stream.raw_text.items;
+            const prefix = if (text.len > ctx.saved_search_text_len) text else null;
+            if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
+                ctx.saved_search_text_len = text.len;
+                ctx.saved_running_search = true;
+            } else |err| {
+                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+            }
         }
     }
     // With no input-start event, finishExecutedCall opens the row itself.
@@ -14141,6 +14169,10 @@ fn processQueuedPromptLoop(
         // gateway stream; kept out of `within_turn_suffix` so unbounded retries
         // never stack duplicate messages or bloat saved sessions.
         var pending_retry_guidance: ?[]const u8 = null;
+        // Whether any attempt in this step saved a streamed provider search as
+        // `tool_running`, so a stream-guard discard clears it even across retries.
+        var step_saved_running_search = false;
+        if (comptime build_options.libfx) _ = &step_saved_running_search;
         // After two consecutive 8 KiB repetition cuts with identical bytes, the
         // next attempt runs with a 64 KiB repeat limit; if cut again, it drops
         // back to 8 KiB and restarts the streak (`RepetitionBreaker.tla`).
@@ -15456,9 +15488,20 @@ fn processQueuedPromptLoop(
                             if (will_auto_retry) "true" else "false",
                         },
                     );
+                    if (comptime !build_options.libfx) {
+                        if (provider_events.saved_running_search) step_saved_running_search = true;
+                    }
                     if (stream_guard_abort) {
                         try stream_ctx.discardRepetitiveAttempt();
                         runtime_assistant_stream.endToolsPhase(&stream_ctx);
+                        provider_events.saved_search_text_len = 0;
+                        if (comptime !build_options.libfx) {
+                            if (step_saved_running_search) {
+                                try discardRunningCalls(deps, finalization, job, within_turn_suffix.items);
+                                provider_events.saved_running_search = false;
+                                step_saved_running_search = false;
+                            }
+                        }
                     }
                     if (stop_state.retained_candidate != null) {
                         try copyLatestStopPartial(
@@ -15547,6 +15590,8 @@ fn processQueuedPromptLoop(
                                     repetition_retry_guidance
                                 else
                                     stream_too_large_retry_guidance;
+                            } else {
+                                pending_retry_guidance = null;
                             }
                             if (err == error.GatewayStreamRepetition) {
                                 if (next_repetition_relaxed) {
@@ -15570,7 +15615,7 @@ fn processQueuedPromptLoop(
                                     last_repetition_fingerprint = null;
                                     same_repetition_streak = 0;
                                 }
-                            } else if (err == error.GatewayStreamTooLarge) {
+                            } else {
                                 last_repetition_fingerprint = null;
                                 same_repetition_streak = 0;
                                 next_repetition_relaxed = false;
@@ -15709,6 +15754,16 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            if (comptime !build_options.libfx) {
+                if (provider_events.saved_running_search) step_saved_running_search = true;
+            }
+            // A stream that returned without a stream-guard abort ends any active
+            // repetition streak, relaxation, and ephemeral guidance before later
+            // in-step retries (language mismatch, 413, overflow, 5xx, content filter).
+            pending_retry_guidance = null;
+            last_repetition_fingerprint = null;
+            same_repetition_streak = 0;
+            next_repetition_relaxed = false;
             switch (stream_result) {
                 .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
