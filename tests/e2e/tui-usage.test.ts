@@ -497,7 +497,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       const pane80 = await session.waitForText("usage  today  7d [month]", TIMEOUT);
       expect(pane80).toContain("usage  today  7d [month]         API key (AI_GATEWAY_API_KEY) · updated just now");
       expect(pane80).toContain("4 more");
-      expect(pane80).toContain("↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close");
+      expect(pane80).toContain("↑↓ move   tab period   enter detail   ctrl+r refresh   esc close");
       expect(pane80).not.toContain("❯");
 
       await session.sendHexBytes(["6f", "70"]);

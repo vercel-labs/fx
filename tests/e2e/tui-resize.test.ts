@@ -1363,7 +1363,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
       const grid = pane.split("\n");
       return (
         pane.includes("𝒇x") &&
-        !pane.includes("↑↓ navigate") &&
+        !pane.includes("↑↓ move") &&
         findFooter(grid) !== null
       );
     }, 5_000);
@@ -1540,7 +1540,7 @@ async function runRapidSkillResizeAttempt(
       (pane) => {
         const grid = pane.replace(/\n$/, "").split("\n");
         return pane.includes("𝒇x") &&
-          !pane.includes("↑↓ navigate") &&
+          !pane.includes("↑↓ move") &&
           findFooter(grid) !== null;
       },
       5_000,

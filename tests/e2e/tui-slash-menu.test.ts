@@ -213,7 +213,7 @@ async function waitForStatuslineMenu(
     const pane = latest.join("\n");
     if (
       pane.includes("status line") &&
-      pane.includes("↑↓ navigate") &&
+      pane.includes("↑↓ move") &&
       pane.includes("←→ change") &&
       (expectedSelection === undefined || pane.includes(expectedSelection))
     ) return latest;
@@ -824,7 +824,7 @@ function composerRow(grid: string[]): number {
 function footerStatusRow(grid: string[]): number {
   return lastRowMatching(
     grid,
-    (line) => line.includes("gpt-5") || line.includes("↑↓ navigate"),
+    (line) => line.includes("gpt-5") || line.includes("↑↓ move"),
   );
 }
 
@@ -3184,7 +3184,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // column stays put as the list scrolls.
       expect(mcpRow!.indexOf("Extensions")).toBe(metadataColumn);
       expect(modelRow).toContain("Model");
-      expect(scrolledGrid.join("\n")).toContain("↑↓ navigate     enter use     esc close");
+      expect(scrolledGrid.join("\n")).toContain("↑↓ move   enter use   esc close");
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-u");
@@ -3715,7 +3715,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).toContain("/help");
       expect(pane).not.toContain("● /help");
       expect(pane).toContain("show available slash commands");
-      expect(pane).toContain("↑↓ navigate");
+      expect(pane).toContain("↑↓ move");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
 
@@ -3817,7 +3817,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).toContain("Run /help for commands");
       expect(menuShown(pane, "settings")).toBe(true);
       expect(pane).toContain("settings [all] interface");
-      expect(pane).toContain("↑↓ navigate");
+      expect(pane).toContain("↑↓ move");
       expect(pane).toContain("tab category");
       expect(pane).toContain("←→ change");
       expect(pane).toContain("esc close");
@@ -3948,7 +3948,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).toContain("off  on");
       expect(pane).not.toContain("❯");
       expect(pane).not.toContain("Choose what appears");
-      expect(pane).toContain("↑↓ navigate");
+      expect(pane).toContain("↑↓ move");
       expect(pane).toContain("←→ change");
 
       await session.sendKeys("Right");
@@ -4134,7 +4134,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).toMatch(/fx +Global/);
       expect(pane).toContain("workspace-menu");
       expect(pane).toMatch(/fx +Workspace/);
-      expect(pane).toContain("↑↓ navigate");
+      expect(pane).toContain("↑↓ move");
       expect(pane).toContain("enter use");
 
       const deep_history = capturePaneHistory(session, -1000);
@@ -4158,7 +4158,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) =>
           hasEmptyComposer(current) &&
           current.includes("𝒇x") &&
-          !current.includes("↑↓ navigate"),
+          !current.includes("↑↓ move"),
         5_000,
       );
 
@@ -4176,7 +4176,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) =>
           composerContains(current, "$work") &&
           current.includes("𝒇x") &&
-          !current.includes("↑↓ navigate"),
+          !current.includes("↑↓ move"),
         5_000,
       );
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
@@ -4329,12 +4329,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
       const selectedSkillPane = await session.waitForPane(
-        (current) => composerContains(current, "workspace-menu") && !current.includes("↑↓ navigate"),
+        (current) => composerContains(current, "workspace-menu") && !current.includes("↑↓ move"),
         5_000,
       );
       expect(composerContains(selectedSkillPane, "workspace-menu")).toBe(true);
       expect(selectedSkillPane).toContain("𝒇x");
-      expect(selectedSkillPane).not.toContain("↑↓ navigate");
+      expect(selectedSkillPane).not.toContain("↑↓ move");
       expect(capturePaneHistory(session, -1000)).not.toContain("Unknown command");
       expect(session.isAlive()).toBe(true);
 
@@ -4353,7 +4353,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(agentsPane).not.toContain("managed-menu");
 
       await session.sendKeys("C-[");
-      await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
+      await session.waitForPane((current) => !current.includes("↑↓ move"), 5_000);
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
@@ -4464,7 +4464,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(capturePaneHistory(session, -1000)).not.toContain("Unknown command");
 
       await session.sendKeys("C-[");
-      await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
+      await session.waitForPane((current) => !current.includes("↑↓ move"), 5_000);
       await session.sendKeys("C-u");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4603,7 +4603,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("Authenticated model catalog loaded.");
       expect(pane).not.toContain("Current");
       expect(pane).not.toContain("Reasoning");
-      expect(pane).toContain("↑↓ navigate");
+      expect(pane).toContain("↑↓ move");
       expect(pane).toContain("tab provider");
 
       await session.sendKeys("Tab");
@@ -7016,11 +7016,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-x");
 
       const grid = await waitForSkillsMenu(session, 4);
-      expect(grid.join("\n")).toContain("↑↓ navigate");
+      expect(grid.join("\n")).toContain("↑↓ move");
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-[");
-      await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
+      await session.waitForPane((current) => !current.includes("↑↓ move"), 5_000);
       await session.sendText("/skills");
       await waitForSkillsMenu(session, 4);
       await session.sendHexBytes(["1b", "18"]);
@@ -7063,7 +7063,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-[");
       await session.waitForPane(
-        (pane) => pane.includes("Generating") && !pane.includes("↑↓ navigate"),
+        (pane) => pane.includes("Generating") && !pane.includes("↑↓ move"),
         5_000,
       );
       expect(stream.cancelled).toBe(false);
@@ -7178,7 +7178,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => pane.includes("Apply this change?") && pane.includes("catalog-approval.txt"),
         10_000,
       );
-      expect(approvalPane).not.toContain("↑↓ navigate");
+      expect(approvalPane).not.toContain("↑↓ move");
 
       await session.sendKeys("3");
       let grid = await waitForSkillsMenu(session, 4);

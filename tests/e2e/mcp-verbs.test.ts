@@ -1681,7 +1681,7 @@ describe("/mcp in the shell", () => {
     await tui.sendHexBytes(["1b", "5b", "32", "30", "31", "7e"]);
     // The person's Esc, in a later delivery, cancels the confirmation.
     await tui.sendKeys("Escape");
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 10_000);
     expect(await tui.capturePane()).toContain("  Approve       /mcp approve proj");
     expect(await tui.captureFullScrollback()).not.toContain("Approved proj");
   }, 60_000);
@@ -1709,7 +1709,7 @@ describe("/mcp in the shell", () => {
     await tui.sendText("/mcp");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 3, 10_000);
     await tui.waitForText(/proj +waiting for approval +project/, 5_000);
-    await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter open {2,3}esc close/, 5_000);
 
     // Typing filters; Enter connects the server and lists its tools.
     await tui.sendLiteral("fix");
@@ -1726,7 +1726,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("Echo text through the modern MCP fixture", 5_000);
     // ↓ goes on into the tools, where Enter has nothing to run.
     await tui.sendKeys("Down");
-    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}esc back/, 5_000);
     // Esc goes back, then closes and clears the filter.
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 5_000);
@@ -1737,12 +1737,12 @@ describe("/mcp in the shell", () => {
     await tui.sendText("/mcp");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 3, 10_000);
     await tui.sendKeys("Enter");
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 10_000);
     // ← goes back to the list like Esc, and → opens the server like Enter.
     await tui.sendKeys("Left");
-    await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter open {2,3}esc close/, 5_000);
     await tui.sendKeys("Right");
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 10_000);
     await tui.sendKeys("C-c");
     await tui.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers") && !pane.includes("esc back"), 5_000);
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
@@ -1759,7 +1759,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("node proj.js --port 4100", 5_000);
     await tui.waitForText(/enter confirm {2,3}esc cancel/, 5_000);
     await tui.sendLiteral("n");
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
     expect(await tui.capturePane()).not.toContain("Approved proj");
 
     // Confirmed, it runs `/mcp approve proj`. The menu shows the result, so
@@ -1788,7 +1788,7 @@ describe("/mcp in the shell", () => {
     // → chooses no, and Enter on no keeps the server.
     await tui.sendKeys("Right Enter");
     await tui.waitForText("  Remove        /mcp remove --global web", 5_000);
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeDefined();
     await tui.sendKeys("Enter");
     await tui.waitForText("Remove web from ~/.fx/mcp.json?", 5_000);
@@ -1847,7 +1847,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve aaa", 10_000);
     await tui.sendKeys("Escape");
-    await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter open {2,3}esc close/, 5_000);
     await tui.sendKeys("Down Enter");
     await tui.waitForText("  Approve       /mcp approve s000", 10_000);
   }, 60_000);
@@ -1868,7 +1868,7 @@ describe("/mcp in the shell", () => {
     // proj needs attention and comes first: Approve, Reject, Remove.
     for (const [down, asked] of [["Down", /Reject proj\? fx won.t start… {3}yes {2}no/], ["Down Down", /Remove proj from \.mcp\.json\? {3}yes {2}no/]] as const) {
       await tui.sendKeys("Enter");
-      await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
+      await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 10_000);
       await tui.sendKeys(down);
       await tui.sendKeys("Enter");
       await tui.waitForText(asked, 5_000);
@@ -1876,12 +1876,12 @@ describe("/mcp in the shell", () => {
       expect(await tui.capturePane()).not.toContain("↑↓");
       // Up and Down leave yes chosen; → chooses no, and Enter on no keeps proj.
       await tui.sendKeys("Up Down Right Enter");
-      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
       // Esc cancels, too.
       await tui.sendKeys("Enter");
       await tui.waitForText(/←→ choose {2,3}enter confirm {2,3}esc cancel/, 5_000);
       await tui.sendKeys("Escape");
-      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 2, 5_000);
     }
@@ -1947,21 +1947,21 @@ describe("/mcp in the shell", () => {
     // Typed while the tools load: nothing is selected, and Enter stays in search.
     await tui.sendLiteral("exportx");
     await tui.waitForText("┃ exportx", 5_000);
-    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}esc back/, 5_000);
     await enterThenErase("export");
     // The tools come: the filter's first tool is selected, not Remove.
     writeFileSync(release, "");
     await tui.waitForText(/export_csv +The export_csv tool/, 15_000);
-    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}esc back/, 5_000);
     await enterThenErase("expor");
     // A filter that keeps no tool: nothing is selected.
     await tui.sendLiteral("zzz");
     await tui.waitForText("no matching tools.", 5_000);
-    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}esc back/, 5_000);
     await enterThenErase("exporzz");
     // Up is the person choosing Remove, and then Enter asks.
     await tui.sendKeys("Up");
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText(`  ${question}   yes  no`, 5_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.slow).toBeDefined();
@@ -2015,7 +2015,7 @@ describe("/mcp in the shell", () => {
     await tui.resizeWindow(40, 44);
     await tui.waitForPane(whole, 5_000);
     await tui.sendKeys("Escape");
-    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
     expect(await tui.capturePane()).toMatch(approveRow);
   }, 60_000);
 
@@ -2059,7 +2059,7 @@ describe("/mcp in the shell", () => {
       expect(rows.join("\n")).not.toContain("hidden");
 
       await tui.sendKeys("Escape");
-      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
       await tui.kill();
       tui = null;
       gateway.stop();
@@ -2113,7 +2113,7 @@ describe("/mcp in the shell", () => {
       expect(rows.join("\n")).not.toContain("hidden");
 
       await tui.sendKeys("Escape");
-      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
       await tui.kill();
       tui = null;
       gateway.stop();

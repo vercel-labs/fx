@@ -1013,7 +1013,7 @@ tmuxTest(
     const payload = "PASTED_BEHIND_STATUSLINE";
 
     await active.sendText("/statusline");
-    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ move"), TIMEOUT);
     await pasteExact(active, payload);
     // The note shows for five seconds; the composer check below says more
     // when it never comes.
@@ -1022,7 +1022,7 @@ tmuxTest(
       .catch(() => "");
 
     await active.sendKeys("Escape");
-    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.waitForPane((pane) => !pane.includes("↑↓ move"), TIMEOUT);
     // Input is handled in order, so the key that follows shows what the
     // composer held behind the menu.
     await active.sendLiteralText("Z");
@@ -1048,16 +1048,16 @@ tmuxTest(
     const payload = "STALLED_BEHIND_STATUSLINE";
 
     await active.sendText("/statusline");
-    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ move"), TIMEOUT);
     await active.sendHexBytes([...PASTE_START, ...textHex(payload)]);
     await waitForTraceOrExit(active, `compact menu paste dropped bytes=${payload.length} reason=stalled`);
     const noticePane = await active.waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), TIMEOUT);
-    expect(noticePane).toContain("↑↓ navigate");
+    expect(noticePane).toContain("↑↓ move");
 
     // Esc is a key even while what the paste sends late is dropped, and a
     // typed key is the person's once a second quiet stall ends that drop.
     await active.sendKeys("Escape");
-    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.waitForPane((pane) => !pane.includes("↑↓ move"), TIMEOUT);
     await waitForTraceOrExit(active, "compact menu paste late input dropped bytes=0 reason=stalled");
     await active.sendLiteralText("Z");
     const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);

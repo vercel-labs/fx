@@ -30,8 +30,8 @@ const min_text_cols_with_number: u16 = 4;
 
 /// The keys the prompt list takes, strictly widest to narrowest.
 pub const list_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter fork     esc close",
-    "↑↓ navigate  enter fork  esc close",
+    "↑↓ move     enter fork     esc close",
+    "↑↓ move  enter fork  esc close",
     "↑↓ move  enter fork  esc",
     "enter fork  esc close",
     "enter esc",
@@ -39,9 +39,9 @@ pub const list_hint_variants = [_][]const u8{
 
 /// The keys the question takes, widest first.
 pub const question_hint_variants = [_][]const u8{
-    "enter yes     n or esc no",
-    "enter yes  n or esc no",
-    "enter y  esc n",
+    "enter/y yes  n/esc no",
+    "enter yes  n/esc no",
+    "y yes  n/esc",
     "enter esc",
 };
 
@@ -597,9 +597,9 @@ test "fork menu asks about the subagents under the row below the newest prompt w
 test "the fork question's hint keeps its keys at every width (D97)" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, text: []const u8 }{
-        .{ .width = 80, .text = "enter yes   n or esc no" },
-        .{ .width = 22, .text = "enter yes  n or esc no" },
-        .{ .width = 16, .text = "enter y  esc n" },
+        .{ .width = 80, .text = "enter/y yes   n/esc no" },
+        .{ .width = 20, .text = "enter yes  n/esc no" },
+        .{ .width = 16, .text = "y yes  n/esc" },
         .{ .width = 9, .text = "enter esc" },
     };
     for (cases) |case| {
@@ -617,6 +617,23 @@ test "the fork question's hint keeps its keys at every width (D97)" {
             index += 1;
         }
         try std.testing.expectEqualStrings(case.text, text.items);
+    }
+}
+
+test "the fork question colors alternative keys and their slash together" {
+    const alloc = std.testing.allocator;
+    var row = try input_presentation.composeVariantHintRow(alloc, 40, false, &question_hint_variants);
+    defer row.deinit(alloc);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+    const key = grid.cellAt(1, 1).?.style;
+    const action = grid.cellAt(1, 9).?.style;
+    try std.testing.expect(!key.fg.eql(action.fg));
+    for ([_]u16{ 7, 15, 17 }) |column| try std.testing.expect(grid.cellAt(1, column).?.style.eql(key));
+    for ([_]u16{ 6, 16 }) |column| {
+        try std.testing.expectEqual(@as(u21, '/'), grid.cellAt(1, column).?.codepoint);
+        try std.testing.expect(grid.cellAt(1, column).?.style.eql(key));
     }
 }
 
@@ -874,11 +891,11 @@ test "fork menu aligns two-digit numbers and handles wide, combining, and escape
 test "fork menu uses a shorter hint when the full hint stops fitting" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, expected: []const u8 }{
-        .{ .width = 80, .expected = "↑↓ navigate   enter fork   esc close" },
-        .{ .width = 36, .expected = "↑↓ navigate   enter fork   esc close" },
-        .{ .width = 35, .expected = "↑↓ navigate  enter fork  esc close" },
-        .{ .width = 34, .expected = "↑↓ navigate  enter fork  esc close" },
-        .{ .width = 33, .expected = "↑↓ move  enter fork  esc" },
+        .{ .width = 80, .expected = "↑↓ move   enter fork   esc close" },
+        .{ .width = 32, .expected = "↑↓ move   enter fork   esc close" },
+        .{ .width = 31, .expected = "↑↓ move  enter fork  esc close" },
+        .{ .width = 30, .expected = "↑↓ move  enter fork  esc close" },
+        .{ .width = 29, .expected = "↑↓ move  enter fork  esc" },
         .{ .width = 21, .expected = "enter fork  esc close" },
         .{ .width = 9, .expected = "enter esc" },
     };

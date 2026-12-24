@@ -330,7 +330,7 @@ describe.skipIf(SKIP)("tui: slash commands", () => {
       await session.sendText("/settings");
       const pane = await session.waitForText("←→ change", 5_000);
       expect(menuShown(pane, "settings")).toBe(true);
-      expect(pane).toContain("↑↓ navigate");
+      expect(pane).toContain("↑↓ move");
       expect(pane).toContain("[all]");
     },
     TIMEOUT,

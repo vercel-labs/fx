@@ -3389,7 +3389,7 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     }
     expect(body.at(-1)).toBe("     Fork at this exact point");
     expect(body.at(-2)).toBe("");
-    expect(wide.hint).toBe("↑↓ navigate     enter fork     esc close");
+    expect(wide.hint).toBe("↑↓ move   enter fork   esc close");
 
     // Shift+Tab with the menu open must not switch the permission mode behind it.
     await app.session.sendKeys("BTab");
@@ -3404,7 +3404,7 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
     const narrow = inlineMenu(await app.session.capturePaneGrid());
     expect(narrow.rows[0]).toBe("fork");
-    expect(narrow.hint).toBe("↑↓ move  enter fork  esc");
+    expect(narrow.hint).toBe("↑↓ move   enter fork   esc close");
     await app.session.sendKeys("Escape");
     await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
     await quitApp(app);
@@ -4104,7 +4104,7 @@ async function selectForkPrompt(session: TmuxSession, prefix: string) {
 }
 
 const FORK_QUESTION = /Bring (\d+) subagents? into the fork\?/;
-const FORK_QUESTION_HINT = "enter yes     n or esc no";
+const FORK_QUESTION_HINT = "enter/y yes   n/esc no";
 
 /// The child lines a session wrote itself: a fork's copied lines name its
 /// source's children.

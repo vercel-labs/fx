@@ -360,14 +360,14 @@ const armed_instance_hint_variants = [_][]const u8{
 };
 
 const monitor_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter open     esc back",
+    "↑↓ move     enter open     esc back",
     "↑↓ move  enter open  esc back",
     "↑↓ move  enter open  esc",
     "enter open  esc back",
 };
 
 const monitor_search_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter open     esc clear",
+    "↑↓ move     enter open     esc clear",
     "↑↓ move  enter open  esc clear",
     "↑↓ move  enter  esc clear",
     "enter open  esc clear",

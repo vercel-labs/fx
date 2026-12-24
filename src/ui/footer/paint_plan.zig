@@ -2802,11 +2802,11 @@ test "session picker loading-enter hint fits 40 to 120 cols and clears as soon a
 
     const Case = struct { cols: u16, expected: []const u8 };
     const cases = [_]Case{
-        .{ .cols = 40, .expected = "loading… enter when listed  esc close" },
-        .{ .cols = 60, .expected = "loading sessions… enter when the list appears  esc close" },
-        .{ .cols = 80, .expected = "loading sessions… press enter when the list appears     esc close" },
-        .{ .cols = 100, .expected = "loading sessions… press enter when the list appears     esc close" },
-        .{ .cols = 120, .expected = "loading sessions… press enter when the list appears     esc close" },
+        .{ .cols = 40, .expected = "loading…   esc close" },
+        .{ .cols = 60, .expected = "loading…   esc close" },
+        .{ .cols = 80, .expected = "loading…   esc close" },
+        .{ .cols = 100, .expected = "loading…   esc close" },
+        .{ .cols = 120, .expected = "loading…   esc close" },
     };
 
     const summary = SessionSummary{

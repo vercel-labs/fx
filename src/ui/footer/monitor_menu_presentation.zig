@@ -682,7 +682,7 @@ pub fn hintVariants(p: Projection) []const []const u8 {
             const has_rows = menu.filterRows(p.state.rows, p.filter, &first).len > 0;
             if (!has_rows) break :blk &.{"esc close"};
             break :blk &.{
-                "↑↓ navigate     enter open     esc close",
+                "↑↓ move     enter open     esc close",
                 "↑↓ move  enter open  esc",
                 "enter open  esc close",
                 "enter esc",
@@ -697,17 +697,17 @@ pub fn hintVariants(p: Projection) []const []const u8 {
                 menu.actionIndex(open_row.?, p.state.selected_action) != null;
             if (!can_run) {
                 break :blk if (!has_actions or !p.state.detail_action_visible) &.{
-                    "↑↓ scroll     esc back",
-                    "↑↓ scroll  esc back",
+                    "↑↓ move     esc back",
+                    "↑↓ move  esc back",
                     "esc back",
                 } else &.{
-                    "↑↓ scroll / select     esc back",
-                    "↑↓ scroll  esc back",
+                    "↑↓ move     esc back",
+                    "↑↓ move  esc back",
                     "esc back",
                 };
             }
             break :blk &.{
-                "↑↓ action     enter run     esc back",
+                "↑↓ move     enter run     esc back",
                 "↑↓ move  enter run  esc back",
                 "enter run  esc back",
                 "enter esc",

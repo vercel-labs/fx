@@ -10492,7 +10492,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
-    try expectGridContains(&h, "↑↓ navigate   enter use   esc close");
+    try expectGridContains(&h, "↑↓ move   enter use   esc close");
 
     input.picker.draft.slash_completion_index = 6;
     h.frame_redraw = true;
@@ -10510,7 +10510,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridContains(&h, "ask");
     try expectGridContains(&h, "test-model");
     try expectGridNotContains(&h, "↓ 3");
-    try expectGridNotContains(&h, "↑↓ navigate");
+    try expectGridNotContains(&h, "↑↓ move");
 }
 
 test "slash main page keeps categories and ellipsizes descriptions when narrow" {

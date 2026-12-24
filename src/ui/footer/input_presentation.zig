@@ -931,7 +931,7 @@ fn composeHintLayoutRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, layo
         try row.appendNTimes(alloc, ' ', gap);
         left -= gap;
         if (left == 0) break;
-        const is_key = isMenuHintKey(segment.word);
+        const is_key = isMenuHintKeyGroup(segment.word);
         if (key_colored != is_key) {
             key_colored = is_key;
             try row.appendSlice(alloc, ui_render.reset_style);
@@ -945,15 +945,22 @@ fn composeHintLayoutRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, layo
 }
 
 fn isMenuHintKey(word: []const u8) bool {
-    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n" };
+    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n", "y" };
     for (keys) |key| if (std.mem.eql(u8, key, word)) return true;
     return false;
 }
 
+fn isMenuHintKeyGroup(text: []const u8) bool {
+    if (std.mem.cutScalar(u8, text, '/')) |keys| {
+        return isMenuHintKey(keys[0]) and isMenuHintKey(keys[1]);
+    }
+    return isMenuHintKey(text);
+}
+
 pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
     const variants = [_][]const u8{
-        "↑↓ navigate     tab category     enter open     esc close",
-        "↑↓ navigate  tab category  enter open  esc close",
+        "↑↓ move     tab category     enter open     esc close",
+        "↑↓ move  tab category  enter open  esc close",
         "↑↓ move  tab category  enter  esc",
         "tab category  enter open  esc",
         "tab enter esc",
@@ -967,8 +974,8 @@ pub fn composeEffortMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bo
 
 /// The keys of a menu whose Enter uses the highlighted entry, strictly widest to narrowest.
 const use_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter use     esc close",
-    "↑↓ navigate  enter use  esc close",
+    "↑↓ move     enter use     esc close",
+    "↑↓ move  enter use  esc close",
     "↑↓ move  enter use  esc",
     "enter use  esc close",
     "enter esc",
@@ -1035,14 +1042,14 @@ pub fn composeSettingsMenuHintRow(
     models_open: bool,
 ) !std.ArrayList(u8) {
     const variants: []const []const u8 = if (models_open) &.{
-        "↑↓ navigate     tab provider     ←→ change     esc close",
-        "↑↓ navigate  tab provider  ←→ change  esc close",
+        "↑↓ move     tab provider     ←→ change     esc close",
+        "↑↓ move  tab provider  ←→ change  esc close",
         "↑↓ move  tab provider  ←→ change  esc",
         "tab provider  ←→ change  esc",
         "tab ←→ esc",
     } else &.{
-        "↑↓ navigate     tab category     ←→ change     esc close",
-        "↑↓ navigate  tab category  ←→ change  esc close",
+        "↑↓ move     tab category     ←→ change     esc close",
+        "↑↓ move  tab category  ←→ change  esc close",
         "↑↓ move  tab category  ←→ change  esc",
         "tab category  ←→ change  esc",
         "tab ←→ esc",
@@ -1057,7 +1064,7 @@ pub fn composeCompactCommandMenuHintRow(
 ) !std.ArrayList(u8) {
     const variants = switch (menu) {
         .statusline => [_][]const u8{
-            "↑↓ navigate     ←→ change     esc close",
+            "↑↓ move     ←→ change     esc close",
             "↑↓ move  ←→ change  esc",
             "←→ esc",
         },
@@ -1071,7 +1078,7 @@ pub fn composeCompactCommandMenuHintRow(
             "esc",
         },
         .workspace => [_][]const u8{
-            "↑↓ navigate     enter use     esc close",
+            "↑↓ move     enter use     esc close",
             "↑↓ move  enter use  esc",
             "enter esc",
         },
@@ -1089,18 +1096,18 @@ pub fn composeUsageMenuHintRow(
         "esc close",
         "esc",
     } else if (render_input.usageCodexHasPeriods(usage_menu)) &.{
-        "↑↓ navigate     tab period     ctrl+r refresh     esc close",
+        "↑↓ move     tab period     ctrl+r refresh     esc close",
         "↑↓ move  tab period  ctrl+r  esc",
         "tab  ctrl+r  esc",
     } else if (render_input.usageIsPlan(usage_menu)) &.{
         "ctrl+r refresh     esc close",
         "ctrl+r  esc",
     } else if (usage_menu.detail) &.{
-        "↑↓ next model     esc back     ctrl+r refresh",
-        "↑↓ model  esc back  ctrl+r",
+        "↑↓ move     esc back     ctrl+r refresh",
+        "↑↓ move  esc back  ctrl+r",
         "↑↓  esc  ctrl+r",
     } else &.{
-        "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close",
+        "↑↓ move     tab period     enter detail     ctrl+r refresh     esc close",
         "↑↓ move  tab period  enter detail  ctrl+r  esc",
         "↑↓  enter  tab  ctrl+r  esc",
     };
@@ -1138,36 +1145,36 @@ fn composeCatalogMenuHintRow(
 }
 
 const catalog_source_hint_variants = [_][]const u8{
-    "↑↓ navigate     tab source     enter use     esc close",
-    "↑↓ navigate  tab source  enter use  esc close",
+    "↑↓ move     tab source     enter use     esc close",
+    "↑↓ move  tab source  enter use  esc close",
     "↑↓ move  tab source  enter  esc",
     "enter use  esc close",
     "enter esc",
 };
 const catalog_provider_hint_variants = [_][]const u8{
-    "↑↓ navigate     tab provider     enter use     esc close",
-    "↑↓ navigate  tab provider  enter use  esc close",
+    "↑↓ move     tab provider     enter use     esc close",
+    "↑↓ move  tab provider  enter use  esc close",
     "↑↓ move  tab provider  enter  esc",
     "enter use  esc close",
     "enter esc",
 };
 const catalog_scope_hint_variants = [_][]const u8{
-    "↑↓ navigate     tab scope     enter resume     esc close",
-    "↑↓ navigate  tab scope  enter resume  esc close",
+    "↑↓ move     tab scope     enter resume     esc close",
+    "↑↓ move  tab scope  enter resume  esc close",
     "↑↓ move  tab scope  enter  esc",
     "enter resume  esc close",
     "enter esc",
 };
 const catalog_use_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter use     esc close",
-    "↑↓ navigate  enter use  esc close",
+    "↑↓ move     enter use     esc close",
+    "↑↓ move  enter use  esc close",
     "↑↓ move  enter  esc",
     "enter use  esc close",
     "enter esc",
 };
 const catalog_resume_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter resume     esc close",
-    "↑↓ navigate  enter resume  esc close",
+    "↑↓ move     enter resume     esc close",
+    "↑↓ move  enter resume  esc close",
     "↑↓ move  enter  esc",
     "enter resume  esc close",
     "enter esc",
@@ -1226,7 +1233,7 @@ fn expectPlainMenuHint(row: []const u8, width: u16, expected: []const u8) !void 
 test "slash menu hint keeps navigation and selection controls width safe" {
     var wide = try composeSlashMenuHintRow(std.testing.allocator, 80);
     defer wide.deinit(std.testing.allocator);
-    try expectPlainMenuHint(wide.items, 80, "↑↓ navigate   enter use   esc close");
+    try expectPlainMenuHint(wide.items, 80, "↑↓ move   enter use   esc close");
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(wide.items) <= 80);
 
     var narrow = try composeSlashMenuHintRow(std.testing.allocator, 12);
@@ -1238,10 +1245,10 @@ test "slash menu hint keeps navigation and selection controls width safe" {
 test "slash and effort menu hints keep 'use' while it fits and reach every variant" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, hint: []const u8 }{
-        .{ .width = 35, .hint = "↑↓ navigate   enter use   esc close" },
-        .{ .width = 34, .hint = "↑↓ navigate  enter use  esc close" },
-        .{ .width = 33, .hint = "↑↓ navigate  enter use  esc close" },
-        .{ .width = 32, .hint = "↑↓ move  enter use  esc" },
+        .{ .width = 31, .hint = "↑↓ move   enter use   esc close" },
+        .{ .width = 30, .hint = "↑↓ move  enter use  esc close" },
+        .{ .width = 29, .hint = "↑↓ move  enter use  esc close" },
+        .{ .width = 28, .hint = "↑↓ move  enter use  esc" },
         .{ .width = 23, .hint = "↑↓ move  enter use  esc" },
         .{ .width = 22, .hint = "enter use  esc close" },
         .{ .width = 20, .hint = "enter use  esc close" },
@@ -3212,7 +3219,7 @@ test "a menu's hint row shows a status note beside its keys, or in their place w
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    const keys = "↑↓ navigate     enter use     esc close";
+    const keys = "↑↓ move     enter use     esc close";
     const note = "the search takes only text, and the clipboard holds no text";
 
     var unchanged: std.ArrayList(u8) = .empty;

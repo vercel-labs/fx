@@ -3259,7 +3259,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     try testing.expectEqualStrings("  No matching models", empty_match.row(8));
 
     for ([_]struct { width: u16, text: []const u8 }{
-        .{ .width = 80, .text = "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close" },
+        .{ .width = 80, .text = "↑↓ move   tab period   enter detail   ctrl+r refresh   esc close" },
         .{ .width = 50, .text = "↑↓ move  tab period  enter detail  ctrl+r  esc" },
     }) |hint| {
         var row = try input_presentation.composeUsageMenuHintRow(alloc, hint.width, false, p);

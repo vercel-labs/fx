@@ -31,7 +31,7 @@ const TIMEOUT = 60_000;
 const MODEL = "acme/thinker";
 const PLAIN_MODEL = "acme/plain";
 const LEVELS = ["default", "low", "medium", "high", "xhigh"];
-const HINT = "↑↓ navigate     enter use     esc close";
+const HINT = "↑↓ move   enter use   esc close";
 const STDOUT = 1;
 const STDIN = 2;
 
@@ -2312,7 +2312,7 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     const current = await launch();
     const { session } = current;
     for (const { open, shown } of [
-      { open: "/effort", shown: (pane: string) => pane.includes("↑↓ navigate") },
+      { open: "/effort", shown: (pane: string) => pane.includes("↑↓ move") },
       { open: "/help", shown: (pane: string) => helpMenuShown(pane) },
     ]) {
       await session.sendText(open);
