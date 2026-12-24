@@ -599,6 +599,16 @@ def _check_measurements_section(items: object, phase: str, expected_names: Seque
     return errors
 
 
+def _aa_min_samples(group_key: str, workload_name: str) -> int:
+    if group_key == "startup":
+        return FAST_STARTUP_AA_SAMPLES
+    if group_key == "heavy_workloads":
+        return FAST_HEAVY_AA_SAMPLES
+    if group_key == "interactive":
+        return FAST_FIRST_FRAME_RUNS if workload_name in ("ff-bare", "ff-pop") else FAST_ASK_ROUNDS
+    return 1
+
+
 def _check_aa_noise_section(
     section: object,
     *,
@@ -629,9 +639,12 @@ def _check_aa_noise_section(
             if not isinstance(entry, dict):
                 errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname} must be an object")
                 continue
+            min_samples = _aa_min_samples(group_key, wname)
             samples = entry.get("samples")
-            if type(samples) is not int or samples <= 0:
-                errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname}.samples must be positive int, got {samples!r}")
+            if type(samples) is not int or samples < min_samples:
+                errors.append(
+                    f"{label}: evidence.aa_noise.{group_key}.{wname}.samples {samples!r} < minimum {min_samples}"
+                )
             if not _is_finite_number(entry.get("p50_change")) or not _is_finite_number(entry.get("p95_change")):
                 errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname} missing finite p50_change/p95_change")
     return errors
@@ -1102,6 +1115,8 @@ def _measure_hyperfine_aa(
 ) -> dict[str, object]:
     """Run an explicit interleaved A/A control (control vs byte-identical copy)
     via Hyperfine without clamping the sample count to TAIL_SAMPLES."""
+    if type(samples) is not int or samples <= 0:
+        raise ReleaseGuardError(f"{name}: A/A samples must be a positive integer, got {samples!r}")
     model.make_folder(output_dir, f"{name} A/A measurement folder")
     bin_a = qualify._fresh_copy(control_binary, output_dir / "control-a")
     bin_b = qualify._fresh_copy(control_binary, output_dir / "control-b")
@@ -1194,7 +1209,7 @@ def _measure_fast_heavy_aa(
         for workload in plan.workloads:
             out[workload.name] = _measure_hyperfine_aa(
                 name=workload.name,
-                control_binary=pair.control,
+                control_binary=pair.control_binary,
                 argv=workload.argv,
                 hyperfine_binary=hyperfine_binary,
                 output_dir=output_dir / workload.name,
@@ -1626,6 +1641,8 @@ def fast_verify(
                 raise ReleaseGuardError(f"{target}: check_stable failed: {error}") from error
 
             # 1. Differential check (control vs candidate) on the 18 training scenarios.
+            fast_timings: dict[str, float] = {}
+            t_phase = time.monotonic()
             training_only = dataclasses.replace(corpus, verification_scenarios=())
             diff_res = pgso_differential.run_differential_corpus(
                 training_only,
@@ -1635,6 +1652,7 @@ def fast_verify(
                 bun=bun,
                 include_verification=False,
             )
+            fast_timings["differential"] = round(time.monotonic() - t_phase, 3)
             diff_mismatches = sum(len(r.mismatches) for r in diff_res.results)
             if (
                 diff_res.status != "passed"
@@ -1653,6 +1671,7 @@ def fast_verify(
             # 2. Inline speed gate (full Measure thresholds + 1 retry + A/A noise):
             #    startup (help/version/status/sessions), 3 heavy benchmarks,
             #    first-frame bare/pop, and 2 fx ask workloads.
+            t_phase = time.monotonic()
             startup_results = qualify.measure_startup(
                 repo_root=REPO_ROOT,
                 control_binary=control_src.resolve(),
@@ -1664,14 +1683,18 @@ def fast_verify(
                 retry_speed_failures=True,
             )
             qualify.require_measurements_passed("startup", startup_results)
+            fast_timings["startup"] = round(time.monotonic() - t_phase, 3)
 
+            t_phase = time.monotonic()
             startup_aa = _measure_fast_startup_aa(
                 control_binary=control_src.resolve(),
                 hyperfine_binary=hyperfine_bin,
                 output_dir=tmp_path / "measure-startup-aa",
                 samples=FAST_STARTUP_AA_SAMPLES,
             )
+            fast_timings["startup_aa"] = round(time.monotonic() - t_phase, 3)
 
+            t_phase = time.monotonic()
             heavy_results = qualify.measure_heavy_workloads(
                 toolchain=None,
                 repo_root=REPO_ROOT,
@@ -1682,20 +1705,25 @@ def fast_verify(
                 hyperfine_binary=hyperfine_bin,
             )
             qualify.require_measurements_passed("heavy", heavy_results)
+            fast_timings["heavy_workloads"] = round(time.monotonic() - t_phase, 3)
 
+            t_phase = time.monotonic()
             heavy_aa = _measure_fast_heavy_aa(
                 heavy_pairs=heavy_pairs,
                 hyperfine_binary=hyperfine_bin,
                 output_dir=tmp_path / "measure-heavy-aa",
                 samples=FAST_HEAVY_AA_SAMPLES,
             )
+            fast_timings["heavy_aa"] = round(time.monotonic() - t_phase, 3)
 
+            t_phase = time.monotonic()
             interactive_payload, interactive_aa = _measure_fast_interactive(
                 control_binary=control_src.resolve(),
                 candidate_binary=candidate_src.resolve(),
                 output_dir=tmp_path / "measure-interactive",
                 bun=bun,
             )
+            fast_timings["interactive_workloads"] = round(time.monotonic() - t_phase, 3)
     finally:
         if saved_secret is not None:
             os.environ["FX_GOOGLE_OAUTH_CLIENT_SECRET"] = saved_secret
@@ -1737,6 +1765,7 @@ def fast_verify(
         "heavy_workloads": heavy_aa,
         "interactive": interactive_aa,
     }
+    fast_evidence["fast_verify_timings_seconds"] = fast_timings
     fast_manifest = {
         "schema_version": 1,
         "command": "fast-train",
@@ -2238,6 +2267,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
+            elif result["max_bytes"] is None:
+                show(
+                    sys.stdout,
+                    f"release_guard: {result['archive']} unconstrained by {result['baseline_release']} ratchet "
+                    f"({result['size_bytes']:,} B)\n",
+                )
             else:
                 show(
                     sys.stdout,

@@ -1334,6 +1334,27 @@ class FastReleaseGuardTests(unittest.TestCase):
             "aa_noise.interactive",
             "A14-missing-aa-interactive",
         )
+        # Per-group AA sample minimums (50 startup, 10 heavy, 20 ff, 10 ask)
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"]["startup"]["startup-help"].__setitem__("samples", 1),
+            "minimum 50",
+            "aa-startup-below-50",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"]["heavy_workloads"]["file-index-100k"].__setitem__("samples", 1),
+            "minimum 10",
+            "aa-heavy-below-10",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"]["interactive"]["ff-bare"].__setitem__("samples", 1),
+            "minimum 20",
+            "aa-ff-below-20",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"]["interactive"]["ask-streaming-tools"].__setitem__("samples", 1),
+            "minimum 10",
+            "aa-ask-below-10",
+        )
         # A16/A19/A20: partial differential, empty results, or failing scenario inside results
         assert_rejected(
             lambda m: m["evidence"].__setitem__(
@@ -1417,6 +1438,114 @@ class FastReleaseGuardTests(unittest.TestCase):
         self.assertEqual([25, 25] * len(qualify.STARTUP_COMMANDS), seen_runs)
         for entry in aa.values():
             self.assertEqual(rg.FAST_STARTUP_AA_SAMPLES, entry["samples"])
+
+    def test_heavy_and_startup_aa_run_unmocked_with_real_benchmark_pairs_and_fail_closed_on_zero_samples(self) -> None:
+        import shutil as _shutil
+
+        stub = self.root / "stub-bin.sh"
+        stub.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+        # Build a real executable hyperfine (use system hyperfine if installed,
+        # else a real Python CLI executable that actually runs the commands and
+        # writes Hyperfine's JSON export — zero unittest.mock patching).
+        real_hf = _shutil.which("hyperfine")
+        if real_hf:
+            hf_bin = pathlib.Path(real_hf)
+        else:
+            hf_bin = self.root / "real-hyperfine.py"
+            hf_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, shlex, subprocess, sys, time\n"
+                "argv = sys.argv[1:]\n"
+                "runs = int(argv[argv.index('--runs') + 1])\n"
+                "export = pathlib.Path(argv[argv.index('--export-json') + 1])\n"
+                "results = []\n"
+                "i = 0\n"
+                "while i < len(argv):\n"
+                "    if argv[i] == '--command-name':\n"
+                "        name, cmd = argv[i + 1], argv[i + 2]\n"
+                "        times = []\n"
+                "        for _ in range(runs):\n"
+                "            t0 = time.perf_counter()\n"
+                "            subprocess.run(shlex.split(cmd), check=True, stdout=subprocess.DEVNULL)\n"
+                "            times.append(max(time.perf_counter() - t0, 1e-6))\n"
+                "        results.append({'command': name, 'times': times, 'user': 0.0001, 'system': 0.0001})\n"
+                "        i += 3\n"
+                "    else:\n"
+                "        i += 1\n"
+                "export.write_text(json.dumps({'results': results}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            hf_bin.chmod(0o755)
+
+        # Real qualify.BenchmarkPair instances (catches field-name bugs like pair.control vs pair.control_binary).
+        pairs = {
+            plan.selector: qualify.BenchmarkPair(
+                selector=plan.selector,
+                control_binary=stub,
+                candidate_binary=stub,
+                bitcode_sha256="a" * 64,
+                merged_raw_profiles=2,
+            )
+            for plan in qualify.BENCHMARK_PLANS
+        }
+        heavy_aa = rg._measure_fast_heavy_aa(
+            heavy_pairs=pairs,
+            hyperfine_binary=hf_bin,
+            output_dir=self.root / "real-heavy-aa",
+            samples=rg.FAST_HEAVY_AA_SAMPLES,
+        )
+        expected_heavy = {w.name for p in qualify.BENCHMARK_PLANS for w in p.workloads}
+        self.assertEqual(expected_heavy, set(heavy_aa.keys()))
+        for entry in heavy_aa.values():
+            self.assertEqual(rg.FAST_HEAVY_AA_SAMPLES, entry["samples"])
+
+        startup_aa = rg._measure_fast_startup_aa(
+            control_binary=stub,
+            hyperfine_binary=hf_bin,
+            output_dir=self.root / "real-startup-aa",
+            samples=rg.FAST_STARTUP_AA_SAMPLES,
+        )
+        expected_startup = {f"startup-{n}" for n, _ in qualify.STARTUP_COMMANDS}
+        self.assertEqual(expected_startup, set(startup_aa.keys()))
+        for entry in startup_aa.values():
+            self.assertEqual(rg.FAST_STARTUP_AA_SAMPLES, entry["samples"])
+
+        # _measure_hyperfine_aa must fail closed on samples <= 0.
+        for bad_samples in (0, -1):
+            with self.assertRaisesRegex(rg.ReleaseGuardError, "positive integer"):
+                rg._measure_hyperfine_aa(
+                    name="bad-aa",
+                    control_binary=stub,
+                    argv=(),
+                    hyperfine_binary=hf_bin,
+                    output_dir=self.root / f"bad-aa-{bad_samples}",
+                    samples=bad_samples,
+                    warmup=0,
+                    timeout_s=10.0,
+                    env={},
+                )
+
+    def test_check_archive_cli_handles_constrained_and_unconstrained_archives(self) -> None:
+        import contextlib as _contextlib
+
+        arm_tar = self.root / "fx-macos-aarch64.tar.gz"
+        intel_tar = self.root / "fx-macos-x86_64.tar.gz"
+        arm_tar.write_bytes(b"a" * 1024)
+        intel_tar.write_bytes(b"b" * 2048)
+
+        buf_arm = io.StringIO()
+        with _contextlib.redirect_stdout(buf_arm):
+            rc = rg.main(["check-archive", "--archive", str(arm_tar)])
+        self.assertEqual(0, rc)
+        self.assertIn("within v0.0.21 ratchet", buf_arm.getvalue())
+
+        buf_intel = io.StringIO()
+        with _contextlib.redirect_stdout(buf_intel):
+            rc = rg.main(["check-archive", "--archive", str(intel_tar)])
+        self.assertEqual(0, rc)
+        self.assertIn("unconstrained by v0.0.21 ratchet", buf_intel.getvalue())
 
     def test_planted_slow_candidate_fails_fast_speed_gate_after_retry(self) -> None:
         # Plant a real slow candidate (+40ms sleep) against a fast control on the
