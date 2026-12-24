@@ -77,6 +77,7 @@ test {
     _ = @import("core/images/tool_image_display.zig");
     _ = @import("core/images/image_fit/image_fit.zig");
     _ = @import("core/images/image_route.zig");
+    _ = @import("core/indexer/git_config.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
@@ -137,6 +138,7 @@ test {
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
+    _ = @import("core/tooling/tool_result_limits.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/glob_pattern.zig");

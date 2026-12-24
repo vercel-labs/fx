@@ -3,11 +3,14 @@ name: Dev
 # Every 30 minutes, take main's newest commit, wait for its pr.yml push run on
 # main (gate job `CI`) to pass, build the four dev binaries and the web
 # artifacts, and publish the commit to the dev channel when they pass. When
-# that gate fails on main's head, the run builds and publishes main's newest
-# commit whose pr.yml push run on main passed (gate job `CI`) instead, if it is
-# newer than the commit the channel names. The run still fails, so the gate's
-# failure stays visible. A manual dispatch runs the gate and the builds and
-# never publishes.
+# that attempt-1 run is cancelled while pending because a newer push to main
+# superseded it (0 `CI` jobs), the gate follows the superseding run on main,
+# and once it passes, the run builds and publishes that commit if it is newer
+# than the channel. When the gate fails (or hits a real CI failure), the run
+# builds and publishes main's newest commit whose pr.yml push run on main passed
+# (gate job `CI`) instead, if it is newer than the commit the channel names,
+# and the run still fails so the failure stays visible. A manual dispatch runs
+# the gate and the builds and never publishes.
 #
 # The publish steps and fx-web deploy run only when the repository variable
 # FX_NEW_CI is 'true'.
@@ -96,9 +99,12 @@ jobs:
           fi
 
   # Waits for the newest pr.yml push run on main for this commit and requires
-  # its gate job `CI` to pass. If attempt 1 fails on main, waits briefly for
-  # main-ci-rerun.yml to start attempt 2 (`--failed`) and then waits for attempt
-  # 2 to finish.
+  # its gate job `CI` to pass. If an attempt-1 run on main is cancelled while
+  # pending with 0 `CI` jobs and a newer pr.yml push run on main exists, follows
+  # the newer run instead (preferring an in_progress run, then any other active
+  # run, else the newest completed run). If attempt 1 fails on main, waits
+  # briefly for main-ci-rerun.yml to start attempt 2 (`--failed`) and then waits
+  # for attempt 2 to finish. Outputs `sha` with the verified commit only on pass.
   gate:
     name: Dev gate
     needs: plan
@@ -109,8 +115,11 @@ jobs:
       actions: read
       checks: read
       contents: read
+    outputs:
+      sha: ${{ steps.wait.outputs.sha }}
     steps:
       - name: Wait for pr.yml CI gate on main
+        id: wait
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -121,6 +130,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           import subprocess
           import sys
           import time
@@ -131,6 +141,8 @@ jobs:
           workflow_path = ".github/workflows/pr.yml"
           branch = "main"
           gate_job_name = "CI"
+          runs_per_page = 30
+          sha_re = re.compile(r"[0-9a-f]{40}")
           poll_seconds = float(os.environ.get("DEV_GATE_POLL_SECONDS", "20"))
           # On main, give GitHub up to 5 minutes to create the push run after a merge.
           # On another ref, check once and fail right away if no main push run exists.
@@ -143,6 +155,48 @@ jobs:
           default_rerun_grace = 3 * 60 if run_ref == "refs/heads/main" else 0
           rerun_grace_seconds = float(os.environ.get("DEV_GATE_RERUN_GRACE_SECONDS", str(default_rerun_grace)))
           max_consecutive_errors = 5
+
+          def run_order_key(run: dict) -> tuple[int, int]:
+              raw_number = run.get("run_number")
+              number = raw_number if isinstance(raw_number, int) and not isinstance(raw_number, bool) else 0
+              return (number, run["id"])
+
+          def is_main_push_run(run: object) -> bool:
+              return (
+                  isinstance(run, dict)
+                  and run.get("path") == workflow_path
+                  and run.get("event") == "push"
+                  and run.get("head_branch") == branch
+                  and isinstance(run.get("head_sha"), str)
+                  and sha_re.fullmatch(run["head_sha"]) is not None
+                  and isinstance(run.get("head_repository"), dict)
+                  and run["head_repository"].get("full_name") == repo
+                  and isinstance(run.get("id"), int)
+                  and not isinstance(run.get("id"), bool)
+              )
+
+          def pick_superseding_run(after_key: tuple[int, int], raw_runs: list) -> dict | None:
+              newer = [
+                  run
+                  for run in raw_runs
+                  if is_main_push_run(run) and run_order_key(run) > after_key
+              ]
+              if not newer:
+                  return None
+              running = [run for run in newer if run.get("status") == "in_progress"]
+              if running:
+                  return max(running, key=run_order_key)
+              active = [run for run in newer if run.get("status") != "completed"]
+              if active:
+                  return max(active, key=run_order_key)
+              return max(newer, key=run_order_key)
+
+          def write_output_sha(sha: str) -> None:
+              output_path = os.environ.get("GITHUB_OUTPUT")
+              if not output_path:
+                  return
+              with open(output_path, "a", encoding="utf-8") as output_file:
+                  output_file.write(f"sha={sha}\n")
 
           def gh_api_pages(path: str, *, paginate: bool) -> list[dict]:
               cmd = ["gh", "api"]
@@ -171,23 +225,28 @@ jobs:
               return pages
 
           started = time.monotonic()
+          target_sha = head_sha
+          target_started = started
+          min_run_key: tuple[int, int] | None = None
           runs_consecutive_errors = 0
+          recent_consecutive_errors = 0
           jobs_consecutive_errors = 0
           last_state: tuple | None = None
           first_attempt_failed_at: dict[int, float] = {}
+          started_run_ids: set[int] = set()
 
           while True:
               elapsed = time.monotonic() - started
               if elapsed >= total_timeout_seconds:
                   print(
-                      f"::error::Timed out after {int(elapsed)}s waiting for pr.yml push run on {branch} for {head_sha}",
+                      f"::error::Timed out after {int(elapsed)}s waiting for pr.yml push run on {branch} for {target_sha}",
                       flush=True,
                   )
                   sys.exit(1)
 
               runs_path = (
                   f"repos/{repo}/actions/workflows/pr.yml/runs"
-                  f"?branch={branch}&event=push&head_sha={head_sha}&per_page=30"
+                  f"?branch={branch}&event=push&head_sha={target_sha}&per_page={runs_per_page}"
               )
               try:
                   pages = gh_api_pages(runs_path, paginate=False)
@@ -210,32 +269,26 @@ jobs:
               matching = [
                   run
                   for run in raw_runs
-                  if isinstance(run, dict)
-                  and run.get("path") == workflow_path
-                  and run.get("event") == "push"
-                  and run.get("head_branch") == branch
-                  and run.get("head_sha") == head_sha
-                  and isinstance(run.get("head_repository"), dict)
-                  and run["head_repository"].get("full_name") == repo
-                  and isinstance(run.get("id"), int)
-                  and not isinstance(run.get("id"), bool)
+                  if is_main_push_run(run)
+                  and run["head_sha"] == target_sha
+                  and (min_run_key is None or run_order_key(run) >= min_run_key)
               ]
 
               if not matching:
-                  if elapsed >= appear_timeout_seconds:
+                  if time.monotonic() - target_started >= appear_timeout_seconds:
                       print(
-                          f"::error::No pr.yml push run on {branch} found for {head_sha} after {int(elapsed)}s",
+                          f"::error::No pr.yml push run on {branch} found for {target_sha} after {int(time.monotonic() - target_started)}s",
                           flush=True,
                       )
                       sys.exit(1)
-                  state = ("missing",)
+                  state = ("missing", target_sha, min_run_key)
                   if state != last_state:
-                      print(f"Waiting for pr.yml push run on {branch} for {head_sha} to appear...", flush=True)
+                      print(f"Waiting for pr.yml push run on {branch} for {target_sha} to appear...", flush=True)
                       last_state = state
                   time.sleep(poll_seconds)
                   continue
 
-              newest = max(matching, key=lambda r: (r.get("run_number") or 0, r["id"]))
+              newest = max(matching, key=run_order_key)
               run_id = newest["id"]
               raw_attempt = newest.get("run_attempt")
               run_attempt = raw_attempt if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1 else 1
@@ -245,6 +298,8 @@ jobs:
               check_suite_id = newest.get("check_suite_id")
 
               if run_status != "completed":
+                  if run_status == "in_progress":
+                      started_run_ids.add(run_id)
                   state = ("running", run_id, run_attempt, run_status)
                   if state != last_state:
                       print(
@@ -317,12 +372,60 @@ jobs:
                   and latest_ci.get("status") == "completed"
                   and latest_ci.get("conclusion") == "success"
               ):
+                  write_output_sha(target_sha)
                   print(
-                      f"pr.yml run {run_id} attempt {run_attempt} passed "
+                      f"pr.yml run {run_id} attempt {run_attempt} passed for {target_sha} "
                       f"(gate job {gate_job_name}: success): {run_url}",
                       flush=True,
                   )
                   sys.exit(0)
+
+              if (
+                  run_ref == f"refs/heads/{branch}"
+                  and run_conclusion == "cancelled"
+                  and run_attempt == 1
+                  and not ci_jobs
+                  and run_id not in started_run_ids
+              ):
+                  recent_path = (
+                      f"repos/{repo}/actions/workflows/pr.yml/runs"
+                      f"?branch={branch}&event=push&per_page={runs_per_page}"
+                  )
+                  try:
+                      recent_pages = gh_api_pages(recent_path, paginate=False)
+                      recent_runs = recent_pages[0].get("workflow_runs")
+                      if not isinstance(recent_runs, list):
+                          raise RuntimeError("workflow_runs is not a list")
+                      recent_consecutive_errors = 0
+                  except Exception as exc:
+                      recent_consecutive_errors += 1
+                      print(
+                          f"::warning::Could not query recent pr.yml runs ({recent_consecutive_errors}/{max_consecutive_errors}): {exc}",
+                          flush=True,
+                      )
+                      if recent_consecutive_errors >= max_consecutive_errors:
+                          print(f"::error::Giving up after {max_consecutive_errors} consecutive recent runs API errors", flush=True)
+                          sys.exit(1)
+                      time.sleep(poll_seconds)
+                      continue
+
+                  superseding = pick_superseding_run(run_order_key(newest), recent_runs)
+                  if superseding is not None:
+                      next_sha = superseding["head_sha"]
+                      next_id = superseding["id"]
+                      next_url = superseding.get("html_url") or f"https://github.com/{repo}/actions/runs/{next_id}"
+                      if superseding.get("status") == "in_progress":
+                          started_run_ids.add(next_id)
+                      print(
+                          f"pr.yml run {run_id} for {target_sha} was cancelled before starting {gate_job_name}; "
+                          f"switching to newer pr.yml run {next_id} ({superseding.get('status')}) for {next_sha}: {next_url}",
+                          flush=True,
+                      )
+                      target_sha = next_sha
+                      min_run_key = run_order_key(superseding)
+                      target_started = time.monotonic()
+                      last_state = None
+                      continue
 
               ci_summary = (
                   f"{latest_ci.get('status')}/{latest_ci.get('conclusion')}"
@@ -330,21 +433,23 @@ jobs:
                   else f"found {len(ci_jobs)} jobs named {gate_job_name}"
               )
               print(
-                  f"::error::pr.yml run {run_id} attempt {run_attempt} did not pass for {head_sha} "
+                  f"::error::pr.yml run {run_id} attempt {run_attempt} did not pass for {target_sha} "
                   f"(run conclusion: {run_conclusion}, gate job {gate_job_name}: {ci_summary}): {run_url}",
                   flush=True,
               )
               sys.exit(1)
           PY
 
-  # Runs only when the gate on main's head did not pass, and picks main's
-  # newest green commit if it is newer than the channel. It runs after a
-  # failed gate, so success() cannot guard the jobs after it; each checks the
-  # results it needs by name.
+  # Runs when the gate did not pass on main's head (either it failed, or it
+  # followed and passed on a superseding commit). On a superseding pass, uses
+  # that commit if it is on main's first-parent history and newer than the
+  # channel; otherwise picks main's newest green commit if newer than the
+  # channel. It runs after a failed gate, so success() cannot guard the jobs
+  # after it; each checks the results it needs by name.
   select:
     name: Select the green commit to build
     needs: [plan, gate]
-    if: ${{ !cancelled() && needs.plan.outputs.needed == 'true' && needs.gate.result != 'success' }}
+    if: ${{ !cancelled() && needs.plan.outputs.needed == 'true' && (needs.gate.result != 'success' || needs.gate.outputs.sha != github.sha) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -381,6 +486,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           GATE_RESULT: ${{ needs.gate.result }}
+          GATE_SHA: ${{ needs.gate.outputs.sha }}
           HEAD_SHA: ${{ github.sha }}
           CHANNEL_SHA: ${{ steps.channel.outputs.sha }}
         run: |
@@ -388,6 +494,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           import sys
 
           from scripts import green_main
@@ -494,13 +601,40 @@ jobs:
               return None
 
           try:
-              sha, why = green_main.pick(
-                  gate_result=os.environ["GATE_RESULT"],
-                  head=os.environ["HEAD_SHA"],
-                  find_green=find_newest_green_pr_run,
-                  channel=os.environ["CHANNEL_SHA"],
-                  is_ancestor=green_main.git_is_ancestor,
-              )
+              gate_result = os.environ["GATE_RESULT"]
+              gate_sha = os.environ.get("GATE_SHA", "")
+              head_sha = os.environ["HEAD_SHA"]
+              channel_sha = os.environ["CHANNEL_SHA"]
+              if gate_result == "success" and gate_sha != head_sha:
+                  if re.fullmatch(r"[0-9a-f]{40}", gate_sha) is None:
+                      raise green_main.GreenMainError(f"the dev gate passed with invalid commit {gate_sha!r}")
+                  # actions/checkout@v4 with fetch-depth: 0 and no ref rewinds
+                  # origin/main back to github.sha when main has advanced; fetch
+                  # the tracking ref without moving HEAD so gate_sha is visible.
+                  green_main.run_child(
+                      green_main.git_command(
+                          os.curdir, "fetch", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+                      )
+                  )
+                  history = green_main.first_parent_history(f"origin/{branch}", green_main.run_child)
+                  if gate_sha not in history:
+                      raise green_main.GreenMainError(
+                          f"the dev gate passed on {gate_sha}, which is not in {branch}'s recent first-parent history"
+                      )
+                  if gate_sha == channel_sha:
+                      sha, why = None, f"the dev gate passed on superseding commit {gate_sha}, and the dev channel already names it; nothing to build"
+                  elif channel_sha and green_main.git_is_ancestor(gate_sha, channel_sha):
+                      sha, why = None, f"the dev gate passed on superseding commit {gate_sha}, and the dev channel names {channel_sha}, which already includes it; nothing to build"
+                  else:
+                      sha, why = gate_sha, f"the dev gate passed on superseding commit {gate_sha} instead of {head_sha}; building {gate_sha}"
+              else:
+                  sha, why = green_main.pick(
+                      gate_result=gate_result,
+                      head=head_sha,
+                      find_green=find_newest_green_pr_run,
+                      channel=channel_sha,
+                      is_ancestor=green_main.git_is_ancestor,
+                  )
               print(why)
               green_main.write_outputs({"needed": "true" if sha else "false", "sha": sha or ""})
           except green_main.GreenMainError as error:
@@ -628,7 +762,7 @@ jobs:
             fx-term.wasm
             fx-term.wasm.sha256
 
-  # Only after a failed gate: build main's newest green commit that select picked.
+  # When the gate failed or passed on a superseding commit: build the commit select picked.
   build-green:
     name: Build main's newest green commit (${{ matrix.name }})
     needs: select
@@ -689,7 +823,7 @@ jobs:
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
 
-  # Only after a failed gate: web artifacts for the green commit select picked.
+  # When the gate failed or passed on a superseding commit: web artifacts for the commit select picked.
   build-green-web:
     name: Build main's newest green commit (web)
     needs: select
@@ -749,12 +883,12 @@ jobs:
 
   publish:
     needs: [gate, build, build-web, select, build-green, build-green-web]
-    # main's head when its gate passed and its builds did, or else the green
-    # commit that select picked once its builds passed.
-    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && ((needs.gate.result == 'success' && needs.build.result == 'success' && needs.build-web.result == 'success') || (needs.select.outputs.needed == 'true' && needs.build-green.result == 'success' && needs.build-green-web.result == 'success')) }}
+    # main's head when its gate passed on github.sha and its builds did, or else
+    # the green or superseding commit that select picked once its builds passed.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && ((needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha && needs.build.result == 'success' && needs.build-web.result == 'success') || (needs.select.outputs.needed == 'true' && needs.build-green.result == 'success' && needs.build-green-web.result == 'success')) }}
     # The channel step of a later run reads the published commit from this
     # name, since the commit can differ from the run's own.
-    name: publish ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
+    name: publish ${{ needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha && github.sha || needs.select.outputs.sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds the key of the dev builds' own store, which cannot write a stable
@@ -775,7 +909,7 @@ jobs:
     outputs:
       updated: ${{ steps.point-dev.outputs.updated }}
     env:
-      RELEASE_SHA: ${{ needs.gate.result == 'success' && github.sha || needs.select.outputs.sha }}
+      RELEASE_SHA: ${{ needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha && github.sha || needs.select.outputs.sha }}
     steps:
       # The scripts come from this workflow's commit, and the version from
       # the commit it publishes.
@@ -785,12 +919,21 @@ jobs:
           # channel names, so it needs main's history.
           fetch-depth: 0
 
+      # actions/checkout@v4 with no ref rewinds origin/main back to github.sha;
+      # refresh the tracking ref without moving HEAD so a superseding RELEASE_SHA
+      # stays reachable from origin/main instead of relying on an unreferenced object.
+      - name: Refresh origin/main for superseding commit
+        if: needs.gate.result == 'success' && needs.gate.outputs.sha != github.sha
+        run: |
+          set -euo pipefail
+          timeout 60 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+
       # Take only the set this job publishes: main's head's when its gate
-      # passed, or the green commit's.
+      # passed on github.sha, or the green/superseding commit's.
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*
+          pattern: ${{ needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha && 'dev-head' || 'dev-green' }}-*
           merge-multiple: true
 
       - name: Publish immutable dev artifacts
