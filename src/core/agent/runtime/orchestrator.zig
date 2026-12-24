@@ -13585,10 +13585,6 @@ fn processQueuedPromptLoop(
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
     var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
-    // A request of this turn stored the calibration, and no compaction has
-    // cleared it since: a later count of the turn is checked against it
-    // (`Agent.calibrateFromTurnRequest`).
-    var calibrated_in_turn = false;
     // The provider refused a request for the compaction block its model
     // wrote, so the next compaction drops it (`compactor.Request.drop_block`).
     var drop_block = false;
@@ -15030,7 +15026,6 @@ fn processQueuedPromptLoop(
                         );
                         if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
                         agent.request_token_calibration = null;
-                        calibrated_in_turn = false;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
@@ -16736,13 +16731,13 @@ fn processQueuedPromptLoop(
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
                 if (!ran_provider_tools) {
-                    if (agent.calibrateFromTurnRequest(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
+                    agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                         .request = request_cost,
                         .exact_input_tokens = @intCast(@min(
                             exact_input_tokens,
                             std.math.maxInt(usize),
                         )),
-                    }, calibrated_in_turn)) calibrated_in_turn = true;
+                    });
                 }
             }
         }
