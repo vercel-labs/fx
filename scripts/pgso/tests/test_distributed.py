@@ -2767,7 +2767,7 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                     mock.patch.object(pgso_main, "_runtime_versions", return_value=(pathlib.Path("bun"), pathlib.Path("hyperfine"), {})),
                     mock.patch.object(pgso_main, "load_corpus", return_value=fake_corpus),
                     mock.patch.object(pgso_main, "_git_output", side_effect=["a" * 40, ""]),
-                    mock.patch.object(pgso_main, "build_control", return_value=control),
+                    mock.patch.object(pgso_main, "build_control_and_bitcode", return_value=(control, "b" * 64)),
                     mock.patch.object(pgso_main, "emit_bitcode", return_value="b" * 64),
                     mock.patch.object(pgso_main, "build_instrumented", return_value=()),
                     mock.patch.object(pgso_main, "merge_profile_batch", side_effect=fake_merge),
