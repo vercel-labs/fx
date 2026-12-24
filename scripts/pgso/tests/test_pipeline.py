@@ -1779,6 +1779,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
         def run(argv, **kwargs):
             if "zeroext-i16" in argv:
                 calls.append("zeroext")
+                self.assertIn("--allow-hot", argv)
                 timeouts.append(("zeroext", kwargs["timeout_s"]))
                 self.assertEqual(original, pathlib.Path(argv[-2]).read_bytes())
                 pathlib.Path(argv[-1]).write_bytes(changed)

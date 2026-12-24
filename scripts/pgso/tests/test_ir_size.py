@@ -125,6 +125,58 @@ class ZeroextI16Tests(LlvmCase):
         self.assertIn("call fastcc zeroext i16 @leaf", ir)
         self.assertIn("define private fastcc zeroext i16 @leaf", ir)
 
+    def test_allow_hot_transforms_hot_functions_and_keeps_abi_guards(self) -> None:
+        source = self.assemble(
+            "zeroext_hot",
+            "@slot = global ptr @hot_escaped\n"
+            "define internal fastcc i16 @hot_leaf() { ret i16 3 }\n"
+            "define internal fastcc i16 @cold_called_by_hot() minsize { ret i16 4 }\n"
+            "define internal fastcc i16 @hot_naked() naked { ret i16 5 }\n"
+            "define internal i16 @hot_ccc() { ret i16 6 }\n"
+            "define internal fastcc i16 @hot_escaped() { ret i16 7 }\n"
+            "define fastcc i16 @hot_external() { ret i16 8 }\n"
+            "define internal fastcc i16 @hot_callee() { ret i16 9 }\n"
+            "define internal fastcc i16 @hot_trampoline() {\n"
+            "  %v = musttail call fastcc i16 @hot_callee()\n"
+            "  ret i16 %v\n"
+            "}\n"
+            "define i16 @hot_caller() {\n"
+            "  %a = call fastcc i16 @hot_leaf()\n"
+            "  %b = call fastcc i16 @cold_called_by_hot()\n"
+            "  %c = call fastcc i16 @hot_naked()\n"
+            "  %d = call i16 @hot_ccc()\n"
+            "  %e = call fastcc i16 @hot_external()\n"
+            "  %f = call fastcc i16 @hot_trampoline()\n"
+            "  %s1 = add i16 %a, %b\n"
+            "  %s2 = add i16 %s1, %c\n"
+            "  %s3 = add i16 %s2, %d\n"
+            "  %s4 = add i16 %s3, %e\n"
+            "  %s5 = add i16 %s4, %f\n"
+            "  ret i16 %s5\n"
+            "}\n",
+        )
+        res_def, out_def = self.run_pass("zeroext-i16", source)
+        self.assertEqual(0, res_def.returncode, res_def.stderr)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 0, "calls": 0}, json.loads(res_def.stdout))
+        dis_def = subprocess.check_output([LLVM_BIN / "llvm-dis", out_def, "-o", "-"], text=True)
+        self.assertNotIn("zeroext i16", dis_def)
+
+        res_hot, out_hot = self.run_pass("zeroext-i16", source, extra_args=["--allow-hot"])
+        self.assertEqual(0, res_hot.returncode, res_hot.stderr)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 2, "calls": 2}, json.loads(res_hot.stdout))
+        subprocess.run([LLVM_BIN / "opt", "-passes=verify", "-disable-output", out_hot], check=True)
+        dis_hot = subprocess.check_output([LLVM_BIN / "llvm-dis", out_hot, "-o", "-"], text=True)
+        self.assertIn("define internal fastcc zeroext i16 @hot_leaf()", dis_hot)
+        self.assertIn("define internal fastcc zeroext i16 @cold_called_by_hot()", dis_hot)
+        self.assertIn("call fastcc zeroext i16 @hot_leaf()", dis_hot)
+        self.assertIn("call fastcc zeroext i16 @cold_called_by_hot()", dis_hot)
+        for kept in ("@hot_naked", "@hot_ccc", "@hot_escaped", "@hot_external", "@hot_callee", "@hot_trampoline"):
+            self.assertNotIn(f"zeroext i16 {kept}", dis_hot)
+
+        bad, _ = self.run_pass("name-functions", source, extra_args=["--allow-hot"])
+        self.assertNotEqual(0, bad.returncode)
+        self.assertIn("--allow-hot goes only with zeroext-i16", bad.stderr)
+
     def test_rejects_escaped_addresses_aliases_indirect_calls_and_musttail_on_either_side(self) -> None:
         _, ir = self.transform("""
             @slot = global ptr @escaped

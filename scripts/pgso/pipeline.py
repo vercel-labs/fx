@@ -3722,8 +3722,9 @@ ZEROEXT_I16_TIMEOUT_S = 300
 
 
 def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathlib.Path) -> dict:
+    options = ("--allow-hot",) if toolchain.target in _AARCH64_TARGETS else ()
     result = run_checked(
-        ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged),
+        ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged, options=options),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=ZEROEXT_I16_TIMEOUT_S,
@@ -3771,7 +3772,7 @@ def run_with_zeroext_i16(
     toolchain: Toolchain, paths: PipelinePaths, build: Callable[[PipelinePaths], T]
 ) -> T:
     """Use a separate module until both verification and code generation succeed."""
-    if toolchain.target not in ("aarch64-linux", "aarch64-macos"):
+    if toolchain.target not in _AARCH64_TARGETS:
         return build(paths)
     staged = paths.candidate / f"{paths.binary_name}.zeroext-{uuid.uuid4().hex}.bc"
     log = paths.logs / "zeroext-i16.json"

@@ -20,7 +20,7 @@
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] [--fixed-helpers] [--max-helper-bytes N] [--min-helper-uses N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> compress-cold-rodata [--exclude-functions <names.txt>] [--max-chunk-bytes N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling [--exclude-functions <names.txt>] <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 [--allow-hot] <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -3029,7 +3029,13 @@ def _speed_optimized(llvm: Llvm, fn, size: tuple[int, ...]) -> bool:
 
 
 def _can_zeroextend_call(
-    llvm: Llvm, fn, call, incompatible: tuple[int, ...], size: tuple[int, ...]
+    llvm: Llvm,
+    fn,
+    call,
+    incompatible: tuple[int, ...],
+    size: tuple[int, ...],
+    *,
+    allow_hot: bool = False,
 ) -> bool:
     if not llvm.IsACallInst(call) or llvm.CalledValue(call) != fn:
         return False
@@ -3042,25 +3048,36 @@ def _can_zeroextend_call(
     # A direct call can also pass the same function as a pointer argument.
     if any(llvm.GetOperand(call, i) == fn for i in range(llvm.NumArgOperands(call))):
         return False
+    if allow_hot:
+        return True
     caller = llvm.BlockParent(llvm.InstParent(call))
     return not _speed_optimized(llvm, caller, size)
 
 
 def _zeroext_calls(
-    llvm: Llvm, fn, i16, incompatible: tuple[int, ...], naked: int, size: tuple[int, ...]
+    llvm: Llvm,
+    fn,
+    i16,
+    incompatible: tuple[int, ...],
+    naked: int,
+    size: tuple[int, ...],
+    *,
+    allow_hot: bool = False,
 ) -> list:
     if llvm.IsDeclaration(fn) or llvm.GetLinkage(fn) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE):
         return []
     if llvm.FunctionCallConv(fn) != FAST_CALL_CONV or llvm.GetReturnType(llvm.GlobalValueType(fn)) != i16:
         return []
     if (
-        _speed_optimized(llvm, fn, size)
+        (not allow_hot and _speed_optimized(llvm, fn, size))
         or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked)
         or any(llvm.GetEnumAttrAt(fn, RETURN_INDEX, attr) for attr in incompatible)
     ):
         return []
     calls = _users(llvm, fn)
-    if not calls or not all(_can_zeroextend_call(llvm, fn, call, incompatible, size) for call in calls):
+    if not calls or not all(
+        _can_zeroextend_call(llvm, fn, call, incompatible, size, allow_hot=allow_hot) for call in calls
+    ):
         return []
     # The caller's return ABI must also match a musttail call it makes.
     if any(llvm.IsACallInst(inst) and llvm.TailCallKind(inst) == MUST_TAIL for inst in _instructions(llvm, fn)):
@@ -3068,7 +3085,7 @@ def _zeroext_calls(
     return calls
 
 
-def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, *, allow_hot: bool = False) -> dict:
     """Let arm64 callers branch on the register without first masking off high bits."""
     llvm.bind_zeroext_i16()
     ctx, mod = llvm.load(source)
@@ -3082,7 +3099,7 @@ def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     changed_functions = changed_calls = 0
     fn = llvm.FirstFunction(mod)
     while fn:
-        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked, size)
+        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked, size, allow_hot=allow_hot)
         if calls:
             llvm.AddAttr(fn, RETURN_INDEX, attr)
             for call in calls:
@@ -5580,6 +5597,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-helper-bytes", type=int)
     parser.add_argument("--min-helper-uses", type=int)
     parser.add_argument("--max-chunk-bytes", type=int)
+    parser.add_argument("--allow-hot", action="store_true")
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
@@ -5600,6 +5618,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-helper-bytes and --min-helper-uses require cold-memops --fixed-helpers")
     if args.max_chunk_bytes is not None and args.command != "compress-cold-rodata":
         parser.error("--max-chunk-bytes goes only with compress-cold-rodata")
+    if args.allow_hot and args.command != "zeroext-i16":
+        parser.error("--allow-hot goes only with zeroext-i16")
     try:
         llvm = Llvm(args.libllvm)
         if args.command == "check-outlined":
@@ -5643,6 +5663,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 exclude_functions=args.exclude_functions,
             )
+        elif args.command == "zeroext-i16":
+            summary = zeroext_i16(llvm, args.source, args.output, allow_hot=args.allow_hot)
         else:
             run = {
                 "outline-helpers": outline_helpers,
@@ -5657,7 +5679,6 @@ def main(argv: list[str] | None = None) -> int:
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
                 "tail-merge-strings": tail_merge_strings,
-                "zeroext-i16": zeroext_i16,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:
