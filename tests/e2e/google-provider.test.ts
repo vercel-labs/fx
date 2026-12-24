@@ -545,19 +545,50 @@ describe("Google provider (Gemini API key)", () => {
     expect(f.requests[0]!.body.generation_config.thinking_level).toBe("xhigh");
   }, TIMEOUT);
 
-  test("an account without gemini-helium gets an error for the default model, and fx picks no other model", async () => {
+  test("an account without gemini-helium gets an error that names a model it has and how to switch, and fx picks no other model", async () => {
     // FAKE_MODEL_LIST names no Helium.
     const f = createGeminiFixture((request) =>
       request.body.model === "gemini-helium" ? Response.json(MODEL_NOT_FOUND, { status: 404 }) : textTurnResponse("HYDROGEN_OK"));
     const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
     const refused = await runFx(["ask", "--provider", "google", "--no-save", "hello"], opts);
     expect(refused.code).toBe(1);
-    expect(refused.stderr).toContain("HTTP 404");
+    expect(refused.stderr).toContain(
+      "The model gemini-helium is not available on this Google account (HTTP 404). Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen, or start fx with --model gemini-4-hydrogen.",
+    );
     expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium"]);
 
     const named = await runFx(["ask", "--provider", "google", "--model", "gemini-4-hydrogen", "--no-save", "hello"], opts);
     expect(named.code).toBe(0);
     expect(named.stdout).toContain("HYDROGEN_OK");
+
+    // An account whose list has no Hydrogen reads of a model it does have.
+    const carbon = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }), {
+      modelList: { models: [{ name: "models/gemini-4-carbon", supportedGenerationMethods: ["generateContent"], thinking: true }] },
+    });
+    const other = await runFx(["ask", "--provider", "google", "--no-save", "hello"], { cwd: carbon.workspace, env: carbon.env, timeoutMs: TIMEOUT });
+    expect(other.stderr).toContain("Use gemini-4-carbon instead: type /model gemini-4-carbon,");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI an account without gemini-helium goes on with the same message once the person switches", async () => {
+    const f = createGeminiFixture((request) =>
+      request.body.model === "gemini-helium" ? Response.json(MODEL_NOT_FOUND, { status: 404 }) : textTurnResponse("HYDROGEN_WENT_ON"));
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, width: 120, height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("ONLY_ONCE please.");
+      await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes("type /model gemini-4-hydrogen"), TIMEOUT);
+      await session.sendText("/model gemini-4-hydrogen");
+      // /model asks for the effort before it switches.
+      await session.waitForPane((pane) => /^ +default$/m.test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("HYDROGEN_WENT_ON", TIMEOUT);
+      expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium", "gemini-4-hydrogen"]);
+      expect(f.requests[1]!.rawBody.split("ONLY_ONCE")).toHaveLength(2);
+    } finally {
+      await session.kill();
+    }
   }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable())("TUI with no saved model runs gemini-helium at the level /effort picks", async () => {

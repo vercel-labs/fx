@@ -10408,6 +10408,22 @@ fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, 
     return alloc.dupe(u8, fallback);
 }
 
+/// The detail of a refusal that names the request's model as missing, with a
+/// model this account lists and how to switch to it. Null when the refusal has
+/// another cause, or the account lists none of the provider's
+/// `fallback_models`. Allocated in `arena`.
+fn missingModelAdvice(arena: Allocator, deps: *const AgentRuntimeDeps, failure: agent_stream_provider.Failure, model: []const u8) Allocator.Error!?[]u8 {
+    const detail = failure.detail orelse return null;
+    const fallbacks = deps.agent_stream_provider.fallback_models;
+    if (fallbacks.len == 0 or !gateway_error_format.namesModelNotFound(arena, failureStatus(failure), detail, model)) return null;
+    for (fallbacks) |fallback| {
+        if (std.mem.eql(u8, fallback, model)) continue;
+        if (!deps.available_model_capabilities(deps.ctx, fallback).catalog_listed) continue;
+        return try arena.print("{s} Use {s} instead: type /model {s}, or start fx with --model {s}.", .{ detail, fallback, fallback, fallback });
+    }
+    return null;
+}
+
 /// The text that ends a turn whose request the provider refused: the model it
 /// refused, so the person can pick another, and the provider's whole message,
 /// links included. Allocated with `arena`.
@@ -15705,6 +15721,9 @@ fn processQueuedPromptLoop(
                     types.ModelFailureDiagnostic.init("UnexpectedToolCallDuringReconciliation"),
                 );
                 return;
+            }
+            if (streamFailure(stream_result)) |failure| {
+                if (try missingModelAdvice(arena, deps, failure, gateway_model)) |detail| stream_result.failed.detail = detail;
             }
             const response_completion = streamCompletion(stream_result);
             const response_failure = streamFailure(stream_result);

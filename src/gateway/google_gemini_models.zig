@@ -35,6 +35,9 @@ pub const title_model = flash_lite_id;
 /// tokens. The Google route lists it first, then
 /// `model_catalog.gemini_lineup`; AI Gateway keeps its own default and order.
 pub const default_model = helium_id;
+/// What fx names when an account cannot use its model, the first one the
+/// account lists: Hydrogen also works on the free tier.
+pub const fallback_models = [_][]const u8{ hydrogen_id, neon_id, carbon_id, flash_lite_id };
 
 /// Puts `default_model` first and the rest of the lineup after it, so every
 /// pick of a list's first model on the Google route gets the default.

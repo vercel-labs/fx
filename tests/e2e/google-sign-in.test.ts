@@ -1549,6 +1549,37 @@ test("the Google plan runs gemini-helium by default, at a named effort and with 
   expect(turns[0]!.body.input.at(-1).content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
 }, TIMEOUT);
 
+test("a Google plan without gemini-helium gets an error that names a model it has and how to switch", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-no-helium-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "nohelium@example.com", sub: "sub-no-helium-1" });
+  cleanups.push(() => google.stop());
+  const turns: Array<{ path: string; authorization: string | null; body: any }> = [];
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const body = await request.json();
+      turns.push({ path: new URL(request.url).pathname, authorization: request.headers.get("authorization"), body });
+      return Response.json({ error: { code: "model_not_found", message: "The specified model was not found." } }, { status: 404 });
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const result = await runFx(["ask", "--no-save", "hello"], {
+    cwd: home,
+    env: { HOME: home, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(result.code).toBe(1);
+  expect(turns.map((turn) => turn.body.model)).toEqual(["gemini-helium"]);
+  expect(result.stderr).toContain("The model gemini-helium is not available on this Google account (HTTP 404). Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen,");
+}, TIMEOUT);
+
 test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
   const home = createIsolatedTestHome("fx-google-plan-review-");
   cleanups.push(() => cleanupIsolatedTestHome(home));
