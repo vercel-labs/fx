@@ -726,6 +726,25 @@ class InsertLifetimeTests(unittest.TestCase):
                   ret void
                 }
             """,
+            "linkonce_callee": """
+                define linkonce void @lo(ptr captures(none) %p) {
+                  ret void
+                }
+                define void @f() minsize {
+                  %a = alloca [128 x i8], align 8
+                  store i8 11, ptr %a, align 1
+                  call void @lo(ptr %a)
+                  ret void
+                }
+            """,
+            "extern_weak_decl": """
+                declare extern_weak void @ew(ptr captures(none) %p)
+                define void @f() minsize {
+                  %a = alloca [128 x i8], align 8
+                  call void @ew(ptr %a)
+                  ret void
+                }
+            """,
             "varargs_no_attr": """
                 declare void @va(i32, ...)
                 define void @f() minsize {
@@ -1086,10 +1105,140 @@ class InsertLifetimeTests(unittest.TestCase):
                   ret void
                 }
             """,
+            "presplitcoroutine_fn": """
+                define void @f() presplitcoroutine minsize {
+                entry:
+                  %a = alloca [128 x i8], align 8
+                  store i8 1, ptr %a
+                  ret void
+                }
+            """,
+            "invoke_returns_twice_callee": """
+                declare i32 @__gxx_personality_v0(...)
+                declare i32 @my_setjmp(ptr) returns_twice
+                declare void @use(ptr captures(none))
+                define void @f(ptr %jb) minsize personality ptr @__gxx_personality_v0 {
+                entry:
+                  %a = alloca [128 x i8], align 8
+                  %r = invoke i32 @my_setjmp(ptr %jb)
+                          to label %cont unwind label %lpad
+                cont:
+                  call void @use(ptr %a)
+                  ret void
+                lpad:
+                  %lp = landingpad { ptr, i32 } cleanup
+                  resume { ptr, i32 } %lp
+                }
+            """,
+            "invoke_returns_twice_callsite": """
+                declare i32 @__gxx_personality_v0(...)
+                declare i32 @my_setjmp(ptr)
+                declare void @use(ptr captures(none))
+                define void @f(ptr %jb) minsize personality ptr @__gxx_personality_v0 {
+                entry:
+                  %a = alloca [128 x i8], align 8
+                  %r = invoke i32 @my_setjmp(ptr %jb) #0
+                          to label %cont unwind label %lpad
+                cont:
+                  call void @use(ptr %a)
+                  ret void
+                lpad:
+                  %lp = landingpad { ptr, i32 } cleanup
+                  resume { ptr, i32 } %lp
+                }
+                attributes #0 = { returns_twice }
+            """,
+            "callbr_returns_twice_callsite": """
+                declare void @use(ptr captures(none))
+                define void @f() minsize {
+                entry:
+                  %a = alloca [128 x i8], align 8
+                  callbr void asm "", "!i"() #0
+                          to label %cont [label %alt]
+                cont:
+                  call void @use(ptr %a)
+                  ret void
+                alt:
+                  ret void
+                }
+                attributes #0 = { returns_twice }
+            """,
         }
         for name, ir in cases.items():
             with self.subTest(case=name):
                 self._assert_not_annotated(ir, name)
+
+    def test_interposable_linkages_and_odr_and_large_cfg(self) -> None:
+        from scripts.pgso import ir_lifetime
+
+        self.assertEqual(ir_lifetime.INTERPOSABLE_LINKAGES, frozenset((2, 5, 12, 14, 16)))
+
+        odr_ir = """
+            define linkonce_odr void @lo_odr(ptr captures(none) %p) {
+              ret void
+            }
+            define weak_odr void @w_odr(ptr captures(none) %p) {
+              ret void
+            }
+            define void @f() minsize {
+            entry:
+              %a = alloca [128 x i8], align 8
+              %b = alloca [128 x i8], align 8
+              call void @lo_odr(ptr %a)
+              call void @w_odr(ptr %b)
+              ret void
+            }
+        """
+        summary, out_ir, _, _ = self.transform(odr_ir, name="odr_allowed")
+        self.assertEqual(summary["allocas_annotated"], 2)
+        self.assertIn("llvm.lifetime.start.p0", out_ir)
+
+        # Two-alloca repro from review: %a passed to linkonce callee must never
+        # receive lifetime markers, while independent %b may.
+        repro_ir = """
+            define linkonce void @sink(ptr captures(none) %p) {
+              ret void
+            }
+            declare void @use(ptr captures(none))
+            define void @f() minsize {
+            entry:
+              %a = alloca [128 x i8], align 8
+              %b = alloca [128 x i8], align 8
+              store i8 11, ptr %a, align 1
+              call void @sink(ptr %a)
+              store i8 99, ptr %b, align 1
+              call void @use(ptr %b)
+              ret void
+            }
+        """
+        summary, out_ir, _, _ = self.transform(repro_ir, name="linkonce_two_alloca")
+        self.assertEqual(summary["allocas_annotated"], 1)
+        self.assertNotIn("lifetime.start.p0(ptr %a)", out_ir)
+        self.assertNotIn("lifetime.end.p0(ptr %a)", out_ir)
+
+        # Build a 400-diamond CFG to verify immediate dominators handle deep graphs fast.
+        blocks = ["entry:", "  %a = alloca [128 x i8], align 8", "  br i1 %c, label %l0, label %r0"]
+        for i in range(200):
+            nxt = "done" if i == 199 else f"m{i}"
+            blocks.append(f"l{i}:")
+            blocks.append(f"  br label %{nxt}")
+            blocks.append(f"r{i}:")
+            blocks.append(f"  br label %{nxt}")
+            if i == 100:
+                blocks.append(f"m{i}:")
+                blocks.append("  %p = getelementptr inbounds i8, ptr %a, i64 8")
+                blocks.append(f"  br i1 %c, label %l{i + 1}, label %r{i + 1}")
+            elif i < 199:
+                blocks.append(f"m{i}:")
+                blocks.append(f"  br i1 %c, label %l{i + 1}, label %r{i + 1}")
+        blocks.extend([
+            "done:",
+            "  store i8 7, ptr %p, align 1",
+            "  ret void",
+        ])
+        big_ir = "define void @big(i1 %c) minsize {\n" + "\n".join(blocks) + "\n}\n"
+        summary, _, _, _ = self.transform(big_ir, name="big_diamond")
+        self.assertEqual(summary["allocas_annotated"], 1)
 
     def test_cli_errors(self) -> None:
         src = self.assemble("define void @f() minsize { ret void }\n", name="ok")

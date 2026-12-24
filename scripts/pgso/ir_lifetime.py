@@ -64,8 +64,10 @@ OP_BITCAST = 41
 OP_CALL = 45
 OP_ADDRSPACECAST = 60
 
-# Interposable linkages where a callee definition may be replaced at link time.
-INTERPOSABLE_LINKAGES = frozenset((4, 5, 6, 12))  # linkonce, weak, common, extern_weak
+# Interposable linkages (LLVM 22 llvm-c/Core.h LLVMLinkage) where a callee may
+# be replaced at link time: 2=LinkOnceAny, 5=WeakAny, 12=ExternalWeak,
+# 14=Common, 16=LinkerPrivateWeak.
+INTERPOSABLE_LINKAGES = frozenset((2, 5, 12, 14, 16))
 MUST_TAIL = 2
 
 # Standard 4-arg p0 memory intrinsics: name -> (is_memset, has_src).
@@ -162,6 +164,8 @@ class Llvm:
         self.IsACatchSwitch = f("LLVMIsACatchSwitchInst", P, P)
         self.IsATerminator = f("LLVMIsATerminatorInst", P, P)
         self.IsACallInst = f("LLVMIsACallInst", P, P)
+        self.IsAInvokeInst = f("LLVMIsAInvokeInst", P, P)
+        self.IsACallBrInst = f("LLVMIsACallBrInst", P, P)
         self.IsAIntrinsic = f("LLVMIsAIntrinsicInst", P, P)
         self.IsAFunction = f("LLVMIsAFunction", P, P)
         self.IsAInlineAsm = f("LLVMIsAInlineAsm", P, P)
@@ -339,7 +343,7 @@ def _is_non_capturing_arg(llvm: Llvm, call, arg_index: int, k_captures: int, k_n
     callee = llvm.IsAFunction(llvm.CalledValue(call))
     if not callee or arg_index >= llvm.CountParams(callee):
         return False
-    if not llvm.IsDeclaration(callee) and llvm.GetLinkage(callee) in INTERPOSABLE_LINKAGES:
+    if llvm.GetLinkage(callee) in INTERPOSABLE_LINKAGES:
         return False
     if k_captures:
         fn_attr = llvm.GetEnumAttrAt(callee, attr_idx, k_captures)
@@ -357,7 +361,7 @@ def _has_returns_twice_call(llvm: Llvm, fn, k_returns_twice: int) -> bool:
     while block:
         inst = llvm.FirstInstruction(block)
         while inst:
-            if llvm.IsACallInst(inst):
+            if llvm.IsACallInst(inst) or llvm.IsAInvokeInst(inst) or llvm.IsACallBrInst(inst):
                 if llvm.CallSiteEnumAttr(inst, FUNCTION_INDEX, k_returns_twice):
                     return True
                 callee = llvm.IsAFunction(llvm.CalledValue(inst))
@@ -369,7 +373,7 @@ def _has_returns_twice_call(llvm: Llvm, fn, k_returns_twice: int) -> bool:
 
 
 def _compute_cfg(llvm: Llvm, entry):
-    """Iterative RPO reachability and dominator bitmasks from `entry`."""
+    """Iterative RPO reachability and Cooper-Harvey-Kennedy immediate dominators."""
     rpo_rev: list[int] = []
     succs_map: dict[int, list[int]] = {}
     visited: set[int] = {entry}
@@ -381,10 +385,12 @@ def _compute_cfg(llvm: Llvm, entry):
             term = llvm.BlockTerminator(blk)
             succs: list[int] = []
             if term:
-                n = llvm.NumSuccessors(term)
-                for i in range(n):
+                seen_succ: set[int] = set()
+                n_succ = llvm.NumSuccessors(term)
+                for i in range(n_succ):
                     s = llvm.Successor(term, i)
-                    if s:
+                    if s and s not in seen_succ:
+                        seen_succ.add(s)
                         succs.append(s)
             succs_map[blk] = succs
         succs = succs_map[blk]
@@ -404,21 +410,36 @@ def _compute_cfg(llvm: Llvm, entry):
     for i, blk in enumerate(rpo):
         for s in succs_map[blk]:
             preds[idx[s]].append(i)
-    all_mask = (1 << n) - 1
-    dom = [all_mask] * n
-    dom[0] = 1
+    idom = [-1] * n
+    idom[0] = 0
     changed = True
     while changed:
         changed = False
         for i in range(1, n):
-            mask = all_mask
+            new_idom = -1
             for p in preds[i]:
-                mask &= dom[p]
-            new_dom = mask | (1 << i)
-            if new_dom != dom[i]:
-                dom[i] = new_dom
+                if idom[p] != -1:
+                    if new_idom == -1:
+                        new_idom = p
+                    else:
+                        b1, b2 = p, new_idom
+                        while b1 != b2:
+                            while b1 > b2:
+                                b1 = idom[b1]
+                            while b2 > b1:
+                                b2 = idom[b2]
+                        new_idom = b1
+            if new_idom != -1 and idom[i] != new_idom:
+                idom[i] = new_idom
                 changed = True
-    return idx, dom, succs_map
+    return idx, idom, succs_map
+
+
+def _dominates(idom: list[int], d_idx: int, t_idx: int) -> bool:
+    cur = t_idx
+    while cur > d_idx:
+        cur = idom[cur]
+    return cur == d_idx
 
 
 def _can_reach_self(block: int, succs_map: dict[int, list[int]], cache: dict[int, bool]) -> bool:
@@ -724,24 +745,30 @@ def _plan_function(
         if not target_block:
             continue
 
-        idx_map, dom, succs_map = get_cfg()
-        target_idx = idx_map.get(target_block)
-        if target_idx is None:
-            continue
-
-        # Every derived pointer must lie in `target_block` or strictly dominate it.
-        target_dom = dom[target_idx]
-        dom_ok = True
-        for d in derived_insts:
-            d_blk = llvm.InstParent(d)
-            if d_blk == target_block:
+        if target_block == entry:
+            # In valid LLVM IR the entry block is always reachable, has no
+            # predecessors, and cannot be dominated by any other block.
+            if any(llvm.InstParent(d) != entry for d in derived_insts):
                 continue
-            d_idx = idx_map.get(d_blk)
-            if d_idx is None or not (target_dom & (1 << d_idx)):
-                dom_ok = False
-                break
-        if not dom_ok:
-            continue
+            succs_map = None
+        else:
+            idx_map, idom, succs_map = get_cfg()
+            target_idx = idx_map.get(target_block)
+            if target_idx is None:
+                continue
+
+            # Every derived pointer must lie in `target_block` or strictly dominate it.
+            dom_ok = True
+            for d in derived_insts:
+                d_blk = llvm.InstParent(d)
+                if d_blk == target_block:
+                    continue
+                d_idx = idx_map.get(d_blk)
+                if d_idx is None or not _dominates(idom, d_idx, target_idx):
+                    dom_ok = False
+                    break
+            if not dom_ok:
+                continue
 
         order = get_block_order(target_block)
         first_leaf = min(leaf_uses, key=order.__getitem__)
@@ -757,7 +784,7 @@ def _plan_function(
         if not after_last:
             continue
 
-        if _can_reach_self(target_block, succs_map, cycle_cache):
+        if succs_map is not None and _can_reach_self(target_block, succs_map, cycle_cache):
             if not _is_full_write(llvm, td, first_leaf, total_bytes, derived_all, derived_zero):
                 continue
 
@@ -786,6 +813,7 @@ def insert_lifetime(
         td = llvm.CreateTD(llvm.GetDL(mod))
         minsize_kind = llvm.kind("minsize")
         naked_kind = llvm.kind("naked")
+        presplitcoroutine_kind = llvm.kind("presplitcoroutine")
         k_captures = llvm.kind("captures")
         k_nocapture = llvm.kind("nocapture")
         k_returns_twice = llvm.kind("returns_twice")
@@ -801,8 +829,11 @@ def insert_lifetime(
         while fn:
             if not llvm.IsDeclaration(fn) and llvm.FirstBlock(fn):
                 is_naked = bool(naked_kind and llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked_kind))
+                is_coro = bool(
+                    presplitcoroutine_kind and llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, presplitcoroutine_kind)
+                )
                 eligible = all_functions or bool(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind))
-                if eligible and not is_naked:
+                if eligible and not is_naked and not is_coro:
                     plans = _plan_function(
                         llvm, td, fn, min_bytes, k_captures, k_nocapture, k_returns_twice
                     )
