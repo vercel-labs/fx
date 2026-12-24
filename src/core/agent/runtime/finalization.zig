@@ -20,7 +20,7 @@ const track_recorded_searches = !build_options.libfx;
 /// Pre-allocated completed provider-executed search awaiting `saveRunningCalls`
 /// confirmation before joining `TurnFinalizationGuard` without failing.
 /// Owned with `TurnFinalizationGuard.lease_allocator` until committed or freed.
-pub const PreparedRecordedSearch = if (track_recorded_searches) struct {
+const PreparedRecordedSearch = if (track_recorded_searches) struct {
     call: types.ToolCall,
     prefix: ?[]u8 = null,
 
