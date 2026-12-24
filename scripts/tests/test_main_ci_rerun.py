@@ -596,5 +596,405 @@ class DevGateAttempt2Tests(unittest.TestCase):
             self.assertIn("needed=false\nsha=\n", out_file.read_text(encoding="utf-8"))
 
 
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+
+
+class DevGateSupersededTests(unittest.TestCase):
+    def _run_dev_gate(
+        self,
+        runs_by_sha: dict[str, list[list[dict[str, object]]]],
+        *,
+        recent_sequence: list[list[dict[str, object]] | str] = (),
+        check_runs_by_suite: dict[int, dict[str, object]] | None = None,
+        run_ref: str = "refs/heads/main",
+        grace_seconds: str = "0.05",
+        appear_seconds: str = "1.0",
+        total_seconds: str = "10",
+    ) -> tuple[subprocess.CompletedProcess[str], str, dict[str, object]]:
+        script = extract_dev_gate_python()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg_file = root / "cfg.json"
+            state_file = root / "state.json"
+            out_file = root / "github_output"
+            cfg_file.write_text(
+                json.dumps({
+                    "runs_by_sha": runs_by_sha,
+                    "recent_sequence": list(recent_sequence),
+                    "check_runs_by_suite": {str(k): v for k, v in (check_runs_by_suite or {}).items()},
+                }),
+                encoding="utf-8",
+            )
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, re, sys\n"
+                "from urllib.parse import parse_qs, urlsplit\n"
+                "args = sys.argv[1:]\n"
+                "path = [a for a in args[1:] if not a.startswith('--')][0]\n"
+                f"cfg = json.loads(pathlib.Path({str(cfg_file)!r}).read_text())\n"
+                f"sf = pathlib.Path({str(state_file)!r})\n"
+                "state = json.loads(sf.read_text()) if sf.exists() else {'sha_idx': {}, 'recent_idx': 0, 'sha_queries': [], 'recent_calls': 0}\n"
+                "if 'workflows/pr.yml/runs' in path:\n"
+                "    qs = parse_qs(urlsplit(path).query)\n"
+                "    if 'head_sha' in qs:\n"
+                "        sha = qs['head_sha'][0]\n"
+                "        state['sha_queries'].append(sha)\n"
+                "        seq = cfg['runs_by_sha'].get(sha, [[]])\n"
+                "        idx = state['sha_idx'].get(sha, 0)\n"
+                "        state['sha_idx'][sha] = idx + 1\n"
+                "        sf.write_text(json.dumps(state))\n"
+                "        print(json.dumps({'workflow_runs': seq[min(idx, len(seq) - 1)]}))\n"
+                "    else:\n"
+                "        assert qs == {'branch': ['main'], 'event': ['push'], 'per_page': ['30']}, qs\n"
+                "        idx = state['recent_idx']\n"
+                "        state['recent_idx'] = idx + 1\n"
+                "        state['recent_calls'] += 1\n"
+                "        sf.write_text(json.dumps(state))\n"
+                "        rseq = cfg['recent_sequence'] or [[]]\n"
+                "        entry = rseq[min(idx, len(rseq) - 1)]\n"
+                "        if entry == 'fail':\n"
+                "            sys.stderr.write('gh: HTTP 502\\n')\n"
+                "            raise SystemExit(1)\n"
+                "        print(json.dumps({'workflow_runs': entry}))\n"
+                "elif '/check-suites/' in path and '/check-runs?' in path:\n"
+                "    assert 'check_name=CI' in path and 'filter=all' in path, path\n"
+                "    suite = re.search(r'/check-suites/(\\d+)/check-runs', path).group(1)\n"
+                "    print(json.dumps(cfg['check_runs_by_suite'].get(suite, {'check_runs': []})))\n"
+                "else:\n"
+                "    raise SystemExit(f'unexpected path: {path}')\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "GITHUB_OUTPUT": str(out_file),
+                "REPO": REPO,
+                "HEAD_SHA": HEAD_SHA,
+                "RUN_REF": run_ref,
+                "DEV_GATE_POLL_SECONDS": "0.01",
+                "DEV_GATE_RERUN_GRACE_SECONDS": grace_seconds,
+                "DEV_GATE_APPEAR_TIMEOUT_SECONDS": appear_seconds,
+                "DEV_GATE_TOTAL_TIMEOUT_SECONDS": total_seconds,
+            }
+            done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=15)
+            output = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
+            state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+            return done, output, state
+
+    def test_gate_writes_head_sha_on_direct_pass(self) -> None:
+        done, output, _ = self._run_dev_gate(
+            {HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="success")]]},
+            check_runs_by_suite={9501: {"check_runs": [make_check_run(run_id=5001, job_id=1, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={HEAD_SHA}\n", output)
+
+    def test_gate_switches_to_newer_active_run_when_cancelled_while_pending(self) -> None:
+        done, output, _ = self._run_dev_gate(
+            {
+                HEAD_SHA: [
+                    [make_run(id=5001, check_suite_id=9501, run_number=100, status="pending", conclusion=None)],
+                    [make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")],
+                ],
+                SHA_B: [
+                    [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="in_progress", conclusion=None)],
+                    [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="success")],
+                ],
+            },
+            recent_sequence=[[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)]],
+            check_runs_by_suite={9502: {"check_runs": [make_check_run(run_id=5002, job_id=2, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={SHA_B}\n", output)
+        self.assertIn("switching to newer pr.yml run 5002", done.stdout)
+
+    def test_gate_prefers_newer_in_progress_run_over_newer_pending_run(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[[
+                make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="pending", conclusion=None),
+                make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="in_progress", conclusion=None),
+            ]],
+            check_runs_by_suite={9502: {"check_runs": [make_check_run(run_id=5002, job_id=2, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={SHA_B}\n", output)
+        self.assertNotIn(SHA_C, state["sha_queries"])
+
+    def test_gate_follows_chained_pending_cancellations_to_passing_run(self) -> None:
+        done, output, _ = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [
+                    [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)],
+                    [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="cancelled")],
+                ],
+                SHA_C: [[make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[
+                [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)],
+                [
+                    make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="pending", conclusion=None),
+                    make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="cancelled"),
+                ],
+            ],
+            check_runs_by_suite={9503: {"check_runs": [make_check_run(run_id=5003, job_id=3, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={SHA_C}\n", output)
+
+    def test_gate_switches_to_already_completed_green_newer_run(self) -> None:
+        done, output, _ = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="success")]],
+            check_runs_by_suite={9502: {"check_runs": [make_check_run(run_id=5002, job_id=2, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={SHA_B}\n", output)
+
+    def test_gate_fails_loudly_when_superseding_run_fails_or_lacks_ci_job(self) -> None:
+        for label, conclusion, check_runs, expected_msg in (
+            ("CI failure", "failure", [make_check_run(run_id=5002, job_id=2, conclusion="failure")], f"did not pass for {SHA_B}"),
+            ("missing CI job", "success", [], "found 0 jobs named CI"),
+        ):
+            with self.subTest(label=label):
+                done, output, _ = self._run_dev_gate(
+                    {
+                        HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                        SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion=conclusion)]],
+                    },
+                    recent_sequence=[[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)]],
+                    check_runs_by_suite={9502: {"check_runs": check_runs}},
+                )
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(output, "")
+                self.assertIn(expected_msg, done.stdout)
+
+    def test_gate_fails_when_only_older_or_non_matching_runs_exist(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]]},
+            recent_sequence=[[
+                make_run(id=4999, run_number=99, head_sha=SHA_B, status="in_progress", conclusion=None),
+                make_run(id=5002, run_number=101, head_sha=SHA_B, event="pull_request", status="in_progress", conclusion=None),
+                make_run(id=5003, run_number=102, head_sha=SHA_B, head_repository={"full_name": "other/fx"}, status="in_progress", conclusion=None),
+                make_run(id=5004, run_number=103, head_sha=SHA_B, head_branch="other", status="in_progress", conclusion=None),
+                make_run(id=5005, run_number=104, head_sha=SHA_B, path=".github/workflows/nightly.yml", status="in_progress", conclusion=None),
+                make_run(id=5006, run_number=105, head_sha="not-a-sha", status="in_progress", conclusion=None),
+                make_run(id=5007, run_number=106, head_sha=SHA_B + "\n", status="in_progress", conclusion=None),
+                make_run(id=True, run_number=107, head_sha=SHA_B, status="in_progress", conclusion=None),
+                make_run(id=4998, run_number=True, head_sha=SHA_B, status="in_progress", conclusion=None),
+            ]],
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(output, "")
+        self.assertEqual(state["recent_calls"], 1)
+        self.assertIn("run conclusion: cancelled", done.stdout)
+
+    def test_gate_does_not_switch_when_started_attempt_2_or_non_main_ref(self) -> None:
+        newer = [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="pending", conclusion=None)]]
+        cases = (
+            (
+                "observed in_progress before cancel",
+                [
+                    [make_run(id=5001, check_suite_id=9501, run_number=100, status="in_progress", conclusion=None)],
+                    [make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")],
+                ],
+                {},
+                "refs/heads/main",
+            ),
+            (
+                "attempt 1 cancelled with CI job",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=1, status="completed", conclusion="cancelled")]],
+                {9501: {"check_runs": [make_check_run(run_id=5001, job_id=1, conclusion="cancelled")]}},
+                "refs/heads/main",
+            ),
+            (
+                "attempt 2 cancelled with 0 CI jobs",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=2, status="completed", conclusion="cancelled")]],
+                {},
+                "refs/heads/main",
+            ),
+            (
+                "attempt 2 cancelled after attempt 1 failed",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=2, status="completed", conclusion="cancelled")]],
+                {9501: {"check_runs": [make_check_run(run_id=5001, job_id=1, conclusion="failure")]}},
+                "refs/heads/main",
+            ),
+            (
+                "attempt 1 failure with 0 CI jobs",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=1, status="completed", conclusion="failure")]],
+                {},
+                "refs/heads/main",
+            ),
+            (
+                "non-main ref",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                {},
+                "refs/heads/topic",
+            ),
+        )
+        for label, head_seq, checks, ref in cases:
+            with self.subTest(label=label):
+                done, output, state = self._run_dev_gate(
+                    {HEAD_SHA: head_seq},
+                    recent_sequence=newer,
+                    check_runs_by_suite=checks,
+                    run_ref=ref,
+                    appear_seconds="0",
+                )
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(output, "")
+                self.assertEqual(state["recent_calls"], 0)
+
+    def test_gate_records_in_progress_when_switching_from_recent_runs(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="cancelled")]],
+                SHA_C: [[make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[
+                [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="in_progress", conclusion=None)],
+                [make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="completed", conclusion="success")],
+            ],
+            check_runs_by_suite={9503: {"check_runs": [make_check_run(run_id=5003, job_id=3, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(output, "")
+        self.assertEqual(state["recent_calls"], 1)
+        self.assertIn(f"did not pass for {SHA_B}", done.stdout)
+
+    def test_gate_does_not_spin_on_stale_same_sha_filtered_read(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {
+                HEAD_SHA: [
+                    [make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")],
+                    # Stale filtered read returns only the old cancelled run before the newer run appears.
+                    [make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")],
+                    [
+                        make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled"),
+                        make_run(id=5002, check_suite_id=9502, run_number=101, status="completed", conclusion="success"),
+                    ],
+                ],
+            },
+            recent_sequence=[[make_run(id=5002, check_suite_id=9502, run_number=101, status="completed", conclusion="success")]],
+            check_runs_by_suite={9502: {"check_runs": [make_check_run(run_id=5002, job_id=2, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"sha={HEAD_SHA}\n", output)
+        self.assertEqual(state["recent_calls"], 1)
+
+    def test_gate_stops_after_five_consecutive_recent_runs_api_errors(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]]},
+            recent_sequence=["fail"],
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(output, "")
+        self.assertEqual(state["recent_calls"], 5)
+        self.assertIn("5 consecutive recent runs API errors", done.stdout)
+
+    def test_select_handles_superseding_gate_sha_when_origin_main_was_rewound(self) -> None:
+        script = extract_dev_job_python("select")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            origin_dir = root / "origin.git"
+            seed_dir = root / "seed"
+            repo_dir = root / "repo"
+            identity = ["-c", "user.name=Example", "-c", "user.email=example@example.com", "-c", "commit.gpgsign=false"]
+
+            def git(cwd: pathlib.Path, *args: str) -> str:
+                return subprocess.run(["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+            def commit(cwd: pathlib.Path, name: str) -> str:
+                (cwd / name).write_text(name, encoding="utf-8")
+                git(cwd, "add", name)
+                git(cwd, "commit", "-q", "-m", name)
+                return git(cwd, "rev-parse", "HEAD")
+
+            origin_dir.mkdir()
+            git(origin_dir, "init", "-q", "--bare", "-b", "main")
+            seed_dir.mkdir()
+            git(seed_dir, "init", "-q", "-b", "main")
+            git(seed_dir, "remote", "add", "origin", str(origin_dir))
+            base = commit(seed_dir, "base")
+            head = commit(seed_dir, "head")
+            git(seed_dir, "push", "-q", "origin", "main")
+            subprocess.run(["git", *identity, "clone", "-q", str(origin_dir), str(repo_dir)], check=True)
+            git(repo_dir, "checkout", "-q", "--detach", head)
+
+            # Advance origin/main past head after cloning so repo_dir lacks the
+            # newer objects and its origin/main points at head (matching a
+            # checkout rewound to github.sha by actions/checkout@v4).
+            git(seed_dir, "checkout", "-q", "-b", "topic")
+            topic = commit(seed_dir, "topic")
+            git(seed_dir, "checkout", "-q", "main")
+            git(seed_dir, "merge", "-q", "--no-ff", "-m", "merge topic", "topic")
+            superseding = git(seed_dir, "rev-parse", "HEAD")
+            newer = commit(seed_dir, "newer")
+            git(seed_dir, "push", "-q", "origin", "main")
+
+            cases = (
+                ("newer than channel", superseding, base, 0, f"needed=true\nsha={superseding}\n"),
+                ("equal to channel", superseding, superseding, 0, "needed=false\nsha=\n"),
+                ("ancestor of channel", superseding, newer, 0, "needed=false\nsha=\n"),
+                ("empty channel", superseding, "", 0, f"needed=true\nsha={superseding}\n"),
+                ("empty gate sha fails closed", "", base, 1, ""),
+                ("invalid gate sha fails closed", "main", base, 1, ""),
+                ("trailing newline gate sha fails closed", superseding + "\n", base, 1, ""),
+                ("off first-parent history fails closed", topic, base, 1, ""),
+            )
+            for label, gate_sha, channel_sha, expected_rc, expected_out in cases:
+                with self.subTest(label=label):
+                    git(repo_dir, "update-ref", "refs/remotes/origin/main", head)
+                    out_file = root / "github_output"
+                    out_file.unlink(missing_ok=True)
+                    env = {
+                        **os.environ,
+                        "PYTHONPATH": str(REPO_ROOT),
+                        "GITHUB_OUTPUT": str(out_file),
+                        "REPO": REPO,
+                        "GATE_RESULT": "success",
+                        "GATE_SHA": gate_sha,
+                        "HEAD_SHA": head,
+                        "CHANNEL_SHA": channel_sha,
+                    }
+                    done = subprocess.run([sys.executable, "-c", script], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
+                    actual_out = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
+                    self.assertEqual(actual_out, expected_out)
+                    self.assertEqual(git(repo_dir, "rev-parse", "HEAD"), head)
+
+            # A broken fetch fails closed rather than falling back to a rewound origin/main.
+            git(repo_dir, "update-ref", "refs/remotes/origin/main", head)
+            git(repo_dir, "remote", "set-url", "origin", str(root / "missing.git"))
+            out_file = root / "github_output"
+            out_file.unlink(missing_ok=True)
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(out_file),
+                "REPO": REPO,
+                "GATE_RESULT": "success",
+                "GATE_SHA": superseding,
+                "HEAD_SHA": head,
+                "CHANNEL_SHA": base,
+            }
+            done = subprocess.run([sys.executable, "-c", script], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertFalse(out_file.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
