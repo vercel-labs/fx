@@ -18410,3 +18410,242 @@ test "denied-read file mutation preserves edit allow, yolo, read grant, absent, 
     try std.testing.expect(std.mem.find(u8, quoted, "stored-value") != null);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
+
+const denied_read_file_mutation_buffer_bytes = 2048;
+
+const DeniedReadFuzzContext = struct {
+    workspace: []const u8,
+    secret_content: []const u8,
+    saved_deny: *const session_permission_state.State,
+};
+
+fn appendJsonAsciiEscaped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.append(alloc, '"');
+    const hex = "0123456789abcdef";
+    for (bytes) |byte| switch (byte) {
+        '"' => try out.appendSlice(alloc, "\\\""),
+        '\\' => try out.appendSlice(alloc, "\\\\"),
+        '\x08' => try out.appendSlice(alloc, "\\b"),
+        '\x0c' => try out.appendSlice(alloc, "\\f"),
+        '\n' => try out.appendSlice(alloc, "\\n"),
+        '\r' => try out.appendSlice(alloc, "\\r"),
+        '\t' => try out.appendSlice(alloc, "\\t"),
+        0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try out.append(alloc, byte),
+        else => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] }),
+    };
+    try out.append(alloc, '"');
+}
+
+fn expectOptionalBytesEql(expected: ?[]const u8, actual: ?[]const u8) !void {
+    if (expected) |lhs| {
+        const rhs = actual orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(lhs, rhs);
+    } else {
+        try std.testing.expect(actual == null);
+    }
+}
+
+fn expectPreReadOutcomesIdentical(
+    arena: Allocator,
+    input: Input,
+    mode: PermissionMode,
+    call: ToolCall,
+    baseline: command_admission.PermissionOutcome,
+) !void {
+    const preflight = try preflightFileMutation(arena, call, fileMutationPreflightRequest(input, mode, &.{}));
+    switch (preflight) {
+        .permission_required => |auth| try std.testing.expect(auth.prepared == null),
+        else => return error.TestExpectedPermissionRequired,
+    }
+    const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
+    try std.testing.expect(outcome.tool_failure == null);
+    try std.testing.expectEqual(baseline.decision, outcome.decision);
+    try std.testing.expectEqual(baseline.denial_reason, outcome.denial_reason);
+    try std.testing.expectEqual(baseline.requirement, outcome.requirement);
+    try std.testing.expectEqual(baseline.auto_review_result, outcome.auto_review_result);
+    try std.testing.expectEqual(baseline.auto_review_failure, outcome.auto_review_failure);
+    try expectOptionalBytesEql(baseline.display_output, outcome.display_output);
+    try expectOptionalBytesEql(baseline.feedback, outcome.feedback);
+    try expectOptionalBytesEql(baseline.review_explanation, outcome.review_explanation);
+}
+
+fn expectOutcomeHasNoSecret(outcome: command_admission.PermissionOutcome) !void {
+    const markers = [_][]const u8{
+        "SECRET_CANARY_7396_XYZ",
+        "DUP_CANARY_7396",
+        "HDR_CANARY_7396",
+        "old_string not found",
+        "occurrences",
+        "closest match",
+    };
+    for ([_]?[]const u8{ outcome.tool_failure, outcome.display_output, outcome.feedback, outcome.review_explanation }) |maybe_text| {
+        const text = maybe_text orelse continue;
+        for (markers) |marker| try std.testing.expect(std.mem.find(u8, text, marker) == null);
+    }
+}
+
+fn fuzzDeniedReadFileMutation(ctx: DeniedReadFuzzContext, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [denied_read_file_mutation_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+
+    const selector: u8 = if (raw.len > 0) raw[0] else 0;
+    const body = if (raw.len > 1) raw[1..] else &[_]u8{};
+    const split1 = if (body.len > 0) @as(usize, selector) % (body.len + 1) else 0;
+    const split2 = if (body.len > split1) split1 + ((@as(usize, selector >> 3) + 1) % (body.len - split1 + 1)) else split1;
+    const part_a = body[0..split1];
+    const part_b = body[split1..split2];
+    const part_c = body[split2..];
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = ctx.workspace;
+
+    var deny_rule = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    var ask_rule = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .ask }};
+    switch (selector % 3) {
+        0 => input.permission_rules = .{ .rules = &deny_rule },
+        1 => input.permission_rules = .{ .rules = &ask_rule },
+        else => input.session_permission_state = ctx.saved_deny,
+    }
+    const mode: PermissionMode = switch ((selector >> 2) % 3) {
+        0 => .auto,
+        1 => blk: {
+            input.permission_prompter = prompter.personPrompter();
+            break :blk .auto;
+        },
+        else => blk: {
+            input.permission_prompter = if ((selector & 0x40) != 0) prompter.parentPrompter() else null;
+            break :blk .ask;
+        },
+    };
+
+    const baseline_call: ToolCall = .{
+        .id = "base",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"NO_MATCH_7396\",\"new_string\":\"replacement\"}",
+    };
+    const baseline = try requestPermissionOutcome(input, arena, baseline_call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, baseline.decision);
+    try std.testing.expect(baseline.execution_authority == null);
+    try std.testing.expect(baseline.tool_failure == null);
+    try expectPreReadOutcomesIdentical(arena, input, mode, baseline_call, baseline);
+
+    // 1-match (exact secret), 2-match (duplicate), and fuzzed old_string/new_string must all match baseline.
+    var json_buf: std.ArrayList(u8) = .empty;
+    defer json_buf.deinit(alloc);
+    const fixed_olds = [_][]const u8{ "SECRET_CANARY_7396_XYZ", "DUP_CANARY_7396", part_a };
+    for (fixed_olds) |old_bytes| {
+        json_buf.clearRetainingCapacity();
+        try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"old_string\":");
+        try appendJsonAsciiEscaped(alloc, &json_buf, old_bytes);
+        try json_buf.appendSlice(alloc, ",\"new_string\":");
+        try appendJsonAsciiEscaped(alloc, &json_buf, part_b);
+        try json_buf.append(alloc, '}');
+        try expectPreReadOutcomesIdentical(arena, input, mode, .{
+            .id = "ed",
+            .name = "edit_file",
+            .arguments_json = json_buf.items,
+        }, baseline);
+    }
+
+    // write_file: exact-same content, different fixed content, and fuzzed content must match identically.
+    const write_base_call: ToolCall = .{
+        .id = "wb",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"DIFFERENT_7396\\n\"}",
+    };
+    const write_base = try requestPermissionOutcome(input, arena, write_base_call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, write_base.decision);
+    try std.testing.expect(write_base.execution_authority == null);
+    try std.testing.expect(write_base.tool_failure == null);
+    for ([_][]const u8{ ctx.secret_content, part_c }) |content_bytes| {
+        json_buf.clearRetainingCapacity();
+        try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",\"content\":");
+        try appendJsonAsciiEscaped(alloc, &json_buf, content_bytes);
+        try json_buf.append(alloc, '}');
+        try expectPreReadOutcomesIdentical(arena, input, mode, .{
+            .id = "wr",
+            .name = "write_file",
+            .arguments_json = json_buf.items,
+        }, write_base);
+    }
+
+    // Arbitrary raw JSON shapes must never panic, leak, allow, or emit file contents.
+    // Use headless ask with read deny so even raw payloads pointing at absent paths never call the classifier.
+    var raw_input = input;
+    raw_input.permission_prompter = null;
+    raw_input.permission_rules = .{ .rules = &deny_rule };
+    json_buf.clearRetainingCapacity();
+    try json_buf.appendSlice(alloc, "{\"path\":\"secret.txt\",");
+    try json_buf.appendSlice(alloc, raw);
+    try json_buf.append(alloc, '}');
+    for ([_][]const u8{ "edit_file", "write_file" }) |tool_name| {
+        for ([_][]const u8{ raw, json_buf.items }) |shape| {
+            const call: ToolCall = .{ .id = "raw", .name = tool_name, .arguments_json = shape };
+            const pre = try preflightFileMutation(arena, call, fileMutationPreflightRequest(raw_input, .ask, &.{}));
+            switch (pre) {
+                .permission_required => |auth| try std.testing.expect(auth.prepared == null),
+                .tool_failure, .policy_denied => {},
+                .allowed, .prompt => return error.TestUnexpectedResult,
+            }
+            const out = try requestPermissionOutcome(raw_input, arena, call, .ask, &.{});
+            try std.testing.expect(out.decision != .once and out.decision != .always);
+            if (out.decision == .permission_required) {
+                try std.testing.expect(out.execution_authority == null);
+                try std.testing.expect(out.tool_failure == null);
+            }
+            try expectOutcomeHasNoSecret(out);
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+}
+
+test "denied-read file mutation halts identically before reading on fuzzed arguments" {
+    const alloc = std.testing.allocator;
+    const secret_content = "HDR_CANARY_7396\nDUP_CANARY_7396\nSECRET_CANARY_7396_XYZ\nDUP_CANARY_7396\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = secret_content });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const key = try structuredToolStateKey(arena_state.allocator(), "read_file", "{\"path\":\"secret.txt\"}", &.{
+        .{ .role = "target", .path = secret_path },
+    });
+    var saved_deny = try testSavedReadDenyState(alloc, key);
+    defer saved_deny.deinit(alloc);
+
+    const ctx: DeniedReadFuzzContext = .{
+        .workspace = workspace,
+        .secret_content = secret_content,
+        .saved_deny = &saved_deny,
+    };
+    try std.testing.fuzz(ctx, fuzzDeniedReadFileMutation, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00SECRET_CANARY_7396_XYZ\"\\\n",
+            "\x05DUP_CANARY_7396\x00\xff{\"path\":\"other.txt\"}",
+        }) ++ @import("fuzz_corpus").denied_read_file_mutation.*),
+    });
+}
+
+test "every saved input of the denied_read_file_mutation fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").denied_read_file_mutation, denied_read_file_mutation_buffer_bytes);
+}

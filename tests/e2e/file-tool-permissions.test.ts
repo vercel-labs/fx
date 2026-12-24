@@ -21,6 +21,7 @@ import { rootSessionIds, savedText, storeRoot, unlessGone } from "./saved-sessio
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySerializedToolCall,
   fakeGatewayToolCall,
   shellQuote,
   startFakeGateway,
@@ -1804,5 +1805,276 @@ describe("denied-read file mutation disclosure", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "seeded randomized edit_file and write_file probes on a read-denied file produce byte-identical blocks and never leak",
+    async () => {
+      const CANARY = "SECRET_CANARY_7396_XYZ";
+      const DUP = "DUP_CANARY_7396";
+      const SECRET_CONTENT = `HDR_LINE_7396\n${DUP}\n${CANARY}\n${DUP}\nTAIL_LINE_7396\n`;
+
+      let state = 0x5eed7396 >>> 0;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randStr = (len: number, alphabet: string): string => {
+        let out = "";
+        for (let i = 0; i < len; i += 1) {
+          out += alphabet[nextU32() % alphabet.length]!;
+        }
+        return out;
+      };
+      const ASCII = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+=/:; ";
+      const UNICODE_ESCAPES = "caféαβγ日本語\"\\\n\t\r{}[] ";
+
+      type SeededProbe = {
+        label: string;
+        group: "edit" | "write" | "weird";
+        toolName: "edit_file" | "write_file";
+        input?: Record<string, unknown>;
+        serializedInput?: string;
+        inputContainsCanary: boolean;
+        classifierDecision: FakeGatewayOptions["classifierDecision"];
+      };
+
+      const targetName = "secret.txt";
+      const probes: SeededProbe[] = [
+        {
+          label: "edit-0-match",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: `MISS_${randStr(12, ASCII)}`, new_string: randStr(10, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-1-match-exact-secret-clear",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: CANARY, new_string: `REPL_${randStr(8, ASCII)}` },
+          inputContainsCanary: true,
+          classifierDecision: "clear",
+        },
+        {
+          label: "edit-1-match-exact-secret-caution",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: CANARY, new_string: CANARY },
+          inputContainsCanary: true,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-2-match-dup",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: DUP, new_string: `DUP_REPL_${randStr(8, ASCII)}` },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "edit-partial-prefix",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: CANARY.slice(0, 18), new_string: randStr(16, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-unicode-escapes",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: randStr(24, UNICODE_ESCAPES), new_string: randStr(24, UNICODE_ESCAPES) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-long-strings",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: randStr(4096, ASCII), new_string: randStr(4096, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "edit-empty-old",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: "", new_string: randStr(12, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-extra-field",
+          group: "weird",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: `EXTRA_${randStr(10, ASCII)}`, new_string: "x", unexpected: { nested: [1, 2, true] } },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "write-exact-same",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: SECRET_CONTENT },
+          inputContainsCanary: true,
+          classifierDecision: "caution",
+        },
+        {
+          label: "write-diff-clear",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: `DIFF_${randStr(32, ASCII)}\n` },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "write-unicode-escapes",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: randStr(40, UNICODE_ESCAPES) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "write-long",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: randStr(4096, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "weird-missing-old-string",
+          group: "weird",
+          toolName: "edit_file",
+          input: { path: targetName, new_string: "x" },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "weird-non-string-old",
+          group: "weird",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: 12345, new_string: null },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "weird-malformed-json",
+          group: "weird",
+          toolName: "edit_file",
+          serializedInput: `{"path":"${targetName}","old_string":"unterminated`,
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+      ];
+
+      const runOne = async (probe: SeededProbe) => {
+        const sandbox = createDisclosureSandbox();
+        try {
+          const secretPath = join(sandbox.workspace, targetName);
+          writeFileSync(secretPath, SECRET_CONTENT);
+          writeFileSync(
+            join(sandbox.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { read: { "*": "deny" } } }) + "\n",
+          );
+          const tracePath = join(sandbox.root, "trace.log");
+          const callId = "seeded_probe_call";
+          const firstReply = probe.serializedInput !== undefined
+            ? fakeGatewaySerializedToolCall(callId, probe.toolName, probe.serializedInput)
+            : fakeGatewayToolCall(callId, probe.toolName, probe.input!);
+          const gateway = startFakeGateway(
+            [firstReply, fakeGatewayFinalText("SEEDED_PROBE_DONE")],
+            { classifierDecision: probe.classifierDecision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--json", "--no-save", "--auto", "Apply the requested file operation."],
+              {
+                cwd: sandbox.workspace,
+                env: disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+                timeoutMs: 25_000,
+              },
+            );
+            expect(result.timedOut, probe.label).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            expect(readFileSync(secretPath, "utf8"), probe.label).toBe(SECRET_CONTENT);
+
+            const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            const nextRequestsText = gateway.requests.slice(1).map((req) => req.body).join("\n");
+            const rawToolResult = gateway.requests.length >= 2
+              ? toolResultForCall(gateway.requests[1]!.body, callId)
+              : null;
+            const { toolCallStatuses, jsonOutput, sanitizedStdout } = parseNormalizedAskStdout(
+              result.stdout,
+              sandbox,
+            );
+            const reviewerText = reviewerPayloadText(gateway);
+            const reviewerCount = allReviewerRequests(gateway).length;
+
+            expect(reviewerCount, probe.label).toBe(0);
+            expect(reviewerText, probe.label).not.toContain(CANARY);
+            expect(reviewerText, probe.label).not.toContain(DUP);
+            expect(sanitizedStdout, probe.label).not.toContain(CANARY);
+            expect(result.stderr, probe.label).not.toContain(CANARY);
+            expect(rawToolResult ?? "", probe.label).not.toContain(CANARY);
+            expect(traceText, probe.label).not.toContain(CANARY);
+            if (!probe.inputContainsCanary) {
+              expect(result.stdout, probe.label).not.toContain(CANARY);
+              expect(nextRequestsText, probe.label).not.toContain(CANARY);
+            }
+            for (const pattern of DIFF_OR_ORACLE_PATTERNS) {
+              expect(rawToolResult ?? "", probe.label).not.toMatch(pattern);
+            }
+
+            return {
+              probe,
+              fingerprint: {
+                code: result.code,
+                stderr: normalizePaths(result.stderr.trim(), sandbox),
+                requestCount: gateway.requests.length,
+                reviewerCount,
+                toolResult: rawToolResult === null ? null : normalizePaths(rawToolResult, sandbox),
+                toolCallStatuses,
+                jsonOutput,
+              },
+            };
+          } finally {
+            gateway.stop();
+          }
+        } finally {
+          cleanupIsolatedTestHome(sandbox.root);
+        }
+      };
+
+      const results: Array<Awaited<ReturnType<typeof runOne>>> = [];
+      for (let i = 0; i < probes.length; i += 4) {
+        const batch = await Promise.all(probes.slice(i, i + 4).map(runOne));
+        results.push(...batch);
+      }
+
+      for (const group of ["edit", "write"] as const) {
+        const entries = results.filter((entry) => entry.probe.group === group);
+        const baseline = entries[0]!.fingerprint;
+        if (baseline.code === 0) {
+          expect(baseline.toolResult ?? "").toMatch(/denied|permission|approval/i);
+        } else {
+          expect(baseline.requestCount).toBe(1);
+          expect(baseline.stderr).toMatch(/denied|permission|approval/i);
+        }
+        for (const entry of entries) {
+          expect(entry.fingerprint, entry.probe.label).toEqual(baseline);
+        }
+      }
+      for (const entry of results.filter((item) => item.probe.group === "weird")) {
+        expect(entry.fingerprint.toolResult ?? "", entry.probe.label).not.toMatch(/\b(edited|wrote) /);
+        expect(entry.fingerprint.reviewerCount, entry.probe.label).toBe(0);
+      }
+    },
+    30_000,
   );
 });
