@@ -192,3 +192,26 @@ test.skipIf(!tmuxAvailable())("a header inside a fenced code block still shows",
     await profile.close(!passed);
   }
 }, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a last line that is only the word user stays above the tool call after it", async () => {
+  const profile = new Profile("open-line", FX_BIN);
+  let passed = false;
+  try {
+    const prompt = "Name the role, then list the files.";
+    profile.script(prompt, [
+      () => streamedReply(`${GOOD_TEXT}\nuser`, { command: "echo really-ran" }),
+      () => fakeGatewayFinalText("AFTER_SENTINEL"),
+    ]);
+    const shell = await profile.launch();
+    await shell.session.sendText(prompt);
+    await shell.session.waitForReplyAndTurnEnd("AFTER_SENTINEL", TIMEOUT);
+    const rows = (await shell.session.captureFullScrollback()).split("\n");
+    const word = rows.findIndex((row) => row.trim() === "user");
+    const call = rows.findIndex((row) => row.includes("echo really-ran"));
+    expect(word).toBeGreaterThanOrEqual(0);
+    expect(call).toBeGreaterThan(word);
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);

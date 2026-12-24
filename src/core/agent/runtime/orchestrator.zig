@@ -9697,13 +9697,13 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     const ctx: *ProviderEventContext = @ptrCast(@alignCast(raw));
     // The first output of a send clears any recovery status before it
     // reaches the screen (`tests/tla/recovery/Recovery.tla` StatusHonest).
-    ctx.recovery.responding();
+    if (event != .content_delta or event.content_delta.len > 0) ctx.recovery.responding();
     switch (event) {
         .content_delta => {},
         .reasoning_delta, .reasoning_started => ctx.stream.own_reply.partEnded(),
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
             if (ctx.stream.own_reply.cut) return;
-            ctx.stream.own_reply.partEnded();
+            runtime_assistant_stream.onStreamToolEvent(ctx.stream);
         },
     }
     switch (event) {

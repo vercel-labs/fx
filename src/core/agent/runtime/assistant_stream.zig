@@ -494,6 +494,11 @@ pub fn finishStreamContent(stream_ctx: *StreamChunkContext) void {
     stream_ctx.own_reply.finish(OwnTextSink{ .stream_ctx = stream_ctx });
 }
 
+/// Shows the line the text left open before a tool call's row.
+pub fn onStreamToolEvent(stream_ctx: *StreamChunkContext) void {
+    stream_ctx.own_reply.toolStarted(OwnTextSink{ .stream_ctx = stream_ctx });
+}
+
 const OwnTextSink = struct {
     stream_ctx: *StreamChunkContext,
 

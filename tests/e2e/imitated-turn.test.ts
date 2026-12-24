@@ -258,6 +258,7 @@ const USER_LINE = "user\n";
 // A provider ends a text part at a tool call, with no line break of its own.
 test.each([
   { name: "starts right after a tool call", before: GOOD_TEXT, after: imitatedMessage() },
+  { name: "starts with a space right after a tool call", before: GOOD_TEXT, after: ` ${imitatedMessage()}` },
   { name: "is a context update right after a tool call", before: GOOD_TEXT, after: imitatedContextUpdate() },
   { name: "has a tool call after its user line", before: `${GOOD_TEXT}\n${USER_LINE}`, after: imitatedMessage().slice(USER_LINE.length) },
   { name: "has a tool call inside its user line", before: `${GOOD_TEXT}\nus`, after: imitatedMessage().slice(2) },

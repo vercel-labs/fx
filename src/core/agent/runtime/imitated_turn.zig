@@ -112,6 +112,12 @@ pub const Filter = struct {
     /// The next byte starts a text part of its own, so an imitated message can
     /// start there with no line break before it.
     part_start: bool = false,
+    /// `held` starts inside a line, at a text part's start.
+    joined: bool = false,
+    /// How much of `held` a tool call made show before its line ended, and
+    /// where in the reply's text that ends.
+    shown: usize = 0,
+    shown_to: usize = 0,
     /// The passing line has only blanks so far.
     passing_blank: bool = false,
     blank_lines: usize = 0,
@@ -127,7 +133,11 @@ pub const Filter = struct {
             if (self.cut) return;
             const part_start = self.part_start;
             self.part_start = false;
-            if (part_start and (byte == role_line[0] or byte == context_line[0]) and self.scan.len < 3) self.passing = false;
+            const may_join = self.passing and !self.passing_blank and self.fence == null and self.scan.len < 3;
+            if (part_start and may_join and (byte == role_line[0] or byte == context_line[0] or byte == ' ')) {
+                self.passing = false;
+                self.joined = true;
+            }
             if (self.passing or self.fence != null) {
                 self.passLineByte(byte);
                 continue;
@@ -167,10 +177,23 @@ pub const Filter = struct {
         if (self.held_len > self.line_start) self.passHeldLine(sink) else self.release(sink);
     }
 
-    /// The text part ended: a tool call, reasoning, or another part follows. A
-    /// message that has started stays held, since its rest may still come.
+    /// The text part ended: reasoning or another part follows. A message that
+    /// has started stays held, since its rest may still come.
     pub fn partEnded(self: *Filter) void {
         self.part_start = true;
+    }
+
+    /// A tool call follows the text part, so a word it ends with shows above
+    /// the call. The word still counts as a message's start.
+    pub fn toolStarted(self: *Filter, sink: anytype) void {
+        if (self.cut) return;
+        self.partEnded();
+        const word = std.mem.trim(u8, self.held[self.line_start..self.held_len], " \t\r");
+        if (self.role_seen or word.len == 0) return;
+        if (!std.mem.startsWith(u8, role_line, word) and !std.mem.eql(u8, word, context_line[0..1])) return;
+        writeSome(sink, self.held[self.shown..self.held_len]);
+        self.shown = self.held_len;
+        self.shown_to = self.seen;
     }
 
     const Step = enum { hold, release, pass, drop_line, drop_before_line, cut };
@@ -207,6 +230,12 @@ pub const Filter = struct {
     fn holdLine(self: *Filter) Step {
         self.scan = .{};
         const text = std.mem.trim(u8, self.held[self.line_start..self.held_len], " \t\r\n");
+        const joined = self.joined;
+        self.joined = false;
+        if (text.len == 0 and joined) {
+            self.blank_lines = 0;
+            return .release;
+        }
         if (text.len == 0) {
             self.blank_lines += 1;
             if (self.blank_lines > max_blank_lines) return .drop_line;
@@ -232,7 +261,8 @@ pub const Filter = struct {
             .drop_line => self.held_len = self.line_start,
             // Only the newest `user` line can start an imitated message.
             .drop_before_line => {
-                writeSome(sink, self.held[0..self.line_start]);
+                writeSome(sink, self.held[self.shown..self.line_start]);
+                self.shown = 0;
                 self.held_len -= self.line_start;
                 @memmove(self.held[0..self.held_len], self.held[self.line_start..][0..self.held_len]);
                 self.line_start = self.held_len;
@@ -240,7 +270,7 @@ pub const Filter = struct {
             },
             .cut => {
                 self.cut = true;
-                self.cut_at = self.held_at;
+                self.cut_at = if (self.shown > 0) self.shown_to else self.held_at;
                 self.held_len = 0;
             },
             .hold, .release, .pass => unreachable,
@@ -251,14 +281,16 @@ pub const Filter = struct {
     fn passHeldLine(self: *Filter, sink: anytype) void {
         const line = self.held[self.line_start..self.held_len];
         for (line) |byte| self.scan.take(byte);
-        self.passing_blank = std.mem.trim(u8, line, " \t\r").len == 0;
+        self.passing_blank = !self.joined and std.mem.trim(u8, line, " \t\r").len == 0;
         if (!self.passing_blank) self.blank_lines = 0;
         self.release(sink);
         self.passing = true;
     }
 
     fn release(self: *Filter, sink: anytype) void {
-        writeSome(sink, self.held[0..self.carried]);
+        if (self.carried > self.shown) writeSome(sink, self.held[self.shown..self.carried]);
+        self.shown = 0;
+        self.joined = false;
         self.held_len = 0;
         self.carried = 0;
         self.line_start = 0;
@@ -397,6 +429,9 @@ test "a message is found at the start of a text part, and where it starts is kno
     const Case = struct { parts: []const []const u8, own: []const u8, cut_at: ?usize };
     for ([_]Case{
         .{ .parts = &.{ "Let me check.", "user\n" ++ frame }, .own = "Let me check.", .cut_at = 13 },
+        .{ .parts = &.{ "GOOD:", "  user\n" ++ frame }, .own = "GOOD:", .cut_at = 5 },
+        .{ .parts = &.{ "a", " \n", "\nb" }, .own = "a \n\nb", .cut_at = null },
+        .{ .parts = &.{ "```\na", " b\n```\n" ++ text_utils.repeat("\n", 12), "c" }, .own = "```\na b\n```\n" ++ text_utils.repeat("\n", max_blank_lines) ++ "c", .cut_at = null },
         .{ .parts = &.{ "Let me check:", context_line ++ "\nmodel: x" }, .own = "Let me check:", .cut_at = 13 },
         .{ .parts = &.{ "Wait.\nuser\n", frame }, .own = "Wait.\n", .cut_at = 6 },
         .{ .parts = &.{ "Wait.\nus", "er\n" ++ frame }, .own = "Wait.\n", .cut_at = 6 },
@@ -417,6 +452,33 @@ test "a message is found at the start of a text part, and where it starts is kno
         filter.finish(sink);
         try std.testing.expectEqualStrings(case.own, out.items);
         try std.testing.expectEqual(case.cut_at, if (filter.cut) filter.cut_at else null);
+    }
+}
+
+test "a line that a tool call leaves open shows before the call" {
+    const alloc = std.testing.allocator;
+    const Case = struct { before: []const u8, shown: []const u8, after: []const u8, own: []const u8, cut: bool };
+    for ([_]Case{
+        .{ .before = "First.\nuser", .shown = "First.\nuser", .after = "Done.", .own = "First.\nuserDone.", .cut = false },
+        .{ .before = "First.\n\n\nus", .shown = "First.\n\n\nus", .after = "", .own = "First.\n\n\nus", .cut = false },
+        .{ .before = "First.\nuser\n", .shown = "First.\n", .after = frame_lines[0], .own = "First.\n", .cut = true },
+        .{ .before = "First.\n<", .shown = "First.\n<", .after = "b>", .own = "First.\n<b>", .cut = false },
+        .{ .before = "First.\nuser\nMonitor ev", .shown = "First.\n", .after = frame_lines[0]["Monitor ev".len..], .own = "First.\n", .cut = true },
+        .{ .before = "First.\n<fx-con", .shown = "First.\n", .after = context_line["<fx-con".len..] ++ "\n", .own = "First.\n", .cut = true },
+        .{ .before = "First.\nuser", .shown = "First.\nuser", .after = "\n" ++ frame_lines[0], .own = "First.\nuser", .cut = true },
+    }) |case| {
+        var filter: Filter = .{};
+        var out: std.ArrayList(u8) = try .initCapacity(alloc, 256);
+        defer out.deinit(alloc);
+        const sink: ListSink = .{ .list = &out };
+        filter.push(case.before, sink);
+        filter.toolStarted(sink);
+        filter.toolStarted(sink);
+        try std.testing.expectEqualStrings(case.shown, out.items);
+        filter.push(case.after, sink);
+        filter.finish(sink);
+        try std.testing.expectEqualStrings(case.own, out.items);
+        try std.testing.expectEqual(case.cut, filter.cut);
     }
 }
 
@@ -441,7 +503,11 @@ fn fuzzOwnText(_: void, smith: *std.testing.Smith) !void {
         const piece = if (smith.value(bool)) pieces[smith.index(pieces.len)] else raw[0..smith.slice(&raw)];
         try text.appendSlice(alloc, piece);
         filter.push(piece, sink);
-        if (smith.value(bool)) filter.partEnded();
+        switch (smith.index(3)) {
+            0 => {},
+            1 => filter.partEnded(),
+            else => filter.toolStarted(sink),
+        }
     }
     filter.finish(sink);
     // The whole text up to where the stream ended it is what the stream kept.
