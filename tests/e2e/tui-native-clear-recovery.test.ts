@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -716,6 +718,7 @@ describe("api key entry stays responsive on resize", () => {
     osc11LightReplyMark: () => number;
     cursorProbeCount: () => number;
     lastProbeAt: () => number;
+    markCpuBaseline: () => void;
     mark: () => number;
     rawFrom: (offset?: number) => string;
     visibleFrom: (offset?: number) => string;
@@ -730,6 +733,8 @@ describe("api key entry stays responsive on resize", () => {
       usedFallbackCtrlC: boolean;
       cpuMs: number | null;
       wallMs: number;
+      cpuDeltaMs: number | null;
+      wallDeltaMs: number;
       voluntaryCtx: number | null;
     }>;
     dispose: () => Promise<void>;
@@ -762,12 +767,92 @@ describe("api key entry stays responsive on resize", () => {
     return hasFull && !hasWrappedStub;
   }
 
+  const RUSAGE_INFO_V2 = 2;
+  const CPU_DELTA_MAX_MS = 250;
+  let cachedClkTck: number | null = null;
+  let cachedDarwinRusage:
+    | {
+        procPidRusage: (pid: number, flavor: number, buffer: number) => number;
+        numer: number;
+        denom: number;
+      }
+    | "unavailable"
+    | null = null;
+
+  function procClkTck(): number {
+    if (cachedClkTck !== null) return cachedClkTck;
+    try {
+      const raw = execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      const parsed = Number.parseInt(raw, 10);
+      cachedClkTck = Number.isFinite(parsed) && parsed > 0 ? parsed : 100;
+    } catch {
+      cachedClkTck = 100;
+    }
+    return cachedClkTck;
+  }
+
+  /// Reads cumulative user+system CPU time for `pid` in milliseconds without branching on
+  /// `process.platform` or invoking setuid `ps` (which fails under macOS sandbox-exec).
+  /// Uses `/proc/<pid>/stat` (typically 10 ms resolution) or `proc_pid_rusage` (< 1 us resolution).
+  function readProcessCpuMs(pid: number): number | null {
+    if (existsSync("/proc/self/stat")) {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const commEnd = stat.lastIndexOf(")");
+        if (commEnd < 0) return null;
+        const fields = stat.slice(commEnd + 2).split(" ");
+        const utime = Number.parseInt(fields[11] ?? "", 10);
+        const stime = Number.parseInt(fields[12] ?? "", 10);
+        if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+        return ((utime + stime) * 1_000) / procClkTck();
+      } catch {
+        return null;
+      }
+    }
+    // Note: on modern macOS libSystem.B.dylib lives in the dyld shared cache, so existsSync()
+    // returns false even though dlopen() succeeds (same pattern as tests/e2e/pty-session.ts).
+    if (cachedDarwinRusage === null) {
+      try {
+        const lib = dlopen("/usr/lib/libSystem.B.dylib", {
+          proc_pid_rusage: { args: [FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+          mach_timebase_info: { args: [FFIType.ptr], returns: FFIType.i32 },
+        }) as unknown as {
+          symbols: {
+            proc_pid_rusage: (pid: number, flavor: number, buffer: number) => number;
+            mach_timebase_info: (info: number) => number;
+          };
+        };
+        const tb = new Uint32Array(2);
+        cachedDarwinRusage =
+          lib.symbols.mach_timebase_info(ptr(tb)) === 0 && tb[1] !== 0
+            ? { procPidRusage: lib.symbols.proc_pid_rusage, numer: tb[0]!, denom: tb[1]! }
+            : "unavailable";
+      } catch {
+        cachedDarwinRusage = "unavailable";
+      }
+    }
+    if (cachedDarwinRusage !== "unavailable") {
+      const buf = new BigUint64Array(64);
+      if (cachedDarwinRusage.procPidRusage(pid, RUSAGE_INFO_V2, ptr(buf)) !== 0) return null;
+      // rusage_info_v2 layout: ri_uuid[16] (slots 0..1), ri_user_time (slot 2), ri_system_time (slot 3).
+      const ticks = Number(buf[2]! + buf[3]!);
+      return (ticks * cachedDarwinRusage.numer) / cachedDarwinRusage.denom / 1_000_000;
+    }
+    return null;
+  }
+
   function cpuWithinBudget(cpuMs: number | null, wallMs: number): boolean {
     if (cpuMs === null || wallMs <= 0) return false;
-    // Allow 300 ms multi-thread startup overhead plus 55% of wall time so slow/Debug CI runners do
-    // not flake on short (~300 ms) controls while a 100%-CPU busy-spin still fails (pin 8 ms idle
-    // wakeup budgets in Step 4 unit tests).
+    // Allow 300 ms multi-thread startup overhead plus 55% of wall time as a startup-inclusive
+    // sanity bound; tight post-startup spin rejection lives in `cpuDeltaWithinBudget`.
     return cpuMs < wallMs * 0.55 + 300;
+  }
+
+  function cpuDeltaWithinBudget(cpuDeltaMs: number | null, wallDeltaMs: number): boolean {
+    if (cpuDeltaMs === null || wallDeltaMs <= 0) return false;
+    // Reject any >= 250 ms post-startup CPU burn so a 400 ms 100%-CPU spin always fails, while
+    // keeping average post-startup utilization below 35% + 80 ms headroom.
+    return cpuDeltaMs < CPU_DELTA_MAX_MS && cpuDeltaMs < wallDeltaMs * 0.35 + 80;
   }
 
   function wakeupsWithinBudget(voluntaryCtx: number | null, wallMs: number): boolean {
@@ -775,28 +860,20 @@ describe("api key entry stays responsive on resize", () => {
     return voluntaryCtx < Math.max(5_000, (wallMs / 1_000) * 2_000);
   }
 
-  function parseShTimesChildCpuMs(path: string): number | null {
-    if (!existsSync(path)) return null;
-    const lines = readFileSync(path, "utf8")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    // POSIX `times` prints shell user/sys on line 1 and waited-for child user/sys on line 2.
-    const childLine = lines[1];
-    if (!childLine) return null;
-    const matches = Array.from(childLine.matchAll(/(\d+)m([\d.]+)s/g));
-    if (matches.length < 2) return null;
-    const toMs = (m: RegExpMatchArray) => (Number.parseInt(m[1]!, 10) * 60 + Number.parseFloat(m[2]!)) * 1_000;
-    return toMs(matches[0]!) + toMs(matches[1]!);
-  }
-
-  function cpuDiag(cpuMs: number | null, wallMs: number, voluntaryCtx: number | null = null): string {
+  function cpuDiag(
+    cpuMs: number | null,
+    wallMs: number,
+    cpuDeltaMs: number | null = null,
+    wallDeltaMs = 0,
+    voluntaryCtx: number | null = null,
+  ): string {
     const ratio = cpuMs !== null && wallMs > 0 ? (cpuMs / wallMs).toFixed(3) : "null";
-    return `cpuMs=${cpuMs?.toFixed(1) ?? "null"} wallMs=${wallMs} ratio=${ratio} voluntaryCtx=${voluntaryCtx ?? "n/a"}`;
+    const deltaRatio = cpuDeltaMs !== null && wallDeltaMs > 0 ? (cpuDeltaMs / wallDeltaMs).toFixed(3) : "null";
+    return `cpuDeltaMs=${cpuDeltaMs?.toFixed(1) ?? "null"}/${CPU_DELTA_MAX_MS} wallDeltaMs=${wallDeltaMs} deltaRatio=${deltaRatio} cpuMs=${cpuMs?.toFixed(1) ?? "null"} wallMs=${wallMs} ratio=${ratio} voluntaryCtx=${voluntaryCtx ?? "n/a"}`;
   }
 
   async function withApiKeyPty<T>(
-    opts: { withApiKey: boolean; traceScopes?: string; cols?: number; rows?: number },
+    opts: { withApiKey: boolean; traceScopes?: string; geminiValidateOk?: boolean; cols?: number; rows?: number },
     run: (pty: ApiKeyPty) => Promise<T>,
   ): Promise<T> {
     const home = createIsolatedTestHome();
@@ -807,6 +884,19 @@ describe("api key entry stays responsive on resize", () => {
     const tracePath = opts.traceScopes ? join(home, "trace.log") : null;
     const crashPath = join(fxHome, "diagnostics", "last-crash.jsonl");
     const gateway = startFakeGateway([]);
+    const geminiServer = opts.geminiValidateOk
+      ? Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch(req) {
+            const path = new URL(req.url).pathname;
+            if (path.startsWith("/v1beta/models")) {
+              return Response.json({ models: [{ name: "models/gemini-2.5-flash" }] });
+            }
+            return Response.json({ error: "not found" }, { status: 404 });
+          },
+        })
+      : null;
 
     let cols = opts.cols ?? 120;
     let rows = opts.rows ?? 36;
@@ -822,6 +912,8 @@ describe("api key entry stays responsive on resize", () => {
     let colorScheme: "dark" | "light" = "dark";
     let osc11LightReplyCount = 0;
     let osc11LightReplyAt = -1;
+    let cpuBaselineMs: number | null = null;
+    let wallBaselineMs: number | null = null;
     const decoder = new TextDecoder();
     const startedAt = Date.now();
     let waiters: Array<() => void> = [];
@@ -836,6 +928,7 @@ describe("api key entry stays responsive on resize", () => {
       FX_HOME: fxHome,
       TERM: "xterm-256color",
       ...fakeGatewayEnv(gateway),
+      ...(geminiServer ? { FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}` } : {}),
       ...(opts.withApiKey ? { AI_GATEWAY_API_KEY: "test-api-key" } : {}),
       ...(tracePath ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: opts.traceScopes } : {}),
     };
@@ -964,6 +1057,7 @@ describe("api key entry stays responsive on resize", () => {
       } catch {
         // Terminal already closed.
       }
+      geminiServer?.stop(true);
       gateway.stop();
       cleanupIsolatedTestHome(home);
     };
@@ -985,6 +1079,10 @@ describe("api key entry stays responsive on resize", () => {
       osc11LightReplyMark: () => osc11LightReplyAt,
       cursorProbeCount: () => probeCount,
       lastProbeAt: () => lastProbeAtMs,
+      markCpuBaseline: () => {
+        cpuBaselineMs = readProcessCpuMs(proc.pid);
+        wallBaselineMs = Date.now();
+      },
       mark: () => output.length,
       rawFrom: (offset = 0) => output.slice(offset),
       visibleFrom: (offset = 0) => withoutEscapes(output.slice(offset)),
@@ -1011,14 +1109,21 @@ describe("api key entry stays responsive on resize", () => {
             exited = await waitForFlag(() => proc.exitCode !== null || proc.signalCode !== null, EXIT_TIMEOUT_MS);
           }
         }
+        const now = Date.now();
         const usage = exited ? proc.resourceUsage() : null;
+        const cpuMs = usage ? Number(usage.cpuTime.total) / 1_000 : null;
+        const wallMs = now - startedAt;
+        const cpuDeltaMs = cpuMs !== null && cpuBaselineMs !== null ? Math.max(0, cpuMs - cpuBaselineMs) : null;
+        const wallDeltaMs = wallBaselineMs !== null ? Math.max(1, now - wallBaselineMs) : 0;
         return {
           exitCode: proc.exitCode,
           signalCode: proc.signalCode,
           crashExists: existsSync(crashPath),
           usedFallbackCtrlC,
-          cpuMs: usage ? Number(usage.cpuTime.total) / 1_000 : null,
-          wallMs: Date.now() - startedAt,
+          cpuMs,
+          wallMs,
+          cpuDeltaMs,
+          wallDeltaMs,
           voluntaryCtx: usage ? usage.contextSwitches.voluntary : null,
         };
       },
@@ -1048,9 +1153,16 @@ describe("api key entry stays responsive on resize", () => {
     );
   }
 
-  async function waitForApiKeyPrompt(pty: ApiKeyPty, mark: number, label = "api key prompt"): Promise<void> {
+  async function waitForApiKeyPrompt(
+    pty: ApiKeyPty,
+    mark: number,
+    label = "api key prompt",
+    requireEscHint = true,
+  ): Promise<void> {
     await pty.waitFor(
-      () => hasFrame(pty.rawFrom(mark), "Paste or type") && pty.visibleFrom(mark).includes("esc cancels"),
+      () =>
+        hasFrame(pty.rawFrom(mark), "Paste or type") &&
+        (!requireEscHint || pty.visibleFrom(mark).includes("esc cancels")),
       label,
       READY_TIMEOUT_MS,
     );
@@ -1095,7 +1207,7 @@ describe("api key entry stays responsive on resize", () => {
   }
 
   function assertExitClean(exit: Awaited<ReturnType<ApiKeyPty["quitAndAssertClean"]>>): void {
-    const diag = cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx);
+    const diag = cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx);
     expect(
       {
         crashExists: exit.crashExists,
@@ -1103,6 +1215,7 @@ describe("api key entry stays responsive on resize", () => {
         exitCode: exit.exitCode,
         usedFallbackCtrlC: exit.usedFallbackCtrlC,
         cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+        cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
         wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
       },
       diag,
@@ -1112,6 +1225,7 @@ describe("api key entry stays responsive on resize", () => {
       exitCode: 0,
       usedFallbackCtrlC: false,
       cpuOk: true,
+      cpuDeltaOk: true,
       wakeupsOk: true,
     });
   }
@@ -1121,6 +1235,7 @@ describe("api key entry stays responsive on resize", () => {
     async () => {
       await withApiKeyPty({ withApiKey: true }, async (pty) => {
         await pty.waitFor(() => hasFrame(pty.rawFrom(), "Run /help for commands"), "initial composer");
+        pty.markCpuBaseline();
 
         const openMark = pty.mark();
         pty.write("/login google api-key\r");
@@ -1158,6 +1273,7 @@ describe("api key entry stays responsive on resize", () => {
     async () => {
       await withApiKeyPty({ withApiKey: false }, async (pty) => {
         await waitForOnboardingPicker(pty);
+        pty.markCpuBaseline();
         await selectOnboardingGeminiKey(pty);
 
         expect(await waitForResizePainted(pty, 100, 30, READY_TIMEOUT_MS)).toBe(true);
@@ -1191,6 +1307,7 @@ describe("api key entry stays responsive on resize", () => {
     async () => {
       await withApiKeyPty({ withApiKey: true }, async (pty) => {
         await pty.waitFor(() => hasFrame(pty.rawFrom(), "Run /help for commands"), "initial composer");
+        pty.markCpuBaseline();
 
         const openMark = pty.mark();
         pty.write("/login google api-key\r");
@@ -1225,6 +1342,7 @@ describe("api key entry stays responsive on resize", () => {
             exitCode: exit.exitCode,
             usedFallbackCtrlC: exit.usedFallbackCtrlC,
             cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
             wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
             resizePainted,
             maskedVisible,
@@ -1234,13 +1352,14 @@ describe("api key entry stays responsive on resize", () => {
             mode2031Applied,
             themeVisible,
           },
-          cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx),
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx),
         ).toEqual({
           crashExists: false,
           signalCode: null,
           exitCode: 0,
           usedFallbackCtrlC: false,
           cpuOk: true,
+          cpuDeltaOk: true,
           wakeupsOk: true,
           resizePainted: true,
           maskedVisible: true,
@@ -1260,6 +1379,7 @@ describe("api key entry stays responsive on resize", () => {
     async () => {
       await withApiKeyPty({ withApiKey: false }, async (pty) => {
         await waitForOnboardingPicker(pty);
+        pty.markCpuBaseline();
         await selectOnboardingGeminiKey(pty);
 
         const openMark = pty.mark();
@@ -1305,6 +1425,7 @@ describe("api key entry stays responsive on resize", () => {
             exitCode: exit.exitCode,
             usedFallbackCtrlC: exit.usedFallbackCtrlC,
             cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
             wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
             resizePainted,
             maskedVisible,
@@ -1315,13 +1436,14 @@ describe("api key entry stays responsive on resize", () => {
             mode2031Applied,
             themeVisible,
           },
-          cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx),
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx),
         ).toEqual({
           crashExists: false,
           signalCode: null,
           exitCode: 0,
           usedFallbackCtrlC: false,
           cpuOk: true,
+          cpuDeltaOk: true,
           wakeupsOk: true,
           resizePainted: true,
           maskedVisible: true,
@@ -1341,10 +1463,10 @@ describe("api key entry stays responsive on resize", () => {
     const home = createIsolatedTestHome();
     mkdirSync(join(home, ".fx"), { recursive: true });
     const stderrPath = join(home, "stderr.log");
-    const timesPath = join(home, "times.log");
+    const pidPath = join(home, "fx.pid");
     const crashPath = join(home, ".fx", "diagnostics", "last-crash.jsonl");
     const gateway = startFakeGateway([]);
-    const wrapper = `${shellQuote(FX_BIN)}; rc=$?; times > ${shellQuote(timesPath)}; exit "$rc"`;
+    const wrapper = `echo $$ > ${shellQuote(pidPath)}; exec ${shellQuote(FX_BIN)}`;
     const startedAt = Date.now();
     try {
       session = await TmuxSession.create({
@@ -1365,10 +1487,16 @@ describe("api key entry stays responsive on resize", () => {
       });
       if (mode === "inline") {
         await session.waitForComposer(READY_TIMEOUT_MS);
+      } else {
+        await session.waitForText("esc to set up later", READY_TIMEOUT_MS);
+      }
+      const fxPid = existsSync(pidPath) ? Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10) : Number.NaN;
+      const cpuBaselineMs = Number.isFinite(fxPid) ? readProcessCpuMs(fxPid) : null;
+      const wallBaselineMs = Date.now();
+      if (mode === "inline") {
         await session.sendLiteral("/login google api-key");
         await session.sendKeys("Enter");
       } else {
-        await session.waitForText("esc to set up later", READY_TIMEOUT_MS);
         await session.sendKeys("Down");
         await session.waitForPane((pane) => pane.includes("› Sign in with Google"), READY_TIMEOUT_MS);
         await session.sendKeys("Down");
@@ -1430,12 +1558,15 @@ describe("api key entry stays responsive on resize", () => {
         .waitForPane((pane) => pane.includes("theme: geist"), PAINT_TIMEOUT_MS)
         .then(() => true, () => false);
 
+      const cpuMs = Number.isFinite(fxPid) ? readProcessCpuMs(fxPid) : null;
+      const wallDeltaMs = Math.max(1, Date.now() - wallBaselineMs);
+      const cpuDeltaMs = cpuMs !== null && cpuBaselineMs !== null ? Math.max(0, cpuMs - cpuBaselineMs) : null;
+
       await session.sendLiteral("/quit");
       await session.sendKeys("Enter");
       const exited = await waitForCondition(() => session!.paneStatus().dead, EXIT_TIMEOUT_MS);
       const status = exited ? session.paneStatus() : { dead: false, status: null };
       const wallMs = Date.now() - startedAt;
-      const cpuMs = parseShTimesChildCpuMs(timesPath);
 
       expect(
         {
@@ -1444,6 +1575,7 @@ describe("api key entry stays responsive on resize", () => {
           exited: status.dead,
           exitStatus: status.status,
           cpuOk: cpuWithinBudget(cpuMs, wallMs),
+          cpuDeltaOk: cpuDeltaWithinBudget(cpuDeltaMs, wallDeltaMs),
           ruleReflowed,
           maskedVisible,
           noPlaintextLeak,
@@ -1451,13 +1583,14 @@ describe("api key entry stays responsive on resize", () => {
           postEscTypedVisible,
           themeVisible,
         },
-        `${cpuDiag(cpuMs, wallMs)}\npane after resize+abc:\n${frozenPane}`,
+        `${cpuDiag(cpuMs, wallMs, cpuDeltaMs, wallDeltaMs)}\npane after resize+abc:\n${frozenPane}`,
       ).toEqual({
         crashExists: false,
         stderr: "",
         exited: true,
         exitStatus: 0,
         cpuOk: true,
+        cpuDeltaOk: true,
         ruleReflowed: true,
         maskedVisible: true,
         noPlaintextLeak: true,
@@ -1494,6 +1627,7 @@ describe("api key entry stays responsive on resize", () => {
     async () => {
       await withApiKeyPty({ withApiKey: false }, async (pty) => {
         await waitForOnboardingPicker(pty);
+        pty.markCpuBaseline();
         await selectOnboardingGeminiKey(pty);
 
         // Hold cursor-probe replies so Enter enters API-key entry while the resize probe is awaiting.
@@ -1556,6 +1690,7 @@ describe("api key entry stays responsive on resize", () => {
             exitCode: exit.exitCode,
             usedFallbackCtrlC: exit.usedFallbackCtrlC,
             cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
             wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
             promptVisible,
             maskedVisible,
@@ -1567,13 +1702,14 @@ describe("api key entry stays responsive on resize", () => {
             mode2031Applied,
             themeVisible,
           },
-          `enterDelayMs=${enterDelayMs} ${cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx)}`,
+          `enterDelayMs=${enterDelayMs} ${cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx)}`,
         ).toEqual({
           crashExists: false,
           signalCode: null,
           exitCode: 0,
           usedFallbackCtrlC: false,
           cpuOk: true,
+          cpuDeltaOk: true,
           wakeupsOk: true,
           promptVisible: true,
           maskedVisible: true,
@@ -1597,6 +1733,7 @@ describe("api key entry stays responsive on resize", () => {
       // opening the late window; synchronize on the native_clear trace line without using a sleep.
       await withApiKeyPty({ withApiKey: false, traceScopes: "native_clear" }, async (pty) => {
         await waitForOnboardingPicker(pty);
+        pty.markCpuBaseline();
 
         pty.answerCursorProbes = false;
         const probesBefore = pty.cursorProbeCount();
@@ -1678,6 +1815,7 @@ describe("api key entry stays responsive on resize", () => {
             exitCode: exit.exitCode,
             usedFallbackCtrlC: exit.usedFallbackCtrlC,
             cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
             wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
             maskedVisible,
             noPlaintextLeak,
@@ -1689,13 +1827,14 @@ describe("api key entry stays responsive on resize", () => {
             postTypeVisible,
             themeVisible,
           },
-          cpuDiag(exit.cpuMs, exit.wallMs, exit.voluntaryCtx),
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx),
         ).toEqual({
           crashExists: false,
           signalCode: null,
           exitCode: 0,
           usedFallbackCtrlC: false,
           cpuOk: true,
+          cpuDeltaOk: true,
           wakeupsOk: true,
           maskedVisible: true,
           noPlaintextLeak: true,
@@ -1705,6 +1844,197 @@ describe("api key entry stays responsive on resize", () => {
           ctrlOOpened: true,
           ctrlOClosed: true,
           postTypeVisible: true,
+          themeVisible: true,
+        });
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  async function runGoogleApiKeySaveTest(resizeWhileOpen: boolean): Promise<void> {
+    const keyPrefix = "fake-resize-save-";
+    const keySuffix = "token-99";
+    const fullKey = `${keyPrefix}${keySuffix}`;
+    await withApiKeyPty({ withApiKey: true, geminiValidateOk: true }, async (pty) => {
+      await pty.waitFor(() => hasFrame(pty.rawFrom(), "Run /help for commands"), "initial composer");
+      pty.markCpuBaseline();
+
+      const openMark = pty.mark();
+      pty.write("/login google api-key\r");
+      await waitForApiKeyPrompt(pty, openMark);
+
+      const prefixMark = pty.mark();
+      pty.write(keyPrefix);
+      await pty.waitFor(() => hasFrame(pty.rawFrom(prefixMark), "•".repeat(keyPrefix.length)), "initial masked dots");
+
+      const resizePainted = resizeWhileOpen ? await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS) : true;
+
+      const suffixMark = pty.mark();
+      pty.write(keySuffix);
+      const maskedAfterResize = await pty.waitForFlag(
+        () => hasFrame(pty.rawFrom(suffixMark), "•".repeat(keySuffix.length)),
+        PAINT_TIMEOUT_MS,
+      );
+
+      const enterMark = pty.mark();
+      pty.write("\r");
+      const savedNoticeVisible = await pty.waitForFlag(
+        () => hasFrame(pty.rawFrom(enterMark), "Gemini API key saved."),
+        READY_TIMEOUT_MS,
+      );
+      const switchedNoticeVisible = await pty.waitForFlag(
+        () => hasFrame(pty.rawFrom(enterMark), "Switched to Google"),
+        READY_TIMEOUT_MS,
+      );
+      const keyFilePath = join(pty.home, ".fx", "gemini-api-key");
+      const savedFileMatches = existsSync(keyFilePath) && readFileSync(keyFilePath, "utf8").trim() === fullKey;
+      const visibleSinceTyping = pty.visibleFrom(prefixMark);
+      const noPlaintextLeak =
+        !visibleSinceTyping.includes(fullKey) &&
+        !visibleSinceTyping.includes(keyPrefix) &&
+        !visibleSinceTyping.includes(keySuffix);
+
+      const postSaveResizePainted = await waitForResizePainted(pty, 90, 28, PAINT_TIMEOUT_MS);
+      const mode2031Applied = await checkMode2031Light(pty, PAINT_TIMEOUT_MS);
+
+      const themeMark = pty.mark();
+      pty.write("\x15/theme geist\r");
+      const themeVisible = await pty.waitForFlag(
+        () => hasFrame(pty.rawFrom(themeMark), "theme: geist"),
+        PAINT_TIMEOUT_MS,
+      );
+
+      const exit = await pty.quitAndAssertClean();
+      expect(
+        {
+          crashExists: exit.crashExists,
+          signalCode: exit.signalCode,
+          exitCode: exit.exitCode,
+          usedFallbackCtrlC: exit.usedFallbackCtrlC,
+          cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+          cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
+          wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+          resizePainted,
+          maskedAfterResize,
+          savedNoticeVisible,
+          switchedNoticeVisible,
+          savedFileMatches,
+          noPlaintextLeak,
+          postSaveResizePainted,
+          mode2031Applied,
+          themeVisible,
+        },
+        cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx),
+      ).toEqual({
+        crashExists: false,
+        signalCode: null,
+        exitCode: 0,
+        usedFallbackCtrlC: false,
+        cpuOk: true,
+        cpuDeltaOk: true,
+        wakeupsOk: true,
+        resizePainted: true,
+        maskedAfterResize: true,
+        savedNoticeVisible: true,
+        switchedNoticeVisible: true,
+        savedFileMatches: true,
+        noPlaintextLeak: true,
+        postSaveResizePainted: true,
+        mode2031Applied: true,
+        themeVisible: true,
+      });
+    });
+  }
+
+  test(
+    "control: /login google api-key saves key with Enter without resize, resizes, switches theme, and exits cleanly",
+    async () => {
+      await runGoogleApiKeySaveTest(false);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "saving key with Enter after resize during /login google api-key stays responsive and persists key",
+    async () => {
+      await runGoogleApiKeySaveTest(true);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "opening /login google api-key directly after dismissing onboarding stays responsive on resize",
+    async () => {
+      const probeToken = "fake-google-probe-77";
+      await withApiKeyPty({ withApiKey: false }, async (pty) => {
+        await waitForOnboardingPicker(pty);
+        pty.markCpuBaseline();
+
+        const dismissMark = pty.mark();
+        pty.write("\x1b");
+        await pty.waitFor(() => hasFrame(pty.rawFrom(dismissMark), "run /login"), "dismiss onboarding picker");
+
+        const openMark = pty.mark();
+        pty.write("/login google api-key\r");
+        await waitForApiKeyPrompt(pty, openMark, "unauthenticated /login google api-key prompt", false);
+
+        const resizePainted = await waitForResizePainted(pty, 100, 30, PAINT_TIMEOUT_MS);
+
+        const typeMark = pty.mark();
+        pty.write(probeToken);
+        const maskedVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(typeMark), "•".repeat(probeToken.length)),
+          PAINT_TIMEOUT_MS,
+        );
+        const noPlaintextLeak = !pty.visibleFrom(typeMark).includes(probeToken);
+
+        const escMark = pty.mark();
+        pty.write("\x1b");
+        const escPainted = await pty.waitForFlag(() => hasFrame(pty.rawFrom(escMark)), PAINT_TIMEOUT_MS);
+
+        const postEscResizePainted = await waitForResizePainted(pty, 90, 28, PAINT_TIMEOUT_MS);
+        const mode2031Applied = await checkMode2031Light(pty, PAINT_TIMEOUT_MS);
+
+        const themeMark = pty.mark();
+        pty.write("\x15/theme geist\r");
+        const themeVisible = await pty.waitForFlag(
+          () => hasFrame(pty.rawFrom(themeMark), "theme: geist"),
+          PAINT_TIMEOUT_MS,
+        );
+
+        const exit = await pty.quitAndAssertClean();
+        expect(
+          {
+            crashExists: exit.crashExists,
+            signalCode: exit.signalCode,
+            exitCode: exit.exitCode,
+            usedFallbackCtrlC: exit.usedFallbackCtrlC,
+            cpuOk: cpuWithinBudget(exit.cpuMs, exit.wallMs),
+            cpuDeltaOk: cpuDeltaWithinBudget(exit.cpuDeltaMs, exit.wallDeltaMs),
+            wakeupsOk: wakeupsWithinBudget(exit.voluntaryCtx, exit.wallMs),
+            resizePainted,
+            maskedVisible,
+            noPlaintextLeak,
+            escPainted,
+            postEscResizePainted,
+            mode2031Applied,
+            themeVisible,
+          },
+          cpuDiag(exit.cpuMs, exit.wallMs, exit.cpuDeltaMs, exit.wallDeltaMs, exit.voluntaryCtx),
+        ).toEqual({
+          crashExists: false,
+          signalCode: null,
+          exitCode: 0,
+          usedFallbackCtrlC: false,
+          cpuOk: true,
+          cpuDeltaOk: true,
+          wakeupsOk: true,
+          resizePainted: true,
+          maskedVisible: true,
+          noPlaintextLeak: true,
+          escPainted: true,
+          postEscResizePainted: true,
+          mode2031Applied: true,
           themeVisible: true,
         });
       });
