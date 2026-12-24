@@ -121,5 +121,5 @@
   { "file": "imitated-turn.test.ts", "weight": 5 },
   { "file": "imitated-turn-providers.test.ts", "weight": 2 },
   { "file": "tui-imitated-turn.test.ts", "weight": 14 },
-  { "file": "subagent-retry-budget.test.ts", "weight": 25 }
+  { "file": "subagent-retry-budget.test.ts", "weight": 45 }
 ]
