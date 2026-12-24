@@ -35,7 +35,7 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 
 const Allocator = std.mem.Allocator;
-const max_settings_bytes: usize = 64 * 1024;
+pub const max_settings_bytes: usize = 64 * 1024;
 pub const default_permission_mode: types.PermissionMode = .auto;
 
 pub const Paths = struct {
@@ -692,11 +692,15 @@ pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
 pub const DefaultProvider = enum { resolve, chosen_by_caller };
 
 fn resolve_provider_selection(settings: *Settings, default_provider: DefaultProvider) !void {
+    return resolveProviderSelectionWithEnv(settings, default_provider, providerEnvOverride());
+}
+
+fn resolveProviderSelectionWithEnv(settings: *Settings, default_provider: DefaultProvider, provider_env: ?[]const u8) !void {
     if (default_provider == .chosen_by_caller) {
         settings.provider = null;
         return;
     }
-    if (providerEnvOverride()) |raw| {
+    if (provider_env) |raw| {
         settings.provider = model_provider.parse(raw) orelse return error.InvalidProviderValue;
     }
     if (settings.provider) |provider| settings.provider = try provider.bind(settings.providers orelse .{});
@@ -1155,70 +1159,7 @@ pub fn loadMergedSettingsDetailedFor(
     }
 
     if (user_root) |parsed| {
-        if (parsed.value.object.contains("additional_directories")) {
-            try diagnostics.append(alloc, .{
-                .layer = .user,
-                .cause = .invalid_additional_directories,
-                .setting_key = try alloc.dupe(u8, "additional_directories"),
-            });
-        }
-        if (hasLegacyWorkspacePreferences(parsed.value)) {
-            try diagnostics.append(alloc, .{
-                .layer = .user,
-                .cause = .legacy_workspace_preferences,
-            });
-        }
-        try mergeDetailedSettingsLayer(
-            alloc,
-            &detailed_merge_state,
-            parsed.value,
-            .profile,
-            .user,
-            .user_global,
-            .user,
-        );
-    }
-
-    if (user_root) |parsed| {
-        const workspaces = parsed.value.object.get("workspaces");
-        if (workspaces) |workspaces_value| {
-            if (workspaces_value != .object) {
-                try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
-            } else if (workspaces_value.object.get(workspace_root)) |workspace_value| {
-                if (workspace_value != .object) {
-                    try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
-                } else {
-                    if (workspace_value.object.get("additional_directories")) |value| {
-                        const parsed_directories = parseAdditionalDirectories(
-                            alloc,
-                            workspace_root,
-                            value,
-                        ) catch |err| blk: {
-                            if (err == error.OutOfMemory) return err;
-                            try diagnostics.append(alloc, .{
-                                .layer = .user,
-                                .cause = .invalid_additional_directories,
-                                .setting_key = try alloc.dupe(u8, "additional_directories"),
-                            });
-                            break :blk null;
-                        };
-                        if (parsed_directories) |directories| {
-                            additional_directories = directories.canonical;
-                            additional_directory_sources = directories.sources;
-                        }
-                    }
-                    try mergeDetailedSettingsLayer(
-                        alloc,
-                        &detailed_merge_state,
-                        workspace_value,
-                        .profile,
-                        .user,
-                        .user_workspace,
-                        .local,
-                    );
-                }
-            }
-        }
+        try mergeUserProfileLayers(alloc, &detailed_merge_state, parsed.value, workspace_root, .{ .canonical = &additional_directories, .sources = &additional_directory_sources });
     }
 
     if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
@@ -1566,6 +1507,156 @@ const DetailedSettingsMergeState = struct {
     diagnostics: *std.ArrayList(ConfigDiagnostic),
     prompt_history_store_allowed: *bool,
 };
+
+const AdditionalDirectoriesOut = struct {
+    canonical: *?[][]u8,
+    sources: *?[][]u8,
+};
+
+fn mergeUserProfileLayers(alloc: Allocator, state: *const DetailedSettingsMergeState, root: std.json.Value, workspace_root: []const u8, extra_dirs: ?AdditionalDirectoriesOut) !void {
+    if (extra_dirs != null) {
+        if (root.object.contains("additional_directories")) {
+            const key = try alloc.dupe(u8, "additional_directories");
+            errdefer alloc.free(key);
+            try state.diagnostics.append(alloc, .{ .layer = .user, .cause = .invalid_additional_directories, .setting_key = key });
+        }
+        if (hasLegacyWorkspacePreferences(root)) {
+            try state.diagnostics.append(alloc, .{ .layer = .user, .cause = .legacy_workspace_preferences });
+        }
+    }
+    try mergeDetailedSettingsLayer(alloc, state, root, .profile, .user, .user_global, .user);
+
+    const workspaces_value = root.object.get("workspaces") orelse return;
+    if (workspaces_value != .object) {
+        try state.diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+        return;
+    }
+    const workspace_value = workspaces_value.object.get(workspace_root) orelse return;
+    if (workspace_value != .object) {
+        try state.diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+        return;
+    }
+    if (extra_dirs) |out| {
+        if (workspace_value.object.get("additional_directories")) |value| {
+            const parsed_directories = parseAdditionalDirectories(alloc, workspace_root, value) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                const key = try alloc.dupe(u8, "additional_directories");
+                errdefer alloc.free(key);
+                try state.diagnostics.append(alloc, .{ .layer = .user, .cause = .invalid_additional_directories, .setting_key = key });
+                break :blk null;
+            };
+            if (parsed_directories) |directories| {
+                out.canonical.* = directories.canonical;
+                out.sources.* = directories.sources;
+            }
+        }
+    }
+    try mergeDetailedSettingsLayer(alloc, state, workspace_value, .profile, .user, .user_workspace, .local);
+}
+
+/// Owned permission rules read from profile `settings.json`. Caller owns both fields.
+const ProfilePermissionSnapshot = struct {
+    effective: types.PermissionRuleSet = .{},
+    sources: PermissionSourceViews = .{},
+
+    pub fn deinit(self: *ProfilePermissionSnapshot, alloc: Allocator) void {
+        self.effective.deinit(alloc);
+        self.sources.deinit(alloc);
+        self.* = .{};
+    }
+};
+
+/// Outcome of reading profile permissions without modifying disk or active state.
+pub const ProfilePermissionLoad = union(enum) {
+    ok: ProfilePermissionSnapshot,
+    rejected: ConfigDiagnosticCause,
+
+    pub fn deinit(self: *ProfilePermissionLoad, alloc: Allocator) void {
+        switch (self.*) {
+            .ok => |*snapshot| snapshot.deinit(alloc),
+            .rejected => {},
+        }
+        self.* = undefined;
+    }
+};
+
+fn reject(cause: ConfigDiagnosticCause) ProfilePermissionLoad {
+    std.debug.assert((ConfigDiagnostic{ .layer = .user, .cause = cause }).ignoresFile());
+    return .{ .rejected = cause };
+}
+
+fn profileStoreErrorCause(err: anyerror) ConfigDiagnosticCause {
+    return if (err == error.StreamTooLong) .settings_too_large else diagnosticCauseForUserStoreError(err);
+}
+
+/// Parses profile `settings.json` bytes into owned permission rules without touching disk or `.fx.json`.
+pub fn parseProfilePermissions(alloc: Allocator, bytes: []const u8, workspace_root: []const u8, default_provider: DefaultProvider, provider_env: ?[]const u8) Allocator.Error!ProfilePermissionLoad {
+    if (bytes.len > max_settings_bytes) return reject(.settings_too_large);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else reject(.malformed_settings);
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return reject(.malformed_settings);
+
+    var settings: Settings = .{};
+    defer settings.deinit(alloc);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*d| d.deinit(alloc);
+        diagnostics.deinit(alloc);
+    }
+    var sources: ConfigSources = .{};
+    var layer_uses: LayerUses = .{};
+    var permission_sources: PermissionSourceViews = .{};
+    defer permission_sources.deinit(alloc);
+    var prompt_history_store_allowed = false;
+    const state: DetailedSettingsMergeState = .{
+        .settings = &settings,
+        .sources = &sources,
+        .layer_uses = &layer_uses,
+        .permission_sources = &permission_sources,
+        .diagnostics = &diagnostics,
+        .prompt_history_store_allowed = &prompt_history_store_allowed,
+    };
+
+    mergeUserProfileLayers(alloc, &state, parsed.value, workspace_root, null) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else reject(diagnosticCauseForParseError(err));
+    };
+    for (diagnostics.items) |d| switch (d.layer) {
+        .user => if (d.ignoresFile()) return reject(d.cause),
+        .project => return reject(.malformed_settings),
+    };
+    resolveProviderSelectionWithEnv(&settings, default_provider, provider_env) catch |err| return reject(diagnosticCauseForParseError(err));
+
+    var effective: types.PermissionRuleSet = .{};
+    if (settings.has_permission_rules) {
+        effective = settings.permission_rules;
+        settings.permission_rules = .{};
+        settings.has_permission_rules = false;
+    }
+    const owned_sources = permission_sources;
+    permission_sources = .{};
+    return .{ .ok = .{ .effective = effective, .sources = owned_sources } };
+}
+
+/// Reads profile `settings.json` strictly read-only without tightening modes, creating files, or reading `.fx.json`.
+pub fn loadProfilePermissionsReadOnly(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8, default_provider: DefaultProvider) Allocator.Error!ProfilePermissionLoad {
+    const home = home_dir orelse return .{ .ok = .{} };
+    var store = settings_store.Store.initFromHome(alloc, home, .read_only) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else reject(profileStoreErrorCause(err));
+    };
+    defer store.deinit(alloc);
+    var primary = store.loadPrimary(alloc) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else reject(profileStoreErrorCause(err));
+    };
+    defer primary.deinit(alloc);
+    return switch (primary) {
+        .absent => .{ .ok = .{} },
+        .invalid => reject(.malformed_settings),
+        .oversized => reject(.settings_too_large),
+        .valid => |bytes| parseProfilePermissions(alloc, bytes, workspace_root, default_provider, providerEnvOverride()),
+    };
+}
 
 fn mergeDetailedSettingsLayer(
     alloc: Allocator,
@@ -3186,7 +3277,9 @@ fn parsePermissionConfig(alloc: Allocator, value: std.json.Value) !types.Permiss
 
     switch (value) {
         .string => |action| {
-            try rules.append(alloc, try parsePermissionRuleFromParts(alloc, "*", "*", parsePermissionAction(action) orelse return error.InvalidPermissionAction));
+            const parsed = parsePermissionAction(action) orelse return error.InvalidPermissionAction;
+            try rules.ensureUnusedCapacity(alloc, 1);
+            rules.appendAssumeCapacity(try parsePermissionRuleFromParts(alloc, "*", "*", parsed));
         },
         .object => |permission_map| {
             var it = permission_map.iterator();
@@ -3196,14 +3289,18 @@ fn parsePermissionConfig(alloc: Allocator, value: std.json.Value) !types.Permiss
 
                 switch (entry.value_ptr.*) {
                     .string => |action| {
-                        try rules.append(alloc, try parsePermissionRuleFromParts(alloc, permission, "*", parsePermissionAction(action) orelse return error.InvalidPermissionAction));
+                        const parsed = parsePermissionAction(action) orelse return error.InvalidPermissionAction;
+                        try rules.ensureUnusedCapacity(alloc, 1);
+                        rules.appendAssumeCapacity(try parsePermissionRuleFromParts(alloc, permission, "*", parsed));
                     },
                     .object => |pattern_map| {
                         var pattern_it = pattern_map.iterator();
                         while (pattern_it.next()) |pattern_entry| {
                             if (pattern_entry.value_ptr.* != .string) return error.InvalidPermissionAction;
                             const pattern = std.mem.trim(u8, pattern_entry.key_ptr.*, " \t\r\n");
-                            try rules.append(alloc, try parsePermissionRuleFromParts(alloc, permission, pattern, parsePermissionAction(pattern_entry.value_ptr.*.string) orelse return error.InvalidPermissionAction));
+                            const parsed = parsePermissionAction(pattern_entry.value_ptr.*.string) orelse return error.InvalidPermissionAction;
+                            try rules.ensureUnusedCapacity(alloc, 1);
+                            rules.appendAssumeCapacity(try parsePermissionRuleFromParts(alloc, permission, pattern, parsed));
                         }
                     },
                     else => return error.InvalidPermissionRulesType,
@@ -7291,4 +7388,97 @@ test "stable refuses enabled profile hooks but dev can run them" {
         try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
         try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
     }
+}
+
+test "parseProfilePermissions checks size cap, provider selection, and store error mapping" {
+    const alloc = std.testing.allocator;
+    const prefix = "{\"permission\":{\"bash\":{\"echo ok\":\"allow\"}}}";
+    const exact = try alloc.alloc(u8, max_settings_bytes);
+    defer alloc.free(exact);
+    @memcpy(exact[0..prefix.len], prefix);
+    @memset(exact[prefix.len..], ' ');
+
+    var at_cap = try parseProfilePermissions(alloc, exact, "/w", .resolve, null);
+    defer at_cap.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), at_cap.ok.effective.rules.len);
+
+    const over = try alloc.alloc(u8, max_settings_bytes + 1);
+    defer alloc.free(over);
+    @memcpy(over[0..exact.len], exact);
+    over[max_settings_bytes] = '\n';
+    var past_cap = try parseProfilePermissions(alloc, over, "/w", .resolve, null);
+    defer past_cap.deinit(alloc);
+    try std.testing.expectEqual(ConfigDiagnosticCause.settings_too_large, past_cap.rejected);
+
+    const stale = "{\"provider\":\"no-such-provider\",\"permission\":{\"edit\":\"deny\"}}";
+    var rejected_stale = try parseProfilePermissions(alloc, stale, "/w", .resolve, null);
+    defer rejected_stale.deinit(alloc);
+    try std.testing.expectEqual(ConfigDiagnosticCause.malformed_settings, rejected_stale.rejected);
+
+    var chosen = try parseProfilePermissions(alloc, stale, "/w", .chosen_by_caller, "no-such-env");
+    defer chosen.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), chosen.ok.effective.rules.len);
+
+    var env_override = try parseProfilePermissions(alloc, stale, "/w", .resolve, "gateway");
+    defer env_override.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), env_override.ok.effective.rules.len);
+
+    var bad_env = try parseProfilePermissions(alloc, "{\"permission\":{}}", "/w", .resolve, "no-such-env");
+    defer bad_env.deinit(alloc);
+    try std.testing.expectEqual(ConfigDiagnosticCause.malformed_settings, bad_env.rejected);
+
+    try std.testing.expectEqual(ConfigDiagnosticCause.settings_too_large, profileStoreErrorCause(error.StreamTooLong));
+}
+
+test "parseProfilePermissions frees allocations on failure and propagates OutOfMemory" {
+    const sample =
+        \\{"permission":{"edit":"deny"},"workspaces":{"/w":{"permission":{"bash":{"echo ok":"allow"}}}}}
+    ;
+    const Check = struct {
+        fn run(alloc: Allocator, bytes: []const u8) !void {
+            var loaded = try parseProfilePermissions(alloc, bytes, "/w", .resolve, null);
+            defer loaded.deinit(alloc);
+            try std.testing.expect(loaded == .ok);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{sample});
+}
+
+test "loadProfilePermissionsReadOnly refuses loose permissions while loadMergedSettingsDetailedFromHome still tightens" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var no_home = try loadProfilePermissionsReadOnly(alloc, null, "/w", .resolve);
+    defer no_home.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), no_home.ok.effective.rules.len);
+
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o700), .{});
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission\":{\"bash\":{\"echo ok\":\"allow\"}}}");
+    try tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o664), .{});
+    const mode_before = (try tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;
+    if (mode_before & 0o022 == 0) return error.SkipZigTest;
+
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var ro = try loadProfilePermissionsReadOnly(alloc, home_root, workspace_root, .resolve);
+    defer ro.deinit(alloc);
+    try std.testing.expectEqual(ConfigDiagnosticCause.private_state_permissions_unsupported, ro.rejected);
+    try std.testing.expectEqual(mode_before, (try tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    const mode_after = (try tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;
+    try std.testing.expect(mode_after & 0o022 == 0);
+    var saw_tightened = false;
+    for (detailed.diagnostics) |d| {
+        if (d.layer == .user and d.cause == .private_state_permissions_tightened) saw_tightened = true;
+    }
+    try std.testing.expect(saw_tightened);
 }
