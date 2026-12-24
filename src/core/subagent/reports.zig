@@ -203,6 +203,10 @@ pub const Report = struct {
     /// Whether the child is idle once the report goes, so the report tells
     /// the parent to send it related work or close it.
     idle: bool = false,
+    /// The handle of the output's whole copy in the parent's session, when
+    /// the output is past the cap and the host saved it, so the parent can
+    /// read the part the cap leaves out with read_tool_result.
+    stored: ?[]const u8 = null,
 };
 
 const header = agent_frame.report_header;
@@ -257,7 +261,7 @@ pub fn messageText(alloc: Allocator, agent: []const u8, child_id: []const u8, te
 pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{OutOfMemory}![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    const output = try tool_result_limits.prepareModelOutput(scratch.allocator(), "subagent", report.output, max_output_bytes);
+    const output = try cappedOutput(scratch.allocator(), report, max_output_bytes);
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     // An allocating writer fails only when it cannot grow.
@@ -280,6 +284,24 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
     }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+/// The report's output as the parent reads it: whole when it fits under
+/// `max_output_bytes`, else cut. A cut output with a saved copy keeps its
+/// start and end and ends with the line that names the copy's handle; one
+/// with no copy keeps its start, as a tool result with no handle does.
+/// `arena` owns the result.
+fn cappedOutput(arena: Allocator, report: Report, max_output_bytes: usize) error{OutOfMemory}![]const u8 {
+    const handle = report.stored orelse
+        return tool_result_limits.prepareModelOutput(arena, "subagent", report.output, max_output_bytes);
+    const whole = try tool_result_limits.prepareSanitizedOutput(arena, report.output);
+    if (whole.len <= max_output_bytes) return whole;
+    const separator = "\n\n";
+    const line = try fmt_rt.allocPrint(arena, "The full answer is {d} bytes, saved in this session. Read the rest with read_tool_result, handle {s}.", .{ whole.len, handle });
+    if (line.len + separator.len >= max_output_bytes)
+        return tool_result_limits.prepareModelOutput(arena, "subagent", report.output, max_output_bytes);
+    const cut = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(arena, "subagent", whole, max_output_bytes - line.len - separator.len);
+    return std.mem.concat(arena, u8, &.{ cut.model_output, separator, line });
 }
 
 /// A report's `next` when its subagent is idle. Caller owns the result.
@@ -948,6 +970,49 @@ test "a report's output is capped like a tool result" {
     defer alloc.free(text);
     try std.testing.expect(text.len < 2048);
     try std.testing.expect(std.mem.find(u8, text, "tool result truncated for subagent") != null);
+}
+
+const ReportOutput = struct { output: []const u8 };
+
+/// The output a report's JSON line carries.
+fn parsedOutput(alloc: Allocator, text: []const u8) !std.json.Parsed(ReportOutput) {
+    return std.json.parseFromSlice(ReportOutput, alloc, text[header.len..], .{ .ignore_unknown_fields = true });
+}
+
+test "FXC-4565: a report past the cap with a saved copy keeps its start and end and names the copy's handle" {
+    const alloc = std.testing.allocator;
+    var long: [5000]u8 = @splat('x');
+    @memcpy(long[0..5], "START");
+    @memcpy(long[long.len - 3 ..], "END");
+    const handle = "result-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.txt";
+    const base: Report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .outcome = .completed, .output = &long, .stored = handle };
+
+    const text = try message(alloc, base, 1024);
+    defer alloc.free(text);
+    const parsed = try parsedOutput(alloc, text);
+    defer parsed.deinit();
+    const output = parsed.value.output;
+    try std.testing.expect(output.len <= 1024);
+    try std.testing.expect(std.mem.startsWith(u8, output, "START"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "xxEND\n\nThe full answer is 5000 bytes, saved in this session. Read the rest with read_tool_result, handle " ++ handle ++ "."));
+
+    // An output that fits is whole, with no handle line.
+    var short = base;
+    short.output = "START short END";
+    const whole = try message(alloc, short, 1024);
+    defer alloc.free(whole);
+    const whole_parsed = try parsedOutput(alloc, whole);
+    defer whole_parsed.deinit();
+    try std.testing.expectEqualStrings("START short END", whole_parsed.value.output);
+
+    // A cap too small for the line cuts the output as one with no copy.
+    const tiny = try message(alloc, base, 64);
+    defer alloc.free(tiny);
+    var no_copy = base;
+    no_copy.stored = null;
+    const tiny_no_copy = try message(alloc, no_copy, 64);
+    defer alloc.free(tiny_no_copy);
+    try std.testing.expectEqualStrings(tiny_no_copy, tiny);
 }
 
 const marked_spawn = "{\"fingerprint\":\"ab\",\"report\":\"final\"}";
