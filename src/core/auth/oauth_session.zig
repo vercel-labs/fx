@@ -5830,3 +5830,148 @@ test "openExistingPrivateDir strips sticky and setgid mode bits back to 0o700" {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), after.permissions.toMode() & 0o7777);
     }
 }
+
+const max_old_login_swap_fuzz_bytes = 512;
+
+fn fuzzOldLoginSwapDigest(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var raw_buf: [max_old_login_swap_fuzz_bytes]u8 = undefined;
+    const raw_len: usize = @intCast(smith.slice(&raw_buf));
+    const raw = raw_buf[0..raw_len];
+
+    // Parsing arbitrary fuzzed bytes as a v1 auth.json must either succeed with
+    // a freeable Session or return a structured error without panicking/leaking.
+    if (parse(alloc, raw)) |parsed| {
+        var owned = parsed;
+        defer owned.deinit(alloc);
+        _ = oldTokensDigest(owned);
+    } else |_| {}
+
+    if (raw.len < 6) return;
+    const flags = raw[0];
+    const body = raw[1..];
+    const a1_len = @min(@as(usize, body[0]) % 32, body.len - 1);
+    const rest1 = body[1..];
+    const at1 = rest1[0..@min(a1_len, rest1.len)];
+    const r1_off = at1.len;
+    if (r1_off >= rest1.len) return;
+    const r1_len = @as(usize, rest1[r1_off]) % 32;
+    const rest2 = rest1[r1_off + 1 ..];
+    const rt1 = rest2[0..@min(r1_len, rest2.len)];
+    const a2_off = rt1.len;
+    if (a2_off >= rest2.len) return;
+    const a2_len = @as(usize, rest2[a2_off]) % 32;
+    const rest3 = rest2[a2_off + 1 ..];
+    const at2 = rest3[0..@min(a2_len, rest3.len)];
+    const rt2 = rest3[at2.len..@min(at2.len + 32, rest3.len)];
+
+    const mk = struct {
+        fn build(at: []const u8, rt: []const u8, team: ?[]const u8, fx_acct: ?[]const u8) Session {
+            return .{
+                .issuer = @constCast("https://vercel.com"),
+                .client_id = @constCast("client"),
+                .access_token = @constCast(at),
+                .refresh_token = @constCast(rt),
+                .expires_at_ms = 1_900_000_000_000,
+                .scope = @constCast("openid"),
+                .token_type = @constCast("Bearer"),
+                .team_id = if (team) |t| @constCast(t) else null,
+                .fx_account = if (fx_acct) |a| @constCast(a) else null,
+            };
+        }
+    }.build;
+
+    const s1 = mk(at1, rt1, "team_1", null);
+    const s2_same = mk(at1, rt1, "team_1", null);
+    const s2 = mk(at2, rt2, if ((flags & 1) != 0) "team_2" else "team_1", if ((flags & 2) != 0) "acct_b" else null);
+    const d1 = oldTokensDigest(s1);
+    const d1_same = oldTokensDigest(s2_same);
+    try std.testing.expectEqual(d1, d1_same);
+    const same_tokens = std.mem.eql(u8, at1, at2) and std.mem.eql(u8, rt1, rt2);
+    const d2 = oldTokensDigest(s2);
+    try std.testing.expectEqual(same_tokens, std.mem.eql(u8, &d1, &d2));
+
+    // Check unlearned process_key swap detection under an isolated synthetic HOME.
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", "/tmp/fx-fuzz-old-login-home");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    forgetProcessOldLogin();
+    defer forgetProcessOldLogin();
+
+    try bindKey("team_1");
+    noteProcessOldTokens(s1);
+    noteProcessOldRecordTeam(OldLoginTeam.of(s1));
+    try std.testing.expect(processOldTokensMatch(s1));
+    try std.testing.expectEqual(same_tokens, processOldTokensMatch(s2));
+
+    // Unlearned _auth entry: any token change or raw team change must fail closed.
+    const raw_team_2 = OldLoginTeam.of(s2);
+    const duped = try dupeSessionForFuzz(alloc, s2);
+    const checked = checkOldRecordEntry(alloc, duped, null, raw_team_2);
+    switch (checked) {
+        .use, .learn => |owned| {
+            var tmp_owned = owned;
+            tmp_owned.deinit(alloc);
+            try std.testing.expect(same_tokens);
+            try std.testing.expect((flags & 1) == 0);
+        },
+        .changed, .verify, .none => {
+            if (same_tokens and (flags & 1) == 0 and (flags & 2) == 0) {
+                return error.TestUnexpectedResult;
+            }
+        },
+    }
+
+    // Own refresh updates digest so the same process continues using s2.
+    noteProcessOldTokens(s2);
+    try std.testing.expect(processOldTokensMatch(s2));
+    forgetProcessOldLogin();
+}
+
+fn dupeSessionForFuzz(alloc: Allocator, s: Session) !Session {
+    const iss = try alloc.dupe(u8, s.issuer);
+    errdefer alloc.free(iss);
+    const cid = try alloc.dupe(u8, s.client_id);
+    errdefer alloc.free(cid);
+    const access_token = try alloc.dupe(u8, s.access_token);
+    errdefer alloc.free(access_token);
+    const refresh_token = try alloc.dupe(u8, s.refresh_token);
+    errdefer alloc.free(refresh_token);
+    const scope = try alloc.dupe(u8, s.scope);
+    errdefer alloc.free(scope);
+    const token_type = try alloc.dupe(u8, s.token_type);
+    errdefer alloc.free(token_type);
+    const team_id = if (s.team_id) |t| try alloc.dupe(u8, t) else null;
+    errdefer if (team_id) |t| alloc.free(t);
+    const fx_account = if (s.fx_account) |a| try alloc.dupe(u8, a) else null;
+    return .{
+        .issuer = iss,
+        .client_id = cid,
+        .access_token = access_token,
+        .refresh_token = refresh_token,
+        .expires_at_ms = s.expires_at_ms,
+        .scope = scope,
+        .token_type = token_type,
+        .team_id = team_id,
+        .fx_account = fx_account,
+    };
+}
+
+test "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"c\",\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_at_ms\":1,\"scope\":\"openid\",\"token_type\":\"Bearer\",\"team_id\":\"team_1\"}",
+        "\x00\x01a\x02bc\x02ab\x01c",
+        "\x01\x03tok\x02rt\x03tokrt",
+        "\x02\x03tok\x02rt\x03tokrt",
+        "\x03\x03tok\x03rt1\x03tokrt2",
+    });
+    try std.testing.fuzz({}, fuzzOldLoginSwapDigest, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").old_login_swap_digest.*),
+    });
+}
+
+test "every saved input of the old_login_swap_digest fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").old_login_swap_digest, max_old_login_swap_fuzz_bytes);
+}

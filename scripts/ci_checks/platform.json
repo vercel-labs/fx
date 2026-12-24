@@ -2304,6 +2304,19 @@
       },
       "why": "Fuzz target oauth_reply_secrets covering src/core/auth/oauth.zig."
     },
+    "fuzz:old_login_swap_digest": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/old_login_swap_digest/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "old_login_swap_digest"
+      },
+      "why": "Fuzz target old_login_swap_digest covering src/core/auth/oauth_session.zig."
+    },
     "fuzz:out_of_credits": {
       "covers": [
         "src/core/shared/gateway_error_format.zig"

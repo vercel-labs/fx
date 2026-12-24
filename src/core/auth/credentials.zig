@@ -1308,9 +1308,23 @@ fn refreshFxLoginCredentialSteps(
     }
     const saved_expired = session.expired(io_mod.milliTimestamp());
     if (refreshed_at_ms == null and fxLoginNeedsRotation(mode, session.access_token, saved_expired)) {
+        const reverify_rotated = old_login.use == .verify and !old_login.learn;
+        if (reverify_rotated) {
+            // `checkOldLoginAccount` only checked the pre-rotation access token;
+            // drop any temporary `fx_account` before saving a rotated token from
+            // a previously unverified record, then verify the rotated token.
+            if (session.fx_account) |acct| {
+                alloc.free(acct);
+                session.fx_account = null;
+            }
+        }
         step.* = .issuer;
         try refreshFxSessionKeepingUserInfo(alloc, transport, &mutation, &session, &userinfo);
         refreshed_at_ms = io_mod.milliTimestamp();
+        if (reverify_rotated) {
+            step.* = .account;
+            try checkOldLoginAccount(alloc, transport, &mutation, &session, old_login);
+        }
     } else if (refreshed_at_ms == null and mode == .replace_rejected) {
         debug_trace.logf("auth", "fx login refresh skipped reason=saved_login_replaced", .{});
     }
