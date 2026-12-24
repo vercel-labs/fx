@@ -932,7 +932,18 @@ fn composeHintLayoutRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, layo
             try row.appendSlice(alloc, ui_render.reset_style);
             try row.appendSlice(alloc, if (is_key) ui_render.shortcut_key_style else ui_render.dim_style);
         }
-        try row_text.appendClipped(alloc, &row, segment.word, left);
+        const scroll_key_prefix_width: u16 = "pgup/".len;
+        if (std.mem.eql(u8, segment.word, "pgup/pgdn") and left >= scroll_key_prefix_width) {
+            try row.appendSlice(alloc, "pgup");
+            try row.appendSlice(alloc, ui_render.reset_style);
+            try row.appendSlice(alloc, ui_render.dim_style);
+            try row.append(alloc, '/');
+            try row.appendSlice(alloc, ui_render.reset_style);
+            try row.appendSlice(alloc, ui_render.shortcut_key_style);
+            try row_text.appendClipped(alloc, &row, "pgdn", left - scroll_key_prefix_width);
+        } else {
+            try row_text.appendClipped(alloc, &row, segment.word, left);
+        }
         left -= @intCast(@min(display_width.visibleWidth(segment.word), left));
     }
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -940,7 +951,7 @@ fn composeHintLayoutRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, layo
 }
 
 fn isMenuHintKey(word: []const u8) bool {
-    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n", "y" };
+    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n", "y", "pgup", "pgdn" };
     for (keys) |key| if (std.mem.eql(u8, key, word)) return true;
     return false;
 }

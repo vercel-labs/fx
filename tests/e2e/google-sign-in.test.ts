@@ -121,7 +121,7 @@ test("fileHolds gives up at its deadline when the text is only before fromByte",
   ]);
 }, 5_000);
 /** The full transcript's footer, which shows only while it covers the screen. */
-const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+const FULL_TRANSCRIPT_FOOTER = "esc close   pgup/pgdn scroll";
 const CLIENT_ID = "test-google-client-id";
 const CLIENT_SECRET = "test-google-client-secret";
 const REQUIRED_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";

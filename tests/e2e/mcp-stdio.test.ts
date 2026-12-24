@@ -6058,7 +6058,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await session.sendKeys("C-o");
         // The live row reads the same, so wait for the Ctrl+O view itself.
         await session.waitForPane(
-          (pane) => pane.includes("esc close · pgup/pgdn scroll") && pane.includes(`▪ Cancelled using ${TOOL_ROW}\n`),
+          (pane) => pane.includes("esc close   pgup/pgdn scroll") && pane.includes(`▪ Cancelled using ${TOOL_ROW}\n`),
           10_000,
         );
         await session.sendKeys("Escape");

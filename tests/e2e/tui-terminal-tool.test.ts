@@ -981,7 +981,7 @@ test.skipIf(!tmuxAvailable())(
       return grid;
     };
     await session.sendKeys("C-o");
-    await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+    await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
     let grid = await settledFullGrid();
     expect(fullObservedHeading(grid), grid.join("\n")).toBe(expectedHeading);
     expect(grid.join("\n")).toContain("action: interact");
@@ -995,7 +995,7 @@ test.skipIf(!tmuxAvailable())(
     // Closing Ctrl-O returns to the trailing main view and leaks none of the
     // full-detail rows into scrollback.
     await session.sendKeys("C-o");
-    await session.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("esc close   pgup/pgdn scroll"), TIMEOUT);
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("● Stopped echo, sleep · 3 calls ✓");
     expect(scrollback).not.toContain("FULL_LAUNCH_TAIL");

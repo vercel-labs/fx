@@ -3009,7 +3009,7 @@ test.skipIf(!tmuxAvailable())(
 
     // Ctrl+O still shows each message.
     await session.sendKeys("C-o");
-    await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+    await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
     let details = await session.capturePane();
     for (let page = 0; page < 12 && !notes.every((note) => details.includes(note)); page += 1) {
       await session.sendKeys("PPage");
@@ -3066,7 +3066,7 @@ async function landerWaitStory(prompt: string, calls: Array<() => Response>) {
   expect(waitsBegun()).toBe(3);
 
   await session.sendKeys("C-o");
-  await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+  await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
   let fullTranscript = await session.capturePane();
   for (let page = 0; page < 12 && !LANDER_NOTES.every((note) => fullTranscript.includes(note)); page += 1) {
     await session.sendKeys("PPage");
@@ -3156,7 +3156,7 @@ test.skipIf(!tmuxAvailable())(
     const toolLines = (pane: string) => paneLines(pane).filter((line) => /^(●|├|└|▪) /.test(line));
     const fullTranscriptOf = async (active: TmuxSession) => {
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       let text = await active.capturePane();
       for (let page = 0; page < 12 && !text.includes("Cancelled lander"); page += 1) {
         await active.sendKeys("PPage");

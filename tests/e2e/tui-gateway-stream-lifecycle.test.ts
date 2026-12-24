@@ -5435,7 +5435,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const last = frames[frames.length - 1];
       expect(last).toEqual(["● Checked subagents"]);
       await session!.sendKeys("C-o");
-      const full = await session!.waitForAllText(["esc close · pgup/pgdn scroll", finalSentinel], TIMEOUT);
+      const full = await session!.waitForAllText(["esc close   pgup/pgdn scroll", finalSentinel], TIMEOUT);
       expect(countOccurrences(full, "● checked subagents")).toBe(2);
       await session!.sendKeys("C-o");
       await session!.waitForComposer(TIMEOUT);
@@ -6507,9 +6507,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).not.toContain("Pending read");
       expect(scrollback).toContain(finalText);
       await session!.sendKeys("C-o");
-      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read after.txt", "recovered on try 11"], TIMEOUT);
+      await session!.waitForAllText(["esc close   pgup/pgdn scroll", "● Read after.txt", "recovered on try 11"], TIMEOUT);
       await session!.sendKeys("PageUp");
-      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read before.txt", "retrying (try 2)"], TIMEOUT);
+      await session!.waitForAllText(["esc close   pgup/pgdn scroll", "● Read before.txt", "retrying (try 2)"], TIMEOUT);
       await session!.sendKeys("C-o");
       await session!.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -10819,7 +10819,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).not.toContain("Preparing to read");
       expect(scrollback).not.toContain("Pending read");
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "● Read one.txt", "● Read two.txt"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close   pgup/pgdn scroll", "● Read one.txt", "● Read two.txt"], TIMEOUT);
       expect(full).toContain("● Read one.txt");
       expect(full).toContain("● Read two.txt");
       await session.sendKeys("C-o");
@@ -11038,7 +11038,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The full paths can wrap or truncate. Check each result by its content.
       await session.resizeWindow(160, 95);
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close   pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
       expect(countOccurrences(full, "● Read more output from ")).toBe(2);
       expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
       await session.sendKeys("C-o");
@@ -12653,7 +12653,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(narrow).toContain("Started checker");
         await session.resizeWindow(110, 35);
         await session.sendKeys("C-o");
-        await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+        await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
         let details = await session.capturePane();
         for (let page = 0; page < 12 && !(details.includes("CHILD_ROW_REPLY_0") && details.includes("Check one-off cleanup")); page += 1) {
           await session.sendKeys("PPage");

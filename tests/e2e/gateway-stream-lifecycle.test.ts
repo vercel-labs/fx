@@ -3028,7 +3028,7 @@ describe("gateway stream lifecycle", () => {
         expect(full).not.toContain("[context]");
         const fullGrid = await tui.capturePaneGrid();
         const fullNavigationRow = fullGrid.findIndex((row) =>
-          row.includes("esc close · pgup/pgdn scroll")
+          row.includes("esc close   pgup/pgdn scroll")
         );
         expect(fullNavigationRow).toBeGreaterThan(0);
         expect(fullGrid[fullNavigationRow - 1]!.trim()).toBe("");

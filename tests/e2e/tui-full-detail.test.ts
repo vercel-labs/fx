@@ -16,7 +16,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
 const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
-const HINT = "esc close · pgup/pgdn scroll";
+const HINT = "esc close   pgup/pgdn scroll";
 // Ctrl+O names a model without its provider: openai/gpt-5 reads gpt-5.
 const MODEL = FAKE_GATEWAY_MODEL.slice(FAKE_GATEWAY_MODEL.lastIndexOf("/") + 1);
 
@@ -817,7 +817,7 @@ describe("Ctrl+O full detail", () => {
       expect(first, rows.join("\n")).toBeGreaterThanOrEqual(0);
       expect(last, rows.join("\n")).toBeGreaterThan(first);
       // Below the turn's totals only blank rows, then the hint.
-      const hint = rows.indexOf("  esc close · pgup/pgdn scroll");
+      const hint = rows.indexOf("  esc close   pgup/pgdn scroll");
       expect(hint, rows.join("\n")).toBeGreaterThan(last);
       expect(rows.slice(last + 1, hint).every((row) => row.trim() === "")).toBe(true);
       // Times and durations change from run to run; everything else is exact.

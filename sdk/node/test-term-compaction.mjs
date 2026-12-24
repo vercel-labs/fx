@@ -255,7 +255,7 @@ async function runScenario(name) {
     assert.equal(compactedLines(grid(active.terminal)), compacted, "one compacted line for each successful compaction");
     assert(!forbidden.test(withoutCompactedLines(grid(active.terminal))), "compaction output leaked into inline scrollback");
     active.runtime.write("\x0f");
-    await waitFor(() => active.terminal.buffer.active.type === "alternate" && grid(active.terminal).includes("esc close · pgup/pgdn scroll"), "full transcript");
+    await waitFor(() => active.terminal.buffer.active.type === "alternate" && grid(active.terminal).includes("esc close   pgup/pgdn scroll"), "full transcript");
     // Ctrl+O shows one page, which may not reach the line.
     assert(compactedLines(grid(active.terminal)) <= compacted, "at most one compacted line for each successful compaction in Ctrl+O");
     assert(!forbidden.test(withoutCompactedLines(withoutCompactionCallLines(grid(active.terminal)))), "compaction output leaked into Ctrl+O");
@@ -336,7 +336,7 @@ async function runScenario(name) {
       phase = "reopen";
       await start(["--resume", sessionId]);
       active.runtime.write("\x0f");
-      await waitFor(() => active.terminal.buffer.active.type === "alternate" && grid(active.terminal).includes("esc close · pgup/pgdn scroll"), "reopened full transcript");
+      await waitFor(() => active.terminal.buffer.active.type === "alternate" && grid(active.terminal).includes("esc close   pgup/pgdn scroll"), "reopened full transcript");
       active.runtime.write("\x1b[F");
       await waitFor(() => grid(active.terminal).includes(cancelledPrompt), "replayed interrupted prompt");
       assert(!/cancelled|compaction|HOST_INTERNAL_HANDOFF_268a/i.test(withoutCompactionCallLines(grid(active.terminal))), "compaction cancellation must replay silently");

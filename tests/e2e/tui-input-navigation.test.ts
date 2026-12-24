@@ -989,7 +989,7 @@ tmuxTest(
     await typeLiteral(active, draft);
     await waitForActiveFooter(active, (footer) => footer === `┃ ${draft}`);
 
-    const fullFooter = "esc close · pgup/pgdn scroll";
+    const fullFooter = "esc close   pgup/pgdn scroll";
     const response = "history prompt complete";
     const openRetainedTranscript = async () => {
       await active.sendKeys("C-o");
@@ -1086,7 +1086,7 @@ tmuxTest(
     expect(inline).not.toMatch(callLine);
 
     await active.sendKeys("C-o");
-    await active.waitForText("esc close · pgup/pgdn scroll", READY_TIMEOUT);
+    await active.waitForText("esc close   pgup/pgdn scroll", READY_TIMEOUT);
     // The session's assembly opens the full transcript.
     let top = await active.capturePane();
     for (let page = 0; page < 10 && !top.includes("session: provider:"); page += 1) {

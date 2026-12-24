@@ -1436,7 +1436,7 @@ test("wrapped semantic rows join descriptions across full-transcript pages", () 
     "  ├───────────┼────────┼─────────────────┤",
     `  │ VS15      │ ${vs15.symbol}      │ Text            │`,
     "",
-    "  esc close · pgup/pgdn scroll",
+    "  esc close   pgup/pgdn scroll",
     "",
     "  │           │        │ presentation    │",
     "  ├───────────┼────────┼─────────────────┤",
@@ -1599,7 +1599,7 @@ test.skipIf(!tmuxAvailable())(
         expectInternal(resumed);
 
         await active.sendKeys("C-o");
-        await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+        await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
         const full = await collectFullTranscriptPages(active, 40);
         expect(full).toContain("ARCHIVED_VISIBLE_REPLY");
         expect(full).toContain("VISIBLE_TOOL_RESULT");
@@ -1704,7 +1704,7 @@ test.skipIf(!tmuxAvailable())(
         await active.sendKeys("C-o");
         const full = await active.waitForPane(
           (pane) =>
-            pane.includes("esc close · pgup/pgdn scroll") &&
+            pane.includes("esc close   pgup/pgdn scroll") &&
             /Turn · .*\(↑\d+ ↓5\)/.test(pane),
           TIMEOUT,
         );
@@ -2133,7 +2133,7 @@ printf '${trailingMarker}   '
         .toBe(false);
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendHexBytes(
         Array.from({ length: 80 }, () => ["1b", "5b", "36", "7e"]).flat(),
       );
@@ -2198,7 +2198,7 @@ printf '${trailingMarker}   '
       });
       await active.waitForText(doneMarker, TIMEOUT);
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendHexBytes(
         Array.from({ length: 80 }, () => ["1b", "5b", "36", "7e"]).flat(),
       );
@@ -2780,7 +2780,7 @@ test.skipIf(!tmuxAvailable())(
       const compactGrid = await active.capturePaneGrid();
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const expandedAtTail = await active.waitForText(tailMarker, TIMEOUT);
       expect(expandedAtTail).toContain(tailMarker);
       expect(expandedAtTail).not.toContain("FULL_CTRL_O_LINE_0001");
@@ -2821,7 +2821,7 @@ test.skipIf(!tmuxAvailable())(
       const full = await active.capturePane();
       expect(full).toContain(tailMarker);
       expect(full).not.toContain("lines more (ctrl+o");
-      expect(full).toContain("esc close · pgup/pgdn scroll");
+      expect(full).toContain("esc close   pgup/pgdn scroll");
 
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
       const afterPageUp = await active.waitForPane(
@@ -3307,7 +3307,7 @@ while :; do :; done
       expect(replayBytes.byteLength).toBeGreaterThan(1024 * 1024);
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", timeout);
+      await active.waitForText("esc close   pgup/pgdn scroll", timeout);
       await active.waitForText(tailMarker, timeout);
       writeFileSync(ctrlOPath, await active.capturePane());
       await active.sendKeys("C-o");
@@ -4018,7 +4018,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendHexBytes(["18"]);
       await active.sendHexBytes(["1b", "5b", "31", "32", "30", "3b", "35", "75"]);
       await active.sendLiteralText(fullViewDraft);
@@ -4026,7 +4026,7 @@ test.skipIf(!tmuxAvailable())(
       const fullView = await active.capturePane();
       expect(fullView).toContain(firstDone);
       expect(fullView).not.toContain(fullViewDraft);
-      expect(fullView).toContain("esc close · pgup/pgdn scroll");
+      expect(fullView).toContain("esc close   pgup/pgdn scroll");
       await active.sendKeys("Escape");
       await active.waitForText(fullViewDraft, TIMEOUT);
       await active.sendKeys("Enter");
@@ -4100,7 +4100,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Running printf, sleep", TIMEOUT);
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
       const leaveAlternate = Buffer.from("\x1b[?1049l");
       const tapeBeforeCancel = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -4257,18 +4257,18 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(stressBytes);
       await Bun.sleep(250);
       const inlineAfterWheel = (await active.capturePaneGrid()).join("\n");
-      expect(inlineAfterWheel).not.toContain("esc close · pgup/pgdn scroll");
+      expect(inlineAfterWheel).not.toContain("esc close   pgup/pgdn scroll");
       expect((await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       expect(readFileSync(tracePath, "utf8")).not.toContain(
         "depth_transition from=inline to=full",
       );
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("Left");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("Right");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       // fx records a write after the terminal takes it, so the check waits
       // for the view's enter and its footer.
       const viewerOpen = await writtenBytesHolding(tapePath, "Ctrl-O's view and its footer", (bytes) => {
@@ -4295,7 +4295,7 @@ test.skipIf(!tmuxAvailable())(
         "viewer page trace",
       );
       const readingBefore = await active.capturePaneGrid();
-      expect(readingBefore.join("\n")).toContain("esc close · pgup/pgdn scroll");
+      expect(readingBefore.join("\n")).toContain("esc close   pgup/pgdn scroll");
       expect(readingBefore.join("\n")).toMatch(
         new RegExp(`^ {4}${lineMarker} \\d{3}`, "m"),
       );
@@ -4326,7 +4326,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("Escape");
       await active.waitForPane(
-        (pane) => pane.includes(doneMarker) && !pane.includes("esc close · pgup/pgdn scroll") && turnSettled(pane),
+        (pane) => pane.includes(doneMarker) && !pane.includes("esc close   pgup/pgdn scroll") && turnSettled(pane),
         TIMEOUT,
       );
       const scrollback = await waitForScrollback(active, doneMarker);
@@ -4711,7 +4711,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd(doneMarker, TIMEOUT);
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       for (let index = 0; index < 12; index += 1) {
         await active.sendHexBytes(["1b", "5b", "3c", "36", "35", "3b", "31", "3b", "31", "4d"]);
       }
@@ -4775,11 +4775,11 @@ test.skipIf(!tmuxAvailable())(
           const historyBefore = await active.captureFullScrollback();
 
           await active.sendKeys("C-o");
-          await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+          await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
           if (width === 120) {
             await active.resizeWindow(88, 24, 500);
             await active.sendKeys("Escape C-o");
-            await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+            await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
           }
           await active.sendKeys("Escape");
           const restored = await active.waitForStableGrid(
@@ -4865,7 +4865,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-o");
       await active.waitForText("READ_RESULT_MARKER", TIMEOUT);
       const full = await active.capturePane();
-      expect(full).toContain("esc close · pgup/pgdn scroll");
+      expect(full).toContain("esc close   pgup/pgdn scroll");
       expect(full).toContain("READ_RESULT_MARKER");
       expect(full).not.toContain("<path>");
       expect(full).not.toContain("<content>");
@@ -4929,7 +4929,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("LIST_FULL_DETAIL_MARKER", TIMEOUT);
       const firstDetail = await active.capturePane();
       expect(firstDetail).toContain("LIST_FULL_DETAIL_MARKER");
-      expect(firstDetail).toContain("esc close · pgup/pgdn scroll");
+      expect(firstDetail).toContain("esc close   pgup/pgdn scroll");
       expect(firstDetail).not.toMatch(/^\s*input\s*$/m);
 
       await active.waitForText("READ_FULL_DETAIL_MARKER", TIMEOUT);
@@ -5292,7 +5292,7 @@ test.skipIf(!tmuxAvailable())(
       await waitForScrollback(active, "CTRL_O_SCROLLBACK_BULLET_004");
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", actionTimeout);
+      await active.waitForText("esc close   pgup/pgdn scroll", actionTimeout);
       await active.sendHexBytes(
         Array.from({ length: 20 }, () => ["1b", "5b", "36", "7e"]).flat(),
       );
@@ -5513,7 +5513,7 @@ test.skipIf(!tmuxAvailable())(
         async () => alternateDepthAt(await tapeText()) === 1,
         "Ctrl-O to enter the alternate screen",
       );
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendHexBytes(["1b", "5b", "36", "7e"]);
       const tailViewport = await active.waitForText(streamGate, TIMEOUT);
       expect(tailViewport).toContain(streamGate);
@@ -5570,7 +5570,7 @@ test.skipIf(!tmuxAvailable())(
         async () => alternateDepthAt(await tapeText()) === 1,
         "the repeated Ctrl-O entry",
       );
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("C-o");
       await waitForCondition(
         async () => alternateDepthAt(await tapeText()) === 0,
@@ -7162,7 +7162,7 @@ test.skipIf(!tmuxAvailable())(
       expectExpandedCodeColors(await active.captureFullScrollbackEscapes());
       await active.resizeWindow(42, 32);
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const narrowFullTranscript = await collectFullTranscriptPages(active);
       expectSemanticTableRows(narrowFullTranscript, "tmux");
       expectAlignedWrappedSemanticTable(narrowFullTranscript, "tmux");
@@ -7207,7 +7207,7 @@ test.skipIf(!tmuxAvailable())(
       expectInferredTypeScriptColors(await active.captureFullScrollbackEscapes());
       expectExpandedCodeColors(await active.captureFullScrollbackEscapes());
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const resumedFullTranscript = await collectFullTranscriptPages(active);
       expectRenderedMarkdown(resumedFullTranscript, "tmux");
       expectInferredTypeScriptCodeBlock(resumedFullTranscript);
@@ -7299,7 +7299,7 @@ test.skipIf(!tmuxAvailable())(
         expectNoRawToolReplay(resumedToolScrollback);
         if (index === 0) {
           await active.sendKeys("C-o");
-          await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+          await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
           await active.waitForText(toolWorkspaceMarker, TIMEOUT);
           const full = await active.capturePane();
           expect(full).toContain("Ran pwd");
@@ -13929,7 +13929,7 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed).not.toContain("RESUMED_SECOND_FILE_LINE_001");
 
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendHexBytes(
         Array.from({ length: 10 }, () => ["1b", "5b", "36", "7e"]).flat(),
       );
@@ -14054,7 +14054,7 @@ test.skipIf(!tmuxAvailable())(
         expect(resumed).not.toContain("SPILLED_DIFF_LINE_001_");
 
         await active.sendKeys("C-o");
-        await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+        await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
         await active.waitForText("SPILLED_DIFF_LINE_400", TIMEOUT);
         const full = await active.capturePane();
         expect(full).toContain("SPILLED_DIFF_LINE_400");
@@ -14142,7 +14142,7 @@ printf '${stdoutTail2}\\n'
 
     async function expectRestoredViewerOutput(session: TmuxSession): Promise<void> {
       await session.sendKeys("C-o");
-      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await session.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const tail = await session.capturePane();
       expect(tail).toContain(stdoutTail2);
       expect(tail).not.toContain(firstMarker);
@@ -15232,7 +15232,7 @@ test.skipIf(!tmuxAvailable())(
       expect(resumedGateway.requests).toHaveLength(0);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
       await active.sendKeys("C-o");
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       const fullTranscript = stripAnsi(await active.capturePane());
       expect(fullTranscript).toContain("Cancelled ./z.sh");
       expect(fullTranscript).not.toContain('"command":"./z.sh"');
@@ -15587,7 +15587,7 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed).toEqual(["▪ Cancelled · What can fx do differently?"]);
       // Ctrl+O shows no line of the call's own, and no raw arguments.
       await active.sendKeys("C-o");
-      const full = stripAnsi(await active.waitForText("esc close · pgup/pgdn scroll", timeout));
+      const full = stripAnsi(await active.waitForText("esc close   pgup/pgdn scroll", timeout));
       expect(full).not.toContain("questions:");
       expect(full).not.toContain("Cancelled  ·");
       await active.sendKeys("Escape");
@@ -15754,7 +15754,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["0f"]);
-      await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("Home");
       const pane = await active.waitForText("EARLIER_VISIBLE_RESPONSE", 5_000);
       expect(pane).toContain("Earlier visible request");
@@ -15803,7 +15803,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(tail, TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["0f"]);
-      await active.waitForPane((pane) => pane.includes("esc close · pgup/pgdn scroll") && pane.includes(tail), TIMEOUT);
+      await active.waitForPane((pane) => pane.includes("esc close   pgup/pgdn scroll") && pane.includes(tail), TIMEOUT);
       // The full result is the blob its `artifact_ref` names; hide it.
       const sessionId = sessionIdFromHome(home);
       const ref = savedItems(home, sessionId).find((item) => item.tool_result)!.tool_result.artifact_ref as string;
@@ -15813,7 +15813,7 @@ test.skipIf(!tmuxAvailable())(
       const recovered = await active.waitForPane((pane) =>
         pane.includes("Full saved result unavailable.") && pane.includes(tail),
       TIMEOUT);
-      expect(recovered).toContain("esc close · pgup/pgdn scroll");
+      expect(recovered).toContain("esc close   pgup/pgdn scroll");
       expect(active.isPaneAlive()).toBe(true);
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -15887,7 +15887,7 @@ for (const inspectDetails of [false, true]) {
         await assertHistory();
         if (inspectDetails) {
           await active.sendKeys("C-o");
-          await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+          await active.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
           await active.sendKeys("PPage");
           await active.resizeWindow(60, 18);
           await Bun.sleep(350);
@@ -15895,7 +15895,7 @@ for (const inspectDetails of [false, true]) {
           await active.resizeWindow(88, 24);
           await Bun.sleep(350);
           await active.sendKeys("Escape");
-          await active.waitForPane(pane => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
+          await active.waitForPane(pane => !pane.includes("esc close   pgup/pgdn scroll"), TIMEOUT);
           await active.waitForComposer(TIMEOUT);
         }
         await prompt("In one sentence, confirm which file you created. Do not use tools.");
@@ -17177,7 +17177,7 @@ test.skipIf(!tmuxAvailable())(
 
 const NORMAL_TTY_FLAGS = ["isig", "icanon", "echo"];
 const CLOSE_RECORDED_MARK = "fx-close-recorded";
-const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+const FULL_TRANSCRIPT_FOOTER = "esc close   pgup/pgdn scroll";
 
 /// The flags of `stty -a` that are on. A raw tty has them off.
 function enabledTtyFlags(sttyOutput: string): string[] {
@@ -19701,7 +19701,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       sliceBytes: DRAIN_MID_SLICE_BYTES,
       duringDrain: async (terminal, committed) => {
         await terminal.sendKeys("C-o");
-        await terminal.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+        await terminal.waitForText("esc close   pgup/pgdn scroll", TIMEOUT);
         await terminal.sendKeys("C-o");
         await terminal.waitForComposer(TIMEOUT);
         expect(committed()).toBe(false);

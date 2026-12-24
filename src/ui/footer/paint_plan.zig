@@ -1153,31 +1153,34 @@ fn composeTranscriptViewerFooterFrame(
     var frame = footer_viewport.ComposedFooterFrame{};
     errdefer frame.deinit(alloc);
     const width = shell.layout.cols;
-    const navigation = switch (input.ctx.transcript_depth) {
-        .full => if (shell.transcript_archive_failed)
-            "couldn't load older history · pgup to retry · esc close"
-        else if (shell.transcript_archive_damaged)
-            // fx doctor names the session and the command that copies its
-            // good turns; the scroll hint goes, as for a failed read, so it
-            // fits 80 columns.
-            "part of older history couldn't be read · " ++ doctor_areas.Area.command(.sessions) ++ " · esc close"
-        else
-            "esc close · pgup/pgdn scroll",
-        .inline_mode => unreachable,
-    };
+    const special_hint: ?[]const u8 = if (input.ctx.ctrl_c_pending)
+        "press ctrl+c again to exit"
+    else if (shell.transcript_archive_failed)
+        "couldn't load older history · pgup to retry · esc close"
+    else if (shell.transcript_archive_damaged)
+        "part of older history couldn't be read · " ++ doctor_areas.Area.command(.sessions) ++ " · esc close"
+    else
+        null;
 
-    // The footer is the keys alone, on the bottom row, under the
-    // transcript's own indent, gray, with no bar: the bar belongs to the
-    // composer and to prompts. An armed Ctrl+C says so in their place.
-    const keys = if (input.ctx.ctrl_c_pending) "press ctrl+c again to exit" else navigation;
     var keys_row: std.ArrayList(u8) = .empty;
-    // The push takes the row or frees it, and leaves it empty either way.
     defer keys_row.deinit(alloc);
     if (width > 2) {
         try keys_row.appendSlice(alloc, "  ");
-        try keys_row.appendSlice(alloc, ui_render.statusline_style);
-        try row_text.appendSingleLineEllipsized(alloc, &keys_row, keys, width - 2);
-        try keys_row.appendSlice(alloc, ui_render.reset_style);
+        if (special_hint) |hint| {
+            try keys_row.appendSlice(alloc, ui_render.statusline_style);
+            try row_text.appendSingleLineEllipsized(alloc, &keys_row, hint, width - 2);
+            try keys_row.appendSlice(alloc, ui_render.reset_style);
+        } else {
+            const variants = [_][]const u8{
+                "esc close  pgup/pgdn scroll",
+                "esc close  pgup/pgdn",
+                "esc close",
+                "esc",
+            };
+            var navigation = try input_presentation.composeVariantHintRow(alloc, width - 2, false, &variants);
+            defer navigation.deinit(alloc);
+            try keys_row.appendSlice(alloc, navigation.items);
+        }
     }
     // A status note says what happened to input the transcript did not
     // take, such as a key a hidden key field dropped, so it shows here too
@@ -1479,9 +1482,23 @@ test "transcript viewer footer is its keys alone on one row" {
         &frame,
         frame_plan.paint.footer.hint,
         shell.layout.cols,
-        "  esc close · pgup/pgdn scroll",
+        "  esc close   pgup/pgdn scroll",
     );
     try std.testing.expect(!frame.cursor_visible);
+
+    for ([_]struct { cols: u16, expected: []const u8 }{
+        .{ .cols = 30, .expected = "  esc close   pgup/pgdn scroll" },
+        .{ .cols = 29, .expected = "  esc close  pgup/pgdn scroll" },
+        .{ .cols = 28, .expected = "  esc close  pgup/pgdn" },
+        .{ .cols = 21, .expected = "  esc close" },
+    }) |case| {
+        shell.layout.cols = case.cols;
+        const narrow_plan = planFooterPaint(&shell, planner_input);
+        var narrow_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_plan.paint);
+        defer narrow_frame.deinit(alloc);
+        try expectFrameRowTextTrimmed(&narrow_frame, narrow_plan.paint.footer.hint, case.cols, case.expected);
+    }
+    shell.layout.cols = 80;
 
     // An armed Ctrl+C says so on that row instead.
     planner_input.ctx.ctrl_c_pending = true;
@@ -1539,7 +1556,7 @@ test "transcript viewer footer shows the status note beside its keys" {
         &frame,
         frame_plan.paint.footer.hint,
         shell.layout.cols,
-        "  esc close · pgup/pgdn scroll    typing not added while a sign-in field is open",
+        "  esc close   pgup/pgdn scroll    typing not added while a sign-in field is open",
     );
     try std.testing.expect(std.mem.find(u8, frame.rows.items[0].text.items, ui_render.red_style) == null);
 
@@ -1553,7 +1570,7 @@ test "transcript viewer footer shows the status note beside its keys" {
         &warn_frame,
         warn_plan.paint.footer.hint,
         shell.layout.cols,
-        "  esc close · pgup/pgdn scroll                      Failed to copy to clipboard.",
+        "  esc close   pgup/pgdn scroll                      Failed to copy to clipboard.",
     );
     try std.testing.expect(std.mem.find(u8, warn_frame.rows.items[0].text.items, ui_render.red_style) != null);
 
@@ -1665,7 +1682,7 @@ test "transcript viewer footer says when older history could not load or is dama
         // A failed read says to retry even when an earlier read hit damage.
         .{ .failed = true, .damaged = true, .text = "  couldn't load older history · pgup to retry · esc close" },
         .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor sessions · esc close" },
-        .{ .failed = false, .damaged = false, .text = "  esc close · pgup/pgdn scroll" },
+        .{ .failed = false, .damaged = false, .text = "  esc close   pgup/pgdn scroll" },
     }) |case| {
         shell.transcript_archive_failed = case.failed;
         shell.transcript_archive_damaged = case.damaged;

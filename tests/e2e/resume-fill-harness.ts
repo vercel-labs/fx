@@ -50,7 +50,7 @@ const SCREEN_ROWS = 40;
 const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
 /// How an OSC 9;4 progress report starts.
 const PROGRESS_REPORT = "\x1b]9;4;";
-export const TRANSCRIPT_VIEW_HINT = "esc close · pgup/pgdn scroll";
+export const TRANSCRIPT_VIEW_HINT = "esc close   pgup/pgdn scroll";
 
 /// The marks of fx's output that the harness reads.
 const MARKS = { sync_start: SYNC_START, sync_end: SYNC_END, recovery_start: RECOVERY_START, progress: PROGRESS_REPORT } as const;

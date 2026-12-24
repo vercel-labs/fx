@@ -846,7 +846,7 @@ describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
 
   // The full transcript and the approval screen own the alternate screen, so their frames commit on paths of
   // their own, not the inline footer's.
-  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+  const FULL_TRANSCRIPT_FOOTER = "esc close   pgup/pgdn scroll";
 
   function surfaceEvents(report: Awaited<ReturnType<typeof runTrace>>): string[] {
     return report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
