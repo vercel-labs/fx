@@ -96,7 +96,7 @@
     "verify-tui-resume-open": 64,
     "verify-tui-rex-resume-rule": 28,
     "verify-tui-rex-session-rename": 20,
-    "verify-tui-shell-history": 26,
+    "verify-tui-shell-history": 45,
     "verify-tui-slash-commands": 29,
     "verify-tui-slash-extra": 51,
     "verify-tui-slash-menu": 298,

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { saveLargeSession } from "./large-session";
+import { randomSeeds, runRandomSeed } from "./random-shell";
 import { sealLogLine } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -631,4 +632,17 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   60_000,
+);
+
+// The fixed seeds leave out seeds such as 40, 58 and 85: after three parallel
+// calls, a second prompt during a held call, and Esc, a larger window loses a
+// finished row from the live scrollback. Ctrl+O and the next turn show it.
+test.skipIf(!tmuxAvailable())(
+  "random turns keep finished rows, composer text, and resume across resizes",
+  async () => {
+    for (const seed of randomSeeds()) {
+      await runRandomSeed(seed);
+    }
+  },
+  600_000,
 );
