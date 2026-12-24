@@ -274,6 +274,56 @@ const repetition_retry_guidance =
 const stream_too_large_retry_guidance =
     "Last reply exceeded the 64 MiB stream limit and was discarded. " ++ output_limit_smaller_steps;
 
+/// Ephemeral per-step repetition-breaker state (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+/// Kept out of `within_turn_suffix` so retries never stack duplicate guidance or
+/// bloat saved sessions. After two consecutive 8 KiB cuts with identical bytes,
+/// the next attempt uses a 64 KiB repeat limit; if cut again, it resets to 8 KiB.
+const RepetitionRetryState = struct {
+    guidance: ?[]const u8 = null,
+    last_fingerprint: ?[32]u8 = null,
+    same_streak: u8 = 0,
+    relaxed: bool = false,
+
+    fn reset(self: *RepetitionRetryState) void {
+        self.* = .{};
+    }
+
+    noinline fn onError(self: *RepetitionRetryState, err: anyerror, fingerprint: ?[32]u8, steered: bool) void {
+        if (steered) {
+            self.reset();
+            return;
+        }
+        if (err == error.GatewayStreamRepetition) {
+            self.guidance = repetition_retry_guidance;
+            if (self.relaxed) {
+                self.last_fingerprint = null;
+                self.same_streak = 0;
+                self.relaxed = false;
+            } else if (fingerprint) |fp| {
+                if (self.last_fingerprint) |prev| {
+                    if (std.mem.eql(u8, &prev, &fp)) {
+                        self.same_streak +|= 1;
+                    } else {
+                        self.last_fingerprint = fp;
+                        self.same_streak = 1;
+                    }
+                } else {
+                    self.last_fingerprint = fp;
+                    self.same_streak = 1;
+                }
+                if (self.same_streak >= 2) self.relaxed = true;
+            } else {
+                self.last_fingerprint = null;
+                self.same_streak = 0;
+            }
+        } else if (err == error.GatewayStreamTooLarge) {
+            self.* = .{ .guidance = stream_too_large_retry_guidance };
+        } else {
+            self.reset();
+        }
+    }
+};
+
 /// The output limit a step's request asks for: fx's raised limit after a cut
 /// reply, or the model's own.
 fn stepOutputTokens(capabilities: model_capabilities.Capabilities, cut_reply_limit: ?u32) ?u32 {
@@ -3321,6 +3371,8 @@ fn normalize_terminal_request_tool_calls(
     attempt_eligible: bool,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
+    // libfx's kernel never registers `.terminal` tools (`allowsNativeTools()` is false).
+    if (comptime build_options.libfx_kernel) return source;
     if (!attempt_eligible) return source;
 
     var normalized: ?[]ToolCall = null;
@@ -3397,6 +3449,8 @@ fn normalize_subagent_request_tool_calls(
     attempt_eligible: bool,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
+    // libfx's kernel never registers `.subagent` tools (`allowsNativeTools()` is false).
+    if (comptime build_options.libfx_kernel) return source;
     if (!attempt_eligible) return source;
 
     var normalized: ?[]ToolCall = null;
@@ -7221,6 +7275,8 @@ noinline fn discardRunningCalls(
 /// one (`tests/tla/cache_warming/CacheWarming.tla` NoPingWhileSending), and
 /// the usage of its pings is saved with the session's.
 fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
+    // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return;
     const warmer = deps.cache_warmer orelse return;
     warmer.disarm("request");
     const usage = warmer.takeUsage() orelse return;
@@ -7253,6 +7309,8 @@ const CacheWarmingRequest = struct {
 
 /// A main request completed: keep its cache entry warm until the next one.
 fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) void {
+    // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return;
     const warmer = deps.cache_warmer orelse return;
     if (cache_warming.skipReason(request.candidate)) |reason| {
         if (reason != .not_claude) debug_trace.logf("cache_warming", "event=skipped reason={s} model={s}", .{ @tagName(reason), request.candidate.model });
@@ -14520,20 +14578,11 @@ fn processQueuedPromptLoop(
         var image_refusal_resent_routes: std.ArrayList([]const u8) = .empty;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
-        // Ephemeral per-step guidance after cutting a repetitive or oversized
-        // gateway stream; kept out of `within_turn_suffix` so unbounded retries
-        // never stack duplicate messages or bloat saved sessions.
-        var pending_retry_guidance: ?[]const u8 = null;
+        var repetition_retry: RepetitionRetryState = .{};
         // Whether any attempt in this step saved a streamed provider search as
         // `tool_running`, so a stream-guard discard clears it even across retries.
         var step_saved_running_search = false;
         if (comptime build_options.libfx) _ = &step_saved_running_search;
-        // After two consecutive 8 KiB repetition cuts with identical bytes, the
-        // next attempt runs with a 64 KiB repeat limit; if cut again, it drops
-        // back to 8 KiB and restarts the streak (`RepetitionBreaker.tla`).
-        var last_repetition_fingerprint: ?[32]u8 = null;
-        var same_repetition_streak: u8 = 0;
-        var next_repetition_relaxed = false;
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
@@ -14773,7 +14822,7 @@ fn processQueuedPromptLoop(
                 &gateway_messages,
                 recovery_strategy,
             );
-            if (pending_retry_guidance) |guidance| {
+            if (repetition_retry.guidance) |guidance| {
                 try gateway_messages.append(overlay_arena, .{
                     .role = .user,
                     .content = guidance,
@@ -15605,7 +15654,7 @@ fn processQueuedPromptLoop(
                 .admission = .{ .context = &provider_admission, .admit_fn = ProviderAdmission.admit },
                 .cancel_flag = config.cancel_flag,
                 .provider_attempt_owner = .agent,
-                .relaxed_repetition_limit = next_repetition_relaxed,
+                .relaxed_repetition_limit = repetition_retry.relaxed,
             };
             send: while (true) {
                 request_recovery.beginSend();
@@ -15869,47 +15918,8 @@ fn processQueuedPromptLoop(
                             if (resendFollowsUnexecutedCalls(recovery_strategy)) {
                                 recovery_has_unexecuted_tool_start = true;
                             }
-                            if (stream_guard_abort) {
-                                pending_retry_guidance = if (err == error.GatewayStreamRepetition)
-                                    repetition_retry_guidance
-                                else
-                                    stream_too_large_retry_guidance;
-                            } else {
-                                pending_retry_guidance = null;
-                            }
-                            if (err == error.GatewayStreamRepetition) {
-                                if (next_repetition_relaxed) {
-                                    last_repetition_fingerprint = null;
-                                    same_repetition_streak = 0;
-                                    next_repetition_relaxed = false;
-                                } else if (gateway_attempt_evidence.repetition_fingerprint) |fp| {
-                                    if (last_repetition_fingerprint) |prev| {
-                                        if (std.mem.eql(u8, &prev, &fp)) {
-                                            same_repetition_streak +|= 1;
-                                        } else {
-                                            last_repetition_fingerprint = fp;
-                                            same_repetition_streak = 1;
-                                        }
-                                    } else {
-                                        last_repetition_fingerprint = fp;
-                                        same_repetition_streak = 1;
-                                    }
-                                    if (same_repetition_streak >= 2) next_repetition_relaxed = true;
-                                } else {
-                                    last_repetition_fingerprint = null;
-                                    same_repetition_streak = 0;
-                                }
-                            } else {
-                                last_repetition_fingerprint = null;
-                                same_repetition_streak = 0;
-                                next_repetition_relaxed = false;
-                            }
-                        } else {
-                            pending_retry_guidance = null;
-                            last_repetition_fingerprint = null;
-                            same_repetition_streak = 0;
-                            next_repetition_relaxed = false;
                         }
+                        repetition_retry.onError(err, gateway_attempt_evidence.repetition_fingerprint, steered_during_wait);
                         if (stream_guard_abort) {
                             reset_stream_for_next_attempt = false;
                             call_rows.beginAttempt(&request_recovery);
@@ -16044,10 +16054,7 @@ fn processQueuedPromptLoop(
             // A stream that returned without a stream-guard abort ends any active
             // repetition streak, relaxation, and ephemeral guidance before later
             // in-step retries (language mismatch, 413, overflow, 5xx, content filter).
-            pending_retry_guidance = null;
-            last_repetition_fingerprint = null;
-            same_repetition_streak = 0;
-            next_repetition_relaxed = false;
+            repetition_retry.reset();
             switch (stream_result) {
                 .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
