@@ -185,13 +185,16 @@ pub const PermissionOutcome = struct {
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
     /// For an unavailable review: why no decision came, in words for the
-    /// person a prompt asks. Owned by the allocator passed to the permission
-    /// request.
+    /// person a prompt asks. For `review_evidence_incomplete`: optional
+    /// actionable advice returned to the model (never prompts a person).
+    /// Owned by the allocator passed to the permission request.
     review_explanation: ?[]const u8 = null,
     /// The permission name admission judged an MCP tool's call by
     /// (`tool_admission.withMcpPermission`), so a grant the answer keeps
     /// names the same tool. Borrowed from the permission request's allocator.
     mcp_permission: ?types.McpPermission = null,
+    /// Static user-visible warning emitted once when this outcome resolves.
+    warning: ?[]const u8 = null,
 };
 
 pub const PermissionRequirement = enum {

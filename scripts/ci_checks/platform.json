@@ -178,6 +178,7 @@
         "tests/e2e/oauth-keychain-migration.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/session-usage-sync.test.ts",
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
@@ -293,6 +294,7 @@
         "src/core/agent/runtime/journal.zig",
         "src/core/agent/runtime/orchestrator.zig",
         "src/core/agent/runtime/parallel_execution.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig",
         "src/core/agent/runtime/response_language.zig",
         "src/core/agent/runtime/vision_contracts.zig",
         "src/core/agent/worker_runtime.zig",
@@ -361,6 +363,7 @@
         "src/core/permissions/control_file_targets.zig",
         "src/core/profiles/profiles.zig",
         "src/core/profiles/started_with.zig",
+        "src/core/recovery/recovery.zig",
         "src/core/regex/regex_fuzz.zig",
         "src/core/rex_rename/answers.zig",
         "src/core/rex_rule/plan.zig",
@@ -424,6 +427,7 @@
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
+        "src/core/tooling/tool_result_limits.zig",
         "src/core/tooling/toolbox.zig",
         "src/core/upgrade/update_target.zig",
         "src/core/upgrade/upgrade_helpers.zig",
@@ -743,6 +747,19 @@
         "zig-test": "cli_flags"
       },
       "why": "Fuzz target cli_flags covering src/core/cli/cli_flags.zig."
+    },
+    "fuzz:clip_line_around_match": {
+      "covers": [
+        "src/core/tooling/tool_result_limits.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/clip_line_around_match/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "clip_line_around_match"
+      },
+      "why": "Fuzz target clip_line_around_match covering src/core/tooling/tool_result_limits.zig."
     },
     "fuzz:clipboard_read": {
       "covers": [
@@ -2550,6 +2567,20 @@
         "zig-test": "recent_file"
       },
       "why": "Fuzz target recent_file covering src/core/session_manager/recent.zig."
+    },
+    "fuzz:recovery_retry_budget": {
+      "covers": [
+        "src/core/recovery/recovery.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/recovery_retry_budget/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "recovery_retry_budget"
+      },
+      "why": "Fuzz target recovery_retry_budget covering src/core/recovery/recovery.zig."
     },
     "fuzz:regex_compile": {
       "covers": [

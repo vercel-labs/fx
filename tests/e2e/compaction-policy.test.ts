@@ -7,7 +7,7 @@ import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir }
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
-const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
+const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, nonRepeatingText, startDynamicFakeGateway } = await import("./tmux-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
 const { makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const checkpointMarker = "fx-compactor-v1\n";
@@ -522,7 +522,7 @@ const followUpCancelCases: FollowUpCancelCase[] = [
   { label: "on the Gateway after an attempt wrote part of its reply and was cut off", provider: "gateway", retried: true, prompt: "CANCEL_IN_FOLLOW_UP go on.", cutReply: "PARTIAL_BEFORE_THE_CUT" },
 ];
 for (const testCase of followUpCancelCases) test(`a cancel during the compaction's follow-up ends the turn as interrupted with nothing sent ${testCase.label}`, async () => {
-  const longReply = "alpha beta gamma ".repeat(14_000);
+  const longReply = nonRepeatingText("alpha beta gamma ".length * 14_000, 0, "alpha beta gamma ");
   const isNotes = (body: string) => body.includes("Write the compaction notes");
   const isFollowUp = (body: string) => body.includes("left some out");
   const seen = { followUp: 0, afterNotes: 0, beforeNotes: 0 };
@@ -742,7 +742,7 @@ test("a follow-up for a turn a folding compaction's notes skipped leaves out the
 test("a follow-up over its room keeps the ID and both ends of a long entry the first notes added", async () => {
   let reads = 0, refused = false, followUp = "", phase: "seed" | "turn" = "seed";
   let skipped: Heading = { turn: 0, tool: 0 };
-  const fact = `F1 (T1): CRITICAL_START ${"detail ".repeat(3_500)}CRITICAL_END`;
+  const fact = `F1 (T1): CRITICAL_START ${nonRepeatingText("detail ".length * 3_500, 0, "detail ")}CRITICAL_END`;
   const session = followUpSession("clip", (request) => {
     const text = lastUserText(request);
     if (text.includes(followUpAsk)) {
@@ -1363,3 +1363,454 @@ for (const bad of [
     }
   }, 120_000);
 }
+
+const CALIBRATION_MODEL = "google/gemini-4-neon";
+const PNG_RED_1X1_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const PNG_BLUE_1X1_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
+type CalibrationStep =
+  | { toolCallId: string; readPath: string; inputTokens?: number }
+  | { id: string; text: string; inputTokens?: number };
+
+function calibrationStepResponse(step: CalibrationStep): Response {
+  const usage = step.inputTokens === undefined ? undefined : { inputTokens: { total: step.inputTokens }, outputTokens: { total: 20 } };
+  if ("readPath" in step) {
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: step.toolCallId, toolName: "read_file", input: { path: step.readPath } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" }, ...(usage ? { usage } : {}) },
+    ]);
+  }
+  return fakeGatewaySse([
+    { type: "text-delta", id: step.id, delta: step.text },
+    { type: "finish", finishReason: { unified: "stop", raw: "STOP" }, ...(usage ? { usage } : {}) },
+  ]);
+}
+
+function writeSizedText(path: string, tag: string, bytes: number) {
+  const line = `${tag}-` + "abcdefghij".repeat(6) + "\n";
+  let content = "";
+  while (content.length < bytes) content += line;
+  writeFileSync(path, content.slice(0, bytes), { mode: 0o600 });
+}
+
+function startCalibrationSession(steps: CalibrationStep[]) {
+  const root = mkdtempSync(join(tmpdir(), "fx-b5-"));
+  const home = join(root, "home");
+  const fxHome = join(home, ".fx");
+  const cwd = join(root, "workspace");
+  mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ model: CALIBRATION_MODEL, auto_upgrade: false }), { mode: 0o600 });
+
+  const requests: Array<{ prompt?: unknown[] }> = [];
+  const compactionAtChatCounts: number[] = [];
+  let stepIndex = 0;
+  let askSeq = 0;
+
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => {
+      const request = JSON.parse(raw);
+      const isCompaction =
+        (request.tools?.length === 0 &&
+          request.toolChoice?.type === "none" &&
+          JSON.stringify(request.prompt ?? []).includes("You write compaction notes")) ||
+        Boolean(request.providerOptions?.anthropic?.compaction || request.providerOptions?.openai?.compactionTrigger === true);
+      if (isCompaction) {
+        compactionAtChatCounts.push(requests.length);
+        return finalTextWithoutUsage("Turn 1\nIn between: compacted.");
+      }
+      requests.push(request);
+      const step = steps[stepIndex++];
+      return step ? calibrationStepResponse(step) : finalTextWithoutUsage("EXTRA_STEP");
+    },
+    {
+      models: [{ id: CALIBRATION_MODEL, type: "language", tags: ["tool-use", "vision"], context_window: 200_000, max_tokens: 16_000 }],
+      usage: (url) => (url.pathname === "/coding-agent/v1/credits" ? Response.json({ balance: 0 }) : null),
+    },
+  );
+
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+    FX_HOME: fxHome,
+    TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-calibration",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_MODEL: CALIBRATION_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/gemini`,
+  };
+
+  async function ask(args: string[]) {
+    const label = `ask-${++askSeq}`;
+    const stdout = join(root, `${label}.stdout`);
+    const stderr = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--auto", "--json", ...args], {
+      cwd,
+      env,
+      stdin: "ignore",
+      stdout: Bun.file(stdout),
+      stderr: Bun.file(stderr),
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try {
+      const code = await child.exited;
+      const outText = readFileSync(stdout, "utf8");
+      const errText = readFileSync(stderr, "utf8");
+      return {
+        code,
+        stderr: errText,
+        json: outText.trim() ? JSON.parse(outText.trim().split("\n").at(-1)!) : null,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    cwd,
+    requests,
+    ask,
+    compactionAtChatCounts,
+    compactionRequests: () => compactionAtChatCounts.length,
+    compactedCount: (sessionId: string) =>
+      endedLogLines(home, sessionId).filter((line: { kind?: string }) => line.kind === "compacted").length,
+    cleanup: () => {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("lower same-turn input token count recalibrates without premature automatic compaction", async () => {
+  // Without recalibration, scaling the inflated first report across five growing
+  // tool steps crosses the compaction threshold; accepting 60,000 keeps it well below.
+  const session = startCalibrationSession([
+    { toolCallId: "read_1", readPath: "f1.txt", inputTokens: 140_000 },
+    { toolCallId: "read_2", readPath: "f2.txt", inputTokens: 60_000 },
+    { toolCallId: "read_3", readPath: "f3.txt", inputTokens: 60_500 },
+    { toolCallId: "read_4", readPath: "f4.txt", inputTokens: 61_000 },
+    { toolCallId: "read_5", readPath: "f5.txt", inputTokens: 61_500 },
+    { id: "ans_final", text: "LIVE_RECAL_DONE", inputTokens: 62_000 },
+  ]);
+  try {
+    const sizes = [1024, 1024, 1024, 4096, 5120];
+    for (let i = 0; i < sizes.length; i++) {
+      writeSizedText(join(session.cwd, `f${i + 1}.txt`), `step-${i + 1}`, sizes[i]!);
+    }
+    const result = await session.ask(["Read f1.txt through f5.txt in order, then reply."]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.json.final_output).toBe("LIVE_RECAL_DONE");
+    expect(session.compactionRequests()).toBe(0);
+    expect(session.compactedCount(result.json.session_id)).toBe(0);
+    expect(session.requests.length).toBe(6);
+    const finalPrompt = JSON.stringify(session.requests.at(-1)?.prompt ?? []);
+    expect(finalPrompt).not.toContain("<compacted_conversation>");
+    expect(finalPrompt).toContain("step-1-");
+    expect(finalPrompt).toContain("step-5-");
+  } finally {
+    session.cleanup();
+  }
+}, 120_000);
+
+test("resumed session replay accepts a lower same-turn input token count without compacting the next turn", async () => {
+  const turn1User = "TURN1_VERBATIM_USER " + "a".repeat(2000);
+  const turn1Reply = "TURN1_VERBATIM_REPLY " + "b".repeat(2000);
+  const turn2User = "TURN2_FOLLOWUP_USER " + "c".repeat(3000);
+  const session = startCalibrationSession([
+    { toolCallId: "read_1", readPath: "f1.txt", inputTokens: 145_000 },
+    { id: "ans_1", text: turn1Reply, inputTokens: 60_000 },
+    { id: "ans_2", text: "RESUME_RECAL_DONE", inputTokens: 60_500 },
+  ]);
+  try {
+    writeSizedText(join(session.cwd, "f1.txt"), "resume-step", 1024);
+    const first = await session.ask([turn1User]);
+    expect(first.code, first.stderr).toBe(0);
+
+    const second = await session.ask(["--resume", first.json.session_id, turn2User]);
+    expect(second.code, second.stderr).toBe(0);
+    expect(second.json.final_output).toBe("RESUME_RECAL_DONE");
+    expect(session.compactionRequests()).toBe(0);
+    expect(session.compactedCount(first.json.session_id)).toBe(0);
+    expect(session.requests.length).toBe(3);
+    const turn2Prompt = JSON.stringify(session.requests.at(-1)?.prompt ?? []);
+    expect(turn2Prompt).not.toContain("<compacted_conversation>");
+    expect(turn2Prompt).toContain(turn1User);
+    expect(turn2Prompt).toContain(turn1Reply);
+  } finally {
+    session.cleanup();
+  }
+}, 120_000);
+
+test("mid-turn image read accepts a lower same-turn input token count live and on resume", async () => {
+  const redPng = Buffer.from(PNG_RED_1X1_BASE64, "base64");
+  const bluePng = Buffer.from(PNG_BLUE_1X1_BASE64, "base64");
+
+  const live = startCalibrationSession([
+    { toolCallId: "read_img", readPath: "img2.png", inputTokens: 180_000 },
+    { toolCallId: "read_1", readPath: "f1.txt", inputTokens: 60_000 },
+    { toolCallId: "read_2", readPath: "f2.txt", inputTokens: 60_500 },
+    { id: "ans_live", text: "MIDTURN_IMG_LIVE_DONE", inputTokens: 61_000 },
+  ]);
+  try {
+    writeFileSync(join(live.cwd, "img1.png"), redPng, { mode: 0o600 });
+    writeFileSync(join(live.cwd, "img2.png"), bluePng, { mode: 0o600 });
+    writeSizedText(join(live.cwd, "f1.txt"), "img-f1", 1024);
+    writeSizedText(join(live.cwd, "f2.txt"), "img-f2", 1024);
+    const result = await live.ask(["--image", join(live.cwd, "img1.png"), "Inspect img1, then read img2.png, f1.txt, and f2.txt."]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.json.final_output).toBe("MIDTURN_IMG_LIVE_DONE");
+    expect(live.compactionRequests()).toBe(0);
+    expect(live.compactedCount(result.json.session_id)).toBe(0);
+    expect(live.requests.length).toBe(4);
+    expect(JSON.stringify(live.requests.at(-1)?.prompt ?? [])).not.toContain("<compacted_conversation>");
+  } finally {
+    live.cleanup();
+  }
+
+  const resumed = startCalibrationSession([
+    { toolCallId: "read_img", readPath: "img2.png", inputTokens: 180_000 },
+    { id: "ans_seed", text: "MIDTURN_IMG_SEED_DONE", inputTokens: 60_000 },
+    { id: "ans_resumed", text: "MIDTURN_IMG_RESUME_DONE", inputTokens: 60_500 },
+  ]);
+  try {
+    writeFileSync(join(resumed.cwd, "img1.png"), redPng, { mode: 0o600 });
+    writeFileSync(join(resumed.cwd, "img2.png"), bluePng, { mode: 0o600 });
+    const seed = await resumed.ask(["--image", join(resumed.cwd, "img1.png"), "Inspect img1, then read img2.png."]);
+    expect(seed.code, seed.stderr).toBe(0);
+    const followUp = await resumed.ask(["--resume", seed.json.session_id, "Continue " + "d".repeat(1024)]);
+    expect(followUp.code, followUp.stderr).toBe(0);
+    expect(followUp.json.final_output).toBe("MIDTURN_IMG_RESUME_DONE");
+    expect(resumed.compactionRequests()).toBe(0);
+    expect(resumed.compactedCount(seed.json.session_id)).toBe(0);
+    expect(resumed.requests.length).toBe(3);
+    expect(JSON.stringify(resumed.requests.at(-1)?.prompt ?? [])).not.toContain("<compacted_conversation>");
+  } finally {
+    resumed.cleanup();
+  }
+}, 120_000);
+
+test("resumed session with a new image retains the earlier image calibration anchor", async () => {
+  // The saved image order matches the prefix of the resumed request when a second
+  // image is attached, so the earlier 175,000 anchor still compacts the first turn.
+  const session = startCalibrationSession([
+    { id: "ans_1", text: "IMAGE_ANCHOR_TURN1 " + "b".repeat(1024), inputTokens: 175_000 },
+    { id: "ans_2", text: "IMAGE_ANCHOR_TURN2_DONE", inputTokens: 6_000 },
+  ]);
+  try {
+    writeFileSync(join(session.cwd, "img1.png"), Buffer.from(PNG_RED_1X1_BASE64, "base64"), { mode: 0o600 });
+    writeFileSync(join(session.cwd, "img2.png"), Buffer.from(PNG_BLUE_1X1_BASE64, "base64"), { mode: 0o600 });
+
+    const first = await session.ask(["--image", join(session.cwd, "img1.png"), "IMAGE_ANCHOR_PROMPT " + "a".repeat(1024)]);
+    expect(first.code, first.stderr).toBe(0);
+    expect(JSON.stringify(session.requests[0]?.prompt ?? [])).toContain(PNG_RED_1X1_BASE64);
+
+    const second = await session.ask([
+      "--resume",
+      first.json.session_id,
+      "--image",
+      join(session.cwd, "img2.png"),
+      "Follow up " + "c".repeat(1024),
+    ]);
+    expect(second.code, second.stderr).toBe(0);
+    expect(second.json.final_output).toBe("IMAGE_ANCHOR_TURN2_DONE");
+    expect(session.requests.length).toBe(2);
+    expect(session.compactedCount(first.json.session_id)).toBe(1);
+    const turn2Prompt = JSON.stringify(session.requests[1]?.prompt ?? []);
+    expect(turn2Prompt).toContain("<compacted_conversation>");
+    expect(turn2Prompt).not.toContain(PNG_RED_1X1_BASE64);
+    expect(turn2Prompt).toContain(PNG_BLUE_1X1_BASE64);
+  } finally {
+    session.cleanup();
+  }
+}, 120_000);
+
+test("next estimate grows from a lower same-turn input token count rather than clearing calibration", async () => {
+  // Step 2 lowers the anchor from 140,000 to 60,000. Reading medium.txt must not
+  // trigger compaction (proving 140,000 was replaced), while omitting usage on
+  // later large reads must still trigger compaction from the 60,000 anchor
+  // (proving calibration was kept rather than cleared to null).
+  const session = startCalibrationSession([
+    { toolCallId: "read_small", readPath: "small.txt", inputTokens: 140_000 },
+    { toolCallId: "read_medium", readPath: "medium.txt", inputTokens: 60_000 },
+    { toolCallId: "read_big_1", readPath: "big1.txt" },
+    { toolCallId: "read_big_2", readPath: "big2.txt" },
+    { id: "ans_rollback", text: "ROLLBACK_GROWTH_DONE" },
+  ]);
+  try {
+    writeSizedText(join(session.cwd, "small.txt"), "small", 1024);
+    writeSizedText(join(session.cwd, "medium.txt"), "medium", 6 * 1024);
+    writeSizedText(join(session.cwd, "big1.txt"), "big-1", 16 * 1024);
+    writeSizedText(join(session.cwd, "big2.txt"), "big-2", 24 * 1024);
+
+    const result = await session.ask(["Read small.txt, medium.txt, big1.txt, and big2.txt in order, then reply."]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.json.final_output).toBe("ROLLBACK_GROWTH_DONE");
+    expect(session.requests.length).toBe(5);
+    expect(session.compactionAtChatCounts.length).toBeGreaterThanOrEqual(1);
+    expect(session.compactionAtChatCounts[0]).toBe(4);
+    expect(session.compactedCount(result.json.session_id)).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(session.requests[2]?.prompt ?? [])).not.toContain("<compacted_conversation>");
+    expect(JSON.stringify(session.requests[3]?.prompt ?? [])).not.toContain("<compacted_conversation>");
+    expect(JSON.stringify(session.requests[4]?.prompt ?? [])).toContain("<compacted_conversation>");
+  } finally {
+    session.cleanup();
+  }
+}, 120_000);
+
+type PromptMessage = { role: string; content: unknown };
+
+function stripCompactedBlocks(messages: PromptMessage[]): string {
+  return JSON.stringify(messages).replace(/<compacted_conversation>[\s\S]*?<\/compacted_conversation>/g, "");
+}
+
+async function runMidTurnStepTail(withPriorTurn: boolean) {
+  const root = mkdtempSync(join(tmpdir(), `fx-step-tail-${withPriorTurn ? "t2" : "t1"}-`));
+  const home = join(root, "home");
+  const cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const pad = (n: number) => String(n).padStart(2, "0");
+  // Non-whitespace lines keep token estimation predictable (1 token per 4 bytes
+  // plus the line number prefix added by read_file). With context_window 120k,
+  // max_tokens 8k (usable 112k), auto_compact_percent 80 (compact_at 89.6k),
+  // and ~5k fixed tokens, room is ~17.5k and floor(0.4 * room) is ~7k tokens:
+  // enough for ~6 of the ~1k-token small steps, while 100% of room fits all.
+  const bigCount = 6;
+  const smallCount = 14;
+  const files: string[] = [];
+  for (let n = 1; n <= bigCount; n++) {
+    const name = `big-${pad(n)}.txt`;
+    const body = `BIG_STEP_${pad(n)}:${"b".repeat(227)}\n` + `${"b".repeat(239)}\n`.repeat(199);
+    writeFileSync(join(cwd, name), body, { mode: 0o600 });
+    files.push(name);
+  }
+  for (let n = 1; n <= smallCount; n++) {
+    const name = `small-${pad(n)}.txt`;
+    const body = `TAIL_STEP_${pad(n)}:${"s".repeat(226)}\n` + `${"s".repeat(239)}\n`.repeat(15);
+    writeFileSync(join(cwd, name), body, { mode: 0o600 });
+    files.push(name);
+  }
+  const model = "fixture/compaction-tail";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase: "seed" | "tail" = withPriorTurn ? "seed" : "tail";
+  let nextFile = 0;
+  let summaryCalls = 0;
+  const postCompactionPrompts: PromptMessage[][] = [];
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw) as { tools?: unknown[]; toolChoice?: { type?: string }; prompt?: PromptMessage[] };
+    const userText = lastUserText(request);
+    if (
+      (request.tools?.length === 0 && request.toolChoice?.type === "none") ||
+      userText.includes("Write the compaction notes") ||
+      userText.includes("Your notes")
+    ) {
+      summaryCalls += 1;
+      const headings = turnHeadings(userText);
+      return finalTextWithoutUsage(headings.length > 0 ? turnNotes(headings, "compacted earlier reads.") : "Turn in progress\nIn between: compacted earlier reads.");
+    }
+    if (phase === "seed") return finalTextWithoutUsage("TINY_TURN_ONE_REPLY");
+    const prompt = request.prompt ?? [];
+    if (JSON.stringify(prompt).includes("<compacted_conversation>")) {
+      postCompactionPrompts.push(prompt);
+      return finalTextWithoutUsage("TAIL_DONE");
+    }
+    if (nextFile >= files.length) return finalTextWithoutUsage("NO_COMPACTION");
+    const path = files[nextFile]!;
+    nextFile += 1;
+    return fakeGatewayToolCall(`read_${nextFile}`, "read_file", { path });
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 120_000, max_tokens: 8_000 }] });
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+    FX_HOME: join(home, ".fx"),
+    TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-step-tail",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_MODEL: model,
+    FX_AUTO_COMPACT_PERCENT: "80",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+  };
+  async function ask(args: string[], label: string) {
+    const stdout = join(root, `${label}.stdout`);
+    const stderr = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--json", ...args], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    let code: number;
+    try { code = await child.exited; } finally { clearTimeout(timer); }
+    const errText = readFileSync(stderr, "utf8");
+    expect(code, errText).toBe(0);
+    return JSON.parse(readFileSync(stdout, "utf8").trim().split("\n").at(-1)!) as { session_id: string; output?: string; final_output?: string };
+  }
+  try {
+    let sessionId: string | undefined;
+    if (withPriorTurn) {
+      const seed = await ask(["TINY_TURN_ONE_PROMPT"], "seed");
+      expect(seed.output ?? seed.final_output).toBe("TINY_TURN_ONE_REPLY");
+      expect(summaryCalls).toBe(0);
+      sessionId = seed.session_id;
+      phase = "tail";
+    }
+    const result = await ask(sessionId ? ["--resume", sessionId, "Read the fixture files in order."] : ["Read the fixture files in order."], "tail");
+    expect(result.output ?? result.final_output).toBe("TAIL_DONE");
+    expect(postCompactionPrompts).toHaveLength(1);
+    const checkpoints = endedLogLines(home, result.session_id).filter((line: { kind?: string }) => line.kind === "compacted");
+    expect(checkpoints).toHaveLength(1);
+
+    const prompt = postCompactionPrompts[0]!;
+    const fullText = JSON.stringify(prompt);
+    const outsideText = stripCompactedBlocks(prompt);
+    const toolMessages = prompt.filter((message) => message.role === "tool");
+    const toolText = JSON.stringify(toolMessages);
+    expect(toolText).not.toContain("<compacted_conversation>");
+
+    if (withPriorTurn) {
+      expect(fullText).toContain("TINY_TURN_ONE_PROMPT");
+      expect(outsideText).not.toContain("TINY_TURN_ONE_PROMPT");
+      expect(outsideText).not.toContain("TINY_TURN_ONE_REPLY");
+    }
+
+    const smallReadBeforeCompaction = nextFile - bigCount;
+    expect(smallReadBeforeCompaction).toBeGreaterThanOrEqual(10);
+    expect(smallReadBeforeCompaction).toBeLessThanOrEqual(smallCount);
+
+    const keptBig = Array.from({ length: bigCount }, (_, i) => i + 1).filter((n) => toolText.includes(`BIG_STEP_${pad(n)}:`));
+    expect(keptBig).toEqual([]);
+    expect(outsideText).not.toContain("BIG_STEP_");
+
+    const keptSmall = Array.from({ length: smallCount }, (_, i) => i + 1).filter((n) => toolText.includes(`TAIL_STEP_${pad(n)}:`));
+    const expectedSuffix = Array.from({ length: keptSmall.length }, (_, i) => smallReadBeforeCompaction - keptSmall.length + 1 + i);
+    expect(keptSmall).toEqual(expectedSuffix);
+    for (let n = 1; n <= smallReadBeforeCompaction - keptSmall.length; n++) {
+      expect(outsideText).not.toContain(`TAIL_STEP_${pad(n)}:`);
+    }
+    expect(keptSmall.length, `keptSmall=${JSON.stringify(keptSmall)} of ${smallReadBeforeCompaction}`).toBeGreaterThanOrEqual(4);
+    expect(keptSmall.length, `keptSmall=${JSON.stringify(keptSmall)} of ${smallReadBeforeCompaction}`).toBeLessThanOrEqual(8);
+    expect(keptSmall.length).toBeLessThan(smallReadBeforeCompaction);
+  } finally {
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("mid-turn automatic compaction keeps a bounded suffix of recent tool steps in a lone turn", async () => {
+  await runMidTurnStepTail(false);
+}, 30_000);
+
+test("mid-turn automatic compaction keeps a bounded suffix of recent tool steps when a later turn outgrows the kept budget", async () => {
+  await runMidTurnStepTail(true);
+}, 30_000);

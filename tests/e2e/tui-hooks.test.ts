@@ -18,6 +18,7 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
+  nonRepeatingText,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -2623,7 +2624,8 @@ test.skipIf(!tmuxAvailable())(
 // summarizes. The compaction activity test's failure seed uses the same shape.
 const COMPACT_SEED_TURNS = 3;
 const COMPACT_SEED_LINES = 400;
-const compactSeedReply = (turn: number) => `COMPACT_SEED_${turn}\n${"history alpha beta gamma delta sample line\n".repeat(COMPACT_SEED_LINES)}SEED_DONE_${turn}`;
+const COMPACT_SEED_LINE = "history alpha beta gamma delta sample line\n";
+const compactSeedReply = (turn: number) => `COMPACT_SEED_${turn}\n${nonRepeatingText(COMPACT_SEED_LINE.length * COMPACT_SEED_LINES, turn * 1000, COMPACT_SEED_LINE)}SEED_DONE_${turn}`;
 const COMPACT_SUMMARY = "Facts:\nF1: COMPACT_HANDOFF_5a1f: preserve COMPACT_SEED_1 and SEED_DONE_3; follow the latest user request.";
 // How long fx may take to write the hook marks once /compact has finished. A missing mark fails here, not at the test timeout.
 const COMPACT_HOOK_MARKS_MS = 10_000;
@@ -2945,7 +2947,8 @@ async function seedLongReplySession(fixture: Fixture): Promise<string> {
   writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
     experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
   }));
-  const seedReply = "a b c d e f g h i j k l m n o p q r s t\n".repeat(1200);
+  const seedLine = "a b c d e f g h i j k l m n o p q r s t\n";
+  const seedReply = nonRepeatingText(seedLine.length * 1200, 0, seedLine);
   const seedGateway = startDynamicFakeGateway(() => fakeGatewaySse([
     { type: "text-delta", id: "seed_reply", delta: seedReply },
     { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
