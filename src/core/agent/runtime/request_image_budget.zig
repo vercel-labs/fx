@@ -300,41 +300,44 @@ pub const ImageRefusals = struct {
     }
 };
 
-/// Why images leave a request: the provider refused them, or refused their
-/// request without saying why.
-pub const LeftOut = enum { refused, unclear };
-
-/// Leaves out of `messages` every image whose key is in `refused`, each with
-/// a note that says `why`. Returned messages are `messages` itself when nothing
+/// Leaves out of `messages` every image whose key is in `refused`, the images a
+/// provider refused, or in `doubted`, those of a request it refused without
+/// saying why, each with a note. Returned messages are `messages` itself when nothing
 /// is left out, otherwise a copy allocated in `arena`. `tool_text_limit` bounds tool
 /// result content after the note is added.
 pub fn withholdRefused(
     arena: Allocator,
     messages: []const ChatMessage,
     refused: []const u64,
-    why: LeftOut,
+    doubted: []const u64,
     tool_text_limit: usize,
 ) Allocator.Error!Projection {
-    if (refused.len == 0) return .{ .messages = messages };
+    if (refused.len + doubted.len == 0) return .{ .messages = messages };
     var projected: ?[]ChatMessage = null;
     var withheld: usize = 0;
     for (messages, 0..) |message, index| {
         var kept_attachments: std.ArrayList(types.ImageAttachment) = .empty;
         var attachment_notes: std.Io.Writer.Allocating = .init(arena);
         for (message.images) |image| {
-            if (std.mem.findScalar(u64, refused, attachmentKey(image)) == null) {
+            const key = attachmentKey(image);
+            const reason = if (std.mem.findScalar(u64, refused, key) != null)
+                "the provider refused a request that carried it."
+            else if (std.mem.findScalar(u64, doubted, key) != null)
+                "a request with it failed, so fx sent this one without it."
+            else {
                 try kept_attachments.append(arena, image);
-            } else {
-                fmt_rt.print(&attachment_notes.writer, "[Image #{d} not sent: {s}]\n", .{ image.id, switch (why) {
-                    .refused => "the provider refused a request that carried it.",
-                    .unclear => "a request with it failed, so fx sent this one without it.",
-                } }) catch return error.OutOfMemory;
-            }
+                continue;
+            };
+            fmt_rt.print(&attachment_notes.writer, "[Image #{d} not sent: {s}]\n", .{ image.id, reason }) catch return error.OutOfMemory;
         }
         var kept_tool_images: std.ArrayList(types.ToolImage) = .empty;
+        var tool_refused = false;
         if (message.tool_result_memory) |memory| {
             for (memory.tool_images) |image| {
-                if (std.mem.findScalar(u64, refused, toolImageKey(image)) == null) try kept_tool_images.append(arena, image);
+                const key = toolImageKey(image);
+                const is_refused = std.mem.findScalar(u64, refused, key) != null;
+                if (!is_refused and std.mem.findScalar(u64, doubted, key) == null) try kept_tool_images.append(arena, image);
+                tool_refused = tool_refused or is_refused;
             }
         }
         const left_attachments = message.images.len - kept_attachments.items.len;
@@ -353,10 +356,8 @@ pub fn withholdRefused(
             target.tool_result_memory.?.tool_images = kept_tool_images.items;
             const subject = if (left_tool_images == 1) "1 image" else try fmt_rt.allocPrint(arena, "{d} images", .{left_tool_images});
             const them = if (left_tool_images == 1) "it" else "them";
-            const notice = switch (why) {
-                .refused => try arena.print("[{s} from this result not sent: the provider refused a request that carried {s}.]\n", .{ subject, them }),
-                .unclear => try arena.print("[{s} from this result not sent: a request with {s} failed, so fx sent this one without {s}.]\n", .{ subject, them, them }),
-            };
+            const reason = if (tool_refused) "the provider refused a request that carried" else "a request failed that carried";
+            const notice = try fmt_rt.allocPrint(arena, "[{s} from this result not sent: {s} {s}.]\n", .{ subject, reason, them });
             target.content = try prependNotice(arena, notice, target.content orelse "", tool_text_limit);
         }
         withheld += left_attachments + left_tool_images;
@@ -377,12 +378,12 @@ test "a refused image leaves every request with a note, and the others stay" {
         .{ .role = .tool, .content = "image attached", .tool_result_memory = .{ .tool_images = &tool_images } },
     };
 
-    const none = try withholdRefused(arena, &messages, &.{}, .refused, 1000);
+    const none = try withholdRefused(arena, &messages, &.{}, &.{}, 1000);
     try std.testing.expectEqual(@as(usize, 0), none.withheld);
     try std.testing.expectEqual(@as([*]const ChatMessage, &messages), none.messages.ptr);
 
     const refused = [_]u64{ toolImageKey(gif), attachmentKey(pasted[0]) };
-    const projection = try withholdRefused(arena, &messages, &refused, .refused, 1000);
+    const projection = try withholdRefused(arena, &messages, &refused, &.{}, 1000);
     try std.testing.expectEqual(@as(usize, 2), projection.withheld);
     try std.testing.expectEqual(@as(usize, 0), projection.messages[0].images.len);
     try std.testing.expectEqualStrings("[Image #2 not sent: the provider refused a request that carried it.]\nlook", projection.messages[0].content.?);
@@ -391,9 +392,9 @@ test "a refused image leaves every request with a note, and the others stay" {
     try std.testing.expectEqualStrings("image/png", kept[0].mime_type);
     try std.testing.expectEqualStrings("[1 image from this result not sent: the provider refused a request that carried it.]\nimage attached", projection.messages[1].content.?);
     // A refusal that does not say why blames no image.
-    const unclear = try withholdRefused(arena, &messages, &refused, .unclear, 1000);
+    const unclear = try withholdRefused(arena, &messages, &.{}, &refused, 1000);
     try std.testing.expectEqualStrings("[Image #2 not sent: a request with it failed, so fx sent this one without it.]\nlook", unclear.messages[0].content.?);
-    try std.testing.expectEqualStrings("[1 image from this result not sent: a request with it failed, so fx sent this one without it.]\nimage attached", unclear.messages[1].content.?);
+    try std.testing.expectEqualStrings("[1 image from this result not sent: a request failed that carried it.]\nimage attached", unclear.messages[1].content.?);
     // History is never changed.
     try std.testing.expectEqual(@as(usize, 2), messages[1].tool_result_memory.?.tool_images.len);
     try std.testing.expectEqualStrings("look", messages[0].content.?);

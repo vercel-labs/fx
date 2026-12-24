@@ -91,20 +91,14 @@ const context_overflow_phrase = "exceeds the maximum number of tokens";
 /// (aistudio.google.com/docs/api-errors, "Generation blocked codes", and
 /// aistudio.google.com/docs/safety-settings). The `image_` ones are about an
 /// image Google makes, not one the person sent.
-const blocked_codes = std.StaticStringMap(void).initComptime(.{
-    .{"safety"},                   .{"recitation"},
-    .{"language"},                 .{"prohibited_content"},
-    .{"spii"},                     .{"blocklist"},
-    .{"jailbreak"},                .{"content_blocked"},
-    .{"image_safety"},             .{"image_recitation"},
-    .{"image_prohibited_content"}, .{"image_other"},
-});
+const blocked_codes = [_][]const u8{
+    "safety",                   "recitation",  "language",        "prohibited_content", "spii",
+    "blocklist",                "jailbreak",   "content_blocked", "image_safety",       "image_recitation",
+    "image_prohibited_content", "image_other",
+};
 const input_blocked_phrase = "Input blocked";
 /// Codes that name a cause other than an image.
-const other_cause_codes = std.StaticStringMap(void).initComptime(.{
-    .{"parameter_unknown"}, .{"failed_precondition"},
-    .{"model_not_found"},   .{"missing_thought_signature"},
-});
+const other_cause_codes = [_][]const u8{ "parameter_unknown", "failed_precondition", "model_not_found", "missing_thought_signature" };
 const image_phrases = [_][]const u8{ "image", "mime type", "mime_type", "inline_data", "inline data" };
 const other_cause_phrases = [_][]const u8{
     "thinking",          "function call",     "function_call", "tool",
@@ -218,7 +212,7 @@ fn codeText(err: ErrorObject) ?[]const u8 {
 /// What a refusal with `code` and `message` says about the request's images.
 /// Google documents no code for a refused image, so its words decide.
 pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
-    if (code) |name| if (blocked_codes.has(name) or other_cause_codes.has(name)) return .other_cause;
+    if (code) |name| if (isAny(name, &blocked_codes) or isAny(name, &other_cause_codes)) return .other_cause;
     if (containsIgnoreCase(message, input_blocked_phrase)) return .other_cause;
     const names_image = containsAny(message, &image_phrases);
     const names_other = containsAny(message, &other_cause_phrases);
@@ -513,7 +507,12 @@ fn nonEmpty(text: ?[]const u8) ?[]const u8 {
     return if (value.len > 0) value else null;
 }
 
-fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
+fn isAny(name: []const u8, names: []const []const u8) bool {
+    for (names) |known| if (std.mem.eql(u8, known, name)) return true;
+    return false;
+}
+
+noinline fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     for (needles) |needle| {
         if (containsIgnoreCase(haystack, needle)) return true;
     }

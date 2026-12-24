@@ -9249,23 +9249,12 @@ fn fitAndBuildRequest(
         attempt_arena,
         request_data.messages,
         refused_image_ids,
-        .refused,
+        doubted_image_ids,
         max_tool_result_bytes,
     );
     if (refused.withheld > 0) {
         debug_trace.eventf("images", "refused_images_withheld", step_ctx, "withheld={d}", .{refused.withheld});
         request_data.messages = refused.messages;
-    }
-    const doubted = try request_image_budget.withholdRefused(
-        attempt_arena,
-        request_data.messages,
-        doubted_image_ids,
-        .unclear,
-        max_tool_result_bytes,
-    );
-    if (doubted.withheld > 0) {
-        debug_trace.eventf("images", "doubted_images_withheld", step_ctx, "withheld={d}", .{doubted.withheld});
-        request_data.messages = doubted.messages;
     }
     // The request re-sends every image the session keeps, and
     // building it whole would hold all of them, encoded, at once.
