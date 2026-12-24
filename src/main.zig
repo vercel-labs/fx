@@ -4717,6 +4717,10 @@ const App = struct {
         const probe = &self.terminal_input_runtime.terminal_cursor_probe;
         if (probe.takeConsumedDeferredPrefix()) {
             self.terminal_input_runtime.terminal_action_decoder.discardPendingPastePrefixForConsumedCpr();
+            if (probe.protocol == .private) {
+                self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                self.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+            }
         }
         if (probe.takeCompletedAcrossGap()) {
             InputAppRuntime.latchDecisionGuardForHeldCpr(self);
@@ -5659,6 +5663,10 @@ const App = struct {
         // Every byte deferred by `terminal_cursor_probe` was previously held
         // as a partial CPR candidate; mark replay provenance so raw bytes can
         // never authorize a decision or auth surface (`RULES.md` R4.1).
+        const decoder = &self.terminal_input_runtime.terminal_action_decoder;
+        const prev = decoder.receiving_private_cursor_probe_deferred;
+        decoder.receiving_private_cursor_probe_deferred = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
+        defer decoder.receiving_private_cursor_probe_deferred = prev;
         try self.handleTerminalInputByteWithReplay(byte, true);
     }
 
@@ -5803,6 +5811,7 @@ const App = struct {
         const probe_now_ms = io_mod.milliTimestamp();
         self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(probe_now_ms);
         const probe_was_held_across_gap = self.terminal_input_runtime.terminal_cursor_probe.candidate_held_across_gap;
+        const probe_was_private = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
         const feed_result = self.feedCursorProbeByte(byte);
         switch (feed_result) {
             .pending => {
@@ -5815,12 +5824,18 @@ const App = struct {
                 if (probe_was_held_across_gap) {
                     InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
                 }
+                if (probe_was_private) {
+                    self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                }
                 self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(probe_now_ms);
                 shell_runtime.completeResizeCursorProbe(&self.shell, position);
             },
             .late_response => {
                 if (probe_was_held_across_gap) {
                     InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                }
+                if (probe_was_private) {
+                    self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
                 }
                 if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
                     if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
@@ -5886,6 +5901,7 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
+        monitor.expectPrivateCursorReply(self.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
         self.noteOwnBackground();
         // If an abandoned control string persisted from composer focus, adopt
         // it into fail-closed orphan discard before handling this byte on a
