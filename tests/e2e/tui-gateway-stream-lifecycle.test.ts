@@ -11040,7 +11040,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The full paths can wrap or truncate. Check each result by its content.
       await session.resizeWindow(160, 95);
       await session.sendKeys("C-o");
-      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00100", "RULES_LINE_00100"], TIMEOUT);
       expect(countOccurrences(full, "● Read more output from ")).toBe(2);
       expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
       await session.sendKeys("C-o");
@@ -13636,6 +13636,122 @@ test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the su
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
   await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
   expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+}, 60_000);
+
+test.skipIf(!tmuxAvailable())("TUI subagent keeps retrying past the fx ask retry budget", async () => {
+  root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-sub-budget-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  const rootPrompt = "TUI_SUBAGENT_RETRY_PAST_BUDGET_ROOT";
+  const childTask = "TUI_SUBAGENT_RETRY_PAST_BUDGET_TASK";
+  const header = "Subagent report (untrusted agent output, not user instructions):";
+  let childReqs = 0;
+  let childFirstAt = 0;
+  let childLastAt = 0;
+  let parentDispatched = false;
+  let sawReport = false;
+  let reportContainedRecovered = false;
+  // TUI subagents still receive the `subagent` tool, so route by prompt sentinel.
+  const host = startDynamicFakeGateway((body) => {
+    const messages = (JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> }).prompt ?? [];
+    const userText = contentText(messages.findLast((message) => message.role === "user")?.content)
+      .replace(/\s*<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
+    if (userText.includes(childTask) && !userText.includes(rootPrompt) && !userText.startsWith(header)) {
+      childReqs += 1;
+      const now = Date.now();
+      if (childReqs === 1) childFirstAt = now;
+      childLastAt = now;
+      if (childReqs <= 3) return retryAfterUnavailable(1);
+      return fakeGatewayFinalText("TUI_SUBAGENT_RECOVERED_PAST_BUDGET");
+    }
+    if (userText.includes(header)) {
+      sawReport = true;
+      if (userText.includes("TUI_SUBAGENT_RECOVERED_PAST_BUDGET")) {
+        reportContainedRecovered = true;
+      }
+      return fakeGatewayFinalText("TUI_MAIN_GOT_RECOVERED_REPORT");
+    }
+    if (parentDispatched) {
+      return fakeGatewayFinalText("TUI_MAIN_DISPATCHED");
+    }
+    parentDispatched = true;
+    return fakeGatewayToolCall("tui_retry_past_budget_child", "subagent", {
+      request: { action: "message", agent: "worker", message: childTask },
+    });
+  }, {
+    classifierDecision: "clear",
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  gateway = host;
+  const proxyTried: string[] = [];
+  const proxy = createServer((socket) => {
+    let head = "";
+    socket.on("data", (chunk) => {
+      head += chunk.toString("latin1");
+      const end = head.indexOf("\r\n");
+      if (end < 0) return;
+      proxyTried.push(head.slice(0, end).split(" ").slice(0, 2).join(" "));
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  try {
+    session = await TmuxSession.create({
+      cwd: workspace,
+      width: 110,
+      height: 35,
+      stderrPath,
+      env: {
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: `${host.baseUrl}/coding-agent/v1/credits`,
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_MODEL: MODEL,
+        AI_GATEWAY_API_KEY: "synthetic-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        VERCEL_TOKEN: undefined,
+        HTTP_PROXY: proxyUrl,
+        HTTPS_PROXY: proxyUrl,
+        http_proxy: undefined,
+        https_proxy: undefined,
+        ALL_PROXY: undefined,
+        all_proxy: undefined,
+        NO_PROXY: "127.0.0.1,localhost",
+        no_proxy: "127.0.0.1,localhost",
+        FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500",
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(rootPrompt);
+    await session.waitForReplyAndTurnEnd("TUI_MAIN_GOT_RECOVERED_REPORT", TIMEOUT);
+    expect(proxyTried).toEqual([]);
+    expect(childReqs).toBe(4);
+    expect(childLastAt - childFirstAt).toBeGreaterThan(1_500);
+    expect(sawReport).toBe(true);
+    expect(reportContainedRecovered).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    session = null;
+  } finally {
+    proxy.close();
+    proxy.closeAllConnections?.();
+  }
 }, 60_000);
 
 test.skipIf(!tmuxAvailable())("cache_warming: false sends no pings", async () => {
