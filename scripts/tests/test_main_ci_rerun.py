@@ -791,7 +791,9 @@ class DevGateSupersededTests(unittest.TestCase):
                 make_run(id=5004, run_number=103, head_sha=SHA_B, head_branch="other", status="in_progress", conclusion=None),
                 make_run(id=5005, run_number=104, head_sha=SHA_B, path=".github/workflows/nightly.yml", status="in_progress", conclusion=None),
                 make_run(id=5006, run_number=105, head_sha="not-a-sha", status="in_progress", conclusion=None),
-                make_run(id=True, run_number=106, head_sha=SHA_B, status="in_progress", conclusion=None),
+                make_run(id=5007, run_number=106, head_sha=SHA_B + "\n", status="in_progress", conclusion=None),
+                make_run(id=True, run_number=107, head_sha=SHA_B, status="in_progress", conclusion=None),
+                make_run(id=4998, run_number=True, head_sha=SHA_B, status="in_progress", conclusion=None),
             ]],
         )
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
@@ -812,9 +814,27 @@ class DevGateSupersededTests(unittest.TestCase):
                 "refs/heads/main",
             ),
             (
+                "attempt 1 cancelled with CI job",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=1, status="completed", conclusion="cancelled")]],
+                {9501: {"check_runs": [make_check_run(run_id=5001, job_id=1, conclusion="cancelled")]}},
+                "refs/heads/main",
+            ),
+            (
+                "attempt 2 cancelled with 0 CI jobs",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=2, status="completed", conclusion="cancelled")]],
+                {},
+                "refs/heads/main",
+            ),
+            (
                 "attempt 2 cancelled after attempt 1 failed",
                 [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=2, status="completed", conclusion="cancelled")]],
                 {9501: {"check_runs": [make_check_run(run_id=5001, job_id=1, conclusion="failure")]}},
+                "refs/heads/main",
+            ),
+            (
+                "attempt 1 failure with 0 CI jobs",
+                [[make_run(id=5001, check_suite_id=9501, run_number=100, run_attempt=1, status="completed", conclusion="failure")]],
+                {},
                 "refs/heads/main",
             ),
             (
@@ -836,6 +856,24 @@ class DevGateSupersededTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                 self.assertEqual(output, "")
                 self.assertEqual(state["recent_calls"], 0)
+
+    def test_gate_records_in_progress_when_switching_from_recent_runs(self) -> None:
+        done, output, state = self._run_dev_gate(
+            {
+                HEAD_SHA: [[make_run(id=5001, check_suite_id=9501, run_number=100, status="completed", conclusion="cancelled")]],
+                SHA_B: [[make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="completed", conclusion="cancelled")]],
+                SHA_C: [[make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="completed", conclusion="success")]],
+            },
+            recent_sequence=[
+                [make_run(id=5002, check_suite_id=9502, run_number=101, head_sha=SHA_B, status="in_progress", conclusion=None)],
+                [make_run(id=5003, check_suite_id=9503, run_number=102, head_sha=SHA_C, status="completed", conclusion="success")],
+            ],
+            check_runs_by_suite={9503: {"check_runs": [make_check_run(run_id=5003, job_id=3, conclusion="success")]}},
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(output, "")
+        self.assertEqual(state["recent_calls"], 1)
+        self.assertIn(f"did not pass for {SHA_B}", done.stdout)
 
     def test_gate_does_not_spin_on_stale_same_sha_filtered_read(self) -> None:
         done, output, state = self._run_dev_gate(
@@ -867,33 +905,45 @@ class DevGateSupersededTests(unittest.TestCase):
         self.assertEqual(state["recent_calls"], 5)
         self.assertIn("5 consecutive recent runs API errors", done.stdout)
 
-    def test_select_handles_superseding_gate_sha(self) -> None:
+    def test_select_handles_superseding_gate_sha_when_origin_main_was_rewound(self) -> None:
         script = extract_dev_job_python("select")
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
+            origin_dir = root / "origin.git"
+            seed_dir = root / "seed"
             repo_dir = root / "repo"
-            repo_dir.mkdir()
             identity = ["-c", "user.name=Example", "-c", "user.email=example@example.com", "-c", "commit.gpgsign=false"]
 
-            def git(*args: str) -> str:
-                return subprocess.run(["git", *identity, *args], cwd=repo_dir, check=True, capture_output=True, text=True).stdout.strip()
+            def git(cwd: pathlib.Path, *args: str) -> str:
+                return subprocess.run(["git", *identity, *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
-            def commit(name: str) -> str:
-                (repo_dir / name).write_text(name, encoding="utf-8")
-                git("add", name)
-                git("commit", "-q", "-m", name)
-                return git("rev-parse", "HEAD")
+            def commit(cwd: pathlib.Path, name: str) -> str:
+                (cwd / name).write_text(name, encoding="utf-8")
+                git(cwd, "add", name)
+                git(cwd, "commit", "-q", "-m", name)
+                return git(cwd, "rev-parse", "HEAD")
 
-            git("init", "-q", "-b", "main")
-            base = commit("base")
-            head = commit("head")
-            git("checkout", "-q", "-b", "topic")
-            topic = commit("topic")
-            git("checkout", "-q", "main")
-            git("merge", "-q", "--no-ff", "-m", "merge topic", "topic")
-            superseding = git("rev-parse", "HEAD")
-            newer = commit("newer")
-            git("update-ref", "refs/remotes/origin/main", newer)
+            origin_dir.mkdir()
+            git(origin_dir, "init", "-q", "--bare", "-b", "main")
+            seed_dir.mkdir()
+            git(seed_dir, "init", "-q", "-b", "main")
+            git(seed_dir, "remote", "add", "origin", str(origin_dir))
+            base = commit(seed_dir, "base")
+            head = commit(seed_dir, "head")
+            git(seed_dir, "push", "-q", "origin", "main")
+            subprocess.run(["git", *identity, "clone", "-q", str(origin_dir), str(repo_dir)], check=True)
+            git(repo_dir, "checkout", "-q", "--detach", head)
+
+            # Advance origin/main past head after cloning so repo_dir lacks the
+            # newer objects and its origin/main points at head (matching a
+            # checkout rewound to github.sha by actions/checkout@v4).
+            git(seed_dir, "checkout", "-q", "-b", "topic")
+            topic = commit(seed_dir, "topic")
+            git(seed_dir, "checkout", "-q", "main")
+            git(seed_dir, "merge", "-q", "--no-ff", "-m", "merge topic", "topic")
+            superseding = git(seed_dir, "rev-parse", "HEAD")
+            newer = commit(seed_dir, "newer")
+            git(seed_dir, "push", "-q", "origin", "main")
 
             cases = (
                 ("newer than channel", superseding, base, 0, f"needed=true\nsha={superseding}\n"),
@@ -902,10 +952,12 @@ class DevGateSupersededTests(unittest.TestCase):
                 ("empty channel", superseding, "", 0, f"needed=true\nsha={superseding}\n"),
                 ("empty gate sha fails closed", "", base, 1, ""),
                 ("invalid gate sha fails closed", "main", base, 1, ""),
+                ("trailing newline gate sha fails closed", superseding + "\n", base, 1, ""),
                 ("off first-parent history fails closed", topic, base, 1, ""),
             )
             for label, gate_sha, channel_sha, expected_rc, expected_out in cases:
                 with self.subTest(label=label):
+                    git(repo_dir, "update-ref", "refs/remotes/origin/main", head)
                     out_file = root / "github_output"
                     out_file.unlink(missing_ok=True)
                     env = {
@@ -922,6 +974,26 @@ class DevGateSupersededTests(unittest.TestCase):
                     self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
                     actual_out = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
                     self.assertEqual(actual_out, expected_out)
+                    self.assertEqual(git(repo_dir, "rev-parse", "HEAD"), head)
+
+            # A broken fetch fails closed rather than falling back to a rewound origin/main.
+            git(repo_dir, "update-ref", "refs/remotes/origin/main", head)
+            git(repo_dir, "remote", "set-url", "origin", str(root / "missing.git"))
+            out_file = root / "github_output"
+            out_file.unlink(missing_ok=True)
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(out_file),
+                "REPO": REPO,
+                "GATE_RESULT": "success",
+                "GATE_SHA": superseding,
+                "HEAD_SHA": head,
+                "CHANNEL_SHA": base,
+            }
+            done = subprocess.run([sys.executable, "-c", script], cwd=repo_dir, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertFalse(out_file.exists())
 
 
 if __name__ == "__main__":

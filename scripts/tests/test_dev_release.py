@@ -350,6 +350,9 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # The publish job runs this workflow's own scripts and reads the
         # version and the build number from the commit it publishes.
         self.assertNotIn("ref:", publish)
+        refresh = step_script(publish, "Refresh origin/main for superseding commit")
+        self.assertIn('timeout 60 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"', refresh)
+        self.assertIn("if: needs.gate.result == 'success' && needs.gate.outputs.sha != github.sha", publish)
         point = step_script(publish, "Point dev channel at this commit")
         self.assertIn('git show "${RELEASE_SHA}:src/version.zig"', point)
         self.assertIn('git rev-list --count --first-parent "$RELEASE_SHA"', point)
