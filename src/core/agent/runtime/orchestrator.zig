@@ -862,16 +862,9 @@ fn materializeRecordedSearches(
     if (!finalization.hasRecordedSearches()) return partial_assistant;
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(scratch);
-    const sa = scratch.allocator();
-    const existing = try runtime_execution_memory.buildExecutionMemory(sa, within_turn_suffix.items);
-    finalization.noteEmittedAssistants(existing);
-    var represented: std.ArrayList([]const u8) = .empty;
-    for (existing.tool_steps) |step| {
-        for (step.tool_calls) |call| try represented.append(sa, call.id);
-        for (step.tool_results) |result| try represented.append(sa, result.tool_call_id);
-    }
+    const existing = try runtime_execution_memory.buildExecutionMemory(scratch.allocator(), within_turn_suffix.items);
     var added: types.ExecutionMemory = .{};
-    const folded = try finalization.foldRecordedSearches(arena, &added, represented.items);
+    const folded = try finalization.foldRecordedSearches(arena, &added, existing);
     if (folded.count == 0) return partial_assistant;
     try session_runtime.appendExecutionMemoryChatMessages(arena, within_turn_suffix, added);
     if (folded.consumed_prefix.len > 0 and std.mem.startsWith(u8, partial_assistant, folded.consumed_prefix)) {

@@ -326,21 +326,29 @@ pub const TurnFinalizationGuard = struct {
         }
     }
 
-    /// Appends unrepresented recorded searches into `execution` using
-    /// `session_codec.appendAnsweredRunning`. `consumed_prefix` borrows from
-    /// this guard until `noteEmittedAssistants` clears it or `deinit` runs.
+    /// Clears stale assistant prefixes from `existing`, then appends recorded
+    /// searches not already represented in `existing.tool_steps` into `target`
+    /// using `session_codec.appendAnsweredRunning`. `consumed_prefix` borrows
+    /// from this guard until `noteEmittedAssistants` clears it or `deinit` runs.
     pub fn foldRecordedSearches(
-        self: *const TurnFinalizationGuard,
+        self: *TurnFinalizationGuard,
         alloc: Allocator,
-        execution: *types.ExecutionMemory,
-        represented: []const []const u8,
+        target: *types.ExecutionMemory,
+        existing: types.ExecutionMemory,
     ) !session_codec.AnsweredRunningResult {
         if (comptime !track_recorded_searches) return .{};
         const calls = self.recorded_searches.calls.items;
         if (calls.len == 0) return .{};
+        self.noteEmittedAssistants(existing);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const entries = try scratch.allocator().alloc(session_codec.AnsweredRunning, calls.len);
+        const sa = scratch.allocator();
+        var represented: std.ArrayList([]const u8) = .empty;
+        for (existing.tool_steps) |step| {
+            for (step.tool_calls) |call| try represented.append(sa, call.id);
+            for (step.tool_results) |result| try represented.append(sa, result.tool_call_id);
+        }
+        const entries = try sa.alloc(session_codec.AnsweredRunning, calls.len);
         for (calls, entries) |call, *entry| {
             entry.* = .{
                 .call = call,
@@ -350,7 +358,7 @@ pub const TurnFinalizationGuard = struct {
                 } else null,
             };
         }
-        return session_codec.appendAnsweredRunning(alloc, execution, entries, represented, self.recorded_searches.prefixes.items, true);
+        return session_codec.appendAnsweredRunning(alloc, target, entries, represented.items, self.recorded_searches.prefixes.items, true);
     }
 
     pub fn track_agent_terminal_lease(

@@ -269,14 +269,7 @@ fn persistInterruptedTurnWithPresentation(
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
     if (finalization.hasRecordedSearches()) {
-        finalization.noteEmittedAssistants(full_execution);
-        const pa = projection_arena.allocator();
-        var represented: std.ArrayList([]const u8) = .empty;
-        for (full_execution.tool_steps) |step| {
-            for (step.tool_calls) |call| try represented.append(pa, call.id);
-            for (step.tool_results) |result| try represented.append(pa, result.tool_call_id);
-        }
-        const folded = try finalization.foldRecordedSearches(std.heap.c_allocator, &full_execution, represented.items);
+        const folded = try finalization.foldRecordedSearches(std.heap.c_allocator, &full_execution, full_execution);
         if (folded.consumed_prefix.len > 0) if (effective_partial_assistant) |partial| {
             if (std.mem.startsWith(u8, partial, folded.consumed_prefix)) {
                 effective_partial_assistant = if (partial.len == folded.consumed_prefix.len) null else partial[folded.consumed_prefix.len..];
