@@ -4558,6 +4558,131 @@ elif cmd == "inspect":
         self.assertIn("parseLaunchFlags", str(caught.exception))
         self.assertFalse((self.paths.logs / "cold-pre-minsize.json").exists())
 
+    def test_apply_warning_round_update_expands_past_four_hops_to_clear_deep_cold_callee(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        prep_callees = {
+            "writeGroupBlock": ["h1"],
+            "h1": ["h2"],
+            "h2": ["h3"],
+            "h3": ["h4"],
+            "h4": ["h5_cold"],
+            "h5_cold": ["h6_cold"],
+            "h6_cold": [],
+            "unrelated_cold": [],
+        }
+        prep_insns = {name: 250 for name in prep_callees}
+        k_roots = {"hot_a", "writeGroupBlock"}
+
+        # Round 5 with h1..h4 already unmarked must unmark h5_cold (hop 5) without stalling.
+        cold_mark = {"h5_cold", "h6_cold", "unrelated_cold"}
+        hot_cone_pinned = {"writeGroupBlock", "h1", "h2", "h3", "h4"}
+        force_cold_warned: set[str] = set()
+        mod.apply_warning_round_update(
+            {"writeGroupBlock"},
+            attempt=5,
+            cold_mark=cold_mark,
+            pinned_unmarked=set(),
+            force_cold_warned=force_cold_warned,
+            hot_or_startup={"hot_a"},
+            k_roots=k_roots,
+            prep_callees=prep_callees,
+            prep_insns=prep_insns,
+            hot_cone_pinned=hot_cone_pinned,
+        )
+        self.assertNotIn("h5_cold", cold_mark)
+        self.assertIn("h5_cold", hot_cone_pinned)
+        self.assertIn("h6_cold", cold_mark)
+        self.assertIn("unrelated_cold", cold_mark)
+        self.assertNotIn("writeGroupBlock", cold_mark)
+
+        # If hop 5 is already unmarked too, advancing skips the empty hop and unmarks h6_cold.
+        mod.apply_warning_round_update(
+            {"writeGroupBlock"},
+            attempt=5,
+            cold_mark=cold_mark,
+            pinned_unmarked=set(),
+            force_cold_warned=force_cold_warned,
+            hot_or_startup={"hot_a"},
+            k_roots=k_roots,
+            prep_callees=prep_callees,
+            prep_insns=prep_insns,
+            hot_cone_pinned=hot_cone_pinned,
+        )
+        self.assertNotIn("h6_cold", cold_mark)
+        self.assertIn("h6_cold", hot_cone_pinned)
+        self.assertIn("unrelated_cold", cold_mark)
+
+    def test_classify_unprofiled_bench_inlined_allows_unprofiled_extra_called_only_by_unprofiled_bench_code(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        ci_last = "fs.path.ComponentIterator(.posix,u8).last"
+        cand_info = {
+            "minsize": ["debug.FullPanic"],
+            "all_defined": ["debug.printSourceAtAddress", ci_last, "hot_bench_fn", "hot_extra", "debug.FullPanic"],
+            "callees": {
+                "debug.printSourceAtAddress": [ci_last],
+                "hot_bench_fn": ["hot_extra"],
+                ci_last: ["debug.FullPanic"],
+                "hot_extra": [],
+                "debug.FullPanic": [],
+            },
+        }
+        prep_callees = {
+            "debug.printSourceAtAddress": ["fs.path.basenameInner"],
+            "fs.path.basenameInner": [ci_last],
+            ci_last: ["debug.FullPanic"],
+            "hot_bench_fn": ["hot_extra"],
+        }
+        profiled = {"hot_bench_fn"}
+        protected = {"hot_bench_fn"}
+
+        # Non-fx benchmark allows unprofiled extra called solely by unprofiled unprotected code,
+        # while still rejecting any extra called by a profiled/protected function.
+        allowed_missing, allowed_extra = mod.classify_unprofiled_bench_inlined(
+            "file_index",
+            set(),
+            {ci_last, "hot_extra"},
+            cand_info,
+            prep_callees,
+            profiled,
+            protected,
+        )
+        self.assertEqual(allowed_missing, set())
+        self.assertEqual(allowed_extra, {ci_last})
+
+        # Shipped fx still allows zero exceptions.
+        fx_missing, fx_extra = mod.classify_unprofiled_bench_inlined(
+            "fx",
+            set(),
+            {ci_last},
+            cand_info,
+            prep_callees,
+            profiled,
+            protected,
+        )
+        self.assertEqual(fx_missing, set())
+        self.assertEqual(fx_extra, set())
+
+    def test_extract_return_path_warning_functions_handles_spaced_zig_names(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+        from scripts.pgso import pipeline as pipe
+
+        stderr = (
+            "warning: marked-5.bc: Profile in ui.transcript.tool_group_projection.writeGroupBlock "
+            "partially ignored, possibly due to the lack of a return path.\n"
+            "warning: marked-5.bc: Profile in debug.FullPanic((function 'defaultPanic')).outOfBounds "
+            "partially ignored, possibly due to the lack of a return path.\n"
+        )
+        self.assertEqual(
+            mod.extract_return_path_warning_functions(stderr),
+            {
+                "ui.transcript.tool_group_projection.writeGroupBlock",
+                "debug.FullPanic((function 'defaultPanic')).outOfBounds",
+            },
+        )
+        pipe.check_profile_use_stderr(stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

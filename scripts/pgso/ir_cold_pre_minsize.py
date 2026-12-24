@@ -81,7 +81,7 @@ RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES: tuple[str, ...] = (
 
 _HASH_MISMATCH_RE = re.compile(r"hash mismatch\)\s+(.+?)(?:\s+Hash\s*=|$)")
 _RETURN_PATH_RE = re.compile(
-    r"Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+    r"Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
 )
 
 
@@ -333,6 +333,39 @@ def expand_hash_warning_cone(
     return compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
 
 
+def _expand_warning_cone_to_progress(
+    fn: str,
+    callees: Mapping[str, Iterable[str]],
+    insns: Mapping[str, int],
+    target_cold: set[str],
+    *,
+    min_hops: int,
+    max_small_insns: int = MAX_SMALL_CALLEE_INSNS,
+) -> set[str]:
+    """Expand at least `min_hops` from `fn`, advancing until the cone hits `target_cold`."""
+    reached = {fn}
+    frontier = {fn}
+    depth = 0
+    target_depth = max(1, min_hops)
+    while frontier:
+        depth += 1
+        nxt = {
+            callee
+            for cur in frontier
+            for callee in callees.get(cur, ())
+            if callee not in reached
+        }
+        if not nxt:
+            break
+        reached |= nxt
+        frontier = nxt
+        if depth >= target_depth:
+            cone = compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
+            if not target_cold or (cone & target_cold):
+                return cone
+    return compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
+
+
 def compute_cold_reachable(
     base_minsize: Iterable[str],
     callees: Mapping[str, Iterable[str]],
@@ -432,7 +465,7 @@ def classify_unprofiled_bench_inlined(
     protected: set[str],
 ) -> tuple[set[str], set[str]]:
     """Allow unprofiled non-protected `-O2`-inlined wrappers only on non-`fx` benchmarks."""
-    if selector == "fx" or not missing_set:
+    if selector == "fx":
         return set(), set()
     cand_min = set(cand_info["minsize"])
     cand_all = set(cand_info["all_defined"])
@@ -444,17 +477,27 @@ def classify_unprofiled_bench_inlined(
         and fn not in cand_all
         and not (set(prep_callees.get(fn, ())) & cand_min)
     }
-    if not allowed_missing:
-        return set(), set()
     inlined_callees = {
         callee
         for fn in allowed_missing
         for callee in prep_callees.get(fn, ())
     }
+    cand_callers_of = invert_call_graph(cand_info.get("callees", {}))
     allowed_extra = {
         fn
         for fn in extra_set
-        if fn not in profiled_names and fn not in protected and fn in inlined_callees
+        if fn not in profiled_names
+        and fn not in protected
+        and (
+            fn in inlined_callees
+            or (
+                bool(cand_callers_of.get(fn))
+                and all(
+                    caller not in profiled_names and caller not in protected
+                    for caller in cand_callers_of.get(fn, ())
+                )
+            )
+        )
     }
     return allowed_missing, allowed_extra
 
@@ -531,22 +574,22 @@ def apply_warning_round_update(
     round_unmarkable = round_cold_mark - round_force_cold
     protected_unmarked = hot_cone_pinned if hot_cone_pinned is not None else set()
     hot_unmark: set[str] = set()
-    hops = min(attempt, 4)
+    min_hops = max(1, attempt)
     for fn in sorted(converge_targets):
         if fn in hot_or_startup or fn in k_roots or fn in protected_unmarked:
-            hot_unmark |= expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
+            hot_unmark |= _expand_warning_cone_to_progress(
+                fn, prep_callees, prep_insns, round_cold_mark, min_hops=min_hops
+            )
         elif fn in pinned_unmarked:
-            cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=hops)
+            cone = _expand_warning_cone_to_progress(
+                fn, prep_callees, prep_insns, round_unmarkable, min_hops=min_hops
+            )
             if cone & round_unmarkable:
                 cold_mark -= cone - round_force_cold
             else:
-                full_cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=4)
-                if full_cone & round_unmarkable:
-                    cold_mark -= full_cone - round_force_cold
-                else:
-                    pinned_unmarked.discard(fn)
-                    force_cold_warned.add(fn)
-                    cold_mark.add(fn)
+                pinned_unmarked.discard(fn)
+                force_cold_warned.add(fn)
+                cold_mark.add(fn)
         else:
             force_cold_warned.add(fn)
             cold_mark.add(fn)

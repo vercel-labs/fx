@@ -81,7 +81,7 @@ from scripts.zig_imports import display
 # such as a loop that only exits by returning an error. It warns and goes on, so
 # profile use allows exactly this warning; any other stderr still stops the build.
 _RETURN_PATH_WARNING = re.compile(
-    r"warning: \S+: Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+    r"warning: .+?: Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
 )
 # A few such functions cost little; many would mean the profile no longer fits
 # the code, so past this the build stops instead of quietly getting worse.
@@ -191,7 +191,7 @@ COLD_PRE_MINSIZE_WARNING_PROBE_FLAGS = (
     "-disable-output",
 )
 
-COLD_PRE_MINSIZE_MAX_ROUNDS = 10
+COLD_PRE_MINSIZE_MAX_ROUNDS = 12
 
 # Each outliner input first goes through `ir_size.py expand-constant-exprs`,
 # `ir_size.py swap-compares`, and `ir_size.py widen-constants`, and each
