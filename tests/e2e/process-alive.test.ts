@@ -1,11 +1,11 @@
 // Tests for the process helpers the E2E tests share (`process-alive.ts`): the
 // pids a test may signal, and the wait for a pid that a shell writes to a file.
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pidWrittenTo, processAlive, signalableProcessId, signalProcess } from "./process-alive";
+import { liveProcessGroupPids, pidWrittenTo, processAlive, signalableProcessId, signalProcess } from "./process-alive";
 
 const folders: string[] = [];
 const timers: ReturnType<typeof setTimeout>[] = [];
@@ -122,5 +122,76 @@ describe("pidWrittenTo", () => {
     const path = join(tempFolder(), "a-folder");
     mkdirSync(path);
     await expect(pidWrittenTo(path, { timeoutMs: 1_000 })).rejects.toThrow("EISDIR");
+  });
+});
+
+describe("liveProcessGroupPids", () => {
+  test("rejects invalid process group ids", () => {
+    for (const bad of [0, -1, Number.NaN, 1.5, Infinity]) {
+      expect(() => liveProcessGroupPids(bad)).toThrow(`not a process group id: ${bad}`);
+    }
+  });
+
+  test("ignores an unreaped zombie left in the process group after SIGKILL", async () => {
+    // A parent holds a SIGKILLed child unreaped via waitid(WNOWAIT), reproducing
+    // the stranded zombie tmux < 3.6 with libutempter leaves when it drops SIGCHLD.
+    const holder = spawn(
+      "python3",
+      [
+        "-u",
+        "-c",
+        [
+          "import os, subprocess, sys",
+          "p = subprocess.Popen(['sleep', '60'], start_new_session=True)",
+          "print(f'LIVE {p.pid}', flush=True)",
+          "sys.stdin.readline()",
+          "os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)",
+          "print('ZOMBIE', flush=True)",
+          "sys.stdin.readline()",
+          "p.wait()",
+          "print('REAPED', flush=True)",
+        ].join("\n"),
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    if (holder.pid === undefined) throw new Error("python3 holder did not start");
+    children.push(holder.pid);
+
+    const lines: string[] = [];
+    const waiters: Array<(line: string) => void> = [];
+    let buf = "";
+    holder.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        const resolve = waiters.shift();
+        if (resolve) resolve(line);
+        else lines.push(line);
+      }
+    });
+    const nextLine = (): Promise<string> =>
+      lines.length > 0 ? Promise.resolve(lines.shift()!) : new Promise((resolve) => waiters.push(resolve));
+
+    const liveLine = await nextLine();
+    expect(liveLine.startsWith("LIVE ")).toBe(true);
+    const pgid = Number(liveLine.slice("LIVE ".length));
+    expect(signalableProcessId(pgid)).toBe(true);
+    children.push(pgid);
+
+    expect(liveProcessGroupPids(pgid)).toEqual([pgid]);
+
+    process.kill(-pgid, "SIGKILL");
+    holder.stdin.write("wait-zombie\n");
+    expect(await nextLine()).toBe("ZOMBIE");
+
+    // Plain `pgrep -g` still reports the unreaped zombie, which hung crashPane.
+    const pgrepOut = execFileSync("pgrep", ["-g", String(pgid)], { encoding: "utf8", timeout: 10_000 }).trim();
+    expect(pgrepOut.split(/\s+/).map(Number)).toContain(pgid);
+    expect(liveProcessGroupPids(pgid)).toEqual([]);
+
+    holder.stdin.write("reap\n");
+    expect(await nextLine()).toBe("REAPED");
+    expect(liveProcessGroupPids(pgid)).toEqual([]);
   });
 });
