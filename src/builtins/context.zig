@@ -5958,7 +5958,7 @@ fn appendTransient(input: TransientContextInput, arena: Allocator, messages: *st
         input.model,
         input.turn_selection,
     );
-    const content = if (input.interactive)
+    const content = if (input.interactive or input.questions_answerable)
         turn_context
     else
         try arena.print(
@@ -6067,6 +6067,32 @@ test "interactive runtime context omits repo-specific verification note" {
         try expectNotContains(content, "Tests under tests/evals");
         try expectNotContains(content, "verify with focused checks");
     }
+}
+
+test "noninteractive runtime context omits question-UI note when questions are answerable" {
+    var rt = PromptContextFixture{ .interactive = false, .permission_mode = .auto };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var answerable_input = rt.transientInput();
+    answerable_input.questions_answerable = true;
+    var answerable: std.ArrayList(ChatMessage) = .empty;
+    try appendTransient(answerable_input, arena, &answerable);
+    try std.testing.expectEqual(@as(usize, 2), answerable.items.len);
+    try expectContains(answerable.items[0].content.?, "<fx-turn-context>");
+    try expectNotContains(answerable.items[0].content.?, "this is a noninteractive run");
+    try expectNotContains(answerable.items[0].content.?, "with no question UI");
+    try std.testing.expectEqualStrings(permissionModeContext(.auto), answerable.items[1].content.?);
+
+    var unanswerable_input = rt.transientInput();
+    unanswerable_input.questions_answerable = false;
+    var unanswerable: std.ArrayList(ChatMessage) = .empty;
+    try appendTransient(unanswerable_input, arena, &unanswerable);
+    try std.testing.expectEqual(@as(usize, 2), unanswerable.items.len);
+    try expectContains(unanswerable.items[0].content.?, "this is a noninteractive run with no question UI");
 }
 
 test "runtime context lists active added roots without treating them as instructions" {
