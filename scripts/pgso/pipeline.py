@@ -232,9 +232,17 @@ BENCHMARK_USE_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
+_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
+
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
+)
+
+# Lower AArch64's jump-table threshold from LLVM's default of 10 so medium
+# switches emit compact PC-relative tables instead of compare/branch chains.
+FX_AARCH64_CODEGEN_FLAGS = (
+    "-aarch64-min-jump-table-entries=6",
 )
 
 
@@ -758,7 +766,11 @@ def candidate_object_argv(
     # gates measure the code generation fx ships. A benchmark trained on its
     # own workload keeps the default code generation.
     production = production_flags or paths.selector == "fx"
-    codegen_flags = FX_CODEGEN_FLAGS if production else ()
+    if production:
+        target_flags = FX_AARCH64_CODEGEN_FLAGS if toolchain.target in _AARCH64_TARGETS else ()
+        codegen_flags = (*FX_CODEGEN_FLAGS, *target_flags)
+    else:
+        codegen_flags = ()
     return (
         str(toolchain.llc),
         "-filetype=obj",
@@ -3506,7 +3518,6 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
-_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
 OUTLINER_SUFFIX_LOG = "outliner-suffix.json"
 
 

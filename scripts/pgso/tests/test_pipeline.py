@@ -33,6 +33,7 @@ from scripts.pgso.macos import (
 )
 from scripts.pgso.pipeline import (
     BENCHMARK_USE_FLAGS,
+    FX_AARCH64_CODEGEN_FLAGS,
     FX_CODEGEN_FLAGS,
     GENERATION_FLAGS,
     IR_OUTLINER_FLAGS,
@@ -1565,10 +1566,33 @@ print('{{}}')""",
             ),
             candidate,
         )
-        for flag in FX_CODEGEN_FLAGS:
+        for flag in (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS):
             self.assertIn(flag, candidate_object)
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
+
+    def test_candidate_object_flags_are_target_specific(self) -> None:
+        from scripts.pgso import linux
+
+        self.assertEqual(("-aarch64-min-jump-table-entries=6",), FX_AARCH64_CODEGEN_FLAGS)
+        bench_paths = PipelinePaths.create(self.root / "target-bench", selector="file_index")
+        for target, plat in (("aarch64-macos", macos), ("aarch64-linux", linux.ARM64)):
+            with self.subTest(target=target):
+                tc = self.replace_toolchain(target=target, platform=plat)
+                self.assertIn("-aarch64-min-jump-table-entries=6", candidate_object_argv(tc, self.paths))
+                self.assertNotIn("-aarch64-min-jump-table-entries=6", candidate_object_argv(tc, bench_paths))
+                self.assertIn(
+                    "-aarch64-min-jump-table-entries=6",
+                    candidate_object_argv(tc, bench_paths, production_flags=True),
+                )
+
+        x86_tc = self.replace_toolchain(target="x86_64-linux", platform=linux.X86_64)
+        for argv in (
+            candidate_object_argv(x86_tc, self.paths),
+            candidate_object_argv(x86_tc, bench_paths),
+            candidate_object_argv(x86_tc, bench_paths, production_flags=True),
+        ):
+            self.assertNotIn("-aarch64-min-jump-table-entries=6", argv)
 
     def candidate_tools(self):
         actions = self.root / "candidate-actions.txt"
@@ -1676,6 +1700,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-aarch64-min-jump-table-entries=6 "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe-stub cc -c -target aarch64-macos -O2 "
@@ -1961,7 +1986,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
 
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_POST_PREP_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_POST_PREP_FLAGS, (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS)),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"
