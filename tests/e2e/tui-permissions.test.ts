@@ -28,6 +28,7 @@ import {
   startDynamicFakeGateway,
   startFakeGateway as startGateway,
   TmuxSession,
+  nonRepeatingText,
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
@@ -2409,7 +2410,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.workspace, "maximum.txt");
-      const content = "x".repeat(4 * 1024 * 1024);
+      const content = nonRepeatingText(4 * 1024 * 1024, 1);
       const expectedHash = createHash("sha256").update(content).digest("hex");
       const gateway = startFakeGateway([
         chunkedWriteToolCall("maximum_write", "maximum.txt", content),
@@ -2443,7 +2444,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.workspace, "oversized.txt");
-      const content = "x".repeat(4 * 1024 * 1024 + 1);
+      const content = nonRepeatingText(4 * 1024 * 1024 + 1, 2);
       const gateway = startFakeGateway([
         chunkedWriteToolCall("oversized_write", "oversized.txt", content),
         finalText("The oversized write was rejected before execution."),
