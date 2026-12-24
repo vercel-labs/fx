@@ -9666,13 +9666,22 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
         .tool_started => |tool| {
-            if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
+            const blocks = runtime_assistant_stream.noteStreamToolStartForSteering(ctx.stream, tool.name, tool.provider_executed);
+            if (tool.name.len == 0 or (tool.early_request and !ctx.stream.hooks.early_tool_request_notices)) {
+                if (blocks) runtime_assistant_stream.publishTurnPhase(ctx.stream, .running);
+                return;
+            }
             if (ctx.required_vision)
                 onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
             else
-                runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json);
+                runtime_assistant_stream.onStreamToolStartWithProvenance(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json, tool.provider_executed);
         },
-        .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
+        .provider_tool_result => |call| {
+            if (runtime_assistant_stream.noteStreamToolStartForSteering(ctx.stream, call.name, call.provenance == .provider_executed)) {
+                runtime_assistant_stream.publishTurnPhase(ctx.stream, .running);
+            }
+            finishStreamedProviderCall(ctx, call);
+        },
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
 }
@@ -17576,6 +17585,7 @@ fn processQueuedPromptLoop(
         // The step works on its tool calls from here, also ones the model
         // sent whole, with no streamed arguments to publish this phase, so a
         // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        stream_ctx.saw_blocking_tool_start = true;
         runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
 
         // A direct call of an MCP tool fx didn't send fails and points the
@@ -21935,5 +21945,144 @@ test "a toolbox run cancelled during unselected MCP lookup persists an interrupt
             try std.testing.expect(!fixture.cancel_flag.load(.seq_cst));
             try std.testing.expectEqual(@as(usize, 0), fake_deps.history_turns.items.len);
         }
+    }
+}
+
+test "onProviderEvent latches standalone early tool-call without notices, empty name, startless result, and post-stream lock" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const PhaseRec = struct {
+        inner: *support.FakeAgentRuntimeDeps,
+        phases: std.ArrayList(types.TurnPhaseUpdate) = .empty,
+        fn pushEvent(raw: *anyopaque, event: worker_runtime.WorkerEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .turn_phase_update) try self.phases.append(std.testing.allocator, event.turn_phase_update);
+            return self.inner.deps().push_event(self.inner, event);
+        }
+    };
+
+    // 1. Standalone blocking tool-call with early_tool_request_notices=false still latches and emits (.running, true) without saw_tool_start.
+    {
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var rec = PhaseRec{ .inner = &fake_deps };
+        defer rec.phases.deinit(alloc);
+        var deps = fake_deps.deps();
+        deps.early_tool_request_notices = false;
+        deps.ctx = &rec;
+        deps.push_event = PhaseRec.pushEvent;
+        var stream = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer stream.deinit();
+        var fixture = support.PromptFixture{};
+        const cfg = fixture.config();
+        const job = fixture.job();
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, cfg.workspace_root));
+        defer finalization.deinit();
+        var recovery = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+        defer recovery.deinit();
+        var pctx = ProviderEventContext{
+            .finalization = &finalization,
+            .job = &job,
+            .messages = &.{},
+            .stream = &stream,
+            .recovery = &recovery,
+            .required_vision = false,
+            .config = &cfg,
+            .max_tool_result_bytes = 4096,
+            .advertised_dynamic_tool_names = &.{},
+        };
+
+        // Interruptible standalone exa_search stays non-blocking and silent.
+        onProviderEvent(&pctx, .{ .tool_started = .{ .id = "e1", .name = "exa_search", .early_request = true, .provider_executed = true } });
+        try std.testing.expect(!stream.saw_blocking_tool_start);
+        try std.testing.expect(!stream.saw_tool_start);
+        try std.testing.expectEqual(@as(usize, 0), rec.phases.items.len);
+
+        // Startless provider_tool_result for exa_search stays non-blocking.
+        onProviderEvent(&pctx, .{ .provider_tool_result = .{ .id = "e1", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed } });
+        try std.testing.expect(!stream.saw_blocking_tool_start);
+
+        // Standalone write_file with early_tool_request_notices=false latches and emits (.running, true).
+        onProviderEvent(&pctx, .{ .tool_started = .{ .id = "w1", .name = "write_file", .early_request = true, .provider_executed = false } });
+        try std.testing.expect(stream.saw_blocking_tool_start);
+        try std.testing.expect(!stream.saw_tool_start);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expect(rec.phases.items[0].blocks_steering);
+    }
+
+    // 1b. Empty tool name and startless blocking provider_tool_result both latch (.running, true).
+    for ([_]agent_stream_provider.Event{
+        .{ .tool_started = .{ .id = "empty_1", .name = "", .provider_executed = true } },
+        .{ .provider_tool_result = .{ .id = "c1", .name = "code_execution", .arguments_json = "{}", .provenance = .provider_executed } },
+    }) |ev| {
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var rec = PhaseRec{ .inner = &fake_deps };
+        defer rec.phases.deinit(alloc);
+        var deps = fake_deps.deps();
+        deps.ctx = &rec;
+        deps.push_event = PhaseRec.pushEvent;
+        var stream = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer stream.deinit();
+        var fixture = support.PromptFixture{};
+        const cfg = fixture.config();
+        const job = fixture.job();
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, cfg.workspace_root));
+        defer finalization.deinit();
+        var recovery = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+        defer recovery.deinit();
+        var pctx = ProviderEventContext{
+            .finalization = &finalization,
+            .job = &job,
+            .messages = &.{},
+            .stream = &stream,
+            .recovery = &recovery,
+            .required_vision = false,
+            .config = &cfg,
+            .max_tool_result_bytes = 4096,
+            .advertised_dynamic_tool_names = &.{},
+        };
+        onProviderEvent(&pctx, ev);
+        try std.testing.expect(stream.saw_blocking_tool_start);
+        try std.testing.expect(!stream.saw_tool_start);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expect(rec.phases.items[0].blocks_steering);
+    }
+
+    // 2. Post-stream lock: stream starts only perplexity_search, finishes with a local read_file call.
+    // Without latching `saw_blocking_tool_start` before the post-stream `.running`, dedup suppresses
+    // the second `.running` and leaves the worker unlocked for the local tool batch.
+    {
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        worker.worker_processing = true;
+        worker.active_turn_id = 1;
+        fake_deps.steering_worker = &worker;
+        const started = [_]ToolCall{.{ .id = "s1", .name = "perplexity_search", .arguments_json = "{}", .provenance = .provider_executed }};
+        const finished = [_]ToolCall{.{ .id = "r1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }};
+        const completions = [_]support.FakeCompletion{
+            .{ .streamed_tool_starts = &started, .tool_calls = &finished, .finish_reason = .tool_calls },
+            .{ .content = "Done" },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fixture = support.PromptFixture{};
+        const config = fixture.config();
+        var job = fixture.job();
+        job.turn_id = 1;
+        fake_deps.workspace_root = config.workspace_root;
+        var deps = fake_deps.deps();
+        deps.agent_stream_provider = gateway.provider();
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        try processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, config.workspace_root), config, job);
+        try std.testing.expectEqual(@as(usize, 1), fake_deps.executed_names.items.len);
+        var running_count: usize = 0;
+        for (fake_deps.turn_phases.items) |phase| {
+            if (phase == .running) running_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), running_count);
     }
 }

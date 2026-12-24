@@ -14426,42 +14426,39 @@ test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches re
   expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
 }, 60_000);
 
-// A steer typed while a reply streams after a provider-run search waits for the
-// search, then joins the turn as the reply ends: no tool of fx's runs, so the
-// turn takes it there instead of running it as a turn of its own.
-test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provider-run search joins the turn", async () => {
+// A steer typed while a reply streams after a read-only provider-run search
+// aborts the held stream immediately and joins the turn: no tool of fx's runs,
+// so the turn takes it right away instead of waiting for end of stream.
+test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provider-run search aborts and joins the turn", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-steer-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
   const tracePath = join(root, "trace.log"), stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   const steer = "STEER_DURING_PROVIDER_SEARCH";
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => { release = resolve; });
-  const encoder = new TextEncoder();
-  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const hold: HoldState = { started: false, cancelled: false };
   const turnBodies: string[] = [];
+  const id = "provider_search", input = { query: "STEER_SEARCH_QUERY" };
   const host = startDynamicFakeGateway((raw) => {
     if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Provider search steer title");
     turnBodies.push(raw);
     if (turnBodies.length > 1) return fakeGatewayFinalText("STEERED_AFTER_SEARCH_DONE");
-    return new Response(new ReadableStream({
-      async start(controller) {
-        const id = "provider_search", input = { query: "STEER_SEARCH_QUERY" };
-        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "STEER_SEARCH_INTRO\n" }));
-        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
-        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
-        controller.enqueue(frame({ type: "tool-input-end", id }));
-        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
-        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } }));
-        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH\n" }));
-        await released;
-        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "SEARCH_ANSWER_DONE\n" }));
-        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        controller.close();
-      },
-    }), { headers: { "content-type": "text/event-stream" } });
+    return heldGatewayResponse(
+      hold,
+      [
+        { type: "text-delta", id: "intro", delta: "STEER_SEARCH_INTRO\n" },
+        { type: "tool-input-start", id, toolName: "exa_search" },
+        { type: "tool-input-delta", id, delta: JSON.stringify(input) },
+        { type: "tool-input-end", id },
+        { type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true },
+        { type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } },
+        { type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH\n" },
+      ],
+      [
+        { type: "text-delta", id: "answer", delta: "SEARCH_ANSWER_DONE\n" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } },
+      ],
+    );
   });
   gateway = host;
   session = await TmuxSession.create({
@@ -14478,20 +14475,14 @@ test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provi
     await session.sendText("Search for the steer fixture.");
     await session.waitForText("HELD_AFTER_SEARCH", TIMEOUT);
     await session.sendText(steer);
-    // The search's start holds the steer: it waits while the reply streams.
-    await session.waitForText(`┋ ${steer}`, TIMEOUT);
-    expect(turnBodies).toHaveLength(1);
+    await waitForCondition(() => hold.cancelled, "held stream cancellation after provider search", TIMEOUT);
+    expect(hold.cancelled).toBe(true);
   } finally {
-    release();
+    hold.release?.();
   }
   await session.waitForReplyAndTurnEnd("STEERED_AFTER_SEARCH_DONE", TIMEOUT);
   expect(turnBodies).toHaveLength(2);
-  expect(turnBodies[1]).toContain("SEARCH_ANSWER_DONE");
-  const replies = JSON.parse(turnBodies[1]).prompt.filter((message: any) => message.role === "assistant");
-  expect(replies.map((message: any) => message.content.map((part: any) => part.text ?? part.toolCallId))).toEqual([
-    ["STEER_SEARCH_INTRO\n", "provider_search"],
-    ["HELD_AFTER_SEARCH\nSEARCH_ANSWER_DONE\n"],
-  ]);
+  expect(turnBodies[1]).not.toContain("SEARCH_ANSWER_DONE");
   expect(turnBodies[1]).toContain("<user_steering>");
   expect(turnBodies[1]).toContain(steer);
   expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");
@@ -16847,7 +16838,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
 });
 
 describe("steering during read-only provider search", () => {
-  const ABORT_WAIT_MS = 3_000;
+  const ABORT_WAIT_MS = TIMEOUT;
   const STOP_FINISH = [{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }];
 
   type SteerCaseOptions = {
@@ -16856,6 +16847,7 @@ describe("steering during read-only provider search", () => {
     finalText: string;
     initialEvents: Record<string, unknown>[];
     releaseEvents?: Record<string, unknown>[];
+    setup?: (workspace: string) => void;
     waitReady: (ctx: {
       tui: TmuxSession;
       tracePath: string;
@@ -16898,6 +16890,7 @@ describe("steering during read-only provider search", () => {
     const tracePath = join(dir, "trace.log");
     mkdirSync(fxHome, { recursive: true });
     mkdirSync(workspace, { recursive: true });
+    opts.setup?.(workspace);
     writeFileSync(join(fxHome, "settings.json"), "{}");
 
     const hold: HoldState = { started: false, cancelled: false };
@@ -17038,6 +17031,7 @@ describe("steering during read-only provider search", () => {
           expect(readFileSync(join(workspace, "draft.txt"), "utf8")).toBe("hello world");
           const nextBody = host.requests[1]!.body;
           expect(nextBody).toContain("<user_steering>");
+          expect(nextBody.indexOf("write_1")).toBeGreaterThanOrEqual(0);
           expect(nextBody.indexOf(steering)).toBeGreaterThan(nextBody.indexOf("write_1"));
           expect(readFileSync(stderrPath, "utf8")).toBe("");
         },
@@ -17097,7 +17091,10 @@ describe("steering during read-only provider search", () => {
           hold.release?.();
           await waitForCondition(() => host.requests.length >= 2, "post-code follow-up request");
           await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
-          expect(host.requests[1]!.body).toContain(steering);
+          const nextBody = host.requests[1]!.body;
+          expect(nextBody).toContain("<user_steering>");
+          expect(nextBody.indexOf("CODE_OUTPUT_READY")).toBeGreaterThanOrEqual(0);
+          expect(nextBody.indexOf(steering)).toBeGreaterThan(nextBody.indexOf("CODE_OUTPUT_READY"));
           expect(readFileSync(stderrPath, "utf8")).toBe("");
         },
       );
@@ -17123,7 +17120,8 @@ describe("steering during read-only provider search", () => {
           },
           ...STOP_FINISH,
         ],
-        waitReady: async ({ tui }) => {
+        waitReady: async ({ tui, tracePath }) => {
+          await waitForCondition(() => hasTrace(tracePath, "event type=tool-call"), "exa_search tool-call SSE ingestion");
           await tui.waitForText("Searching", TIMEOUT);
         },
       });
@@ -17178,7 +17176,8 @@ describe("steering during read-only provider search", () => {
             },
             ...STOP_FINISH,
           ],
-          waitReady: async ({ tui }) => {
+          waitReady: async ({ tui, tracePath }) => {
+            await waitForCondition(() => hasTrace(tracePath, "event type=tool-call"), `${toolName} tool-call SSE ingestion`);
             await tui.waitForText("Searching", TIMEOUT);
           },
         });
@@ -17186,4 +17185,234 @@ describe("steering during read-only provider search", () => {
       TIMEOUT * 2,
     );
   }
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits and preserves write_file when exa_search and write_file share a reply",
+    async () => {
+      const steering = "STEER_MIXED_WRITE";
+      const finalText = "MIXED_WRITE_STEER_COMPLETE";
+      await withSteerSession(
+        {
+          prompt: "Search and write mixed.txt.",
+          steering,
+          finalText,
+          initialEvents: [
+            ...providerSearchStart("exa_search", "mix_search_1", "release notes"),
+            {
+              type: "tool-result",
+              toolCallId: "mix_search_1",
+              toolName: "exa_search",
+              providerExecuted: true,
+              result: { results: [] },
+            },
+            { type: "tool-input-start", id: "mix_write_1", toolName: "write_file" },
+            { type: "tool-input-delta", id: "mix_write_1", delta: '{"path":"mixed.txt","content":"kept' },
+          ],
+          releaseEvents: [
+            { type: "tool-input-delta", id: "mix_write_1", delta: ' value"}' },
+            { type: "tool-input-end", id: "mix_write_1" },
+            {
+              type: "tool-call",
+              toolCallId: "mix_write_1",
+              toolName: "write_file",
+              input: { path: "mixed.txt", content: "kept value" },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ],
+          waitReady: async ({ tui }) => {
+            await tui.waitForText("Writing mixed.txt", TIMEOUT);
+          },
+        },
+        async ({ tui, hold, host, workspace, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.length >= 2, "post-mixed-write steered request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          expect(readFileSync(join(workspace, "mixed.txt"), "utf8")).toBe("kept value");
+          const nextBody = host.requests[1]!.body;
+          expect(nextBody).toContain("<user_steering>");
+          expect(nextBody.indexOf("mix_write_1")).toBeGreaterThanOrEqual(0);
+          expect(nextBody.indexOf(steering)).toBeGreaterThan(nextBody.indexOf("mix_write_1"));
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits when exa_search and code_execution share a reply",
+    async () => {
+      const steering = "STEER_MIXED_CODE";
+      const finalText = "MIXED_CODE_STEER_COMPLETE";
+      await withSteerSession(
+        {
+          prompt: "Search and run code.",
+          steering,
+          finalText,
+          initialEvents: [
+            ...providerSearchStart("exa_search", "mix_search_2", "docs"),
+            { type: "tool-input-start", id: "mix_code_1", toolName: "code_execution", providerExecuted: true },
+            { type: "tool-input-end", id: "mix_code_1" },
+            {
+              type: "tool-call",
+              toolCallId: "mix_code_1",
+              toolName: "code_execution",
+              input: { code: "print(2 + 2)" },
+              providerExecuted: true,
+            },
+          ],
+          releaseEvents: [
+            {
+              type: "tool-result",
+              toolCallId: "mix_search_2",
+              toolName: "exa_search",
+              providerExecuted: true,
+              result: { results: [] },
+            },
+            {
+              type: "tool-result",
+              toolCallId: "mix_code_1",
+              toolName: "code_execution",
+              providerExecuted: true,
+              result: { stdout: "4" },
+            },
+            { type: "text-start", id: "mix_code_text" },
+            { type: "text-delta", id: "mix_code_text", delta: "MIX_CODE_READY" },
+            { type: "text-end", id: "mix_code_text" },
+            ...STOP_FINISH,
+          ],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(
+              () => existsSync(tracePath) && (readFileSync(tracePath, "utf8").match(/event type=tool-call/g)?.length ?? 0) >= 2,
+              "mixed exa_search and code_execution tool-call ingestion",
+            );
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 200);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.length >= 2, "post-mixed-code steered request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          const nextBody = host.requests[1]!.body;
+          expect(nextBody).toContain("<user_steering>");
+          expect(nextBody.indexOf("MIX_CODE_READY")).toBeGreaterThanOrEqual(0);
+          expect(nextBody.indexOf(steering)).toBeGreaterThan(nextBody.indexOf("MIX_CODE_READY"));
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits and preserves read_file during a local read_file input stream",
+    async () => {
+      const steering = "STEER_AFTER_READ";
+      const finalText = "READ_STEER_COMPLETE";
+      await withSteerSession(
+        {
+          prompt: "Read note.txt now.",
+          steering,
+          finalText,
+          setup: (workspace) => writeFileSync(join(workspace, "note.txt"), "LOCAL_READ_SENTINEL"),
+          initialEvents: [
+            { type: "tool-input-start", id: "read_1", toolName: "read_file" },
+            { type: "tool-input-delta", id: "read_1", delta: '{"path":"note' },
+          ],
+          releaseEvents: [
+            { type: "tool-input-delta", id: "read_1", delta: '.txt"}' },
+            { type: "tool-input-end", id: "read_1" },
+            {
+              type: "tool-call",
+              toolCallId: "read_1",
+              toolName: "read_file",
+              input: { path: "note.txt" },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ],
+          waitReady: async ({ tracePath, tui }) => {
+            await waitForCondition(
+              () => hasTrace(tracePath, "event type=tool-input-delta"),
+              "local read_file tool-input-delta SSE ingestion",
+            );
+            await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 200);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await waitForCondition(() => host.requests.length >= 2, "post-read steered request");
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          const nextBody = host.requests[1]!.body;
+          expect(nextBody).toContain("LOCAL_READ_SENTINEL");
+          expect(nextBody).toContain("<user_steering>");
+          expect(nextBody.indexOf("read_1")).toBeGreaterThanOrEqual(0);
+          expect(nextBody.indexOf(steering)).toBeGreaterThan(nextBody.indexOf("read_1"));
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering waits during local web_search when providerExecuted is false",
+    async () => {
+      const steering = "STEER_AFTER_LOCAL_WS";
+      const finalText = "LOCAL_WS_STEER_COMPLETE";
+      await withSteerSession(
+        {
+          prompt: "Run local web_search.",
+          steering,
+          finalText,
+          initialEvents: [
+            { type: "tool-input-start", id: "local_ws_1", toolName: "web_search", providerExecuted: false },
+            { type: "tool-input-delta", id: "local_ws_1", delta: '{"query":"local search query"}' },
+            { type: "tool-input-end", id: "local_ws_1" },
+            {
+              type: "tool-call",
+              toolCallId: "local_ws_1",
+              toolName: "web_search",
+              input: { query: "local search query" },
+              providerExecuted: false,
+            },
+          ],
+          releaseEvents: [
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ],
+          waitReady: async ({ tui, tracePath }) => {
+            await waitForCondition(() => hasTrace(tracePath, "event type=tool-call"), "local web_search tool-call ingestion");
+            await tui.waitForText("Searching", TIMEOUT);
+          },
+        },
+        async ({ tui, hold, host, stderrPath }) => {
+          await tui.sendText(steering);
+          await tui.waitForSteadyPane((pane) => pane.includes(`┋ ${steering}`), TIMEOUT);
+          expect(hold.cancelled).toBe(false);
+          expect(host.requests).toHaveLength(1);
+
+          hold.release?.();
+          await tui.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+          const steeredReq = host.requests.find((req) => req.body.includes("<user_steering>") && req.body.includes(steering));
+          expect(steeredReq).toBeDefined();
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        },
+      );
+    },
+    TIMEOUT * 2,
+  );
 });

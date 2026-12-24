@@ -240,6 +240,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         &events,
         stream_provider.EventSink.onContentChunk,
         stream_provider.EventSink.onToolStart,
+        stream_provider.EventSink.onStreamToolStart,
         stream_provider.EventSink.onReasoningChunk,
         stream_provider.EventSink.onReasoningStart,
         stream_provider.EventSink.onProviderToolResult,
