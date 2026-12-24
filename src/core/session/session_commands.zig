@@ -1030,6 +1030,12 @@ pub fn Commands(comptime App: type) type {
             try changeFastModeFrom(app, agent, enabled, availability, announce, persist);
         }
 
+        fn invalidateCacheWarming(agent: *AppAgent, why: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session")) return;
+            if (comptime !@hasDecl(@FieldType(AppAgent, "session"), "invalidateCacheWarming")) return;
+            agent.session.invalidateCacheWarming(why, false);
+        }
+
         /// Changes fast mode from `availability` without taking it as the
         /// person's choice, as for the start model fx picks for the person
         /// (`adoptStartModel`): the launch's `--fast` and `--ultrafast` stay.
@@ -1039,7 +1045,11 @@ pub fn Commands(comptime App: type) type {
             // Fast mode on turns ultrafast off.
             const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
-            agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            const next_fast = fastModeOf(app, agent);
+            if (previous != next_fast or previous_ultrafast != ultrafast) {
+                invalidateCacheWarming(agent, if (previous != next_fast) "fast" else "ultrafast");
+            }
+            agent.worker.syncQueuedPromptFastMode(next_fast);
             if (previous_ultrafast != ultrafast) agent.worker.syncQueuedPromptUltrafastMode(ultrafast);
             debug_trace.logf(
                 "session",
@@ -1115,8 +1125,12 @@ pub fn Commands(comptime App: type) type {
                 storeFastMode(app, agent, false);
                 personChose(app, agent, .fast_mode);
             }
+            const next_fast = fastModeOf(app, agent);
+            if (previous_ultrafast != enabled or previous_fast != next_fast) {
+                invalidateCacheWarming(agent, if (previous_ultrafast != enabled) "ultrafast" else "fast");
+            }
             agent.worker.syncQueuedPromptUltrafastMode(enabled);
-            if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            if (previous_fast != next_fast) agent.worker.syncQueuedPromptFastMode(next_fast);
             debug_trace.logf(
                 "session",
                 "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
@@ -1198,8 +1212,10 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
+            const previous = agent.effort;
             agent.effort = effort;
             personChose(app, agent, .effort);
+            if (!std.mem.eql(u8, previous.label(), effort.label())) invalidateCacheWarming(agent, "effort");
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1967,6 +1983,7 @@ pub fn Commands(comptime App: type) type {
         fn applyResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8) !void {
             if (!std.mem.eql(u8, provider_runtime.modelOf(app, agent), resolved)) {
                 try provider_runtime.replaceModelFor(app, agent, resolved);
+                invalidateCacheWarming(agent, "model");
             }
             const selected = provider_runtime.modelOf(app, agent);
             try agent.worker.syncQueuedPromptModel(std.heap.c_allocator, selected);
@@ -1997,6 +2014,7 @@ pub fn Commands(comptime App: type) type {
             app_session_runtime.Runtime(App).saveStartModel(app, agent, model);
             if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
             if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
+                invalidateCacheWarming(agent, "ultrafast");
                 agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
                 app.shell.render_requests.request(.footer);
             }
@@ -2493,9 +2511,16 @@ test "allowlist notices draw escapes in rule names and patterns as text" {
 
 const FakeSession = struct {
     history_len: usize = 0,
+    warming_invalidations: usize = 0,
+    warming_cancels: usize = 0,
 
     fn historyLen(self: *FakeSession) usize {
         return self.history_len;
+    }
+
+    pub fn invalidateCacheWarming(self: *FakeSession, _: []const u8, cancel_in_flight: bool) void {
+        self.warming_invalidations += 1;
+        if (cancel_in_flight) self.warming_cancels += 1;
     }
 };
 
@@ -5138,4 +5163,56 @@ test "a model choice for another instance or a subagent leaves the first instanc
     try std.testing.expect(!app.token_pass_check.start_settled);
     Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
     try std.testing.expect(app.token_pass_check.start_settled);
+}
+
+test "cache warming stop: session commands invalidate warming only on actual change" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws);
+    var app = try FakeApp.init(alloc, ws, "anthropic/claude-opus-5.5");
+    defer app.deinit();
+    const C = Commands(FakeApp);
+    const agent = &app.main_agent;
+
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-opus-5.5");
+    try std.testing.expectEqual(@as(usize, 0), agent.session.warming_invalidations);
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-sonnet-5.5");
+    try std.testing.expectEqual(@as(usize, 1), agent.session.warming_invalidations);
+
+    try C.applyEffort(&app, agent, .auto, .none, false);
+    try std.testing.expectEqual(@as(usize, 1), agent.session.warming_invalidations);
+    try C.applyEffort(&app, agent, .literal("high"), .none, false);
+    try std.testing.expectEqual(@as(usize, 2), agent.session.warming_invalidations);
+
+    try C.changeFastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 2), agent.session.warming_invalidations);
+    try C.changeFastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 3), agent.session.warming_invalidations);
+    try C.changeFastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 4), agent.session.warming_invalidations);
+
+    try C.applyUltrafastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 4), agent.session.warming_invalidations);
+    try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 5), agent.session.warming_invalidations);
+    try C.applyUltrafastModeFrom(&app, agent, false, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 6), agent.session.warming_invalidations);
+
+    // Same-model picker follow-up: unchanged model does not bump, effort/fast do.
+    try C.applyResolvedModel(&app, agent, "anthropic/claude-sonnet-5.5");
+    try C.applyEffort(&app, agent, .literal("low"), .none, false);
+    try C.changeFastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 8), agent.session.warming_invalidations);
+
+    // Turning ultrafast on clears fast with a single invalidation.
+    try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+    try std.testing.expectEqual(@as(usize, 9), agent.session.warming_invalidations);
+    try std.testing.expect(!app.fast_mode);
+
+    // adoptStartModel ultrafast branch invalidates when changing ultrafast off.
+    try C.adoptStartModel(&app, agent, "anthropic/claude-sonnet-5.5", .{ .fast_mode = false, .ultrafast_mode = false });
+    try std.testing.expectEqual(@as(usize, 10), agent.session.warming_invalidations);
+    try std.testing.expectEqual(@as(usize, 0), agent.session.warming_cancels);
 }

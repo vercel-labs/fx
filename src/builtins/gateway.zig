@@ -14,6 +14,7 @@ const collections = @import("../core/shared/collections.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const os_errors = @import("../core/shared/os_errors.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
@@ -161,6 +162,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
+    .keeps_turns_after_block_fn = vercel_model_policy.keepsTurnsAfterBlock,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
@@ -786,9 +788,11 @@ fn streamAgentCompletion(
     alloc: Allocator,
     request: agent_stream_provider_contract.ModelRequest,
 ) anyerror!agent_stream_provider_contract.Result {
-    // The provider runtime installs a process-long gateway connection pool as
-    // the provider context; nothing else uses this context today.
-    const shared_pool: ?*http_pool.HttpPool = if (context) |ctx| @ptrCast(@alignCast(ctx)) else null;
+    // The provider runtime installs a process-long gateway pool pair as the
+    // provider context; title side calls use `side_call` so they never steal
+    // foreground's pre-warmed socket or stall behind its longer drain budget.
+    const pools: ?*http_pool.PoolPair = if (context) |ctx| @ptrCast(@alignCast(ctx)) else null;
+    const is_side = request.purpose == .title;
     const credential_source = request.credential.credentialSource();
     if (credential_source == .configured) return agent_stream_provider_contract.failResult(error.ConfiguredCredentialCannotAuthorizeGateway);
     if (credential_source == .chatgpt_subscription or
@@ -831,9 +835,27 @@ fn streamAgentCompletion(
             .agent => .agent,
         },
         .conversation = .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
-        .shared_pool = shared_pool,
+        .shared_pool = if (pools) |pair| (if (is_side) &pair.side_call else &pair.foreground) else null,
+        .pool_drain_budget_ms = if (is_side) gateway_client.side_call_pool_drain_budget_ms else gateway_client.default_pool_drain_budget_ms,
         .stopped_receipt = &request.attempt_evidence.stopped_receipt,
+        .stage = request.stage,
+        .attempt_evidence = request.attempt_evidence,
     };
+    request.attempt_evidence.request_bytes = @intCast(@min(payload.len, std.math.maxInt(u32)));
+    if (std.Uri.parse(stream_request.chat_url)) |parsed_uri| {
+        if (parsed_uri.host) |host_component| {
+            request.attempt_evidence.setHost(switch (host_component) {
+                .raw => |raw| raw,
+                .percent_encoded => |enc| enc,
+            });
+        }
+    } else |_| {
+        // An unparseable URL fails immediately inside the gateway client; leave host empty.
+    }
+    const open_started_boot_ms: i64 = @intCast(@divFloor(
+        std.Io.Clock.Timestamp.now(io_mod.getIo(), .boot).raw.nanoseconds,
+        std.time.ns_per_ms,
+    ));
     const result = (if (request.deadline) |deadline|
         gateway_client.streamGatewayCompletionBounded(
             alloc,
@@ -855,6 +877,14 @@ fn streamAgentCompletion(
         )) catch |err| {
         const network_failure = gateway_client.networkFailureEvidence(err, request.delivery.load());
         request.attempt_evidence.network_failure = network_failure;
+        if (request.attempt_evidence.dnsError().len == 0 and gateway_client.isDnsLookupError(err)) {
+            const host = request.attempt_evidence.host();
+            if (host.len > 0) {
+                if (os_errors.lastDnsErrorNameForHost(io_mod.getIo(), host, open_started_boot_ms)) |name| {
+                    request.attempt_evidence.setDnsError(name);
+                }
+            }
+        }
         if (network_failure) |evidence| if (evidence.cause == .connectivity_lost) {
             request.attempt_evidence.unreachable_text = gateway_endpoint.unreachableText(stream_request.chat_url);
         };
@@ -893,7 +923,7 @@ fn streamAgentCompletion(
         completed.deinit(alloc);
         return err;
     };
-    return completed;
+    return completed.removedBlockAsRefusal(alloc);
 }
 
 /// Gateway reports the last provider it tried, so a provider's size rejection
@@ -1957,11 +1987,15 @@ fn normalizeGatewayCompletion(
                             try content.append(alloc, .{ .error_text = try alloc.print("provider search result decode failed: {s}", .{@errorName(err)}) });
                             break :map_result;
                         };
-                        errdefer deinitHits(alloc, hits);
-                        try content.append(alloc, .{ .search = .{
-                            .tool_use_id = try alloc.dupe(u8, call.id),
-                            .content = hits,
-                        } });
+                        {
+                            errdefer deinitHits(alloc, hits);
+                            const tool_use_id = try alloc.dupe(u8, call.id);
+                            errdefer alloc.free(tool_use_id);
+                            try content.append(alloc, .{ .search = .{
+                                .tool_use_id = tool_use_id,
+                                .content = hits,
+                            } });
+                        }
                         if (on_progress) |progress| progress(progress_ctx orelse return error.MissingProgressContext, .{
                             .results_received = .{
                                 .query = request.query,
@@ -1979,15 +2013,23 @@ fn normalizeGatewayCompletion(
     }
 
     if (completion.finish_reason == null) {
+        const stop_reason = try alloc.dupe(u8, "missing_provider_finish");
+        errdefer alloc.free(stop_reason);
+        const message = try alloc.dupe(u8, "private web search worker stopped before completion");
+        errdefer alloc.free(message);
         try content.append(alloc, .{ .terminal_incomplete = .{
-            .stop_reason = try alloc.dupe(u8, "missing_provider_finish"),
-            .message = try alloc.dupe(u8, "private web search worker stopped before completion"),
+            .stop_reason = stop_reason,
+            .message = message,
         } });
     } else if (completion.finish_reason == .provider_error or completion.finish_reason == .content_filter) {
         const reason = completion.finish_reason.?;
+        const stop_reason = try alloc.dupe(u8, reason.label());
+        errdefer alloc.free(stop_reason);
+        const message = try alloc.dupe(u8, "private web search worker reported an unsuccessful completion");
+        errdefer alloc.free(message);
         try content.append(alloc, .{ .terminal_incomplete = .{
-            .stop_reason = try alloc.dupe(u8, reason.label()),
-            .message = try alloc.dupe(u8, "private web search worker reported an unsuccessful completion"),
+            .stop_reason = stop_reason,
+            .message = message,
         } });
     }
 
@@ -4935,6 +4977,7 @@ test "an OAuth request gives back no block that holds its body, its authorizatio
 
     // Both the OAuth request's own client and its caller give back only wiped
     // blocks: the client's connection block held all three marks.
+    try gateway_client.waitForOwnClientOpenJobs();
     var own: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     var caller: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     {
@@ -5046,4 +5089,152 @@ test "with the gateway endpoint setting on, every Gateway address is the endpoin
 
     gateway_endpoint.resetForTest();
     try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));
+}
+
+test "streamAgentCompletion routes title requests to side_call and agent requests to foreground" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const testing_listener = @import("../core/shared/testing_listener.zig");
+    const alloc = std.testing.allocator;
+    const sse =
+        "data: {\"type\":\"text-delta\",\"id\":\"a\",\"delta\":\"ok\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
+    const answer = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{sse.len},
+    ) ++ sse;
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(usize) = .init(0),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn readOne(reader: *std.Io.Reader) !void {
+            var content_length: usize = 0;
+            const prefix = "content-length:";
+            while (true) {
+                const line = try reader.takeDelimiterInclusive('\n');
+                if (line.len <= 2) break;
+                if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                    const raw = std.mem.trim(u8, line[prefix.len..], " \t\r\n");
+                    content_length = try std.fmt.parseInt(usize, raw, 10);
+                }
+            }
+            if (content_length > 0) try reader.discardAll(content_length);
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var first = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer first.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            var r1_buf: [8192]u8 = undefined;
+            var r1 = first.reader(zio, &r1_buf);
+            try readOne(&r1.interface);
+            var w1_buf: [512]u8 = undefined;
+            var w1 = first.writer(zio, &w1_buf);
+            try w1.interface.writeAll(answer);
+            try w1.interface.flush();
+
+            // Keep `first` open in `side_call` while accepting `second` for `foreground`.
+            var second = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer second.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            var r2_buf: [8192]u8 = undefined;
+            var r2 = second.reader(zio, &r2_buf);
+            try readOne(&r2.interface);
+            var w2_buf: [512]u8 = undefined;
+            var w2 = second.writer(zio, &w2_buf);
+            try w2.interface.writeAll(answer);
+            try w2.interface.flush();
+
+            _ = r1.interface.discardRemaining() catch {}; // Ends when `pools.deinit()` closes `side_call`.
+            _ = r2.interface.discardRemaining() catch {}; // Ends when `pools.deinit()` closes `foreground`.
+        }
+    };
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try alloc.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+    defer env.deinit();
+
+    var pools: http_pool.PoolPair = undefined;
+    pools.init(alloc);
+    defer _ = pools.deinit();
+
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var title_delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var title_evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    var title_result = try streamAgentCompletion(@ptrCast(&pools), alloc, .{
+        .purpose = .title,
+        .credential = .{ .direct = .{ .secret_bytes = "tok_test", .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &title_delivery,
+        .attempt_evidence = &title_evidence,
+        .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+        .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+        .cancel_flag = &cancelled,
+    });
+    defer title_result.deinit(alloc);
+    try std.testing.expect(title_result == .completed);
+    try std.testing.expectEqual(@as(usize, 1), pools.side_call.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 0), pools.foreground.freeConnectionCount());
+
+    var agent_delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var agent_evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    var agent_result = try streamAgentCompletion(@ptrCast(&pools), alloc, .{
+        .purpose = .agent,
+        .credential = .{ .direct = .{ .secret_bytes = "tok_test", .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &agent_delivery,
+        .attempt_evidence = &agent_evidence,
+        .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+        .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+        .cancel_flag = &cancelled,
+    });
+    defer agent_result.deinit(alloc);
+    try std.testing.expect(agent_result == .completed);
+    try std.testing.expectEqual(@as(usize, 1), pools.side_call.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 1), pools.foreground.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 2), server.accepted.load(.seq_cst));
+
+    _ = pools.deinit();
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    thread_joined = true;
+    if (server.failure) |err| return err;
 }

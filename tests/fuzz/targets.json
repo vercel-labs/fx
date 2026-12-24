@@ -111,6 +111,7 @@
     {"name": "responses_stream", "module": "fx", "test": "Responses streams give the same result however they are cut into events and reads", "iterations": 48000},
     {"name": "vercel_stream", "module": "fx", "test": "Gateway streams give the same result however they are cut into events and reads", "iterations": 130000},
     {"name": "gateway_charge", "module": "fx", "test": "a finish frame's debit reads or is refused on fuzzed bytes", "iterations": 2000000},
+    {"name": "gateway_initial_prompt_tokens", "module": "fx", "test": "a finish frame's initialPromptTokenCount validates or fails closed on fuzzed bytes", "iterations": 1000000},
     {"name": "gateway_error_key", "module": "fx", "test": "a Gateway error event shows no piece of the held key, wherever the key falls and however the stream is read", "iterations": 93000},
     {"name": "responses_error_key", "module": "fx", "test": "a Responses error event shows no piece of a held secret, wherever it falls and whatever secret sits inside it", "iterations": 200000},
     {"name": "gemini_refusal_key", "module": "fx", "test": "a Gemini API key refusal shows no piece of the key, wherever the key falls in its body", "iterations": 100000},
@@ -179,6 +180,7 @@
     {"name": "login_entry", "module": "fx", "test": "a login store entry parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
     {"name": "login_credential", "module": "fx", "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
+    {"name": "login_picker_keys", "module": "fx", "test": "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes", "iterations": 1000000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 120000},
     {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
     {"name": "snapshot_name_words", "module": "fx", "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands", "iterations": 300000},
@@ -263,6 +265,7 @@
     {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
     {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
     {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000},
-    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000}
+    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000},
+    {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000}
   ]
 }

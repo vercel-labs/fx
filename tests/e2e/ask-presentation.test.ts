@@ -32,7 +32,6 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
-  terminalFixtureShell,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -42,7 +41,6 @@ import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, 
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
-const TERMINAL_FIXTURE_SHELL = terminalFixtureShell();
 const MARKDOWN =
   "# Ask presentation\n\n" +
   "**bold** and [docs](https://example.com)\n\n" +

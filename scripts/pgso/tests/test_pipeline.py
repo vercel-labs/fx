@@ -245,6 +245,46 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertIn("\\22", define_lines[0])
         self.assertEqual(original, parse_llvm_function_name(define_lines[0]))
 
+    def test_temporal_order_prepends_startup_order_and_allows_exempted_profile_gaps(self) -> None:
+        ordered, evidence = map_temporal_symbols(
+            "# Ordered 4 functions\n# fx\nbeta\ngamma\n",
+            "_startup_first T 0 0\nl_beta t 8 0\nl_gamma t 10 0\n",
+            startup_order_text="startup_first\nbeta\n",
+        )
+        self.assertEqual(("_startup_first", "l_beta", "l_gamma"), ordered)
+        self.assertEqual(3, evidence["profile_functions"])
+        self.assertEqual([], evidence["unmapped_symbols"])
+        for order_text, startup_text in (
+            ("# Ordered 1 functions\nbeta\ngamma\n", "startup_first\n"),
+            ("# Ordered 10 functions\nbeta\ngamma\n", ""),
+            ("# Ordered 10 functions\nbeta\ngamma\n", "# comment only\n\n"),
+            ("# Ordered 10 functions\nbeta\ngamma\n", "startup_first\nstartup_first\n"),
+            ("# Ordered 100 functions\n", "startup_first\n"),
+        ):
+            with self.subTest(order_text=order_text, startup_text=startup_text), self.assertRaises(PgsoError):
+                map_temporal_symbols(
+                    order_text,
+                    "_startup_first T 0 0\nl_beta t 8 0\nl_gamma t 10 0\n",
+                    startup_order_text=startup_text,
+                )
+
+    def test_macos_optional_startup_order_requires_nonempty_regular_file_when_present(self) -> None:
+        from scripts.pgso import macos
+
+        self.assertIsNone(macos._read_optional_startup_order(self.paths))
+        self.paths.startup_order.write_text("startup_first\n", encoding="utf-8")
+        self.assertEqual("startup_first\n", macos._read_optional_startup_order(self.paths))
+        for kind in ("empty", "dir", "symlink"):
+            sub_paths = PipelinePaths.create(self.root / f"mac-startup-{kind}")
+            if kind == "empty":
+                sub_paths.startup_order.write_text("", encoding="utf-8")
+            elif kind == "dir":
+                sub_paths.startup_order.mkdir()
+            else:
+                sub_paths.startup_order.symlink_to(sub_paths.logs / "missing.txt")
+            with self.subTest(kind=kind), self.assertRaises(PgsoError):
+                macos._read_optional_startup_order(sub_paths)
+
     def test_temporal_order_rejects_ambiguous_empty_or_malformed_input(self) -> None:
         for order, symbols in (
             ("# Ordered 1 functions\nalpha\n", "_alpha T 0 0\nl_alpha t 8 0\n"),
@@ -1516,6 +1556,7 @@ print('{{}}')""",
                 "-target",
                 "aarch64-macos",
                 "-O2",
+                "-fno-unwind-tables",
                 "-Wl,-dead_strip",
                 "-s",
                 str(self.paths.profile_use_object),
@@ -1641,7 +1682,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 "probe-stub cc -c -target aarch64-macos -O2 "
                 f"{self.paths.candidate / 'runtime-probe.c'} -o "
                 f"{self.paths.candidate / 'runtime-probe.o'}",
-                "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
+                "probe cc -### -target aarch64-macos -O2 -fno-unwind-tables -Wl,-dead_strip -s "
                 f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",
                 f"ar t {runtime}",
@@ -1917,9 +1958,11 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
         self.assertFalse((paths.logs / "candidate-layout.json").exists())
 
     def test_measured_benchmark_candidate_builds_with_the_production_flags(self) -> None:
+        from scripts.pgso.pipeline import USE_POST_PREP_FLAGS
+
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_POST_PREP_FLAGS, FX_CODEGEN_FLAGS),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"
@@ -1929,7 +1972,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write(' '.join(sys.argv[1:]) + '\\n')
 out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
-out.write_bytes(b'BC\\xc0\\xde' if 'after-prep.bc' in out.name else b'artifact')""",
+out.write_bytes(b'BC\\xc0\\xde' if ('after-prep.bc' in out.name or 'profile-prep.bc' in out.name) else b'artifact')""",
                 )
                 noop = self.write_executable("noop", "pass")
                 nm = self.write_executable(
@@ -1972,15 +2015,26 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 )
 
                 lines = actions.read_text().splitlines()
+                expected_input = (
+                    paths.candidate / f"{paths.binary_name}.profile-prep.bc"
+                    if production_flags
+                    else paths.bitcode
+                )
+                use_line = lines[1] if production_flags else lines[0]
+                if production_flags:
+                    self.assertEqual(
+                        f"-passes={PROFILE_PREPARATION_PASSES} {paths.bitcode} -o {expected_input}",
+                        lines[0],
+                    )
                 self.assertEqual(
                     " ".join((
                         *use_flags,
                         f"-profile-file={paths.merged_profile}",
-                        str(paths.bitcode),
+                        str(expected_input),
                         "-o",
                         str(paths.profile_use_base_bitcode),
                     )),
-                    lines[0],
+                    use_line,
                 )
                 self.assertIn(
                     " ".join((
@@ -2232,7 +2286,10 @@ print('{{}}')""",
         self.assertEqual("startup.cold\n", self.paths.startup_exempt.read_text())
         self.assertEqual(sha256_file(self.paths.startup_exempt), evidence["startup_exempt_sha256"])
         probe = self.paths.candidate / f"{self.paths.binary_name}.startup-probe.bc"
-        opt_line = next(line for line in actions.read_text().splitlines() if line.startswith("opt "))
+        opt_lines = [line for line in actions.read_text().splitlines() if line.startswith("opt ")]
+        self.assertEqual(2, len(opt_lines))
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", opt_lines[0])
+        opt_line = opt_lines[1]
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
@@ -2286,13 +2343,18 @@ print('{{}}')""",
         self.assertEqual(1, len(no_outline_lines))
         self.assertIn(str(self.paths.startup_order), no_outline_lines[0].split())
 
-        # macOS sets STARTUP_SCENARIOS = (), passing neither opt_size_functions nor no_outline_functions.
+        # macOS shares Linux's CLI STARTUP_SCENARIOS, passing both opt_size_functions and no_outline_functions.
         mac_actions = self.root / "mac-actions.log"
         mac_paths = PipelinePaths.create(self.root / "mac-run")
         mac_toolchain = self.profile_use_toolchain(mac_actions)
         mac_paths.bitcode.write_bytes(b"BC\xc0\xdemac bitcode")
         mac_paths.merged_profile.write_bytes(b"profile")
-        self.assertEqual((), macos.STARTUP_SCENARIOS)
+        mac_paths.startup_exempt.write_text("startup.cold\n")
+        mac_paths.startup_order.write_text("startup.shared\n")
+        self.assertEqual(
+            ("direct-help", "direct-version", "direct-status", "direct-sessions"),
+            macos.STARTUP_SCENARIOS,
+        )
 
         apply_profile(
             mac_toolchain,
@@ -2305,8 +2367,12 @@ print('{{}}')""",
         mac_lines = mac_actions.read_text().splitlines()
         self.assertTrue(mac_lines[0].startswith("opt "))
         self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
-        self.assertFalse(any("opt-size" in line for line in mac_lines))
-        self.assertFalse(any("no-outline" in line for line in mac_lines))
+        mac_opt_size = [line for line in mac_lines if "opt-size" in line.split()]
+        self.assertEqual(1, len(mac_opt_size))
+        self.assertIn(str(mac_paths.startup_exempt), mac_opt_size[0].split())
+        mac_no_outline = [line for line in mac_lines if "no-outline" in line.split()]
+        self.assertEqual(1, len(mac_no_outline))
+        self.assertIn(str(mac_paths.startup_order), mac_no_outline[0].split())
 
     def test_apply_profile_keeps_profile_use_input_unmodified_and_marks_opt_size_after_profile_use(self) -> None:
         from scripts.pgso import pipeline
@@ -2657,7 +2723,7 @@ print('{{}}')""",
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('opt ' + ' '.join(sys.argv[1:]) + '\\n')
 out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
-out.write_bytes(b'BC\\xc0\\xde' if 'after-prep.bc' in out.name else b'bitcode')""",
+out.write_bytes(b'BC\\xc0\\xde' if ('after-prep.bc' in out.name or 'profile-prep.bc' in out.name) else b'bitcode')""",
         )
         nm = self.write_executable(
             "public-nm",
@@ -2710,9 +2776,9 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
 
         lines = actions.read_text().splitlines()
         self.assertEqual(23, len(lines))
-        self.assertTrue(lines[0].startswith("opt "))
-        self.assertEqual("nm", lines[1])
-        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[2])
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
+        self.assertTrue(lines[1].startswith("opt "))
+        self.assertEqual("nm", lines[2])
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
@@ -2741,10 +2807,10 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
         self.assertEqual(22, len(lines))
-        self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
-        self.assertNotIn("iroutliner", lines[0])
-        self.assertEqual("nm", lines[1])
-        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[2])
+        self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
+        self.assertIn("-passes=default<O2>,mergefunc", lines[1])
+        self.assertNotIn("iroutliner", lines[1])
+        self.assertEqual("nm", lines[2])
         self.assertEqual("nm", lines[3])
         source = self.paths.profile_use_base_bitcode
         outlined = self.paths.outlined_bitcode
@@ -3059,9 +3125,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         from scripts.pgso import macos as macos_platform
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
 
-        # macOS keeps STARTUP_SCENARIOS empty (no exempt_cold_startup_functions)
-        # while excluding the 4 direct startup shards via STARTUP_EXCLUDE_SCENARIOS.
-        self.assertEqual((), macos_platform.STARTUP_SCENARIOS)
+        # macOS enables the 4 direct CLI startup scenarios in both STARTUP_SCENARIOS
+        # and STARTUP_EXCLUDE_SCENARIOS, matching Linux.
+        self.assertEqual(
+            ("direct-help", "direct-version", "direct-status", "direct-sessions"),
+            macos_platform.STARTUP_SCENARIOS,
+        )
         self.assertEqual(
             ("direct-help", "direct-version", "direct-status", "direct-sessions"),
             macos_platform.STARTUP_EXCLUDE_SCENARIOS,
@@ -3920,6 +3989,9 @@ sys.stderr.write('optimizer warning')""",
                     f"return-path-opt-{allowed}-{stderr.count(chr(10))}",
                     f"""import pathlib,sys
 output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+if 'profile-prep.bc' in output.name:
+    output.write_bytes(b'BC\\xc0\\xdeprep')
+    sys.exit(0)
 output.write_bytes(b'profile-use bitcode')
 sys.stderr.write({stderr!r})""",
                 )

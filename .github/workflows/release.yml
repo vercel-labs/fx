@@ -10,6 +10,13 @@ on:
         description: Build all platforms and compare arm64 signing pages without publishing
         type: boolean
         default: false
+      pgso_mode:
+        description: PGSO release build path (fast uses single-job corpus train + rerun; full runs the distributed PGSO DAG)
+        type: choice
+        default: fast
+        options:
+          - fast
+          - full
 
 permissions:
   contents: read
@@ -32,6 +39,7 @@ jobs:
       needed: ${{ steps.check.outputs.needed }}
       publish: ${{ steps.check.outputs.publish }}
       version: ${{ steps.check.outputs.version }}
+      pgso_mode: ${{ steps.check.outputs.pgso_mode }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -41,9 +49,16 @@ jobs:
         id: check
         env:
           VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}
+          PGSO_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.pgso_mode || 'fast' }}
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          PGSO_MODE="${PGSO_MODE:-fast}"
+          if [[ "$PGSO_MODE" != fast && "$PGSO_MODE" != full ]]; then
+            echo "::error::pgso_mode must be 'fast' or 'full', got ${PGSO_MODE}"
+            exit 1
+          fi
+          echo "pgso_mode=${PGSO_MODE}" >> "$GITHUB_OUTPUT"
           VERSION=$(grep 'pub const version' src/version.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
           if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::src/version.zig version is not strict SemVer"
@@ -85,7 +100,7 @@ jobs:
 
   build-linux-aarch64:
     needs: check-version
-    if: needs.check-version.outputs.needed == 'true'
+    if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'full'
     permissions:
       actions: read
       contents: read
@@ -100,7 +115,7 @@ jobs:
 
   build-linux-x86_64:
     needs: check-version
-    if: needs.check-version.outputs.needed == 'true'
+    if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'full'
     permissions:
       actions: read
       contents: read
@@ -111,9 +126,165 @@ jobs:
       evidence-retention-days: 90
       embed-google-client-secret: true
 
+  build-linux-aarch64-fast:
+    needs: check-version
+    if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'fast'
+    name: Build linux-aarch64 (fast PGSO)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup PGSO tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          zig: "true"
+          llvm: "true"
+          bun: "true"
+          hyperfine: "true"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Train and build PGSO candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          train_dir="$RUNNER_TEMP/fx-pgso-train"
+          log_file="$RUNNER_TEMP/pgso-train.log"
+          run_train() {
+            rm -rf "$train_dir"
+            set +e
+            python3 -m scripts.pgso train \
+              --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+              --output-dir "$train_dir" \
+              --target aarch64-linux \
+              --update-channel stable \
+              --bun "${{ steps.setup.outputs.bun-bin }}" \
+              --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" 2>&1 | tee "$log_file"
+            local rc="${PIPESTATUS[0]}"
+            set -e
+            return "$rc"
+          }
+          if ! run_train; then
+            if grep -q "LatencyBudgetExceeded" "$log_file" "$train_dir/manifest.json" 2>/dev/null; then
+              echo "::warning::Instrumented file-index-bench hit transient LatencyBudgetExceeded; retrying scripts.pgso train once"
+              run_train
+            else
+              exit 1
+            fi
+          fi
+
+      - name: Fast-verify candidate and rerun release corpus
+        run: |
+          python3 -m scripts.release_guard fast-verify \
+            --train-dir "$RUNNER_TEMP/fx-pgso-train" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-fast-evidence" \
+            --target aarch64-linux \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig \
+            --bun "${{ steps.setup.outputs.bun-bin }}"
+
+      - name: Upload fast PGSO evidence
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-linux-fast-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence
+          retention-days: 90
+          if-no-files-found: error
+
+  build-linux-x86_64-fast:
+    needs: check-version
+    if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'fast'
+    name: Build linux-x86_64 (fast PGSO)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native host
+        run: test "$(uname -m)" = x86_64
+
+      - name: Setup PGSO tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          zig: "true"
+          llvm: "true"
+          bun: "true"
+          hyperfine: "true"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Train and build PGSO candidate
+        env:
+          PGSO_BUILD_WORKERS: "2"
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          train_dir="$RUNNER_TEMP/fx-pgso-train"
+          log_file="$RUNNER_TEMP/pgso-train.log"
+          run_train() {
+            rm -rf "$train_dir"
+            set +e
+            python3 -m scripts.pgso train \
+              --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+              --output-dir "$train_dir" \
+              --target x86_64-linux \
+              --update-channel stable \
+              --bun "${{ steps.setup.outputs.bun-bin }}" \
+              --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" 2>&1 | tee "$log_file"
+            local rc="${PIPESTATUS[0]}"
+            set -e
+            return "$rc"
+          }
+          if ! run_train; then
+            if grep -q "LatencyBudgetExceeded" "$log_file" "$train_dir/manifest.json" 2>/dev/null; then
+              echo "::warning::Instrumented file-index-bench hit transient LatencyBudgetExceeded; retrying scripts.pgso train once"
+              run_train
+            else
+              exit 1
+            fi
+          fi
+
+      - name: Fast-verify candidate and rerun release corpus
+        run: |
+          python3 -m scripts.release_guard fast-verify \
+            --train-dir "$RUNNER_TEMP/fx-pgso-train" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-fast-evidence" \
+            --target x86_64-linux \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig \
+            --bun "${{ steps.setup.outputs.bun-bin }}"
+
+      - name: Upload fast PGSO evidence
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-x86_64-linux-fast-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence
+          retention-days: 90
+          if-no-files-found: error
+
   package-linux:
-    needs: [check-version, build-linux-aarch64, build-linux-x86_64]
-    if: needs.check-version.outputs.needed == 'true'
+    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && ((needs.check-version.outputs.pgso_mode == 'full' && needs.build-linux-aarch64.result == 'success' && needs.build-linux-x86_64.result == 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-linux-aarch64-fast.result == 'success' && needs.build-linux-x86_64-fast.result == 'success')) }}
     name: Package ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -127,11 +298,11 @@ jobs:
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
             arch: aarch64
-            artifact-id: ${{ needs.build-linux-aarch64.outputs.artifact-id }}
+            artifact-id: ${{ needs.build-linux-aarch64.outputs.artifact-id || needs.build-linux-aarch64-fast.outputs.artifact-id }}
           - name: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
-            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id }}
+            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id || needs.build-linux-x86_64-fast.outputs.artifact-id }}
     env:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: fx-${{ matrix.name }}.tar.gz
@@ -152,6 +323,7 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/fx-pgso/candidate/fx"
 
       - name: Confirm release eligibility
+        if: needs.check-version.outputs.pgso_mode == 'full'
         run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso" >/dev/null
 
       - name: Confirm the candidate is the qualified binary
@@ -165,6 +337,18 @@ jobs:
           if actual != expected:
               sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
           EOF
+
+      - name: Guard qualified PGSO candidate
+        env:
+          PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso/candidate/fx" \
+            --target "${ARCH}-linux" \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig \
+            --mode "$PGSO_MODE"
 
       - name: Check stable feature set
         run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
@@ -241,7 +425,7 @@ jobs:
 
   build-macos-arm64:
     needs: check-version
-    if: needs.check-version.outputs.needed == 'true'
+    if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'full'
     permissions:
       actions: read
       contents: read
@@ -254,10 +438,90 @@ jobs:
       evidence-retention-days: 90
       embed-google-client-secret: true
 
+  build-macos-arm64-fast:
+    needs: check-version
+    if: needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'fast'
+    name: Build macos-arm64 (fast PGSO)
+    runs-on: macos-15
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Setup PGSO tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          zig: "true"
+          llvm: "true"
+          bun: "true"
+          hyperfine: "true"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      # Keep PGSO_BUILD_WORKERS at 1 on macos-15: two concurrent full fx Zig
+      # builds peak at ~8.8 GiB RAM, above macos-15's 7 GB runner limit.
+      - name: Train and build PGSO candidate
+        env:
+          PGSO_BUILD_WORKERS: "1"
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          train_dir="$RUNNER_TEMP/fx-pgso-train"
+          log_file="$RUNNER_TEMP/pgso-train.log"
+          run_train() {
+            rm -rf "$train_dir"
+            set +e
+            python3 -m scripts.pgso train \
+              --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+              --output-dir "$train_dir" \
+              --target aarch64-macos \
+              --update-channel stable \
+              --bun "${{ steps.setup.outputs.bun-bin }}" \
+              --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" 2>&1 | tee "$log_file"
+            local rc="${PIPESTATUS[0]}"
+            set -e
+            return "$rc"
+          }
+          if ! run_train; then
+            if grep -q "LatencyBudgetExceeded" "$log_file" "$train_dir/manifest.json" 2>/dev/null; then
+              echo "::warning::Instrumented file-index-bench hit transient LatencyBudgetExceeded; retrying scripts.pgso train once"
+              run_train
+            else
+              exit 1
+            fi
+          fi
+
+      - name: Fast-verify candidate and rerun release corpus
+        run: |
+          python3 -m scripts.release_guard fast-verify \
+            --train-dir "$RUNNER_TEMP/fx-pgso-train" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-fast-evidence" \
+            --target aarch64-macos \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig \
+            --bun "${{ steps.setup.outputs.bun-bin }}"
+
+      - name: Upload fast PGSO evidence
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-aarch64-macos-fast-evidence
+          path: ${{ runner.temp }}/fx-pgso-fast-evidence
+          retention-days: 90
+          if-no-files-found: error
+
   # The only job with the Apple signing credentials. It signs and notarizes
   # the Intel binary and the arm64 PGSO candidate under one approval.
   sign-macos:
-    needs: [check-version, build-macos-arm64, build-macos-x86_64, package-linux]
+    needs: [check-version, build-macos-arm64, build-macos-arm64-fast, build-macos-x86_64, package-linux]
     if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}
     name: Sign macOS
     runs-on: macos-15
@@ -294,6 +558,9 @@ jobs:
           test "$(xcrun lipo -archs "$binary")" = x86_64
           chmod +x "$binary"
 
+      - name: Record Intel pre-sign size
+        run: stat -f%z "$RUNNER_TEMP/fx-macos-x86_64/fx" > "$RUNNER_TEMP/intel-pre-sign-size"
+
       - name: Sign and notarize the Intel binary
         env:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
@@ -322,22 +589,42 @@ jobs:
             fx-macos-x86_64.tar.gz.sha256
           if-no-files-found: error
 
+      - name: Record Intel signing proof
+        env:
+          EXPECTED_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
+        run: |
+          python3 -m scripts.release_guard write-proof \
+            --target x86_64-macos \
+            --pre-sign-sha256 "$EXPECTED_SHA256" \
+            --pre-sign-size "$(cat "$RUNNER_TEMP/intel-pre-sign-size")" \
+            --binary "$RUNNER_TEMP/fx-macos-x86_64/fx" \
+            --archive fx-macos-x86_64.tar.gz \
+            --output "$RUNNER_TEMP/fx-macos-x86_64.release-proof.json"
+
+      - name: Upload Intel signing proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-proof-macos-x86_64
+          path: ${{ runner.temp }}/fx-macos-x86_64.release-proof.json
+          if-no-files-found: error
+
       # The Intel archive is signed and uploaded first, so a Release run whose
       # arm64 candidate did not qualify still has it for a release published by
       # hand, beside sign-macos-arm64-from-run.yml's arm64 archive. The job then
       # fails here, and release does not run.
       - name: Stop when the arm64 candidate did not qualify
-        if: needs.build-macos-arm64.result != 'success'
+        if: (needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result != 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-macos-arm64-fast.result != 'success')
         env:
-          ARM64_RESULT: ${{ needs.build-macos-arm64.result }}
+          PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
+          ARM64_RESULT: ${{ needs.check-version.outputs.pgso_mode == 'full' && needs.build-macos-arm64.result || needs.build-macos-arm64-fast.result }}
         run: |
-          echo "::error::build-macos-arm64 ended with $ARM64_RESULT, so this run signs only the Intel binary"
+          echo "::error::macOS arm64 PGSO build ($PGSO_MODE) ended with $ARM64_RESULT, so this run signs only the Intel binary"
           exit 1
 
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
+          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.build-macos-arm64-fast.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-aggregate
 
@@ -348,6 +635,7 @@ jobs:
         run: python3 -m scripts.check_stable "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
 
       - name: Confirm release eligibility
+        if: needs.check-version.outputs.pgso_mode == 'full'
         run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
 
       - name: Verify the arm64 bytes before signing
@@ -356,6 +644,18 @@ jobs:
           expected=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
           test "$(shasum -a 256 "$root/candidate/fx" | cut -d' ' -f1)" = "$expected"
           test "$(xcrun lipo -archs "$root/candidate/fx")" = arm64
+
+      - name: Guard qualified PGSO candidate
+        env:
+          PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
+        run: |
+          python3 -m scripts.release_guard check-candidate \
+            --manifest "$RUNNER_TEMP/fx-pgso-aggregate/manifest.json" \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --commit "$(git rev-parse HEAD)" \
+            --version-file src/version.zig \
+            --mode "$PGSO_MODE"
 
       - name: Sign and notarize stable release candidate
         env:
@@ -415,6 +715,26 @@ jobs:
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
           if-no-files-found: error
 
+      - name: Record arm64 signing proof
+        run: |
+          root="$RUNNER_TEMP/fx-pgso-aggregate"
+          pre_sha=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
+          pre_size=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["size"]["size_bytes"])' < "$root/manifest.json")
+          python3 -m scripts.release_guard write-proof \
+            --target aarch64-macos \
+            --pre-sign-sha256 "$pre_sha" \
+            --pre-sign-size "$pre_size" \
+            --binary "$root/candidate/fx" \
+            --archive "$RUNNER_TEMP/fx-macos-aarch64.tar.gz" \
+            --output "$RUNNER_TEMP/fx-macos-aarch64.release-proof.json"
+
+      - name: Upload arm64 signing proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-proof-macos-aarch64
+          path: ${{ runner.temp }}/fx-macos-aarch64.release-proof.json
+          if-no-files-found: error
+
   # The signed Intel archive runs on an Intel Mac before release: the same
   # bytes that ship, checked against their SHA-256 file, signed, notarized,
   # and executable.
@@ -453,13 +773,93 @@ jobs:
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" --version
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" help
 
+  verify-release:
+    needs: [check-version, build-linux-aarch64, build-linux-x86_64, build-macos-arm64, build-linux-aarch64-fast, build-linux-x86_64-fast, build-macos-arm64-fast, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64]
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' && needs.package-linux.result == 'success' && needs.sign-macos.result == 'success' && needs.verify-macos-x86_64.result == 'success' && ((needs.check-version.outputs.pgso_mode == 'full' && needs.build-linux-aarch64.result == 'success' && needs.build-linux-x86_64.result == 'success' && needs.build-macos-arm64.result == 'success') || (needs.check-version.outputs.pgso_mode == 'fast' && needs.build-linux-aarch64-fast.result == 'success' && needs.build-linux-x86_64-fast.result == 'success' && needs.build-macos-arm64-fast.result == 'success')) }}
+    name: Verify release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      linux-aarch64-artifact-id: ${{ steps.ids.outputs.linux-aarch64-artifact-id }}
+      linux-x86_64-artifact-id: ${{ steps.ids.outputs.linux-x86_64-artifact-id }}
+      macos-arm64-artifact-id: ${{ steps.ids.outputs.macos-arm64-artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Record verified manifest artifact IDs
+        id: ids
+        env:
+          LINUX_ARM64_ID: ${{ needs.build-linux-aarch64.outputs.artifact-id || needs.build-linux-aarch64-fast.outputs.artifact-id }}
+          LINUX_X64_ID: ${{ needs.build-linux-x86_64.outputs.artifact-id || needs.build-linux-x86_64-fast.outputs.artifact-id }}
+          MACOS_ARM64_ID: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.build-macos-arm64-fast.outputs.artifact-id }}
+        run: |
+          {
+            echo "linux-aarch64-artifact-id=${LINUX_ARM64_ID}"
+            echo "linux-x86_64-artifact-id=${LINUX_X64_ID}"
+            echo "macos-arm64-artifact-id=${MACOS_ARM64_ID}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fx-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/archives
+
+      - name: Download signing proofs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-proof-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/proofs
+
+      - name: Download qualified aarch64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build-linux-aarch64.outputs.artifact-id || needs.build-linux-aarch64-fast.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-linux
+
+      - name: Download qualified x86_64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build-linux-x86_64.outputs.artifact-id || needs.build-linux-x86_64-fast.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/x86_64-linux
+
+      - name: Download qualified aarch64-macos manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id || needs.build-macos-arm64-fast.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-macos
+
+      - name: Verify release archives against qualified PGSO manifests
+        env:
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+          INTEL_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
+          PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
+        run: |
+          python3 -m scripts.release_guard check-release \
+            --archives-dir "$RUNNER_TEMP/archives" \
+            --manifests-dir "$RUNNER_TEMP/manifests" \
+            --proofs-dir "$RUNNER_TEMP/proofs" \
+            --intel-sha256 "$INTEL_SHA256" \
+            --commit "$GITHUB_SHA" \
+            --version "$RELEASE_VERSION" \
+            --mode "$PGSO_MODE"
+
   release:
-    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]
+    needs: [check-version, build-macos-x86_64, package-linux, sign-macos, verify-macos-x86_64, verify-release]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: release
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -472,6 +872,49 @@ jobs:
         with:
           pattern: fx-*
           merge-multiple: true
+
+      - name: Download signing proofs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-proof-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/proofs
+
+      - name: Download qualified aarch64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.verify-release.outputs.linux-aarch64-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-linux
+
+      - name: Download qualified x86_64-linux manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.verify-release.outputs.linux-x86_64-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/x86_64-linux
+
+      - name: Download qualified aarch64-macos manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.verify-release.outputs.macos-arm64-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/manifests/aarch64-macos
+
+      - name: Guard release archives before publishing
+        env:
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+          INTEL_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
+          PGSO_MODE: ${{ needs.check-version.outputs.pgso_mode }}
+        run: |
+          python3 -m scripts.release_guard check-release \
+            --archives-dir . \
+            --manifests-dir "$RUNNER_TEMP/manifests" \
+            --proofs-dir "$RUNNER_TEMP/proofs" \
+            --intel-sha256 "$INTEL_SHA256" \
+            --commit "$GITHUB_SHA" \
+            --version "$RELEASE_VERSION" \
+            --mode "$PGSO_MODE"
 
       - name: Create git tag
         env:

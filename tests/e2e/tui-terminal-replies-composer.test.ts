@@ -462,3 +462,167 @@ test(
   },
   TIMEOUT,
 );
+
+async function expectExitsWithZero(timeoutMs: number): Promise<void> {
+  const proc = ptyFx!;
+  const outcome = await Promise.race([
+    proc.exited.then((code) => ({ kind: "exited" as const, code })),
+    Bun.sleep(timeoutMs).then(() => ({ kind: "timeout" as const })),
+  ]);
+  expect(outcome).toEqual({ kind: "exited", code: 0 });
+}
+
+for (const gapMs of [50, 60, 110]) {
+  test(
+    `bare Esc followed by /quit after ${gapMs}ms exits instead of pairing as Meta-/`,
+    async () => {
+      await startFx(40, ["ok"]);
+      write("\x1b");
+      await Bun.sleep(gapMs);
+      write("/quit\r");
+      await expectExitsWithZero(5_000);
+      expect(gateway!.requestCount()).toBe(0);
+    },
+    TIMEOUT,
+  );
+}
+
+test(
+  "bare Esc followed by /quit across a SIGSTOP stall exits instead of pairing as Meta-/",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    // Give fx a short moment (< 30 ms) to read 0x1b before stopping it so 0x1b
+    // is held in-process across the 500 ms stall while /quit waits unread.
+    await Bun.sleep(10);
+    const pid = ptyFx!.pid;
+    process.kill(pid, "SIGSTOP");
+    try {
+      write("/quit\r");
+      await Bun.sleep(500);
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+    await expectExitsWithZero(5_000);
+    expect(gateway!.requestCount()).toBe(0);
+  },
+  TIMEOUT,
+);
+
+test(
+  "atomic ESC+/ still pairs as Meta-/ and split bracketed paste after bare Esc still pastes",
+  async () => {
+    await startFx(40, ["ok", "ok"]);
+    // Atomic ESC + / (0 ms gap): legacy Meta-/ swallows '/', leaving "hi".
+    write("\x1b/hi\r");
+    await waitForRequests(1);
+    expect(userText(0)).toBe("hi");
+    await waitFor(() => turnsFinished() >= 1, "first turn end");
+
+    // Split bracketed paste start (`\x1b`, then 60 ms gap, then `[200~...`):
+    // LateMarker still catches `[200~` so pasted `/quit` is text, not exit.
+    write("\x1b");
+    await Bun.sleep(60);
+    write("[200~pasted /quit\x1b[201~");
+    await waitFor(() => visibleText(ptyOutput).includes("pasted /quit"), "pasted text in composer");
+    write("\r");
+    await waitForRequests(2);
+    expect(userText(1)).toBe("pasted /quit");
+  },
+  TIMEOUT,
+);
+
+for (const gapMs of [40, 60, 100]) {
+  test(
+    `split arrow key after ${gapMs}ms moves cursor instead of leaking [D`,
+    async () => {
+      await startFx(40, ["ok"]);
+      write("hello\x1b");
+      await Bun.sleep(gapMs);
+      write("[DX\r");
+      await waitForRequests(1);
+      expect(userText(0)).toBe("hellXo");
+    },
+    TIMEOUT,
+  );
+}
+
+test(
+  "bare Esc followed more than six seconds later by the rest of a split paste marker pastes without submitting",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(6_200);
+    write("[200~line1\rline2\x1b[201~");
+    await waitFor(
+      () => trace().includes("paste end owner=composer") || (gateway?.requestCount() ?? 0) > 0,
+      "the paste to end or a prompt to submit",
+    );
+    expect(gateway!.requestCount()).toBe(0);
+    await waitFor(() => visibleText(ptyOutput).includes("line1"), "the pasted text");
+    expect(trace()).toContain("paste end owner=composer bytes=11");
+    const drawn = visibleText(ptyOutput);
+    expect(drawn).toContain("line1");
+    expect(drawn).not.toContain("[200~");
+  },
+  TIMEOUT,
+);
+
+test(
+  "bare Esc then [ shows the bracket and the next key at once without a lost key",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(300);
+    write("[");
+    await Bun.sleep(50);
+    const sentAt = Date.now();
+    write("xq9");
+    await waitFor(() => visibleText(ptyOutput).includes("[xq9"), "the typed [xq9");
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+  },
+  TIMEOUT,
+);
+
+test(
+  "after bare Esc outlives six seconds, typing [ and the next key keeps both",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(6_200);
+    write("[");
+    await Bun.sleep(50);
+    const sentAt = Date.now();
+    write("xq9");
+    await waitFor(() => visibleText(ptyOutput).includes("[xq9"), "the typed [xq9");
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+  },
+  TIMEOUT,
+);
+
+test(
+  "split bare ESC [ reaches the paste decoder before the rest of the start marker",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b[");
+    await Bun.sleep(60);
+    write("200~pasted split\x1b[201~");
+    await waitFor(() => trace().includes("paste end owner=composer"), "the paste to end");
+    await waitFor(() => visibleText(ptyOutput).includes("pasted split"), "the pasted text");
+    expect(gateway!.requestCount()).toBe(0);
+    expect(trace()).toContain("paste end owner=composer bytes=12");
+  },
+  TIMEOUT,
+);
+
+test(
+  "split DA1 reply after 40ms is consumed instead of leaking into the composer",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(40);
+    write("[?62;22c\r");
+    expect(await submitMarker(1)).toBe(MARKER);
+  },
+  TIMEOUT,
+);
