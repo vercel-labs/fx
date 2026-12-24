@@ -388,6 +388,8 @@ pub fn cloneCommandBlockForPageSnapshot(
         .retention_overflow = source.retention_overflow,
         .tail_trimmed = source.tail_trimmed,
         .overflow_line_index = source.overflow_line_index,
+        .override_relevance = source.override_relevance,
+        .entry_id_order = source.entry_id_order,
     };
     errdefer clone.deinit(alloc);
     try clone.lines.ensureTotalCapacity(alloc, source.lines.items.len);

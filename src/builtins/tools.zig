@@ -785,9 +785,10 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
     .{
         .name = "search",
         .json_type = .array,
-        .bounds = &.{ .max_items = compactor.max_search_phrases },
+        // No maxItems: a provider that enforces the schema would refuse
+        // more phrases, which fx searches in part rather than refuses.
         .shape = &.{ .array_values = .{ .json_type = .string } },
-        .description = "Without a handle: up to three phrases to find in turns and tool calls saved by compaction.",
+        .description = std.fmt.comptimePrint("Without a handle: phrases to find in turns and tool calls saved by compaction. The first {d} are searched; the result names any others, to search in another call.", .{compactor.max_search_phrases}),
     },
 };
 
@@ -1002,9 +1003,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1a982903e187cf7973758684508578ab46c69869bf506a597d047f111a5d4753"
+            "80cea2b634cbee3a8b69c964ddd6a49547abd7728fbeaf5fb90eba8d51cbc620"
         else
-            "1f9871bb57ac475508c64425306336c0879b6afee1bbb4a9960535e21ce8f8d2",
+            "555aeaed82e48ebc510fbc16a4bcc51414ef3c9fcf57defadb88686698fe9c0b",
         &actual_hex,
     );
 }
@@ -1783,8 +1784,13 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     for ([_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" }) |name| {
         try std.testing.expect(properties.get(name) != null);
     }
-    try std.testing.expectEqual(@as(i64, 3), properties.get("search").?.object.get("maxItems").?.integer);
-    try std.testing.expect(std.mem.find(u8, properties.get("search").?.object.get("description").?.string, "Without a handle") != null);
+    // More phrases than one search takes are not refused, so the schema sets
+    // no maxItems a provider could enforce; the description says what happens.
+    try std.testing.expect(properties.get("search").?.object.get("maxItems") == null);
+    try std.testing.expectEqualStrings(
+        "Without a handle: phrases to find in turns and tool calls saved by compaction. The first 6 are searched; the result names any others, to search in another call.",
+        properties.get("search").?.object.get("description").?.string,
+    );
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);

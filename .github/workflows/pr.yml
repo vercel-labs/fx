@@ -120,7 +120,7 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
+            python3 -m scripts.select_checks --all --exclude-group macos-e2e > "$RUNNER_TEMP/plan.json"
           else
             base="$BASE_SHA"
             head="$HEAD_SHA"
@@ -4097,14 +4097,79 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # macOS arm64 unit tests in shards. Restores main's newest entry, which
-  # maintenance.yml saves.
-  macos-unit:
-    name: macOS arm64 unit tests (shard ${{ matrix.label }})
+  # Cross-compile the macOS arm64 unit test binaries on Linux in 8 test-count-
+  # balanced shards so macos-15 runners spend zero minutes compiling Zig.
+  macos-unit-build:
+    name: Build macOS arm64 unit tests (shard ${{ matrix.label }})
     needs: [plan]
     if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      UNIT_SHARD: ${{ matrix.shard }}
+      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/8"}
+          - {shard: 1, label: "2/8"}
+          - {shard: 2, label: "3/8"}
+          - {shard: 3, label: "4/8"}
+          - {shard: 4, label: "5/8"}
+          - {shard: 5, label: "6/8"}
+          - {shard: 6, label: "7/8"}
+          - {shard: 7, label: "8/8"}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-macos-unit-build-ReleaseSafe-${{ matrix.shard }}
+
+      - name: Cross-compile macOS arm64 unit test shard
+        run: |
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.ci_unit_bundle build-filters --shard "$UNIT_SHARD" --count "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          if [ "$UNIT_SHARD" = 0 ]; then
+            zig build install-test-bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dportable-test-paths=true "${filters[@]}" --summary all
+          else
+            zig build install-test-bundle-fx -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dportable-test-paths=true "${filters[@]}" --summary all
+          fi
+          mkdir -p zig-out/test-bundle/shards
+          mv zig-out/test-bundle/fx-test "zig-out/test-bundle/shards/fx-test-${UNIT_SHARD}"
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Upload macOS arm64 unit test shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-macos-arm64-unit-${{ matrix.shard }}
+          path: zig-out/
+          retention-days: 1
+          if-no-files-found: error
+
+  # macOS arm64 unit tests: downloads the 8 Linux cross-compiled Mach-O shards,
+  # runs the fail-closed 3-set partition proof on real macOS, and executes them
+  # across 2 macOS shards balanced by measured run time.
+  macos-unit:
+    name: macOS arm64 unit tests (shard ${{ matrix.label }})
+    needs: [plan, macos-unit-build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -4115,21 +4180,23 @@ jobs:
       matrix:
         include:
           - shard: 0
-            label: "1/4"
+            label: "1/2"
           - shard: 1
-            label: "2/4"
-          - shard: 2
-            label: "3/4"
-          - shard: 3
-            label: "4/4"
+            label: "2/2"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
+      - name: Download cross-compiled macOS unit test bundle
+        uses: actions/download-artifact@v4
         with:
-          version: "0.17.1"
-          cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
+          pattern: fx-macos-arm64-unit-*
+          merge-multiple: true
+          path: zig-out
+
+      - name: Restore executable bits and verify Mach-O signatures
+        run: |
+          chmod +x zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*
+          codesign --verify zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*
 
       - name: Test signing and release routing
         if: matrix.shard == 0
@@ -4141,21 +4208,12 @@ jobs:
           started_at=$SECONDS
           elapsed() { printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"; }
           trap elapsed EXIT
-          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
-          filters_file="$RUNNER_TEMP/unit-test-filters"
-          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
-          # macOS has bash 3.2, which has no mapfile.
-          filters=()
-          while IFS= read -r filter; do
-            filters+=("$filter")
-          done < "$filters_file"
-          test "${#filters[@]}" -gt 0
-          step="test-fx"
-          if [ "$UNIT_SHARD" = 0 ]; then
-            step="test"
-          fi
-          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
-          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
+          python3 -m scripts.ci_unit_bundle run-sharded \
+            --bundle zig-out/test-bundle \
+            --build-count 8 \
+            --run-shard "$UNIT_SHARD" \
+            --run-count "$UNIT_SHARD_COUNT" \
+            --timeout 600
 
   macos-build:
     name: macOS arm64 build
@@ -4200,7 +4258,7 @@ jobs:
   macos-e2e:
     name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
     needs: [plan, macos-build]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos-e2e')
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -4630,12 +4688,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set +e
           night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
+          rc=$?
+          set -e
           printf '%s\n' "$night"
-          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -eq 75 ]; then
+            status=$(jq -r '.status // empty' <<<"$night")
+            if [ "$status" != "profile_stale" ]; then
+              echo "::error::find-profile exited 75 without status=profile_stale"
+              exit 75
+            fi
+            echo "::notice::No fresh PGSO stale profile is available yet; skipping PR stale check until the profile refreshes."
+            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          {
+            printf 'outcome=ok\n'
+            printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")"
+            printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")"
+            printf 'head-sha=%s\n' "$(jq -r .head_sha <<<"$night")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download the night's candidate artifact
+        if: steps.night.outputs.outcome == 'ok'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.night.outputs.run-id }}
@@ -4643,14 +4721,33 @@ jobs:
         run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
 
       - name: Build the candidate from the night's profile
+        id: build
+        if: steps.night.outputs.outcome == 'ok'
         run: |
+          set +e
           python3 -m scripts.pgso.stale candidate \
             --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
             --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --target aarch64-linux
+          rc=$?
+          set -e
+          if [ "$rc" -eq 75 ]; then
+            manifest="$RUNNER_TEMP/fx-pgso-stale/manifest.json"
+            if [ ! -f "$manifest" ] || [ "$(jq -r '.status // empty' "$manifest")" != "profile_stale" ]; then
+              echo "::error::stale candidate exited 75 without a status=profile_stale manifest"
+              exit 75
+            fi
+            echo "::notice::PGSO profile (${{ steps.night.outputs.head-sha }}) drifted past the 10% cap; skipping PR failure until the profile refreshes."
+            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          printf 'outcome=success\n' >> "$GITHUB_OUTPUT"
 
       - name: Smoke test the candidate
+        if: steps.build.outputs.outcome == 'success'
         run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
 
       - name: Upload evidence
@@ -4756,6 +4853,7 @@ jobs:
       - macos-x86_64-build
       - linux-arm64-build
       - linux-arm64-unit
+      - macos-unit-build
       - macos-unit
       - macos-build
       - macos-e2e

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseToolResultJson } from "./tool-result-json";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
@@ -55,7 +56,7 @@ import {
   tokenPassServedRouting,
   tokenPassUsedUpRouting,
 } from "./tmux-helpers";
-import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
@@ -14997,7 +14998,7 @@ describe("cli: ask success", () => {
           { cwd: workspaceRoot, env, timeoutMs: 60_000 },
         );
         expect(first.code, first.stderr + first.stdout).toBe(0);
-        expect(first.stderr).toBe("");
+        expect(withoutConversionNotice(first.stderr)).toBe("");
         expect(JSON.parse(first.stdout)).toMatchObject({
           session_id: sessionId,
           final_output: "LEGACY_CONVERTED_OK",
@@ -16530,6 +16531,104 @@ describe("fx login team picker on a hung-up terminal", () => {
     } finally {
       issuer.stop();
       gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("SIGTERM during fx login provider and team pickers restores bracketed paste and raw terminal mode", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-sigterm-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
+    const env = loginEnv(home, issuer.issuerUrl, gateway.baseUrl);
+    const script =
+      'exec 3<&0; "$0" "$@" <&3 3<&- & pid=$!; printf "__FX_PID=%s__\\n" "$pid"; wait "$pid"; rc=$?; printf "\\n__STTY_BEGIN__\\n"; stty -a; printf "\\n__STTY_END__\\n__RC=%s__\\n" "$rc"';
+    const cases: Array<{ label: string; args: string[]; readyText: string }> = [
+      { label: "provider", args: ["login"], readyText: "Select a provider" },
+      { label: "team", args: ["login", "vercel"], readyText: "Select a Vercel team" },
+    ];
+    try {
+      for (const tc of cases) {
+        const dir = join(home, `pty-${tc.label}`);
+        mkdirSync(dir, { recursive: true });
+        let pty: PtySession | null = null;
+        try {
+          pty = await PtySession.launch({
+            bin: "/bin/sh",
+            args: ["-c", script, FX_BIN, ...tc.args],
+            env,
+            cwd: home,
+            dir,
+          });
+          expect(
+            await pty.waitForOutput(
+              (output) => output.includes("__FX_PID=") && output.includes(tc.readyText),
+              30_000,
+            ),
+          ).toBe(true);
+          const pidMatch = pty.output().match(/__FX_PID=(\d+)__/);
+          expect(pidMatch).not.toBeNull();
+          process.kill(Number(pidMatch![1]), "SIGTERM");
+          expect(await pty.waitForOutput((output) => output.includes("__RC="), 15_000)).toBe(true);
+          expect(await pty.waitForExit(15_000)).toEqual({ code: 0, signal: null });
+
+          const out = pty.output();
+          const rcMatch = out.match(/__RC=(\d+)__/);
+          expect(rcMatch?.[1]).toBe("143");
+          const onIdx = out.indexOf("\x1b[?2004h");
+          const offIdx = out.lastIndexOf("\x1b[?2004l");
+          expect(onIdx).toBeGreaterThanOrEqual(0);
+          expect(offIdx).toBeGreaterThan(onIdx);
+
+          const sttyMatch = out.match(/__STTY_BEGIN__\r?\n([\s\S]*?)\r?\n__STTY_END__/);
+          expect(sttyMatch).not.toBeNull();
+          const sttyTokens = new Set(sttyMatch![1].trim().split(/\s+/));
+          for (const disabled of ["-icanon", "-echo", "-isig", "-icrnl", "-ixon"]) {
+            expect(sttyTokens.has(disabled)).toBe(false);
+          }
+          for (const enabled of ["icanon", "echo", "isig", "icrnl", "ixon"]) {
+            expect(sttyTokens.has(enabled)).toBe(true);
+          }
+        } finally {
+          await pty?.dispose();
+        }
+      }
+    } finally {
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login provider picker records auth trace drop logs for pasted bytes and discarded CSI", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-trace-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir, { recursive: true });
+    const tracePath = join(home, "auth-trace.log");
+    const env: Record<string, string> = {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
+    };
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({ bin: FX_BIN, args: ["login"], env, cwd: home, dir });
+      expect(await pty.waitForOutput((output) => output.includes("Select a provider"), 30_000)).toBe(true);
+      pty.write("\x1b[200~1\r\x1b[201~");
+      pty.write("\x1b[");
+      pty.write("\x1b");
+      expect(await pty.waitForExit(15_000)).toEqual({ code: 1, signal: null });
+      expect(existsSync(tracePath)).toBe(true);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("login picker dropped pasted bytes=");
+      expect(trace).toContain("login picker discarded pending csi bytes=");
+    } finally {
+      await pty?.dispose();
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);
@@ -18870,7 +18969,7 @@ describe("cli: ask stream events", () => {
     function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
       const request = JSON.parse(body);
       const last = (request.prompt ?? request.messages).at(-1);
-      return JSON.parse(last.content[0].output.value);
+      return parseToolResultJson(last.content[0].output);
     }
 
     /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */
@@ -20464,6 +20563,85 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       // A saved session (no --no-save) has a subagent host: its child's hang-up must end the ask too.
+      const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequestsAtHangUp).toBe(3);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("a hang-up at a subagent MCP question before parent output finishes prints nothing and sends no new model request", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const subagentCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const bodies: string[] = [];
+    let mainRequests = 0;
+    let subagentRequests = 0;
+    const gateway = startDynamicFakeGateway(async (body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        subagentRequests += 1;
+        if (subagentRequests === 1) return fakeGatewayToolCall("child_shell", "shell", { action: "run", command: subagentCommand });
+        return fakeGatewayFinalText("SUB_DONE\n");
+      }
+      mainRequests += 1;
+      if (mainRequests === 1) return fakeGatewayToolCall("sub_call", "subagent", { action: "message", agent: "worker", message: "Run the mcp call" });
+      if (mainRequests === 2) {
+        // Delay main's second reply so the child deterministically reaches MCP_QUESTION
+        // and holds presenter.beginOutsidePrompt() while main waits on presenter.mutex.
+        await Bun.sleep(300);
+        return fakeGatewayFinalText("PARENT_WAITING\n");
+      }
+      return fakeGatewayFinalText("PARENT_AFTER_REPORT\n");
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
       const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
       expect(run.afterHangUp).toBe("");
       expect(run.timedOut).toBe(false);

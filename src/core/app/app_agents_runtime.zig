@@ -46,6 +46,7 @@ const subagent_delivery_test_controls = @import("../subagent/delivery_test_contr
 const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const loop_wake = @import("../agent/loop_wake.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -740,6 +741,7 @@ test "wait card: the note reason names the kind and never the item" {
     // request's picker is noted once, by its wait, with the wait's reason.
     try std.testing.expect(questionNoteReason(.agent_question, false) == null);
     try std.testing.expect(questionNoteReason(.route_recovery, false) == null);
+    try std.testing.expect(questionNoteReason(.compaction, false) == null);
     try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
     try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
@@ -782,6 +784,17 @@ pub const Handoffs = struct {
     /// Children's reports for the agents that own their hosts, in the order
     /// they were posted.
     reports: std.ArrayList(*ReportPost) = .empty,
+    /// A delivery or post was appended and the app loop has not looked since.
+    /// Stored before `loop_wake.notify()` and consumed once per arm recheck
+    /// (`takeDeliveryPosted`, `tests/tla/loop_wake/LoopWake.tla`
+    /// EveryEventDrawn) so a held post never busy-spins the loop.
+    delivery_posted: std.atomic.Value(bool) = .init(false),
+
+    /// Whether a delivery or post arrived since the last call. Safe from any
+    /// thread with any lock held.
+    pub fn takeDeliveryPosted(self: *Handoffs) bool {
+        return self.delivery_posted.swap(false, .seq_cst);
+    }
 
     pub fn deinit(self: *Handoffs) void {
         self.posts.deinit(handoff_alloc);
@@ -914,16 +927,22 @@ test "a report's hand-off keeps the count a user's stop dropped, and who started
 /// shutting down; a report then stays owed.
 pub fn postDelivery(handoffs: *Handoffs, host: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery, started_by: ?subagent_reports.StartedBy) subagent_tool_host.PostReportError!void {
     const post = try ReportPost.create(host, delivery, started_by);
-    handoffs.mutex.lockUncancelable(io_mod.getIo());
-    defer handoffs.mutex.unlock(io_mod.getIo());
-    if (handoffs.closed) {
-        post.destroy();
-        return error.AgentGone;
+    {
+        handoffs.mutex.lockUncancelable(io_mod.getIo());
+        defer handoffs.mutex.unlock(io_mod.getIo());
+        if (handoffs.closed) {
+            post.destroy();
+            return error.AgentGone;
+        }
+        handoffs.reports.append(handoff_alloc, post) catch {
+            post.destroy();
+            return error.OutOfMemory;
+        };
+        // The mark before the wake, matching `WorkerRuntime.requestPermissionWhen`
+        // (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn).
+        handoffs.delivery_posted.store(true, .seq_cst);
     }
-    handoffs.reports.append(handoff_alloc, post) catch {
-        post.destroy();
-        return error.OutOfMemory;
-    };
+    loop_wake.notify();
 }
 
 /// One hand-off, on the posting slot thread's stack until the loop takes it.
@@ -974,7 +993,11 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         if (handoffs.closed or cancel.load(.seq_cst)) return error.Cancelled;
         try handoffs.posts.append(handoff_alloc, post);
         handoffs.changed.broadcast(io_mod.getIo());
+        // The mark before the wake, after appending
+        // (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn).
+        handoffs.delivery_posted.store(true, .seq_cst);
     }
+    loop_wake.notify();
     while (true) {
         switch (post.state.load(.acquire)) {
             .taken => return,
@@ -1240,7 +1263,7 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// field value or a URL (`R4.8`).
 fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
-        .agent_question, .route_recovery => null,
+        .agent_question, .route_recovery, .compaction => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
@@ -4076,6 +4099,23 @@ pub fn Runtime(comptime App: type) type {
             return app.instances.first_open;
         }
 
+        /// Cancels and advances the warming epoch on the first instance (when
+        /// open) and every child agent (subagents and launched instances)
+        /// without freeing any warmer (`RULES.md` R1.8, R2.1).
+        pub fn cancelAllCacheWarmers(app: *App, why: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session")) return;
+            if (comptime @hasField(App, "main_agent") and @hasDecl(@FieldType(@FieldType(App, "main_agent"), "session"), "invalidateCacheWarming")) {
+                if (firstOpen(app)) app.main_agent.session.invalidateCacheWarming(why, true);
+            }
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (comptime @hasDecl(@FieldType(@TypeOf(child.agent), "session"), "invalidateCacheWarming")) {
+                        child.agent.session.invalidateCacheWarming(why, true);
+                    }
+                }
+            }
+        }
+
         /// The first instance still open: `main_agent` until it closes, then
         /// the earliest launched one still running. Everything that
         /// means "the first instance" asks here. Null only once every
@@ -4818,11 +4858,34 @@ pub fn Runtime(comptime App: type) type {
         /// to a hidden agent waits while a scrollback handoff is pending
         /// (`deliveryWaitsForHandoff`), and the deliveries after it wait too.
         fn deliverReports(app: *App) void {
+            var batched: [16]*AppAgent = undefined;
+            var batched_len: usize = 0;
+            defer {
+                for (batched[0..batched_len]) |target| target.worker.endBatch();
+            }
             while (oldestReport(app)) |post| {
                 if (subagent_delivery_test_controls.deferred(post.child_id)) return;
                 if (deliveryWaitsForHandoff(app, post)) {
                     debug_trace.eventf("host", "child_delivery_deferred", .{}, "child={s} kind={s} reason=scrollback_handoff_pending", .{ post.child_id, @tagName(post.kind) });
                     return;
+                }
+                if (receiverOf(app, post.host, post.kind == .message and post.from_owner)) |target| {
+                    var seen = false;
+                    for (batched[0..batched_len]) |existing| {
+                        if (existing == target) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        if (batched_len == batched.len) {
+                            for (batched[0..batched_len]) |existing| existing.worker.endBatch();
+                            batched_len = 0;
+                        }
+                        target.worker.beginBatch();
+                        batched[batched_len] = target;
+                        batched_len += 1;
+                    }
                 }
                 deliverReport(app, post) catch |err| {
                     debug_trace.eventf("host", "child_delivery_dropped", .{}, "child={s} work_id={s} kind={s} reason={s}", .{ post.child_id, post.work_id, @tagName(post.kind), @errorName(err) });
@@ -7205,4 +7268,107 @@ test "review 3: a typed turn keeps its run when child settings cannot be saved" 
     try std.testing.expectEqualStrings("openai/model-a", t.child.agent.session_persistence.session_preferences.?.model);
     try std.testing.expect(t.joinedStillSaved() catch false);
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
+}
+
+test "postDelivery and postAndWait set delivery_posted before waking and consume the mark once" {
+    const Wake = struct {
+        var count: std.atomic.Value(u32) = .init(0);
+        var mark_seen: std.atomic.Value(bool) = .init(false);
+        var target_handoffs: std.atomic.Value(?*Handoffs) = .init(null);
+        var settle_post: std.atomic.Value(?*Post) = .init(null);
+
+        fn onWake() void {
+            if (target_handoffs.load(.acquire)) |h| {
+                mark_seen.store(h.delivery_posted.load(.seq_cst), .release);
+            }
+            _ = count.fetchAdd(1, .acq_rel);
+            if (settle_post.swap(null, .acq_rel)) |post| post.settle(.taken);
+        }
+    };
+    defer loop_wake.disarm();
+    defer Wake.target_handoffs.store(null, .release);
+    defer Wake.settle_post.store(null, .release);
+
+    var handoffs: Handoffs = .{};
+    defer {
+        for (handoffs.reports.items) |post| post.destroy();
+        handoffs.deinit();
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+    Wake.target_handoffs.store(&handoffs, .release);
+
+    // 1. postDelivery sets the mark before notify and wakes an armed loop once.
+    Wake.count.store(0, .release);
+    Wake.mark_seen.store(false, .release);
+    loop_wake.arm(Wake.onWake);
+    try postDelivery(&handoffs, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" } }, null);
+    try std.testing.expectEqual(@as(u32, 1), Wake.count.load(.acquire));
+    try std.testing.expect(Wake.mark_seen.load(.acquire));
+    try std.testing.expect(handoffs.takeDeliveryPosted());
+    // Consumed: polling again while the report stays queued does not re-trigger.
+    try std.testing.expect(!handoffs.takeDeliveryPosted());
+
+    // 2. postAndWait sets the mark before notify and wakes an armed loop once.
+    var turn: subagent_execution.TurnContext = undefined;
+    var post: Post = .{ .turn = &turn };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    Wake.count.store(0, .release);
+    Wake.mark_seen.store(false, .release);
+    Wake.settle_post.store(&post, .release);
+    loop_wake.arm(Wake.onWake);
+    try postAndWait(&handoffs, &post, &cancel);
+    try std.testing.expectEqual(@as(u32, 1), Wake.count.load(.acquire));
+    try std.testing.expect(Wake.mark_seen.load(.acquire));
+    try std.testing.expect(handoffs.takeDeliveryPosted());
+    try std.testing.expect(!handoffs.takeDeliveryPosted());
+
+    // 3. Closed hand-offs neither mark nor wake.
+    handoffs.closed = true;
+    Wake.count.store(0, .release);
+    loop_wake.arm(Wake.onWake);
+    try std.testing.expectError(error.AgentGone, postDelivery(&handoffs, &host, .{ .report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w2", .outcome = .completed, .output = "late" } }, null));
+    try std.testing.expectError(error.Cancelled, postAndWait(&handoffs, &post, &cancel));
+    try std.testing.expectEqual(@as(u32, 0), Wake.count.load(.acquire));
+    try std.testing.expect(!handoffs.takeDeliveryPosted());
+}
+
+test "cache warming stop: cancelAllCacheWarmers visits open main, subagents, and launched instances" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+    };
+    var app: FakeApp = .{};
+    defer app.main_agent.session.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+
+    const sub = try alloc.create(ChildAgent);
+    defer {
+        sub.agent.session.deinit(alloc);
+        alloc.destroy(sub);
+    }
+    sub.* = .{ .id = @constCast("sub-1"), .agent = .{ .role = .subagent } };
+
+    const inst = try alloc.create(ChildAgent);
+    defer {
+        inst.agent.session.deinit(alloc);
+        alloc.destroy(inst);
+    }
+    inst.* = .{ .id = @constCast("inst-1"), .agent = .{ .role = .instance } };
+
+    try app.child_agents.append(alloc, sub);
+    try app.child_agents.append(alloc, inst);
+
+    Runtime(FakeApp).cancelAllCacheWarmers(&app, "logout");
+    try std.testing.expectEqual(@as(u64, 1), app.main_agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 1), sub.agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 1), inst.agent.session.warmingEpoch());
+
+    // Once the first instance closes, cancelAllCacheWarmers skips main_agent.
+    app.instances.first_open = false;
+    Runtime(FakeApp).cancelAllCacheWarmers(&app, "logout");
+    try std.testing.expectEqual(@as(u64, 1), app.main_agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 2), sub.agent.session.warmingEpoch());
+    try std.testing.expectEqual(@as(u64, 2), inst.agent.session.warmingEpoch());
 }

@@ -494,12 +494,16 @@ pub const Registry = struct {
         child_id: []const u8,
         active: ActiveWork,
     ) !void {
+        const owned_id = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(owned_id);
+        var cloned_active = try active.clone(alloc);
+        errdefer cloned_active.deinit(alloc);
         try self.appendChild(alloc, .{
-            .id = try alloc.dupe(u8, child_id),
+            .id = owned_id,
             .kind = .one_off,
             .phase = .running,
             .work_generation = 1,
-            .active = try active.clone(alloc),
+            .active = cloned_active,
         });
     }
 
@@ -521,17 +525,20 @@ pub const Registry = struct {
         else
             try alloc.dupe(u8, instructions);
         errdefer if (owned_instructions.len > 0) alloc.free(owned_instructions);
-        var persistent = PersistentIdentity{
+        const persistent = PersistentIdentity{
             .agent = owned_agent,
             .instructions = owned_instructions,
         };
-        errdefer persistent.deinit(alloc);
+        const owned_id = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(owned_id);
+        var cloned_active = try active.clone(alloc);
+        errdefer cloned_active.deinit(alloc);
         try self.appendChild(alloc, .{
-            .id = try alloc.dupe(u8, child_id),
+            .id = owned_id,
             .kind = .{ .persistent = persistent },
             .phase = .running,
             .work_generation = 1,
-            .active = try active.clone(alloc),
+            .active = cloned_active,
         });
     }
 
@@ -3053,21 +3060,28 @@ fn parseChild(alloc: Allocator, value: std.json.Value, version: u64) !Child {
     else
         return error.InvalidState;
     errdefer if (active) |*item| item.deinit(alloc);
+    const owned_id = try alloc.dupe(u8, id_value);
+    errdefer alloc.free(owned_id);
+    const work_generation = try unsigned(source, "work_generation");
+    const last_work_id = try optionalStringAlloc(alloc, source, "last_work_id");
+    errdefer if (last_work_id) |id| alloc.free(id);
+    const last_request_fingerprint = if (try optionalString(source, "last_request_fingerprint")) |raw|
+        try parseFingerprint(raw)
+    else
+        null;
+    const last_outcome = if (try optionalString(source, "last_outcome")) |raw|
+        std.meta.stringToEnum(Outcome, raw) orelse return error.InvalidState
+    else
+        null;
     return .{
-        .id = try alloc.dupe(u8, id_value),
+        .id = owned_id,
         .kind = kind,
         .phase = phase,
-        .work_generation = try unsigned(source, "work_generation"),
+        .work_generation = work_generation,
         .active = active,
-        .last_work_id = try optionalStringAlloc(alloc, source, "last_work_id"),
-        .last_request_fingerprint = if (try optionalString(source, "last_request_fingerprint")) |raw|
-            try parseFingerprint(raw)
-        else
-            null,
-        .last_outcome = if (try optionalString(source, "last_outcome")) |raw|
-            std.meta.stringToEnum(Outcome, raw) orelse return error.InvalidState
-        else
-            null,
+        .last_work_id = last_work_id,
+        .last_request_fingerprint = last_request_fingerprint,
+        .last_outcome = last_outcome,
         .last_failure = failure,
     };
 }
@@ -3111,17 +3125,25 @@ fn parseActive(alloc: Allocator, value: std.json.Value) !ActiveWork {
     if (evidence != .bool) return error.InvalidState;
     const created = source.get("created_at_ms") orelse return error.InvalidState;
     if (created != .integer) return error.InvalidState;
+    const id = try alloc.dupe(u8, try string(source, "id"));
+    errdefer alloc.free(id);
+    const request_fingerprint = try parseFingerprint(try string(source, "request_fingerprint"));
+    const message = try alloc.dupe(u8, try string(source, "message"));
+    errdefer alloc.free(message);
+    const root_user_intent_context = try alloc.dupe(u8, try string(source, "root_user_intent_context"));
+    errdefer alloc.free(root_user_intent_context);
+    const permission_mode = std.meta.stringToEnum(
+        types.PermissionMode,
+        try string(source, "permission_mode"),
+    ) orelse return error.InvalidState;
     return .{
-        .id = try alloc.dupe(u8, try string(source, "id")),
-        .request_fingerprint = try parseFingerprint(try string(source, "request_fingerprint")),
-        .message = try alloc.dupe(u8, try string(source, "message")),
-        .root_user_intent_context = try alloc.dupe(u8, try string(source, "root_user_intent_context")),
+        .id = id,
+        .request_fingerprint = request_fingerprint,
+        .message = message,
+        .root_user_intent_context = root_user_intent_context,
         .root_user_messages = messages,
         .root_user_evidence_complete = evidence.bool,
-        .permission_mode = std.meta.stringToEnum(
-            types.PermissionMode,
-            try string(source, "permission_mode"),
-        ) orelse return error.InvalidState,
+        .permission_mode = permission_mode,
         .created_at_ms = created.integer,
     };
 }

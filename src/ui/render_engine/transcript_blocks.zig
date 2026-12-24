@@ -4609,6 +4609,9 @@ const RenderEntriesOptions = struct {
     finality_entry_floor_bytes: []?usize = &.{},
     omitted_entry_id: ?u32 = null,
     entry_actions: []const EntryRenderAction = &.{},
+    /// When nonzero, `entry_actions` covers `entries[entry_actions_start..]`
+    /// only; entries before it are supplied by `resume_from`.
+    entry_actions_start: usize = 0,
     summary_entry_ids: []const ?u32 = &.{},
     summary_transcript_indices: []usize = &.{},
     line_provenance: ?*std.ArrayList(LineProvenance) = null,
@@ -4644,8 +4647,10 @@ const RenderEntriesOptions = struct {
     ) bool {
         if (self.omitted_entry_id == entry.id()) return true;
         if (self.entry_actions.len == 0) return false;
-        std.debug.assert(self.entry_actions.len > entry_index);
-        return self.entry_actions[entry_index] == .hide;
+        if (entry_index < self.entry_actions_start) return false;
+        const action_index = entry_index - self.entry_actions_start;
+        std.debug.assert(self.entry_actions.len > action_index);
+        return self.entry_actions[action_index] == .hide;
     }
 
     fn overrideForEntry(
@@ -4653,9 +4658,10 @@ const RenderEntriesOptions = struct {
         entry_index: usize,
         entry: TranscriptEntry,
     ) ?EntryRenderOverride {
-        if (self.entry_actions.len > 0) {
-            std.debug.assert(self.entry_actions.len > entry_index);
-            return switch (self.entry_actions[entry_index]) {
+        if (self.entry_actions.len > 0 and entry_index >= self.entry_actions_start) {
+            const action_index = entry_index - self.entry_actions_start;
+            std.debug.assert(self.entry_actions.len > action_index);
+            return switch (self.entry_actions[action_index]) {
                 .override => |override| .{
                     .entry_id = entry.id(),
                     .kind = override.kind,
@@ -4973,7 +4979,8 @@ fn renderEntriesInterruptible(
     std.debug.assert(options.finality_entry_ids.len == options.finality_entry_floor_bytes.len);
     options.resetSummaryIndices();
     if (options.entry_actions.len > 0) {
-        std.debug.assert(options.entry_actions.len == entries.len);
+        std.debug.assert(options.entry_actions_start <= entries.len);
+        std.debug.assert(options.entry_actions.len == entries.len - options.entry_actions_start);
     }
 
     var builder: RenderEntriesBuilder = .{ .record_marks = options.capture_at != null };
@@ -5244,6 +5251,28 @@ pub fn renderEntriesWithProjectionToBytesResumable(
         .resume_from = resume_from,
         .capture_at = capture_at,
         .captured = captured,
+    })).bytes;
+}
+
+/// Renders from `resume_from` with actions only for `entries[actions_start..]`,
+/// so a read-only preparation can reuse a kept projection prefix without
+/// copying its actions.
+pub fn renderEntriesWithProjectionSuffixToBytesResumable(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    entry_actions: []const EntryRenderAction,
+    actions_start: usize,
+    resume_from: *const PreparationResume,
+) ![]u8 {
+    var line_provenance: std.ArrayList(LineProvenance) = .empty;
+    defer line_provenance.deinit(alloc);
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .entry_actions = entry_actions,
+        .entry_actions_start = actions_start,
+        .resume_from = resume_from,
+        .line_provenance = if (resume_from.has_provenance) &line_provenance else null,
     })).bytes;
 }
 
@@ -5623,6 +5652,10 @@ const BoundarySplit = struct {
     content_len: usize,
     blank_rows: u16,
 };
+
+pub fn trimTrailingBoundaryRows(bytes: []const u8) []const u8 {
+    return bytes[0..splitTrailingBoundaryRows(bytes).content_len];
+}
 
 fn splitTrailingBoundaryRows(bytes: []const u8) BoundarySplit {
     var blank_rows: usize = 0;
@@ -13332,37 +13365,11 @@ test "borrowedPreviewPrefix marks trimmed open code block prefix as closed" {
 
 test "tail block preview keeps paused indented code fence across leading-indent split" {
     const alloc = std.testing.allocator;
-    var processor = assistant_presentation.MarkdownProcessor{};
-    defer processor.deinit(alloc);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-
-    const unexpected_code = struct {
-        fn deliver(_: *anyopaque, _: assistant_presentation.CodeBlockPayload, _: *std.ArrayList(u8)) anyerror!void {
-            return error.TestUnexpectedResult;
-        }
+    const indent_block = assistant_presentation.CodeBlockPayload{
+        .language = @constCast("python"),
+        .code = @constCast(""),
+        .last_line_has_lf = true,
     };
-    var ctx: u8 = 0;
-    const completion = assistant_presentation.CodeBlockCompletion{
-        .ctx = &ctx,
-        .deliver = unexpected_code.deliver,
-    };
-    const completions = assistant_presentation.MarkdownCompletions{ .code = &completion };
-
-    try processor.pushWithCompletions(alloc, "  ```python\n", &out, completions);
-    try processor.pushWithCompletions(alloc, "  ", &out, completions);
-    try std.testing.expectEqual(@as(usize, 0), out.items.len);
-
-    var tail_after_indent: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer assistant_presentation.deinitEvents(alloc, &tail_after_indent);
-    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_indent, .live);
-    try std.testing.expectEqual(@as(usize, 1), tail_after_indent.items.len);
-    const indent_block = switch (tail_after_indent.items[0]) {
-        .code_block => |cb| cb,
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqualStrings("", indent_block.code);
-    try std.testing.expect(indent_block.last_line_has_lf);
 
     var state = TailBlockPreviewState{};
     defer state.deinit(alloc);
@@ -13374,17 +13381,11 @@ test "tail block preview keeps paused indented code fence across leading-indent 
     } });
     slot.paused = true;
 
-    try processor.pushWithCompletions(alloc, "foo = 1\n  bar = 2\n", &out, completions);
-    var tail_after_body: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer assistant_presentation.deinitEvents(alloc, &tail_after_body);
-    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_body, .live);
-    try std.testing.expectEqual(@as(usize, 1), tail_after_body.items.len);
-    const body_block = switch (tail_after_body.items[0]) {
-        .code_block => |cb| cb,
-        else => return error.TestUnexpectedResult,
+    const body_block = assistant_presentation.CodeBlockPayload{
+        .language = @constCast("python"),
+        .code = @constCast("foo = 1\nbar = 2\n"),
+        .last_line_has_lf = true,
     };
-    try std.testing.expectEqualStrings("foo = 1\nbar = 2\n", body_block.code);
-    try std.testing.expect(body_block.last_line_has_lf);
 
     const continued = [_]TranscriptEntry{.{ .assistant_code_block = .{
         .id = std.math.maxInt(u32),

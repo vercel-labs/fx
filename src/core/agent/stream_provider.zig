@@ -124,6 +124,17 @@ pub const EventSink = struct {
     }
 };
 
+pub const TransportStage = enum(u8) { connecting, sending, waiting_for_reply };
+
+pub const StageSink = struct {
+    context: *anyopaque,
+    emit_fn: *const fn (context: *anyopaque, stage: TransportStage) void,
+
+    pub fn emit(self: StageSink, stage: TransportStage) void {
+        self.emit_fn(self.context, stage);
+    }
+};
+
 pub const Admission = struct {
     context: ?*anyopaque = null,
     admit_fn: ?*const fn (context: *anyopaque) anyerror!void = null,
@@ -249,7 +260,93 @@ pub const AttemptEvidence = struct {
     /// that reply confirmed, so fx can still record it. Only AI Gateway's
     /// native transport sets it; the host transport returns such a reply.
     stopped_receipt: ?session_usage.Receipt = null,
+    host_buf: [255]u8 = undefined,
+    host_len: u8 = 0,
+    dns_error_buf: [24]u8 = undefined,
+    dns_error_len: u8 = 0,
+    so_error_buf: [24]u8 = undefined,
+    so_error_len: u8 = 0,
+    x_vercel_id_buf: [64]u8 = undefined,
+    x_vercel_id_len: u8 = 0,
+    request_bytes: u32 = 0,
+
+    fn copyInline(buf: []u8, value: []const u8) u8 {
+        const len = @min(value.len, buf.len);
+        @memcpy(buf[0..len], value[0..len]);
+        return @intCast(len);
+    }
+
+    pub fn setHost(self: *AttemptEvidence, value: []const u8) void {
+        const safe = if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+        self.host_len = copyInline(&self.host_buf, safe);
+    }
+
+    pub fn host(self: *const AttemptEvidence) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    pub fn setDnsError(self: *AttemptEvidence, value: []const u8) void {
+        self.dns_error_len = copyInline(&self.dns_error_buf, value);
+    }
+
+    pub fn dnsError(self: *const AttemptEvidence) []const u8 {
+        return self.dns_error_buf[0..self.dns_error_len];
+    }
+
+    pub fn setSoError(self: *AttemptEvidence, value: []const u8) void {
+        self.so_error_len = copyInline(&self.so_error_buf, value);
+    }
+
+    pub fn soError(self: *const AttemptEvidence) []const u8 {
+        return self.so_error_buf[0..self.so_error_len];
+    }
+
+    pub fn setXVercelId(self: *AttemptEvidence, value: []const u8) void {
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
+    }
+
+    pub fn xVercelId(self: *const AttemptEvidence) []const u8 {
+        return self.x_vercel_id_buf[0..self.x_vercel_id_len];
+    }
 };
+
+test "AttemptEvidence stores inline fields with truncation and copies by value" {
+    var ev: AttemptEvidence = .{};
+    try std.testing.expectEqualStrings("", ev.host());
+    try std.testing.expectEqualStrings("", ev.dnsError());
+    try std.testing.expectEqualStrings("", ev.soError());
+    try std.testing.expectEqualStrings("", ev.xVercelId());
+
+    ev.setHost("ai-gateway.vercel.sh");
+    ev.setDnsError("EAI_NONAME");
+    ev.setSoError("ECONNRESET");
+    ev.setXVercelId("sfo1::abc-123");
+    ev.request_bytes = 4096;
+
+    const copy = ev;
+    ev.setHost("changed.example");
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", copy.host());
+    try std.testing.expectEqualStrings("EAI_NONAME", copy.dnsError());
+    try std.testing.expectEqualStrings("ECONNRESET", copy.soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", copy.xVercelId());
+    try std.testing.expectEqual(@as(u32, 4096), copy.request_bytes);
+
+    const long_id: [80]u8 = @splat('x');
+    ev.setXVercelId(&long_id);
+    try std.testing.expectEqual(@as(usize, 64), ev.xVercelId().len);
+
+    const Capture = struct {
+        last: ?TransportStage = null,
+        fn emit(raw: *anyopaque, stage: TransportStage) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = stage;
+        }
+    };
+    var cap: Capture = .{};
+    const sink: StageSink = .{ .context = &cap, .emit_fn = Capture.emit };
+    sink.emit(.waiting_for_reply);
+    try std.testing.expectEqual(@as(?TransportStage, .waiting_for_reply), cap.last);
+}
 
 /// The words that name the connection, the bound, and the setting to raise,
 /// written to `buf`: the retry status shows them, and the failure text
@@ -676,6 +773,7 @@ pub const ModelRequest = struct {
     delivery: *DeliveryCertainty,
     attempt_evidence: *AttemptEvidence,
     events: EventSink,
+    stage: ?StageSink = null,
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,
@@ -884,6 +982,27 @@ test "a context overflow is recognized in each family's words, and nothing else 
     try std.testing.expect(!isContextOverflow(.{ .kind = .rate_limited, .detail = @constCast("context_length_exceeded") }));
 }
 
+test "a reply whose provider removed the compaction block comes back as a refusal of it, with the provider's words" {
+    const alloc = std.testing.allocator;
+    const words = "provider_error: Amazon Bedrock cannot replay custom content of kind 'openai.compaction'.";
+    const removed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .removed_compaction_block, .provider_failure_detail = try alloc.dupe(u8, words) },
+        .ownership = .owned,
+    } };
+    var refusal = removed.removedBlockAsRefusal(alloc);
+    defer refusal.deinit(alloc);
+    try std.testing.expectEqual(FailureKind.invalid_request, refusal.failed.kind);
+    try std.testing.expectEqualStrings(words, refusal.failed.detail.?);
+
+    // Any other reply, failed or not, stays as it is.
+    const served: Result = .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } };
+    try std.testing.expectEqualStrings("ok", served.removedBlockAsRefusal(alloc).completed.completion.content.?);
+    const timed_out: Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .gateway_stream_timeout } } };
+    try std.testing.expectEqual(types.ProviderFailureCause.gateway_stream_timeout, timed_out.removedBlockAsRefusal(alloc).completed.completion.provider_failure_cause.?);
+    const refused: Result = .{ .failed = .{ .kind = .forbidden } };
+    try std.testing.expectEqual(FailureKind.forbidden, refused.removedBlockAsRefusal(alloc).failed.kind);
+}
+
 pub const Result = union(enum) {
     completed: Completed,
     failed: Failure,
@@ -920,6 +1039,27 @@ pub const Result = union(enum) {
                 dst.tool_calls = try types.dupeToolCallSlice(alloc, src.tool_calls);
                 return copy;
             },
+        }
+    }
+
+    /// A reply whose provider removed the request's compaction block, which
+    /// it cannot send (`types.ProviderFailureCause.removed_compaction_block`),
+    /// as the refusal of that block it stands for: an `invalid_request` with
+    /// the provider's words, which the turn answers by dropping the block
+    /// (`compactor.Request.drop_block`). Any other result comes back as it
+    /// is. Takes `self`, which must be owned when it changes.
+    pub fn removedBlockAsRefusal(self: Result, alloc: Allocator) Result {
+        var result = self;
+        switch (result) {
+            .completed => |*completed| {
+                if (completed.completion.provider_failure_cause != .removed_compaction_block) return result;
+                std.debug.assert(completed.ownership == .owned);
+                const detail = completed.completion.provider_failure_detail;
+                completed.completion.provider_failure_detail = null;
+                result.deinit(alloc);
+                return .{ .failed = .{ .kind = .invalid_request, .detail = if (detail) |text| @constCast(text) else null, .ownership = .owned } };
+            },
+            .failed => return result,
         }
     }
 
@@ -1114,8 +1254,12 @@ pub const Provider = struct {
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
     /// Whose own on-demand compaction writes `model`'s compaction block
-    /// through this provider; null when none does.
+    /// through this provider; null when none does. The only answer to
+    /// whether a compaction asks the provider for its block: callers ask
+    /// `providerCompaction` and never check the provider id themselves. Only
+    /// the AI Gateway stream sets it (`vercel_model_policy.providerCompaction`).
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    keeps_turns_after_block_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply `model` wrote keeps its reasoning only after the exact
     /// messages it was written after, for any model whose replies a session
     /// on this provider may hold. A provider that also sets
@@ -1158,6 +1302,12 @@ pub const Provider = struct {
     pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
         const find = self.provider_compaction_fn orelse return null;
         return find(model);
+    }
+
+    /// Whether turns stay unchanged after `model`'s own compaction block.
+    pub fn keepsTurnsAfterBlock(self: Provider, model: []const u8) bool {
+        const keeps = self.keeps_turns_after_block_fn orelse return true;
+        return keeps(model);
     }
 
     /// A reply `model` wrote keeps its reasoning only after the exact

@@ -198,23 +198,29 @@ fn holdsNonzero(bytes: []const u8) bool {
 }
 
 /// Stands in for a child that prints a secret only after its run was
-/// cancelled: it waits for the cancel flag, then waits longer, so the cancel
+/// cancelled: it signals `started`, then waits until cancelled, so the cancel
 /// always lands first and the output arrives after it.
 const LateOutput = struct {
     const secret = "token-secret-value";
-    const delay_after_cancel_ms: i64 = 300;
+    var started: std.Io.Event = .unset;
 
     fn run(alloc: std.mem.Allocator, io: std.Io, options: *const Options) std.process.RunError!std.process.RunResult {
-        const flag = options.cancel.?;
-        // The cancel flag is the only signal the runner gives this stand-in; a sleep cut short only polls sooner.
-        while (!flag.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
-        // A cancel ends this wait early; the output still arrives, which is the case under test.
-        io.sleep(.fromMilliseconds(delay_after_cancel_ms), .awake) catch {};
+        _ = options;
+        started.set(io);
+        var never: std.Io.Event = .unset;
+        never.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| switch (err) {
+            error.Canceled, error.Timeout => {},
+        };
         return .{
             .term = .{ .exited = 0 },
             .stdout = alloc.dupe(u8, secret) catch @panic("the test allocator failed"),
             .stderr = alloc.dupe(u8, "") catch @panic("the test allocator failed"),
         };
+    }
+
+    fn setFlagOnStart(flag: *std.atomic.Value(bool)) void {
+        started.waitUncancelable(std.testing.io);
+        flag.store(true, .release);
     }
 };
 
@@ -227,7 +233,8 @@ fn setFlagAfter(flag: *std.atomic.Value(bool), delay_ms: i64) void {
 fn runLateOutputAfterCancel(scrub: bool) !ZeroCheck {
     var check: ZeroCheck = .{};
     var cancel = std.atomic.Value(bool).init(false);
-    const thread = try std.Thread.spawn(.{}, setFlagAfter, .{ &cancel, 50 });
+    LateOutput.started = .unset;
+    const thread = try std.Thread.spawn(.{}, LateOutput.setFlagOnStart, .{&cancel});
     const outcome = run(check.allocator(), std.testing.io, .{
         .argv = &.{"unused"},
         .stdout_limit = 1024,
@@ -237,6 +244,7 @@ fn runLateOutputAfterCancel(scrub: bool) !ZeroCheck {
         .scrub_abandoned_stdout = scrub,
         .run_child = LateOutput.run,
     });
+    LateOutput.started.set(std.testing.io);
     thread.join();
     try std.testing.expect(std.meta.activeTag(outcome) == .cancelled);
     return check;

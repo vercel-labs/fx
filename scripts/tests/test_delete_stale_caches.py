@@ -1,5 +1,5 @@
-"""Checks scripts/delete_stale_caches.py, which binary-size.yml runs on each
-push to main, and the job that runs it.
+"""Checks scripts/delete_stale_caches.py, which pr.yml, nightly.yml, and
+maintenance.yml run to prune old cache entries, and the job that runs it.
 
 The rule is tested as a pure function. The script's calls are tested with a
 fake `gh` first on PATH: it answers the list call from a file of API cache

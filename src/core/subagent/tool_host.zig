@@ -1031,7 +1031,10 @@ pub const Runtime = struct {
         const from_root = std.mem.eql(u8, options.caller_id, self.root_id);
 
         switch (request.*) {
-            .wait => return self.waitForMail(alloc, options),
+            .wait => {
+                if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
+                return self.waitForMail(alloc, options);
+            },
             .status => {
                 if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
                 return self.statusOf(alloc, request.status.agent);
@@ -10700,6 +10703,8 @@ const HandOffSink = struct {
     held: std.atomic.Value(bool) = .init(false),
     /// Set once a report is held, for the test to wait on.
     posted: std.Io.Event = .unset,
+    /// Set once `wait` observes the held report, so `handOver` delivers after it.
+    checked: std.Io.Event = .unset,
 
     fn post(raw: ?*anyopaque, _: *Runtime, _: Delivery) PostReportError!void {
         const self: *HandOffSink = @ptrCast(@alignCast(raw.?));
@@ -10709,14 +10714,16 @@ const HandOffSink = struct {
 
     fn waiting(raw: ?*anyopaque, _: *Runtime) bool {
         const self: *HandOffSink = @ptrCast(@alignCast(raw.?));
-        return self.held.load(.seq_cst);
+        const held = self.held.load(.seq_cst);
+        if (held) self.checked.set(io_mod.getIo());
+        return held;
     }
 
-    /// After `delay_ms`, gives the held report to the worker, or with
-    /// `drop` lets it go without posting it, as the app does for an agent
+    /// Once `wait` has observed the held report, gives it to the worker, or
+    /// with `drop` lets it go without posting it, as the app does for an agent
     /// that is gone. The mail leaves the hand-off only once the worker has it.
-    fn handOver(self: *HandOffSink, delay_ms: u64, drop: bool) void {
-        io_mod.sleep(delay_ms * std.time.ns_per_ms);
+    fn handOver(self: *HandOffSink, drop: bool) void {
+        _ = testing_event.setInTime(&self.checked);
         defer self.held.store(false, .seq_cst);
         if (drop) return;
         const text = std.testing.allocator.dupe(u8, "reviewer report") catch return;
@@ -10765,8 +10772,9 @@ test "wait waits for a report its runtime still holds after the subagent went id
         };
         try std.testing.expect(hand_off.held.load(.seq_cst));
         hand_off.posted.reset();
+        hand_off.checked.reset();
         fixture.release.reset();
-        var hand_over = try TestThread.start(.none, HandOffSink.handOver, .{ &hand_off, 100, drop });
+        var hand_over = try TestThread.start(.event(&hand_off.checked), HandOffSink.handOver, .{ &hand_off, drop });
         defer hand_over.end();
         const result = try callTool(runtime, arena, .wait, if (drop) "wait-dropped" else "wait-delivered", &worker);
         hand_over.join();
@@ -19924,4 +19932,39 @@ test "step 4: a typed turn's admission uses joined settings" {
     fixture.hold = false;
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
+}
+
+test "non-root caller calling subagent wait is refused as not_owner without overwriting root waiter" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    var root_worker: worker_runtime.WorkerRuntime = .{};
+    defer root_worker.deinit(alloc);
+    var child_worker: worker_runtime.WorkerRuntime = .{};
+    defer child_worker.deinit(alloc);
+    runtime.setWaiter(&root_worker);
+    defer runtime.setWaiter(null);
+
+    var request = try model_contract.validateRequest(alloc, .wait);
+    defer request.deinit(alloc);
+    const result = try runtime.executeManaged(arena, &request, .{
+        .caller_id = "some-child",
+        .invocation_id = "call-child-wait",
+        .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .caller_worker = &child_worker,
+    });
+    try expectBodyHas(result.body, "\"caller_unavailable\"");
+    try expectBodyHas(result.body, "Only the agent that started the subagents");
+    try std.testing.expectEqual(@as(?*worker_runtime.WorkerRuntime, &root_worker), runtime.waiter);
 }
