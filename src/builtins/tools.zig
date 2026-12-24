@@ -106,7 +106,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). A solo non-tty run with yield_time_ms > 0 waits at least 10000 ms (use 0 to return right away). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -1003,9 +1003,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "80cea2b634cbee3a8b69c964ddd6a49547abd7728fbeaf5fb90eba8d51cbc620"
+            "bf7e5484256b4548c6daebce225d2b2bade3bc3bc10b007531d8f0c06b6bad94"
         else
-            "555aeaed82e48ebc510fbc16a4bcc51414ef3c9fcf57defadb88686698fe9c0b",
+            "15eaa7d5acd8ad7db8c1d6da95af4e524caa2b92c50384a014c849dfae0fa0ba",
         &actual_hex,
     );
 }
@@ -1187,6 +1187,13 @@ test "shell advertises only run interact and stop" {
     }
     try std.testing.expect(registry.lookup("terminal") == null);
     try std.testing.expect(registry.lookup("shell") != null);
+}
+
+test "shell yield_time_ms schema documents the 10000 ms solo non-tty run floor" {
+    const schema_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, shell);
+    defer std.testing.allocator.free(schema_json);
+    try std.testing.expect(std.mem.find(u8, schema_json, "10000 ms") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "solo non-tty run") != null);
 }
 
 test "shell schema fields match the runtime action contract" {
