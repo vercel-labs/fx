@@ -609,6 +609,8 @@ pub const SessionPreferencePatch = struct {
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
     ultrafast_mode: ?bool = null,
+    child_model_by_person: bool = false,
+    child_effort_by_person: bool = false,
 
     pub fn userSettingsPatch(self: SessionPreferencePatch) config_runtime.UserSettingsPatch {
         var patch = config_runtime.UserSettingsPatch{
@@ -1139,7 +1141,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A preference save failed, so the session keeps what it saved
         /// before, and the person is told.
-        fn warnPreferenceSaveFailed(app: *App, agent: *AppAgent, err: anyerror) void {
+        pub noinline fn warnPreferenceSaveFailed(app: *App, agent: *AppAgent, err: anyerror) void {
             // The warning is best effort: the failed save has nothing to
             // undo, and the session goes on with what it saved.
             warnDegraded(app, agent, err) catch {};
@@ -5605,7 +5607,21 @@ pub fn Runtime(comptime App: type) type {
                         return result;
                     };
                 }
-                v2.setPreferences(without_run_model orelse preferences) catch |err| {
+                const next = without_run_model orelse preferences;
+                if (subagent and (patch.child_model_by_person or patch.child_effort_by_person)) {
+                    const existing = v2.childChoice() catch |err| {
+                        result.session_error = err;
+                        warnDegraded(app, agent, err) catch {};
+                        return result;
+                    };
+                    v2.setPreferencesWithChildChoice(next, .{
+                        .model_by_person = existing.model_by_person or patch.child_model_by_person,
+                        .effort_by_person = existing.effort_by_person or patch.child_effort_by_person,
+                    }) catch |err| {
+                        result.session_error = err;
+                        warnDegraded(app, agent, err) catch {};
+                    };
+                } else v2.setPreferences(next) catch |err| {
                     result.session_error = err;
                     warnDegraded(app, agent, err) catch {};
                 };

@@ -50,6 +50,8 @@ pub const Kind = enum {
     /// The person cancelled the open turn; it stays open until its own end,
     /// and a reopen or a close ends it as cancelled (D108).
     turn_cancelling,
+    /// The person chose the model or effort of a subagent on its own screen.
+    child_choice,
 };
 
 pub const Header = struct {
@@ -164,6 +166,9 @@ pub const Body = union(Kind) {
     input_delivered: InputRef,
     input_withdrawn: InputRef,
     turn_cancelling: Turn,
+    child_choice: ChildChoice,
+
+    pub const ChildChoice = struct { model_by_person: bool = false, effort_by_person: bool = false };
 
     pub const InputAcceptedImage = struct {
         id: u64,
@@ -304,6 +309,10 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
             }
         },
         .input_delivered, .input_withdrawn => |r| try w.number("id", r.id),
+        .child_choice => |c| {
+            try w.raw("model_by_person", if (c.model_by_person) "true" else "false");
+            try w.raw("effort_by_person", if (c.effort_by_person) "true" else "false");
+        },
     }
 }
 
@@ -387,6 +396,10 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
         } },
         .input_delivered => .{ .input_delivered = .{ .id = try f.req(u64, "id") } },
         .input_withdrawn => .{ .input_withdrawn = .{ .id = try f.req(u64, "id") } },
+        .child_choice => .{ .child_choice = .{
+            .model_by_person = try f.req(bool, "model_by_person"),
+            .effort_by_person = try f.req(bool, "effort_by_person"),
+        } },
     };
 }
 
@@ -1211,6 +1224,20 @@ test "unknown kinds parse with a null kind" {
     const h = try parseHeader("{\"v\":1,\"seq\":3,\"ts\":0,\"kind\":\"future_kind\"}");
     try testing.expectEqual(@as(?Kind, null), h.kind);
     try testing.expectEqualStrings("future_kind", h.kind_name);
+}
+
+test "child_choice record round trips both flags" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const choice = (try roundTrip(arena, .{ .child_choice = .{ .model_by_person = true, .effort_by_person = true } })).child_choice;
+    try testing.expect(choice.model_by_person);
+    try testing.expect(choice.effort_by_person);
+    const only_model = (try roundTrip(arena, .{ .child_choice = .{ .model_by_person = true, .effort_by_person = false } })).child_choice;
+    try testing.expect(only_model.model_by_person);
+    try testing.expect(!only_model.effort_by_person);
+    const h = try parseHeader("{\"v\":1,\"seq\":3,\"ts\":0,\"kind\":\"child_choice\"}");
+    try testing.expectEqual(@as(?Kind, .child_choice), h.kind);
 }
 
 test "malformed headers are rejected" {

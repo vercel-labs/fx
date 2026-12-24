@@ -370,6 +370,7 @@ pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) e
         },
         .child_spawned => |c| if (line.seq > fork_seq) try state.spawnChild(gpa, line.seq, c),
         .child_finished => |c| if (line.seq > fork_seq) try state.finishChild(gpa, line.seq, c),
+        .child_choice => {},
     }
     state.last_seq = line.seq;
     state.clean_exit = line.body == .closed;
@@ -394,6 +395,7 @@ pub const Event = union(enum) {
     input_accepted: schema.Body.InputAccepted,
     input_delivered: schema.Body.InputRef,
     input_withdrawn: schema.Body.InputRef,
+    child_choice: schema.Body.ChildChoice,
 };
 
 /// One completed piece of a turn: fx's data, and the blobs it refers to.
@@ -465,6 +467,7 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
             .input_accepted => |a| .{ .input_accepted = a },
             .input_delivered => |r| .{ .input_delivered = r },
             .input_withdrawn => |r| .{ .input_withdrawn = r },
+            .child_choice => |c| .{ .child_choice = c },
         };
     }
 }
@@ -736,7 +739,7 @@ fn specValid(open: bool, cancelling: bool, event: Event) ?bool {
         .turn_started => !open,
         .item, .turn_committed, .turn_interrupted => open,
         .turn_cancelling => open and !cancelling,
-        .compacted, .set, .input_accepted, .input_delivered, .input_withdrawn => true,
+        .compacted, .set, .input_accepted, .input_delivered, .input_withdrawn, .child_choice => true,
         .child_spawned, .child_finished => null, // not in TurnLifecycle
     };
 }
@@ -783,6 +786,30 @@ test "plan accepts exactly the transitions TurnLifecycle allows" {
         try testing.expectEqual(marked, state.open_turn_cancelling);
         try testing.expectEqual(open, state.open_turn != null);
     }
+}
+
+test "child_choice is a no-op outside and inside a turn and leaves the snapshot unchanged" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var before: std.ArrayList(u8) = .empty;
+    defer before.deinit(alloc);
+    try encodeState(alloc, &before, &state);
+    var one: [2]schema.Body = undefined;
+    try plan(&state, &.{.{ .child_choice = .{ .model_by_person = true, .effort_by_person = true } }}, one[0..1]);
+    try apply(alloc, &state, 0, .{ .seq = 1, .offset = 0, .body = one[0] });
+    var after: std.ArrayList(u8) = .empty;
+    defer after.deinit(alloc);
+    try encodeState(alloc, &after, &state);
+    try testing.expectEqualStrings(before.items, after.items);
+    try testing.expect(state.open_turn == null);
+    try testing.expect(state.prefs == null);
+    // Inside a turn, and as part of a batch with a setting.
+    try plan(&state, &.{ .turn_started, .{ .child_choice = .{ .model_by_person = false, .effort_by_person = true } } }, &one);
+    try apply(alloc, &state, 0, .{ .seq = 2, .offset = 0, .body = one[0] });
+    try apply(alloc, &state, 0, .{ .seq = 3, .offset = 0, .body = one[1] });
+    try testing.expectEqual(@as(?u64, 1), state.open_turn);
+    try testing.expect(state.prefs == null);
 }
 
 test "a refused event refuses the whole batch" {

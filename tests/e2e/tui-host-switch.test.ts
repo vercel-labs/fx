@@ -11256,12 +11256,15 @@ test.skipIf(!tmuxAvailable())(
         await session.waitForPane((pane) => /\bhigh\b.*\bcurrent\b/.test(pane), 10_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !/\bhigh\b.*\bcurrent\b/.test(pane) && /^┃ *$/m.test(pane), 10_000);
-        await session.sendText("/model");
-        const menu = await session.waitForPane((pane) => pane.includes(MODEL_B), 10_000);
-        expect(menu).toContain(MODEL_B);
-        const escapes = await session.capturePaneEscapes();
-        expect(escapes.split("\n").some((line) => line.includes("\x1b[1m") && line.includes(MODEL_B)), "the model menu marks the subagent's model").toBe(true);
-        await session.sendKeys("Escape");
+        const footerModel = MODEL_B.split("/")[1]!;
+        const footer = await session.waitForPane(
+          (pane) => pane.includes(`auto · ${footerModel} · high`) && /reviewer · done/.test(pane),
+          15_000,
+        );
+        const footerLine = footer.split("\n").find((line) => line.includes("auto · ") && line.includes("reviewer · done")) ?? "";
+        expect(footerLine, "the subagent's footer names its current model").toContain(footerModel);
+        expect(footerLine, "the subagent's footer names its current effort").toContain("high");
+        expect(footerLine, "the subagent's footer no longer names its old model").not.toContain(MODEL_A.split("/")[1]!);
       },
       undefined,
       false,

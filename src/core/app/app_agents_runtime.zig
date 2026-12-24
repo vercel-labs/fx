@@ -45,6 +45,7 @@ const subagent_reports = @import("../subagent/reports.zig");
 const subagent_delivery_test_controls = @import("../subagent/delivery_test_controls.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const session_adapter = @import("../session/session_adapter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -1666,7 +1667,7 @@ pub fn Runtime(comptime App: type) type {
         /// the one installed. Its turns are root turns: each builds its
         /// trusted context from the subagent's own history when it begins
         /// (`auto_classifier_context.forTurn`), so the run carries none.
-        fn admitOwnTurn(app: *App, child: *ChildAgent) !void {
+        pub fn admitOwnTurn(app: *App, child: *ChildAgent) !void {
             const host = hostOf(app, child) orelse return error.SubagentHostUnavailable;
             var admitted = try host.admitUserTurn(app.alloc, child.id, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, &child.agent).mode);
             defer admitted.deinit(app.alloc);
@@ -1675,6 +1676,7 @@ pub fn Runtime(comptime App: type) type {
             // A user turn the last run opened and never saw end ends now.
             if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
             try installChildRun(app, child, run);
+            applyChildAdmissionSettings(app, child, &child.agent.child_run.?);
             debug_trace.eventf("host", "own_turn_admitted", .{}, "agent={s} model={s} permission_mode={s}", .{
                 child.id,
                 child.agent.child_run.?.admission.model,
@@ -5190,9 +5192,10 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
         }
 
-        fn startInContext(start: Start, app: *App, agent: *agents.Agent) anyerror!void {
+        pub fn startInContext(start: Start, app: *App, agent: *agents.Agent) anyerror!void {
             const post = start.post;
             if (!start.child.session_attached) try attachSession(app, agent, start.child);
+            if (start.child.agent.child_run) |*run| applyChildAdmissionSettings(app, start.child, run);
             // The child's own session holds its conversation. The first
             // run in this process shows it, after a restart too.
             if (!start.child.view_built) try buildFirstRunView(app, agent, start.child);
@@ -5926,6 +5929,61 @@ pub fn Runtime(comptime App: type) type {
             finishRun(run, completionOf(ended));
         }
 
+        /// Syncs the child's worker and run to its admission, then saves what
+        /// the person did not choose; a failure leaves the turn running.
+        pub noinline fn applyChildAdmissionSettings(app: *App, child: *ChildAgent, run: *agents.ChildRun) void {
+            applyChildAdmissionSettingsInner(app, child, run) catch |err| {
+                debug_trace.logf("host", "child settings failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                app_session_runtime.Runtime(App).warnPreferenceSaveFailed(app, &child.agent, err);
+            };
+        }
+
+        fn applyChildAdmissionSettingsInner(app: *App, child: *ChildAgent, run: *agents.ChildRun) !void {
+            const agent = &child.agent;
+            const v2 = agent.session_persistence.v2 orelse return;
+            const host = hostOf(app, child) orelse return;
+            const persistence = &agent.session_persistence;
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            const current = persistence.session_preferences orelse return;
+            const choice = try v2.childChoice();
+            var next = try current.dupe(app.alloc);
+            var keep_next = false;
+            defer if (!keep_next) next.deinit(app.alloc);
+            const desired = subagent_child_state.ChildSettings{ .model = @constCast(run.admission.model), .effort = run.admission.effort };
+            const changed = try desired.apply(app.alloc, &next, choice);
+            var new_admission_model: ?[]u8 = if (!std.mem.eql(u8, run.admission.model, next.model))
+                try app.alloc.dupe(u8, next.model)
+            else
+                null;
+            defer if (new_admission_model) |model| app.alloc.free(model);
+            const admitted_ultrafast = next.ultrafast_mode and model_capabilities.ultrafastRoute(next.provider, next.model);
+            const capabilities = model_capabilities.resolveForApp(App, app, next.model);
+            const parent_ultra = if (firstInstance(app)) |parent| parent.worker.ultrafastMode() else false;
+            try agent.worker.syncQueuedPromptModel(std.heap.c_allocator, next.model);
+            agent.worker.syncQueuedPromptEffort(next.effort);
+            agent.worker.syncQueuedPromptFastMode(next.fast_mode);
+            agent.worker.syncQueuedPromptUltrafastMode(parent_ultra and admitted_ultrafast and
+                !(capabilities.catalog_listed and !model_capabilities.ultrafastSupported(capabilities, next.provider, next.model)));
+            if (new_admission_model) |model| {
+                app.alloc.free(run.admission.model);
+                run.admission.model = model;
+                new_admission_model = null;
+            }
+            run.admission.provider = next.provider;
+            run.admission.effort = next.effort;
+            run.admission.fast_mode = next.fast_mode;
+            run.admission.ultrafast_mode = admitted_ultrafast;
+            if (changed) {
+                try v2.setPreferences(next);
+                if (persistence.session_preferences) |*old| old.deinit(app.alloc);
+                persistence.session_preferences = next;
+                keep_next = true;
+            }
+            agent.effort = next.effort;
+            host.forgetJoinedSettings(child.id);
+        }
+
         /// Gives a child agent its next run, replacing the last one, and takes
         /// ownership of `run`, which `app.alloc` owns. The child's turns take
         /// their effort from the admission and use ultrafast only when both main
@@ -6649,6 +6707,7 @@ test "only a subagent has a purpose to show, and the list's search reads it with
 /// (`announceUnansweredApprovals`).
 const ApprovalAttentionTest = struct {
     const App = struct {
+        pub const host_profile = runtime_profile.wasm;
         alloc: Allocator = std.testing.allocator,
         main_agent: agents.Agent = .{},
         child_agents: std.ArrayList(*ChildAgent) = .empty,
@@ -6935,4 +6994,215 @@ test "agentWaitsForSignIn sees a hidden worker's sign-in wait before its status 
     try std.testing.expect(Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
     app.main_agent.worker.requestRecoveryContinue();
     try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+/// A subagent on a real host and session, with one installed run and one set
+/// of joined-turn settings, for the UI's admission-settings write.
+const ChildAdmissionSettingsTest = struct {
+    const subagent_domain = @import("../subagent/domain.zig");
+
+    const App = struct {
+        alloc: Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/tmp/workspace",
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        permission_state: app_permission_runtime.State = .{},
+        permission_engine: @import("../permissions/permissions.zig").PermissionEngine = .{},
+        notices: std.ArrayList([]u8) = .empty,
+        messages: std.ArrayList([]u8) = .empty,
+
+        pub fn writeTranscriptClassified(_: *App, _: []const u8, _: bool, _: anytype) !void {}
+
+        pub fn toolAdvertisementSet(_: *const App, _: anytype) @import("../tooling/tool_set.zig").ToolSet {
+            return @import("../../builtins/tools.zig").advertisement_set;
+        }
+
+        pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, _: bool) !void {
+            try self.notices.append(self.alloc, try self.alloc.dupe(u8, notice.body));
+        }
+
+        pub fn enqueueParentMessage(self: *App, _: *agents.Agent, message: []const u8) !bool {
+            try self.messages.append(self.alloc, try self.alloc.dupe(u8, message));
+            return true;
+        }
+
+        pub fn promptPolicy(_: *const App, _: anytype) @import("../config/prompt_policy.zig").Policy {
+            return .{ .system_prompt = "test system prompt" };
+        }
+
+        pub fn subagentToolContextForAdmission(self: *App, _: anytype, admission: @import("../subagent/domain.zig").AdmissionSnapshot) @import("../tooling/tool_runtime.zig").Context {
+            return .{
+                .workspace_root = self.workspace_root,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 1024,
+                .max_read_file_lines = 40,
+                .max_read_file_line_len = 120,
+                .max_command_output_bytes = 2048,
+                .api_key = "",
+                .credential_source = .fx_login,
+                .model = admission.model,
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "https://example.invalid",
+                .agent_step_limit = 8,
+                .permission_mode = admission.permission_mode,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = &self.main_agent.worker,
+                .session = &self.main_agent.session,
+                .context_registry = .{ .default_provider = @import("../workspace/context_contract.zig").empty_provider },
+                .output_chunk_ctx = self,
+                .on_output_chunk = undefined,
+            };
+        }
+    };
+    const Agents = Runtime(App);
+
+    alloc: Allocator,
+    parent: subagent_child_state.TestParent = undefined,
+    host: *subagent_tool_host.Runtime = undefined,
+    app: App,
+    child: ChildAgent = undefined,
+    child_id: [7]u8 = "child-1".*,
+    session: *session_adapter.Session = undefined,
+    turn: subagent_execution.TurnContext = undefined,
+    saved_model: []u8 = &.{},
+
+    fn init(self: *ChildAdmissionSettingsTest, alloc: Allocator) !void {
+        self.* = .{ .alloc = alloc, .app = .{ .alloc = alloc } };
+        try self.parent.init(alloc);
+        errdefer self.parent.deinit();
+        self.host = try subagent_tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = hostAuthorityCapture }, .{});
+        errdefer self.host.deinit();
+        self.session = try session_adapter.Session.openChild(alloc, &self.parent.store, self.parent.parent.id(), &self.child_id, self.parent.home, self.parent.seed(""));
+        errdefer self.session.close();
+        {
+            var registry = try self.host.managed.state_store.load(alloc);
+            defer registry.deinit(alloc);
+            try registry.appendPersistent(alloc, &self.child_id, "reviewer", "", .{
+                .id = @constCast("work-1"),
+                .request_fingerprint = @splat(0),
+                .message = @constCast("work"),
+                .created_at_ms = 1,
+                .permission_mode = .ask,
+            });
+            try self.host.managed.state_store.save(alloc, registry);
+        }
+        self.saved_model = try alloc.dupe(u8, "openai/model-a");
+        errdefer alloc.free(self.saved_model);
+        try self.session.setPreferences(.{
+            .provider = .gateway,
+            .model = self.saved_model,
+            .effort = types.ReasoningEffort.literal("low"),
+            .fast_mode = false,
+        });
+        self.app.main_agent.session_persistence.subagent_host = self.host;
+        self.child = .{
+            .id = &self.child_id,
+            .agent = .{ .role = .subagent },
+            .parent_host = self.host,
+        };
+        self.child.session_attached = true;
+        self.child.view_built = true;
+        self.child.agent.session_persistence.v2 = self.session;
+        self.child.agent.session_persistence.session_preferences = .{
+            .provider = .gateway,
+            .model = try alloc.dupe(u8, self.saved_model),
+            .effort = types.ReasoningEffort.literal("low"),
+            .fast_mode = false,
+        };
+        var admission = try subagent_domain.captureAdmission(alloc, .{
+            .parent_id = self.parent.parent.id(),
+            .source_id = self.parent.parent.id(),
+            .model = "openai/model-b",
+            .effort = types.ReasoningEffort.literal("high"),
+            .permission_mode = .ask,
+            .provider = .gateway,
+            .rules = .{},
+        });
+        errdefer admission.deinit(alloc);
+        self.child.agent.child_run = .{
+            .child_id = try alloc.dupe(u8, &self.child_id),
+            .admission = admission,
+            .authority_resolver = self.host.authorityResolver(),
+            .work_id = try alloc.dupe(u8, "work-1"),
+        };
+        try self.host.managed.testAddJoinedSettings(&self.child_id, .{
+            .model = @constCast("openai/model-joined"),
+            .effort = types.ReasoningEffort.literal("high"),
+        });
+    }
+
+    fn deinit(self: *ChildAdmissionSettingsTest) void {
+        const alloc = self.alloc;
+        if (self.child.agent.child_run) |*run| run.deinit(alloc);
+        self.child.agent.worker.deinit(std.heap.c_allocator);
+        if (self.child.agent.session_persistence.session_preferences) |*prefs| prefs.deinit(alloc);
+        alloc.free(self.saved_model);
+        self.session.close();
+        self.app.main_agent.session_persistence.subagent_host = null;
+        for (self.app.notices.items) |item| alloc.free(item);
+        self.app.notices.deinit(alloc);
+        for (self.app.messages.items) |item| alloc.free(item);
+        self.app.messages.deinit(alloc);
+        self.app.child_agents.deinit(alloc);
+        self.host.deinit();
+        self.parent.deinit();
+    }
+
+    fn hostAuthorityCapture(_: ?*anyopaque, alloc: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+        return subagent_authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn joinedStillSaved(self: *ChildAdmissionSettingsTest) !bool {
+        var joined = try self.host.managed.peekJoinedSettings(self.alloc, &self.child_id);
+        defer if (joined) |*value| value.deinit(self.alloc);
+        return joined != null;
+    }
+};
+
+test "review 3: a main message still runs when child settings cannot be read" {
+    var t: ChildAdmissionSettingsTest = undefined;
+    try t.init(std.testing.allocator);
+    defer t.deinit();
+    session_adapter.Store.test_choice_error = error.Io;
+    defer session_adapter.Store.test_choice_error = null;
+    var post = Post{ .turn = &t.turn, .message = "from main" };
+    try ChildAdmissionSettingsTest.Agents.startInContext(.{ .post = &post, .child = &t.child }, &t.app, &t.child.agent);
+    try std.testing.expectEqual(@as(usize, 1), t.app.messages.items.len);
+    try std.testing.expectEqualStrings("from main", t.app.messages.items[0]);
+    try std.testing.expect(t.joinedStillSaved() catch false);
+    try std.testing.expectEqualStrings("openai/model-b", t.child.agent.child_run.?.admission.model);
+    try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
+}
+
+test "review 3: child settings save failure keeps the turn's new admission and old saved preferences" {
+    var t: ChildAdmissionSettingsTest = undefined;
+    try t.init(std.testing.allocator);
+    defer t.deinit();
+    session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
+    defer session_adapter.Store.test_preferences_error = null;
+    ChildAdmissionSettingsTest.Agents.applyChildAdmissionSettings(&t.app, &t.child, &t.child.agent.child_run.?);
+    try std.testing.expectEqualStrings("openai/model-a", t.child.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expect(t.child.agent.session_persistence.session_preferences.?.effort.eql(types.ReasoningEffort.literal("low")));
+    try std.testing.expectEqualStrings("openai/model-b", t.child.agent.child_run.?.admission.model);
+    try std.testing.expect(t.child.agent.child_run.?.admission.effort.eql(types.ReasoningEffort.literal("high")));
+    try std.testing.expect(t.joinedStillSaved() catch false);
+    try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
+}
+
+test "review 3: a typed turn keeps its run when child settings cannot be saved" {
+    var t: ChildAdmissionSettingsTest = undefined;
+    try t.init(std.testing.allocator);
+    defer t.deinit();
+    t.child.agent.child_run.?.deinit(std.testing.allocator);
+    t.child.agent.child_run = null;
+    session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
+    defer session_adapter.Store.test_preferences_error = null;
+    try ChildAdmissionSettingsTest.Agents.admitOwnTurn(&t.app, &t.child);
+    try std.testing.expect(t.child.agent.child_run != null);
+    try std.testing.expect(t.child.agent.child_run.?.admission.effort.eql(types.ReasoningEffort.literal("high")));
+    try std.testing.expectEqualStrings("openai/model-a", t.child.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expect(t.joinedStillSaved() catch false);
+    try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
 }

@@ -951,6 +951,7 @@ fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) Appe
         .input_delivered, .input_withdrawn => |r| {
             if (r.id == 0) return error.InvalidArgument;
         },
+        .child_choice => {},
     };
 }
 

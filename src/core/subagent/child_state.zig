@@ -74,6 +74,66 @@ pub const EndFacts = struct {
     unrun_messages: ?usize = null,
 };
 
+/// Settings a message in flight carries to its work.
+pub const ChildSettings = struct {
+    model: ?[]u8 = null,
+    effort: ?types.ReasoningEffort = null,
+
+    pub fn deinit(self: *ChildSettings, alloc: Allocator) void {
+        if (self.model) |value| alloc.free(value);
+        self.* = undefined;
+    }
+
+    pub fn clone(self: ChildSettings, alloc: Allocator) !ChildSettings {
+        return .{
+            .model = if (self.model) |value| try alloc.dupe(u8, value) else null,
+            .effort = self.effort,
+        };
+    }
+
+    pub fn cloneOwned(self: ChildSettings, alloc: Allocator) !*ChildSettings {
+        const owned = try alloc.create(ChildSettings);
+        errdefer alloc.destroy(owned);
+        owned.* = try self.clone(alloc);
+        return owned;
+    }
+
+    pub fn isEmpty(self: ChildSettings) bool {
+        return self.model == null and self.effort == null;
+    }
+
+    pub fn mergeOwned(self: *ChildSettings, alloc: Allocator, newer: *ChildSettings) void {
+        if (newer.model) |value| {
+            if (self.model) |old| alloc.free(old);
+            self.model = value;
+            newer.model = null;
+        }
+        if (newer.effort) |value| self.effort = value;
+    }
+
+    /// Applies this value, skipping each field the person chose.
+    pub fn apply(self: ChildSettings, alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_adapter.ChildChoice) Allocator.Error!bool {
+        var changed = false;
+        if (!choices.model_by_person) if (self.model) |value| {
+            if (!std.mem.eql(u8, value, preferences.model)) {
+                const owned = try alloc.dupe(u8, value);
+                alloc.free(preferences.model);
+                preferences.model = owned;
+                preferences.fast_mode = false;
+                preferences.ultrafast_mode = false;
+                changed = true;
+            }
+        };
+        if (!choices.effort_by_person) if (self.effort) |value| {
+            if (!value.eql(preferences.effort)) {
+                preferences.effort = value;
+                changed = true;
+            }
+        };
+        return changed;
+    }
+};
+
 pub const ActiveWork = struct {
     id: []u8,
     request_fingerprint: [32]u8 = @splat(0),
@@ -90,6 +150,8 @@ pub const ActiveWork = struct {
     /// report for that work is not owed (`reports.PendingFold`). Null for a
     /// work that continues none. Owned.
     replaces: ?[]const u8 = null,
+    /// New settings a message in flight carries to this work. Memory only.
+    settings: ?*ChildSettings = null,
 
     pub fn deinit(self: *ActiveWork, alloc: Allocator) void {
         alloc.free(self.id);
@@ -99,6 +161,10 @@ pub const ActiveWork = struct {
         }
         freeStrings(alloc, self.root_user_messages);
         if (self.replaces) |value| alloc.free(value);
+        if (self.settings) |value| {
+            value.deinit(alloc);
+            alloc.destroy(value);
+        }
         self.* = undefined;
     }
 
@@ -111,6 +177,11 @@ pub const ActiveWork = struct {
         errdefer alloc.free(context);
         const replaces = if (self.replaces) |value| try alloc.dupe(u8, value) else null;
         errdefer if (replaces) |value| alloc.free(value);
+        const settings: ?*ChildSettings = if (self.settings) |value| try value.cloneOwned(alloc) else null;
+        errdefer if (settings) |value| {
+            value.deinit(alloc);
+            alloc.destroy(value);
+        };
         return .{
             .id = id,
             .request_fingerprint = self.request_fingerprint,
@@ -122,6 +193,7 @@ pub const ActiveWork = struct {
             .created_at_ms = self.created_at_ms,
             .started_by = self.started_by,
             .replaces = replaces,
+            .settings = settings,
         };
     }
 

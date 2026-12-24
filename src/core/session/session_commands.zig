@@ -1190,6 +1190,11 @@ pub fn Commands(comptime App: type) type {
             });
         }
 
+        fn isChildAgent(agent: *const AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "role")) return false;
+            return agent.role == .subagent;
+        }
+
         /// The person chose `choice` for `agent` in the session, which replaces
         /// what the launch chose for it (`Persistence.personChose`).
         fn personChose(app: *App, agent: *AppAgent, choice: session_persistence.Persistence.PersonChoice) void {
@@ -1206,7 +1211,7 @@ pub fn Commands(comptime App: type) type {
                 try persistPreferenceTargets(
                     app,
                     agent,
-                    .{ .effort = agent.effort },
+                    .{ .effort = agent.effort, .child_effort_by_person = isChildAgent(agent) },
                     "effort",
                     report == .saved,
                 );
@@ -1866,6 +1871,7 @@ pub fn Commands(comptime App: type) type {
                     .model = change.to,
                     .fast_mode = fastModeOf(app, agent),
                     .ultrafast_mode = agent.worker.ultrafastMode(),
+                    .child_model_by_person = isChildAgent(agent),
                 },
                 "model",
                 !change.announce,
@@ -1883,9 +1889,12 @@ pub fn Commands(comptime App: type) type {
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
+                .child_model_by_person = isChildAgent(agent),
             };
             const provider = provider_runtime.providerOf(app, agent);
-            if (capabilities.reasoning_efforts.len > 0 or choice.effort_stands) {
+            const sets_effort = capabilities.reasoning_efforts.len > 0 or choice.effort_stands;
+            patch.child_effort_by_person = isChildAgent(agent) and sets_effort and !agent.effort.eql(choice.effort);
+            if (sets_effort) {
                 try applyEffort(app, agent, choice.effort, .none, false);
                 patch.effort = choice.effort;
             }

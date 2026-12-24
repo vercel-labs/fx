@@ -370,7 +370,7 @@ pub const TurnTraces = struct {
             .turn_cancelling => "mark",
             .set => "set",
             .closed => "closed",
-            .snapshot, .child_spawned, .child_finished, .input_accepted, .input_delivered, .input_withdrawn => null,
+            .snapshot, .child_spawned, .child_finished, .input_accepted, .input_delivered, .input_withdrawn, .child_choice => null,
         };
     }
 

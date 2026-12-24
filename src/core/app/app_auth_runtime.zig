@@ -2288,6 +2288,7 @@ pub fn Runtime(comptime App: type) type {
                 var persistence = app.persistRuntimePreferences(agent, .{
                     .provider = target,
                     .model = provider_runtime.modelOf(app, agent),
+                    .child_model_by_person = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false,
                 });
                 defer persistence.deinit(app.alloc);
                 if (persistence.settings_error != null or persistence.session_error != null) {
@@ -4612,6 +4613,16 @@ const ProviderSwitchFakeApp = struct {
     provider_selection: provider_runtime.Runtime,
     /// Whether every agent's status row waits for the person's answer.
     waits_for_answer: bool = false,
+    persisted_child_model: ?bool = null,
+    runtime_preference_writes: usize = 0,
+
+    pub fn persistRuntimePreferences(self: *ProviderSwitchFakeApp, _: anytype, patch: @import("app_session_runtime.zig").SessionPreferencePatch) @import("app_session_runtime.zig").PreferenceCommitResult {
+        self.runtime_preference_writes += 1;
+        self.persisted_child_model = patch.child_model_by_person;
+        return .{};
+    }
+
+    pub fn writeDomainNotice(_: *ProviderSwitchFakeApp, _: types.SemanticNotice, _: bool) !void {}
 
     fn init(alloc: std.mem.Allocator) ProviderSwitchFakeApp {
         return .{ .alloc = alloc, .provider_selection = provider_runtime.Runtime.init(alloc) };
@@ -4634,6 +4645,17 @@ const ProviderSwitchFakeApp = struct {
         return false;
     }
 };
+
+test "review 3: a provider switch marks a subagent's model as chosen by the person" {
+    const alloc = std.testing.allocator;
+    var app = ProviderSwitchFakeApp.init(alloc);
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    app.child_agent.role = .subagent;
+    try Runtime(ProviderSwitchFakeApp).persistAndAnnounceSwitch(&app, &app.child_agent, .gateway, "switched");
+    try std.testing.expectEqual(true, app.persisted_child_model);
+    try std.testing.expectEqual(@as(usize, 1), app.runtime_preference_writes);
+}
 
 test "a team choice waits for a subagent's request in flight, but not for one that waits for the person's answer on AI Gateway" {
     const alloc = std.testing.allocator;

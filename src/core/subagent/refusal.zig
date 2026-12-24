@@ -90,7 +90,7 @@ pub const Refusal = union(enum) {
             }),
             .wait_unavailable => try writer.writeAll("wait is not available here. A subagent's report arrives on its own when its work ends, so keep working or end your turn."),
             .child_busy => try writer.writeAll("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them."),
-            .override_after_create => try writer.writeAll("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation."),
+            .override_after_create => try writer.writeAll("This subagent keeps the profile it started in: a message cannot change its profile. Send the message again without profile, or close the subagent and start a new one with that profile, which loses its conversation."),
             .child_closing => try writer.writeAll("The subagent is being closed and takes no message. Once it is gone, a message to its name starts a new one, or use another name."),
             .child_unavailable => |unavailable| switch (unavailable) {
                 .not_open => |named| try writeNotOpen(writer, named.agent, named.open),
@@ -433,7 +433,7 @@ test "a refusal says what to do next for the case it names" {
     const fixed: Refusal = .override_after_create;
     out.clearRetainingCapacity();
     try fixed.sentence(&out.writer);
-    try std.testing.expectEqualStrings("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation.", out.written());
+    try std.testing.expectEqualStrings("This subagent keeps the profile it started in: a message cannot change its profile. Send the message again without profile, or close the subagent and start a new one with that profile, which loses its conversation.", out.written());
 }
 
 test "each validation failure and each turned-away message maps to a refusal with its own code" {
