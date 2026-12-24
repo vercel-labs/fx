@@ -6370,11 +6370,42 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   );
 
   test(
-    "typing '[' and literal '[200~hello' after Esc and unheld expiry on the composer shows them promptly",
+    "bare Esc closing a decision surface then a later split rest of a paste start marker still pastes text",
+    async () => {
+      const ctx = await openApprovalPrompt("closed surface late paste");
+      const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendHexBytes(["1b"]);
+      await ctx.session.waitForText("Cancelled", TIMEOUT);
+      const requestsAfterClose = ctx.gateway.requests.length;
+      expect(requestsAfterClose).toBe(1);
+
+      await Bun.sleep(6_200);
+      await ctx.session.sendHexBytes(["5b"]);
+      await Bun.sleep(200);
+      await ctx.session.sendHexBytes(concatHex(textHex("200~line1\rline2"), PASTE_END));
+
+      expect(
+        await waitForCondition(
+          () =>
+            ctx.gateway.requests.length > requestsAfterClose ||
+            readTrace(ctx.tracePath).includes("paste end owner=composer"),
+          TIMEOUT,
+        ),
+      ).toBe(true);
+      expect(ctx.gateway.requests).toHaveLength(requestsAfterClose);
+      expect(readTrace(ctx.tracePath)).toContain("paste end owner=composer bytes=11");
+      expect(existsSync(marker)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    90_000,
+  );
+
+  test(
+    "typing '[' and a late split paste after Esc on the composer shows and pastes without submitting",
     async () => {
       const ctx = await launchScenario([]);
 
-      // 1. Bare Esc followed by >6 s quiet expiry: lone '[' must appear promptly (<500 ms), not hidden for 1000 ms.
+      // 1. Bare Esc followed by >6 s (past the fresh window): lone '[' must appear promptly (<500 ms), not hidden for 1000 ms.
       ctx.session.sendKeysImmediate(["Escape"]);
       await Bun.sleep(6_200);
       const sentAt = Date.now();
@@ -6386,16 +6417,20 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       expect(bracketPane).toContain("┃ [");
       expect(elapsedMs).toBeLessThan(600);
 
-      // 2. Bare Esc followed by >6 s quiet expiry: literal '[200~hello' stays literal text, never enters bracketed paste.
+      // 2. Bare Esc followed by >6 s (past the fresh window): a late split paste start
+      //    marker still frames the paste, so its CR is pasted text and never submits.
       await ctx.session.sendKeys("C-u");
       ctx.session.sendKeysImmediate(["Escape"]);
       await Bun.sleep(6_200);
-      await ctx.session.sendLiteralText("[200~hello");
-      const literalPane = await waitForPaneState(ctx.session, "literal [200~hello after Esc", (value) =>
-        value.includes("[200~hello"),
+      await ctx.session.sendHexBytes(concatHex(textHex("[200~hello\rworld"), PASTE_END));
+      await waitForInputTrace(ctx.tracePath, "paste end owner=composer bytes=11");
+      const pastedPane = await waitForPaneState(ctx.session, "late split paste text after Esc", (value) =>
+        value.includes("hello") && value.includes("world"),
       );
-      expect(literalPane).toContain("[200~hello");
-      expect(traceLinesWith(ctx.tracePath, "paste begin")).toEqual([]);
+      expect(pastedPane).toContain("hello");
+      expect(pastedPane).toContain("world");
+      expect(pastedPane).not.toContain("[200~");
+      expect(ctx.gateway.requests).toHaveLength(0);
       await assertProcessAliveAndClean(ctx);
 
       if (session) {
@@ -6403,7 +6438,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         session = null;
       }
 
-      // 3. Composer: LateMarker(2) from ESC[2 stays open past 6 s (7 s pause) without submitting.
+      // 3. Composer: LateMarker(2) from ESC[2 stays open past the fresh window (7 s pause) without submitting.
       const compCtx = await launchScenario([]);
       await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
       await Bun.sleep(7_000);
