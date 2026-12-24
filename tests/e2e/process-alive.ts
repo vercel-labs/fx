@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { shownFileState } from "./fixtures/shared-helpers";
-import { rethrowUnlessNothingFound } from "./tmux-helpers";
+import { psStateRuns, rethrowUnlessNothingFound } from "./tmux-helpers";
 
 // Whether the process `pid` still runs, for tests that check one.
 //
@@ -74,7 +74,7 @@ export function liveProcessGroupPids(pgid: number): number[] {
     const [pidText, stat] = trimmed.split(/\s+/);
     const pid = Number(pidText);
     if (!Number.isSafeInteger(pid) || pid <= 0 || !stat) continue;
-    if (!stat.startsWith("Z")) live.push(pid);
+    if (psStateRuns(stat)) live.push(pid);
   }
   return live;
 }

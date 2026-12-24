@@ -5,6 +5,7 @@
   "mcp-auth.test.ts",
   "mcp-shared.test.ts",
   "oauth-keychain-migration.test.ts",
+  "process-alive.test.ts",
   "runner.test.ts",
   "sandbox-provider.test.ts",
   "sessions.test.ts",

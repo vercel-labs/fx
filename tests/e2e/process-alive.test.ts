@@ -185,13 +185,95 @@ describe("liveProcessGroupPids", () => {
     holder.stdin.write("wait-zombie\n");
     expect(await nextLine()).toBe("ZOMBIE");
 
-    // Plain `pgrep -g` still reports the unreaped zombie, which hung crashPane.
-    const pgrepOut = execFileSync("pgrep", ["-g", String(pgid)], { encoding: "utf8", timeout: 10_000 }).trim();
-    expect(pgrepOut.split(/\s+/).map(Number)).toContain(pgid);
+    const psState = execFileSync("ps", ["-o", "pid=,stat=", "-p", String(pgid)], { encoding: "utf8", timeout: 10_000 }).trim();
+    const [psPid, psStat] = psState.split(/\s+/);
+    expect(Number(psPid)).toBe(pgid);
+    expect(psStat?.startsWith("Z")).toBe(true);
+
+    // On Linux (procps-ng), plain `pgrep -g` still lists the unreaped zombie,
+    // which hung crashPane; BSD pgrep on macOS skips zombies and exits 1.
+    if (process.platform === "linux") {
+      const pgrepOut = execFileSync("pgrep", ["-g", String(pgid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      expect(pgrepOut.split(/\s+/).map(Number)).toContain(pgid);
+    }
     expect(liveProcessGroupPids(pgid)).toEqual([]);
 
     holder.stdin.write("reap\n");
     expect(await nextLine()).toBe("REAPED");
     expect(liveProcessGroupPids(pgid)).toEqual([]);
+  });
+
+  test("keeps a stopped (T) process and a live child under a zombie group leader", async () => {
+    const holder = spawn(
+      "python3",
+      [
+        "-u",
+        "-c",
+        [
+          "import os, signal, subprocess, sys",
+          // Leader in its own process group spawns a child that shares its pgid.
+          "leader = subprocess.Popen(['python3', '-c', 'import subprocess; c = subprocess.Popen([\"sleep\", \"60\"]); print(c.pid, flush=True); c.wait()'], start_new_session=True, stdout=subprocess.PIPE, text=True)",
+          "child_pid = int(leader.stdout.readline().strip())",
+          "print(f'READY {leader.pid} {child_pid}', flush=True)",
+          "sys.stdin.readline()",
+          "os.kill(child_pid, signal.SIGSTOP)",
+          "os.kill(leader.pid, signal.SIGSTOP)",
+          "os.waitid(os.P_PID, leader.pid, os.WSTOPPED | os.WNOWAIT)",
+          "print('STOPPED', flush=True)",
+          "sys.stdin.readline()",
+          "os.kill(child_pid, signal.SIGCONT)",
+          "os.kill(leader.pid, signal.SIGKILL)",
+          "os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)",
+          "print('ZOMBIE_LEADER', flush=True)",
+          "sys.stdin.readline()",
+          "os.kill(child_pid, signal.SIGKILL)",
+          "leader.wait()",
+          "print('DONE', flush=True)",
+        ].join("\n"),
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    if (holder.pid === undefined) throw new Error("python3 holder did not start");
+    children.push(holder.pid);
+
+    const lines: string[] = [];
+    const waiters: Array<(line: string) => void> = [];
+    let buf = "";
+    holder.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        const resolve = waiters.shift();
+        if (resolve) resolve(line);
+        else lines.push(line);
+      }
+    });
+    const nextLine = (): Promise<string> =>
+      lines.length > 0 ? Promise.resolve(lines.shift()!) : new Promise((resolve) => waiters.push(resolve));
+
+    const ready = await nextLine();
+    expect(ready.startsWith("READY ")).toBe(true);
+    const [, leaderStr, childStr] = ready.split(" ");
+    const pgid = Number(leaderStr);
+    const childPid = Number(childStr);
+    expect(signalableProcessId(pgid)).toBe(true);
+    expect(signalableProcessId(childPid)).toBe(true);
+    children.push(pgid, childPid);
+
+    // Stop the leader (T state): must still be reported as live.
+    holder.stdin.write("stop\n");
+    expect(await nextLine()).toBe("STOPPED");
+    const stoppedStat = execFileSync("ps", ["-o", "stat=", "-p", String(pgid)], { encoding: "utf8", timeout: 10_000 }).trim();
+    expect(stoppedStat.startsWith("T")).toBe(true);
+    expect(liveProcessGroupPids(pgid).sort((a, b) => a - b)).toEqual([pgid, childPid].sort((a, b) => a - b));
+
+    // Kill only the leader and hold it unreaped as Z while the child still runs.
+    holder.stdin.write("kill-leader\n");
+    expect(await nextLine()).toBe("ZOMBIE_LEADER");
+    expect(liveProcessGroupPids(pgid)).toEqual([childPid]);
+
+    holder.stdin.write("cleanup\n");
+    expect(await nextLine()).toBe("DONE");
   });
 });
