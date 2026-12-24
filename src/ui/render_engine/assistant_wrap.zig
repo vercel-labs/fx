@@ -1584,10 +1584,7 @@ fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.Sgr
         }
         const seq = text[step.start..step.end];
         run_sgr.apply(seq);
-        if (link_rows.linkSequence(seq)) |update| switch (update) {
-            .open => |open| run_hyperlink = open,
-            .close => run_hyperlink = null,
-        };
+        link_rows.updateLink(seq, &run_hyperlink);
     }
     return run_end;
 }
