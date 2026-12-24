@@ -402,6 +402,7 @@ fn runAskChild(
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .hooks_trust_required = true,
+        .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
     }, turn, message, admission, cancel);
 }
 
@@ -1068,6 +1069,7 @@ const AskContext = struct {
     /// kind or attempt changes, not on every one-second refresh.
     last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
+    recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
     fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
@@ -1131,7 +1133,7 @@ const AskContext = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
-        self.capability_resolver.deinit(self.alloc);
+        self.capability_resolver.discardForExit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (comptime experiment_build.included) {
             if (self.user_hooks) |*rt| rt.deinit();
@@ -1386,6 +1388,11 @@ const AskContext = struct {
                 restored.permission_state orelse .{},
             );
             updateStaleShellHandles(self, restored.history);
+            if (restored.cycle_cut) {
+                try self.writeStderr("fx ask: notice: ");
+                try self.writeLine(session_adapter.open_cut_notice);
+                recordNotice(self, "session", "information", session_adapter.open_cut_notice);
+            }
             if (restored.preferences) |preferences| {
                 self.v2_preferences = preferences;
                 restored.preferences = null;
@@ -1555,6 +1562,11 @@ const AskContext = struct {
     fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
         const self: *AskContext = @ptrCast(@alignCast(raw));
         if (self.mcp_call_ended.load(.acquire)) return error.AgentEnded;
+        const ctx = try self.captureMcpCallContext(arena, opening.cancel);
+        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    }
+
+    fn captureMcpCallContext(self: *AskContext, arena: Allocator, cancel: ?*std.atomic.Value(bool)) Allocator.Error!tool_runtime.Context {
         self.credential_mutex.lockUncancelable(io_mod.getIo());
         defer self.credential_mutex.unlock(io_mod.getIo());
         var ctx = cliAdmissionContext(self, &.{}, null);
@@ -1562,12 +1574,18 @@ const AskContext = struct {
         ctx.gateway_team = if (self.gateway_team) |team| try arena.dupe(u8, team) else null;
         ctx.account_id = if (self.account_id) |id| try arena.dupe(u8, id) else null;
         ctx.cancel_flag = null;
+        if (ctx.auto_classifier.provider != null) {
+            ctx.auto_classifier.provider_input.credential = ctx.api_key;
+            ctx.auto_classifier.provider_input.tenant = ctx.gateway_team;
+            ctx.auto_classifier.provider_input.account_id = ctx.account_id;
+            ctx.auto_classifier.provider_input.cancel_flag = null;
+        }
         if (ctx.permission_prompter != null) {
             const asker = try arena.create(BridgeAsker);
-            asker.* = .{ .ctx = self, .cancel = opening.cancel };
+            asker.* = .{ .ctx = self, .cancel = cancel };
             ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = BridgeAsker.request };
         }
-        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+        return ctx;
     }
 
     fn modelVisibleProjectContext(self: *const AskContext) []const u8 {
@@ -2366,7 +2384,7 @@ const AskExitScope = struct {
     owned_prompt: ?[]u8 = null,
     startup: ?*startup_state.StartupState = null,
     shutdown_command_auth: bool = false,
-    gateway_pool: ?*http_pool.HttpPool = null,
+    gateway_pool: ?*http_pool.PoolPair = null,
     owned_resumed_model: ?[]u8 = null,
     presenter: ?*?ask_presentation.Runtime = null,
     ctx: ?*AskContext = null,
@@ -2487,12 +2505,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // still be on AI Gateway. Warm one connection in the background only when
     // the run starts there.
     if (io_mod.getenv("FX_BENCH") == null) {
-        if (alloc.create(http_pool.HttpPool)) |pool| {
+        if (alloc.create(http_pool.PoolPair)) |pool| {
             pool.init(alloc);
             scope.gateway_pool = pool;
-            cfg.provider_set.useGatewayHttpPool(pool);
+            cfg.provider_set.useGatewayHttpPools(pool);
             if (startup.provider == .gateway) {
-                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmAsync(url);
+                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmForegroundAsync(url);
             }
         } else |_| {}
     }
@@ -2567,6 +2585,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         options.deps.stderr_is_tty(options.deps.stderr_ctx),
     );
     ctx.command_timeout_ms = options.command_timeout_ms;
+    ctx.recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS"));
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
     ctx.seed_provider = startup.seed_provider;
@@ -2818,11 +2837,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
+            // Overlap `/models` with `/credits` on cold startup (RULES.md R2.2).
+            startCatalogLoad(&ctx);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
                 ctx.requested_resume == null and
                 ctx.session.agent.history.items.len == 0;
-            if (nothing_chose_model) token_pass_run.?.awaitAnswer(alloc, null);
+            if (nothing_chose_model) {
+                token_pass_run.?.awaitAnswer(alloc, ctx.cancelFlag());
+                try ctx.checkCancellation();
+            }
             // Without an answer, the catalog's Token Pass marks can answer for
             // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
@@ -3006,7 +3030,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
         .cancel_flag = ctx.cancelFlag(),
-        .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
+        .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
@@ -3246,6 +3270,10 @@ const title_exit_grace_ms: u32 = 0;
 fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) void {
     defer task.destroy();
     task.joinOrCancel(ctx.cancelFlag(), title_exit_grace_ms);
+    if (ctx.cancelFlag().load(.seq_cst) or task.isCancelled()) {
+        debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+        return;
+    }
     const title = task.takeTitle() orelse return;
     defer std.heap.c_allocator.free(title);
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3607,15 +3635,38 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
+fn dupeModelCatalogAccess(ctx: *AskContext, alloc: Allocator) Allocator.Error!credentials.CatalogAccess {
+    ctx.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.credential_mutex.unlock(io_mod.getIo());
+    return gateway_provider.dupeCatalogAccess(alloc, ctx.model_catalog_access);
+}
+
+fn startCatalogLoad(ctx: *AskContext) void {
+    if (comptime std_builtin.is_test) return;
+    const bundle = ctx.cfg.provider_set.select(ctx.provider);
+    const catalog = bundle.model_catalog orelse return;
+    // Skip the speculative start on OOM; a later synchronous resolve retries if needed.
+    const access = dupeModelCatalogAccess(ctx, ctx.alloc) catch return;
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
+    ctx.capability_resolver.startLoad(ctx.alloc, catalog, .{
+        .access = access,
+        .endpoint = ctx.cfg.gateway_models_path,
+        .cancel_flag = ctx.cancelFlag(),
+    });
+}
+
 fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     const catalog = bundle.model_catalog orelse return bundle.fallbackModelCapabilities(model);
+    // `ResolveError` is `{Cancelled}`; on OOM fall back to static capabilities.
+    const access = dupeModelCatalogAccess(ctx, ctx.alloc) catch return bundle.fallbackModelCapabilities(model);
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
     return ctx.capability_resolver.resolveWithin(
         ctx.alloc,
         catalog,
         .{
-            .access = ctx.model_catalog_access,
+            .access = access,
             .endpoint = ctx.cfg.gateway_models_path,
             .cancel_flag = ctx.cancelFlag(),
         },
@@ -3694,6 +3745,8 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.capability_resolver.lockAdoption();
+    defer ctx.capability_resolver.unlockAdoption();
     return ctx.capability_resolver.available(
         model,
         ctx.cfg.provider_set.select(ctx.provider).fallbackModelCapabilities(model),
@@ -3708,11 +3761,13 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
+    const access = try dupeModelCatalogAccess(ctx, ctx.alloc);
+    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
     _ = ctx.capability_resolver.resolveWithin(
         ctx.alloc,
         catalog_provider,
         .{
-            .access = ctx.model_catalog_access,
+            .access = access,
             .endpoint = ctx.cfg.gateway_models_path,
             .cancel_flag = ctx.cancelFlag(),
         },
@@ -3720,8 +3775,12 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
         bundle.fallbackModelCapabilities(raw_model),
         gateway_provider.catalog_connect_wait_ms,
     ) catch return .no_catalog;
-    const entries = ctx.capability_resolver.catalogEntries() orelse return .no_catalog;
-    var ids = try model_catalog.projectModelIds(alloc, entries);
+    var ids = blk: {
+        ctx.capability_resolver.lockAdoption();
+        defer ctx.capability_resolver.unlockAdoption();
+        const entries = ctx.capability_resolver.catalogEntries() orelse return .no_catalog;
+        break :blk try model_catalog.projectModelIds(alloc, entries);
+    };
     defer {
         for (ids.items) |id| alloc.free(id);
         ids.deinit(alloc);
@@ -8157,6 +8216,64 @@ test "an ask subagent keeps the sign-in a refresh replaces" {
         try std.testing.expectEqualStrings("first-token", live.api_key);
         try std.testing.expect(live.api_key.ptr != ctx.api_key.ptr);
     }
+}
+
+test "openMcpCall copies auto_classifier credentials under credential_mutex and clears cancel_flag" {
+    const Reviewer = struct {
+        fn review(_: ?*anyopaque, _: Allocator, _: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return .evidence_incomplete;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var cfg = testConfig();
+    cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.credential_source = .fx_login;
+    ctx.gateway_team = "team_123";
+    ctx.account_id = "acct_1";
+
+    const tok1 = try alloc.dupe(u8, "token-1");
+    errdefer alloc.free(tok1);
+    const team1 = try alloc.dupe(u8, "team_123");
+    errdefer alloc.free(team1);
+    const acct1 = try alloc.dupe(u8, "acct_1");
+    var cred1: credentials.Credential = .{ .token = tok1, .source = .fx_login, .team_id = team1, .account_id = acct1 };
+    defer cred1.deinit(alloc);
+    const w1 = try adoptRefreshedAskCredential(&ctx, alloc, &cred1);
+    defer secret.zeroAndFree(alloc, w1);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const bridge = try ctx.captureMcpCallContext(arena_state.allocator(), null);
+    try std.testing.expect(bridge.auto_classifier.provider != null);
+    try std.testing.expectEqual(bridge.api_key.ptr, bridge.auto_classifier.provider_input.credential.ptr);
+    try std.testing.expectEqual(bridge.gateway_team.?.ptr, bridge.auto_classifier.provider_input.tenant.?.ptr);
+    try std.testing.expectEqual(bridge.account_id.?.ptr, bridge.auto_classifier.provider_input.account_id.?.ptr);
+    try std.testing.expect(bridge.auto_classifier.provider_input.credential.ptr != ctx.api_key.ptr);
+    try std.testing.expect(bridge.cancel_flag == null);
+    try std.testing.expect(bridge.auto_classifier.provider_input.cancel_flag == null);
+
+    // Replacing cred1 frees and wipes it; the bridge copy stays intact.
+    const tok2 = try alloc.dupe(u8, "token-2");
+    errdefer alloc.free(tok2);
+    const team2 = try alloc.dupe(u8, "team_123");
+    errdefer alloc.free(team2);
+    const acct2 = try alloc.dupe(u8, "acct_1");
+    var cred2: credentials.Credential = .{ .token = tok2, .source = .fx_login, .team_id = team2, .account_id = acct2 };
+    defer cred2.deinit(alloc);
+    const w2 = try adoptRefreshedAskCredential(&ctx, alloc, &cred2);
+    defer secret.zeroAndFree(alloc, w2);
+    try std.testing.expectEqualStrings("token-1", bridge.auto_classifier.provider_input.credential);
+    try std.testing.expectEqualStrings("team_123", bridge.auto_classifier.provider_input.tenant.?);
+    try std.testing.expectEqualStrings("acct_1", bridge.auto_classifier.provider_input.account_id.?);
+
+    ctx.mcp_call_ended.store(true, .release);
+    try std.testing.expectError(error.AgentEnded, AskContext.openMcpCall(@ptrCast(&ctx), arena_state.allocator(), .{ .agent_id = 1 }));
 }
 
 test "fx ask refuses a refreshed login on another team" {
@@ -13838,6 +13955,7 @@ test "CLI final output joins completed turns and preserves prior answer on failu
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
+        .recovery_retry_budget_ms = null,
     };
     const follow_job: worker_runtime.QueuedPrompt = .{
         .turn_id = 5,
@@ -14058,6 +14176,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
         };
 
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
@@ -16510,4 +16629,53 @@ test "restart notice: piped raw stdout collapses 3+ trailing newlines and whites
 
         try std.testing.expectEqualStrings("A001\n\n\n\n   indented\n\n\n", stdout_capture.bytes.items);
     }
+}
+
+test "AskContext defaults recovery_retry_budget_ms and runAskChild forwards it" {
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const Stub = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+            return subagent_authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+            const calls: *usize = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (!request.delivery.beginDelivery()) return error.Cancelled;
+            calls.* += 1;
+            return .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var calls: usize = 0;
+    var cfg = testConfig();
+    cfg.provider_set.gateway.agent_stream = .{ .context = &calls, .stream_fn = Stub.stream };
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), parent.home);
+    defer ctx.deinit();
+    try std.testing.expectEqual(@as(u64, 300_000), ctx.recovery_retry_budget_ms);
+    ctx.recovery_retry_budget_ms = 100;
+    ctx.credential_source = .host_managed;
+    const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Stub.resolve }, .{});
+    defer subagent_host.deinit();
+    ctx.subagent_host = subagent_host;
+    defer ctx.subagent_host = null;
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "ask-budget-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try subagent_execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try subagent_domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "model", .effort = .auto, .permission_mode = .yolo, .provider = .gateway });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    const message: subagent_domain.QueuedMessage = .{ .id = @constCast("m"), .source_id = @constCast("parent"), .content = @constCast("hi"), .created_at_ms = 0 };
+    try std.testing.expectError(error.ProviderFailed, runAskChild(&ctx, &turn, message, admission, &cancel));
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expect(turn.failure_diagnostic != null);
+    try std.testing.expect(!ctx.retry_budget_exhausted);
+    try std.testing.expect(!ctx.failed);
 }

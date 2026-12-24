@@ -7,6 +7,7 @@
         "src/acp/input_watch.zig",
         "src/builtins/hooks/herdr.zig",
         "src/builtins/tools.zig",
+        "src/ci_test_runner.zig",
         "src/core/agent/runtime/closer.zig",
         "src/core/app/app_commands.zig",
         "src/core/app/app_control_runtime.zig",
@@ -69,6 +70,8 @@
         "src/core/mcp_host/owner_client.zig",
         "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/verbs.zig",
+        "src/core/net_steps/net_steps.zig",
+        "src/core/network_watch/network_watch.zig",
         "src/core/notifications/sound.zig",
         "src/core/permissions/direct_command.zig",
         "src/core/permissions/session_permission_state.zig",
@@ -86,6 +89,7 @@
         "src/core/session_manager/storage.zig",
         "src/core/shared/child_wait.zig",
         "src/core/shared/darwin_process_spawn.zig",
+        "src/core/shared/http_pool.zig",
         "src/core/shared/io.zig",
         "src/core/shared/job_stop.zig",
         "src/core/shared/local_address.zig",
@@ -174,6 +178,7 @@
         "tests/e2e/oauth-keychain-migration.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/session-usage-sync.test.ts",
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
@@ -289,6 +294,7 @@
         "src/core/agent/runtime/journal.zig",
         "src/core/agent/runtime/orchestrator.zig",
         "src/core/agent/runtime/parallel_execution.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig",
         "src/core/agent/runtime/response_language.zig",
         "src/core/agent/runtime/vision_contracts.zig",
         "src/core/agent/worker_runtime.zig",
@@ -357,6 +363,7 @@
         "src/core/permissions/control_file_targets.zig",
         "src/core/profiles/profiles.zig",
         "src/core/profiles/started_with.zig",
+        "src/core/recovery/recovery.zig",
         "src/core/regex/regex_fuzz.zig",
         "src/core/rex_rename/answers.zig",
         "src/core/rex_rule/plan.zig",
@@ -2546,6 +2553,20 @@
         "zig-test": "recent_file"
       },
       "why": "Fuzz target recent_file covering src/core/session_manager/recent.zig."
+    },
+    "fuzz:recovery_retry_budget": {
+      "covers": [
+        "src/core/recovery/recovery.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/recovery_retry_budget/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "recovery_retry_budget"
+      },
+      "why": "Fuzz target recovery_retry_budget covering src/core/recovery/recovery.zig."
     },
     "fuzz:regex_compile": {
       "covers": [

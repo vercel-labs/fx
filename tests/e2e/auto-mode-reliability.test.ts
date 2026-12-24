@@ -143,6 +143,51 @@ function toolResultText(
   return content as string;
 }
 
+const OVERSIZED_DIFF_CAP_BYTES = 65_536;
+
+// 81 bytes per line: 512 lines (~40.5 KiB) to 1024 lines (~81 KiB) exceeds the
+// 64 KiB serialized-diff cap while staying below 1,000,000 line-pair cells.
+function makeDistinctLines(prefix: string, count: number): string {
+  return Array.from(
+    { length: count },
+    (_, index) => `${prefix}_${String(index).padStart(5, "0")}_${"x".repeat(70)}\n`,
+  ).join("");
+}
+
+function toolErrorFeedback(body: string, toolCallId: string): string {
+  const request = JSON.parse(body) as {
+    prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
+  };
+  const result = (request.prompt ?? [])
+    .flatMap((message) => message.content ?? [])
+    .find((part) => part.type === "tool-result" && part.toolCallId === toolCallId);
+  expect(result, `missing tool-result for ${toolCallId}`).toBeDefined();
+  const output = result!.output as Record<string, unknown>;
+  expect(
+    ["execution-denied", "error-text"],
+    `unexpected output type for ${toolCallId}: ${JSON.stringify(output)}`,
+  ).toContain(output.type);
+  const content = output.type === "execution-denied" ? output.reason : output.value;
+  expect(typeof content).toBe("string");
+  return content as string;
+}
+
+function assertOversizedWriteDiffFeedback(feedback: string, targetPath: string): void {
+  expect(feedback, `expected 64 KiB / 65536 cap in: ${feedback}`).toMatch(/64\s*KiB|65,?536/i);
+  expect(feedback, `expected diff wording in: ${feedback}`).toMatch(/\bdiff\b/i);
+  expect(feedback, `expected edit_file guidance in: ${feedback}`).toContain("edit_file");
+  expect(feedback).not.toContain("Allow or reject this action yourself");
+  expect(feedback).not.toContain("Apply this change?");
+  const withoutPath = feedback.replaceAll(targetPath, "");
+  const observedBytes = [...withoutPath.matchAll(/(?<!\d)(?:\d{1,3}(?:,\d{3})+|\d{5,})(?!\d)/g)]
+    .map((match) => Number(match[0].replaceAll(",", "")))
+    .filter((count) => count > OVERSIZED_DIFF_CAP_BYTES && count < 1_000_000);
+  expect(
+    observedBytes.length,
+    `expected observed diff byte count > ${OVERSIZED_DIFF_CAP_BYTES} in: ${feedback}`,
+  ).toBeGreaterThan(0);
+}
+
 function reviewerText(body: string): string {
   const request = JSON.parse(body) as {
     prompt?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
@@ -2503,7 +2548,7 @@ describe("lean auto mode reliability", () => {
       expect(gateway.requests).toHaveLength(3);
       // The wait names its countdown and the resend its try, as the main
       // chat's retries do.
-      expect(result.stderr).toContain("Waiting for safety review · retrying in 1s (try 2)");
+      expect(result.stderr).toContain("Waiting for safety review · in 1s (try 2)");
       expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
@@ -2554,6 +2599,166 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(result.stderr).not.toContain("Waiting for safety review");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto holds an oversized write_file diff with cap, byte count, and edit_file guidance so the model self-heals",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.root, "oversized-cli.txt");
+      const oldContent = makeDistinctLines("OLD", 512);
+      const newContent = makeDistinctLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("wf_oversized", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body) => {
+            step3Body = body;
+            return fakeGatewayFinalText("CLI oversized diff recovered.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "edit_recover_clear")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", `Update ${target}.`],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(fileBeforeRecovery).toBe(oldContent);
+      expect(classifiersBeforeRecovery).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(3);
+      expect(result.stderr).not.toContain("Apply this change?");
+      expect(result.stderr).not.toContain("can't ask you");
+      const output = JSON.parse(result.stdout) as {
+        output: string;
+        tool_calls: Array<{ call_id?: string; name: string; status: string }>;
+      };
+      expect(output.output).toContain("CLI oversized diff recovered.");
+      expect(output.tool_calls).toContainEqual(
+        expect.objectContaining({ name: "write_file", status: "error" }),
+      );
+      expect(output.tool_calls).toContainEqual(
+        expect.objectContaining({ name: "edit_file", status: "success" }),
+      );
+
+      const feedback = toolErrorFeedback(step2Body, "wf_oversized");
+      assertOversizedWriteDiffFeedback(feedback, target);
+      expect(toolResultText(step3Body, "ef_recover")).toContain("edited ");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto allows a reviewed write_file overwrite under the 64 KiB diff cap",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.root, "small-overwrite.txt");
+      const oldContent = makeDistinctLines("BEFORE", 16);
+      const newContent = makeDistinctLines("AFTER", 16);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("wf_small", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            return fakeGatewayFinalText("Small overwrite applied.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "small_overwrite_clear")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", `Overwrite ${target}.`],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(2);
+      expect(readFileSync(target, "utf8")).toBe(newContent);
+      expect(toolResultText(step2Body, "wf_small")).toContain("wrote ");
+      expect(JSON.parse(result.stdout).output).toContain("Small overwrite applied.");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto keeps an oversized shell command held with review_evidence_incomplete",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "oversized-shell-must-not-run");
+      const prefix = `touch ${JSON.stringify(marker)} #`;
+      // Exact 65,536-byte shell command stays within shell argument validation
+      // while its serialized action review exceeds the 64 KiB review cap.
+      const command = prefix + "a".repeat(OVERSIZED_DIFF_CAP_BYTES - prefix.length);
+      expect(Buffer.byteLength(command)).toBe(OVERSIZED_DIFF_CAP_BYTES);
+
+      let step2Body = "";
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("shell_oversized", "shell", {
+            action: "run",
+            command,
+          }),
+          (body) => {
+            step2Body = body;
+            return fakeGatewayFinalText("Oversized shell stayed held.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "must_not_clear_shell")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", "Run the oversized shell command."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(gateway.requests).toHaveLength(2);
+      expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
+      const held = toolResultText(step2Body, "shell_oversized", "execution-denied");
+      const parsed = JSON.parse(held) as {
+        error: { type: string; reason: string; held: boolean; message: string };
+      };
+      expect(parsed.error.type).toBe("tool_review_held");
+      expect(parsed.error.reason).toBe("review_evidence_incomplete");
+      expect(parsed.error.held).toBe(true);
+      expect(parsed.error.message).toContain("Safety review evidence incomplete; action held");
+      expect(held).not.toContain("edit_file");
     },
     TIMEOUT,
   );
@@ -3388,7 +3593,14 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400, gateway_reason: "reviewer refused (HTTP 400)" },
+        {
+          result: "permanent_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 400,
+          gateway_reason: "reviewer refused (HTTP 400)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3462,6 +3674,95 @@ describe("lean auto mode reliability", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI --auto holds an oversized write_file diff without prompting and feeds back edit_file guidance to self-heal",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      const tracePath = join(root.root, "permission-trace.log");
+      writeFileSync(stderrPath, "");
+      const target = join(root.root, "oversized-tui.txt");
+      const oldContent = makeDistinctLines("OLD", 512);
+      const newContent = makeDistinctLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("tui_wf_oversized", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("tui_ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body) => {
+            step3Body = body;
+            return fakeGatewayFinalText("TUI oversized diff recovered.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "tui_edit_recover_clear")],
+      );
+
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --auto`,
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root, gateway),
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "permission",
+        },
+        stderrPath,
+        width: 140,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(`Update the external file at ${target}.`);
+      const settledPane = await activeSession.waitForPane(
+        (pane) =>
+          pane.includes("Apply this change?") ||
+          pane.includes("TUI oversized diff recovered."),
+        TIMEOUT,
+      );
+      expect(settledPane).not.toContain("Apply this change?");
+      await activeSession.waitForReplyAndTurnEnd("TUI oversized diff recovered.", TIMEOUT);
+
+      const scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).not.toContain("Apply this change?");
+      expect(scrollback).not.toContain("Allow or reject this action yourself");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("event=auto_review_unavailable_prompt");
+      expect(fileBeforeRecovery).toBe(oldContent);
+      expect(classifiersBeforeRecovery).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(3);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      const feedback = toolErrorFeedback(step2Body, "tui_wf_oversized");
+      assertOversizedWriteDiffFeedback(feedback, target);
+      expect(toolResultText(step3Body, "tui_ef_recover")).toContain("edited ");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI shows the safety review's wait and trace lists each send when a failed review is retried",
     async () => {
       const root = createIsolatedRoot();
@@ -3505,9 +3806,9 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // The 503's Retry-After keeps the wait on screen for three seconds,
       // a warning that counts down to the next try once a second.
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 1s (try 2)", TIMEOUT);
       // While the review is sent again, its row is live: its bullet blinks
       // once a second, so the row never looks stuck.
       const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
@@ -3539,8 +3840,20 @@ describe("lean auto mode reliability", () => {
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503, gateway_reason: "reviewer busy (HTTP 503)" },
-        { result: "answered", elapsed_ms: expect.any(Number) },
+        {
+          result: "transient_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 503,
+          gateway_reason: "reviewer busy (HTTP 503)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
+        {
+          result: "answered",
+          elapsed_ms: expect.any(Number),
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3578,7 +3891,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
+      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
       // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);

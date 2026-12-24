@@ -4642,6 +4642,86 @@ test "consecutive cut replies keep configured, auto, and fitted effort without l
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
+test "output_limit_cut trace records effective next effort across fitted, unread, and anchored turns" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const low_high = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const Case = struct {
+        model: []const u8,
+        listed: []const types.ReasoningEffort,
+        anchor: ?types.ReasoningEffort,
+        asked: types.ReasoningEffort,
+        wire_reasoning: ?[]const u8,
+        wire_update: ?[]const u8,
+        trace_effort: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .model = "model-a", .listed = &low_high, .anchor = null, .asked = effort("max"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = null, .trace_effort = "effort=high" },
+        .{ .model = "model-a", .listed = &.{}, .anchor = null, .asked = effort("high"), .wire_reasoning = null, .wire_update = null, .trace_effort = "effort=auto" },
+        .{ .model = "model-a", .listed = &low_high, .anchor = null, .asked = effort("high"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = null, .trace_effort = "effort=high" },
+        .{ .model = "openai/gpt-6.1-sol", .listed = &gpt6_efforts, .anchor = effort("high"), .asked = .auto, .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = "\"reasoningEffortUpdate\":\"medium\"", .trace_effort = "effort=medium" },
+        .{ .model = "openai/gpt-6.1-sol", .listed = &gpt6_efforts, .anchor = effort("high"), .asked = effort("medium"), .wire_reasoning = "\"reasoning\":\"high\"", .wire_update = "\"reasoningEffortUpdate\":\"medium\"", .trace_effort = "effort=medium" },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-effort.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = case.model,
+            .capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(case.listed) },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .length },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var history = [_]HistoryTurn{turnThatAsked(case.anchor orelse .auto)};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(case.model);
+        job.agent_settings.effort = case.asked;
+        if (case.anchor != null) job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        if (case.wire_reasoning) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "\"reasoning\":");
+        }
+        if (case.wire_update) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+        }
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        var cuts: usize = 0;
+        var lines = std.mem.splitScalar(u8, trace, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "event=output_limit_cut") != null) {
+                cuts += 1;
+                try std.testing.expect(std.mem.find(u8, line, case.trace_effort) != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), cuts);
+    }
+}
+
 const switch_claude = "anthropic/claude-fable-5.2";
 const switch_other_gpt6 = "openai/gpt-6-sol";
 const switch_overrides = [_]ModelCapabilityOverride{
@@ -6532,76 +6612,72 @@ test "a second screenshot keeps the provider's count and compacts before the req
     try std.testing.expectEqual(true, compacted);
 }
 
-/// One turn of tool steps on a 200,000-token window. The first step's reply
-/// replays 400,000 bytes of reasoning, about 100,000 tokens, and each later
-/// one 100,000 bytes more, so the requests grow to about 125,000, 150,000,
-/// 175,000 and 200,000 tokens. The server counts the first two requests
-/// whole. With `counts_cached`, it counts every later one whole too, at
-/// fx's own estimate; without it, it leaves out the prompt it cached from
-/// the request before, as some OpenAI-compatible servers do, and reports
-/// only the 25,000 new tokens. Returns whether any request carried a
-/// compacted conversation.
-fn growingTurnCompacts(counts_cached: bool) !bool {
+test "a live turn accepts a lower same-turn calibration count with and without a mid-turn image" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-
-    const ids = [_][]const u8{ "grow-step-1", "grow-step-2", "grow-step-3", "grow-step-4", "grow-step-5" };
-    const reasoning_bytes = [_]usize{ 400_000, 100_000, 100_000, 100_000, 100_000 };
-    const whole = [_]u64{ 100, 100_000, 125_000, 150_000, 175_000 };
-    const uncached = [_]u64{ 100, 100_000, 25_000, 25_000, 25_000 };
-    var calls: [ids.len][1]ToolCall = undefined;
-    var states: [ids.len][]u8 = undefined;
-    var initialized: usize = 0;
-    defer for (states[0..initialized]) |state| alloc.free(state);
-    var completions: [ids.len + 4]FakeCompletion = undefined;
-    for (ids, 0..) |id, index| {
-        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"notes.md\"}")};
-        const reasoning = try alloc.alloc(u8, reasoning_bytes[index]);
-        defer alloc.free(reasoning);
-        @memset(reasoning, 'r');
-        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ reasoning, id });
-        initialized += 1;
-        const reported = if (counts_cached) whole[index] else uncached[index];
-        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = reported } };
-    }
-    // The final reply, or a summary and the requests after it.
-    for (completions[ids.len..]) |*completion| completion.* = .{ .content = "summary of the notes" };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    const model = "provider/uncached-usage";
-    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 200_000 } }};
-    hooks.capability_overrides = hooks.available_capability_overrides;
-    hooks.permission_decisions = &.{ .once, .once, .once, .once, .once };
-    hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = "read one" } },
-        .{ .result = .{ .model_output = "read two" } },
-        .{ .result = .{ .model_output = "read three" } },
-        .{ .result = .{ .model_output = "read four" } },
-        .{ .result = .{ .model_output = "read five" } },
+    const model = "provider/lower-same-turn-calibration";
+    const route = "gateway\x00" ++ model;
+    const tool_calls = [_]ToolCall{toolCall("lower-step-1", "read_file", "{\"path\":\"notes.md\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &tool_calls, .finish_reason = .tool_calls, .usage = .{ .input_tokens = 140_000 } },
+        .{ .content = "done", .finish_reason = .stop, .usage = .{ .input_tokens = 60_000 } },
     };
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var job = fixture.job();
-    job.model = @constCast(model);
-    try runFakePrompt(&gateway, &hooks, config, job);
-    for (gateway.request_bodies.items) |body| {
-        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    const tool_images = [_]types.ToolImage{.{ .data = @constCast(test_image_base64), .mime_type = @constCast("image/png") }};
+
+    inline for (.{ false, true }) |add_image| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(result_dir);
+
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
+            .context_window = 500_000,
+            .image_input_support = .native,
+            .supports_vision = true,
+            .supports_file_input = true,
+        } }};
+        hooks.capability_overrides = hooks.available_capability_overrides;
+        hooks.permission_decisions = &.{.once};
+        hooks.exec_plans = &.{.{ .result = .{
+            .model_output = "read notes",
+            .tool_result_memory = if (add_image) .{ .tool_images = &tool_images } else .{},
+        } }};
+
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.tool_result_dir = result_dir;
+        const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var job = fixture.job();
+        job.model = @constCast(model);
+
+        try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        const live = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+        try std.testing.expectEqual(@as(usize, 60_000), live.cost.exact_input_tokens);
+
+        var next_cost = live.cost.request;
+        if (add_image) {
+            try std.testing.expect(live.cost.request.image_identity != null);
+            next_cost.serialized_bytes += 400;
+            next_cost.text_tokens += 100;
+            next_cost.estimated_input_tokens += 100;
+            try std.testing.expectEqual(@as(usize, 60_100), prompt_context.calibrateProviderRequest(next_cost, live.cost).estimated_input_tokens);
+        } else {
+            next_cost.serialized_bytes *= 2;
+            try std.testing.expectEqual(@as(usize, 120_000), prompt_context.calibrateProviderRequest(next_cost, live.cost).estimated_input_tokens);
+        }
+
+        var resumed: runtime_agent.Agent = .{};
+        defer resumed.deinit(alloc);
+        resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+        const restored = resumed.request_token_calibration orelse return error.TestExpectedCalibration;
+        try std.testing.expectEqual(@as(usize, 60_000), restored.cost.exact_input_tokens);
     }
-    return false;
-}
-
-test "a turn whose provider counts every growing request whole compacts before it outgrows the window" {
-    try std.testing.expect(try growingTurnCompacts(true));
-}
-
-test "a server count that leaves out the cached prompt of a growing request does not stop the turn from compacting" {
-    try std.testing.expect(try growingTurnCompacts(false));
 }
 
 test "cancelled automatic compaction is retried by the next prompt" {
@@ -6879,7 +6955,7 @@ test "a cancel during an overflow compaction's follow-up ends a request that sho
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try FollowUpCancel.expectInterruptedWithoutTurnRequest(&hooks, "FOLLOW_UP_RETRIED_PROMPT", 2);
 }
 
@@ -11049,10 +11125,10 @@ test "processQueuedPrompt waits out a 503 Retry-After, capped at 30 seconds" {
 
     // The server's own wait replaces the backoff, but never beyond 30s.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in 4s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · retrying in 30s (try 3)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in 4s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · in 30s (try 3)");
     for (hooks.route_recovery_statuses.items) |status| {
-        try std.testing.expect(std.mem.find(u8, status.text.slice(), "retrying in 10m") == null);
+        try std.testing.expect(std.mem.find(u8, status.text.slice(), "in 10m") == null);
     }
     try expectRecovered(&hooks, 3);
     try std.testing.expectEqualStrings("Recovered answer", hooks.finish_assistant_text.?);
@@ -11796,7 +11872,7 @@ test "processQueuedPrompt regenerates a local tool call that a provider error le
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     try expectBodyContains(&gateway, 1, "fx did not execute that call");
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try expectAnyModuleStatus(&hooks, .retrying, "Gateway error · retrying (try 2)");
     try expectRecovered(&hooks, 2);
 }
@@ -12261,7 +12337,7 @@ test "processQueuedPrompt keeps tools after ReadFailed cut off a provider search
 
     // A search only reads, so a second one is safe: the resend keeps tools.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyContains(&gateway, 1, "search again if you still need one");
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -13315,7 +13391,7 @@ test "processQueuedPrompt Esc while a resend after an unexecuted tool call waits
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_clear_count);
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.proven_unexecuted, checkpoint.tool_state);
@@ -13414,8 +13490,8 @@ test "processQueuedPrompt retries replay-safe provider errors before success" {
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     // Provider errors wait with the module's wording, which never carries the
     // raw provider detail, and resend until one succeeds.
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · retrying in 2s (try 3)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · in 2s (try 3)");
     try expectAnyModuleStatus(&hooks, .retrying, "Gateway error · retrying (try 3)");
     try expectRecovered(&hooks, 3);
 }
@@ -13449,8 +13525,8 @@ test "processQueuedPrompt retries a gateway stream timeout as a dropped connecti
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     try std.testing.expectEqualStrings("Recovered after timeout", hooks.history_assistant_text.?);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway stream timed out · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway stream timed out · retrying in 2s (try 3)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway stream timed out · in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway stream timed out · in 2s (try 3)");
     try expectRecovered(&hooks, 3);
 }
 
@@ -13479,11 +13555,11 @@ test "processQueuedPrompt names a custom connection's missing first response and
     const statuses = hooks.route_recovery_statuses.items;
     try std.testing.expect(statuses.len > 2);
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, statuses[0].kind);
-    try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)", statuses[0].text.slice());
+    try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · in 1s (try 2)", statuses[0].text.slice());
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, statuses[1].kind);
     try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)", statuses[1].text.slice());
     // A dropped connection after it keeps its own name.
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 2s (try 3)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · in 2s (try 3)");
     try expectRecovered(&hooks, 3);
 }
 
@@ -13859,7 +13935,7 @@ test "processQueuedPrompt preserves fast mode after a streamed rate limit" {
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     for (0..2) |index| try expectBodyContains(&gateway, index, "\"speed\":\"fast\"");
-    try expectModuleStatus(&hooks, 0, .waiting, "Rate limited · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Rate limited · in ");
 }
 
 test "processQueuedPrompt keeps provider option fast after one HTTP failure" {
@@ -13888,7 +13964,7 @@ test "processQueuedPrompt keeps provider option fast after one HTTP failure" {
     for (0..2) |index| {
         try expectBodyContains(&gateway, index, "\"providerOptions\":{\"gateway\":{\"speed\":\"fast\",\"caching\":\"auto\"}}");
     }
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try expectRecovered(&hooks, 2);
 }
 
@@ -13973,7 +14049,7 @@ test "processQueuedPrompt retries replay-safe ReadFailed before success" {
     // The wait shows the module's countdown, the resend its retrying line,
     // and the first output clears it.
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in 1s (try 2)");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_clear_count);
@@ -14014,7 +14090,7 @@ test "processQueuedPrompt counts and retries a definitely unsent native setup fa
     // The last checkpoint saves the finished reply.
     const final = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(types.ModelRecoveryAction.delivering_response, final.action);
-    try expectModuleStatus(&hooks, 0, .waiting, "Couldn't make a secure connection · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Couldn't make a secure connection · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Couldn't make a secure connection · retrying (try 2)");
     try expectRecovered(&hooks, 2);
 }
@@ -14028,18 +14104,18 @@ test "processQueuedPrompt routes native network failure classes through one hear
     const Case = struct {
         err: anyerror,
         stage: Stage,
-        waiting: []const u8 = "Connection lost · retrying in 1s (try 2)",
+        waiting: []const u8 = "Connection lost · in 1s (try 2)",
         retrying: []const u8 = "Connection lost · retrying (try 2)",
     };
     const cases = [_]Case{
-        .{ .err = error.TlsInitializationFailed, .stage = .before_send, .waiting = "Couldn't make a secure connection · retrying in 1s (try 2)", .retrying = "Couldn't make a secure connection · retrying (try 2)" },
-        .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Cannot resolve host · retrying in 1s (try 2)", .retrying = "Cannot resolve host · retrying (try 2)" },
-        .{ .err = error.ConnectionRefused, .stage = .before_send, .waiting = "Connection refused · retrying in 1s (try 2)", .retrying = "Connection refused · retrying (try 2)" },
+        .{ .err = error.TlsInitializationFailed, .stage = .before_send, .waiting = "Couldn't make a secure connection · in 1s (try 2)", .retrying = "Couldn't make a secure connection · retrying (try 2)" },
+        .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Cannot resolve host (check network) · in 1s (try 2)", .retrying = "Cannot resolve host (check network) · retrying (try 2)" },
+        .{ .err = error.ConnectionRefused, .stage = .before_send, .waiting = "Connection refused · in 1s (try 2)", .retrying = "Connection refused · retrying (try 2)" },
         .{ .err = error.WriteFailed, .stage = .after_send },
         .{ .err = error.ReadFailed, .stage = .after_send },
-        .{ .err = error.ConnectionResetByPeer, .stage = .after_send, .waiting = "Connection reset · retrying in 1s (try 2)", .retrying = "Connection reset · retrying (try 2)" },
+        .{ .err = error.ConnectionResetByPeer, .stage = .after_send, .waiting = "Connection reset · in 1s (try 2)", .retrying = "Connection reset · retrying (try 2)" },
         // A stream the transport watchdog stopped for silence.
-        .{ .err = error.StreamStalled, .stage = .after_send, .waiting = "Stream stalled · retrying in 1s (try 2)", .retrying = "Stream stalled · retrying (try 2)" },
+        .{ .err = error.StreamStalled, .stage = .after_send, .waiting = "Stream stalled · in 1s (try 2)", .retrying = "Stream stalled · retrying (try 2)" },
     };
 
     for (cases) |case| {
@@ -14167,7 +14243,7 @@ test "processQueuedPrompt retries a server error event" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try expectRecovered(&hooks, 2);
 }
 
@@ -14225,7 +14301,7 @@ test "processQueuedPrompt keeps retrying an error event without a code" {
     // Five sends end the same unclear way; only Esc would stop the request.
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
     try std.testing.expectEqual(@as(usize, 6), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try expectRecovered(&hooks, 6);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -14330,7 +14406,7 @@ test "processQueuedPrompt reports failed when an HTTP error ends a request that 
     // The retrying status never outlives the request: hosts that report a
     // result get `failed`, and the TUI clears its status line on it.
     const statuses = hooks.route_recovery_statuses.items;
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, statuses[statuses.len - 1].kind);
     try std.testing.expectEqual(@as(usize, 2), statuses[statuses.len - 1].attempt);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
@@ -14398,10 +14474,10 @@ test "processQueuedPrompt a network failure after server errors waits as a dropp
     // A zero Retry-After carries no information, so the server errors back
     // off. The network failure that follows is named for what it is.
     try std.testing.expectEqual(@as(usize, 6), gateway.request_models.items.len);
-    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · retrying in 2s (try 3)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · in 2s (try 3)");
     const network_status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, network_status.kind);
-    try std.testing.expect(std.mem.startsWith(u8, network_status.text.slice(), "Connection lost · retrying in "));
+    try std.testing.expect(std.mem.startsWith(u8, network_status.text.slice(), "Connection lost · in "));
     try std.testing.expectEqual(@as(usize, 6), network_status.attempt);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
@@ -14686,7 +14762,7 @@ test "processQueuedPrompt counts only failed provider attempts across tool follo
     try std.testing.expectEqual(types.ModelRecoveryCause.provider_unavailable, checkpoint.cause);
     const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, last.kind);
-    try std.testing.expect(std.mem.startsWith(u8, last.text.slice(), "Gateway error · retrying in "));
+    try std.testing.expect(std.mem.startsWith(u8, last.text.slice(), "Gateway error · in "));
     try std.testing.expectEqual(@as(usize, 2), last.attempt);
 
     // Continue is a new user action: the Esc that ended the first run is spent.
@@ -14943,7 +15019,7 @@ test "processQueuedPrompt clears scheduled retry when the next reservation fails
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[2].kind);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items[2].attempt);
@@ -14977,7 +15053,7 @@ test "processQueuedPrompt replaces scheduled retry after provider pre-admission 
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRouteStatus(
         &hooks,
@@ -15183,7 +15259,7 @@ test "processQueuedPrompt clears the waiting status when the retrying status can
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[1].kind);
     try std.testing.expectEqual(@as(usize, 0), hooks.route_recovery_clear_count);
 }
@@ -15214,8 +15290,8 @@ test "processQueuedPrompt keeps retrying identical ReadFailed failures until one
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · in 4s (try 4)");
     try expectRecovered(&hooks, 4);
     try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoint_clears);
 }
@@ -15242,9 +15318,9 @@ test "processQueuedPrompt shares dropped backoff across a read failure and a res
     for (hooks.route_recovery_statuses.items[0 .. hooks.route_recovery_statuses.items.len - 1]) |status| {
         try std.testing.expect(status.failure == .dropped);
     }
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · retrying in 2s (try 3)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · retrying in 4s (try 4)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · in 2s (try 3)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · in 4s (try 4)");
     try expectRecovered(&hooks, 4);
 }
 
@@ -15295,7 +15371,7 @@ test "processQueuedPrompt ends the turn after three OS errors Zig has no name fo
 
     // An error that comes back every time is not taken as the network.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "OS error, see /trace · retrying in 1s (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "OS error, see /trace · in 1s (try 2)");
     try expectRouteStatus(
         &hooks,
         hooks.route_recovery_statuses.items.len - 1,
@@ -15342,7 +15418,7 @@ test "processQueuedPrompt clears retry status when a replay is cancelled" {
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try std.testing.expectEqual(@as(usize, 1), hooks.route_recovery_clear_count);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
@@ -15368,8 +15444,8 @@ test "processQueuedPrompt replaces retry status when replay finish is missing" {
 
     // A stream that ends without its finish shares dropped backoff and says it ended early.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Response ended early · retrying in 4s (try 4)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Response ended early · in 4s (try 4)");
     try expectRecovered(&hooks, 4);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -15395,7 +15471,7 @@ test "processQueuedPrompt replaces retry status after an invalid replay completi
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRouteStatus(&hooks, 2, .terminal_provider_error, "⚠ Provider unavailable · invalid provider completion · stopped after 2 attempts");
 }
@@ -15472,9 +15548,9 @@ test "processQueuedPrompt Esc while restarting a whitespace-only response ends t
     // next wait clears the waiting line.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in 1s (try 2)");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
-    try expectModuleStatus(&hooks, 2, .waiting, "Connection lost · retrying in 2s (try 3)");
+    try expectModuleStatus(&hooks, 2, .waiting, "Connection lost · in 2s (try 3)");
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_clear_count);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
@@ -15615,7 +15691,7 @@ test "processQueuedPrompt regenerates and executes a local tool once after ReadF
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
     try std.testing.expectEqualStrings("call_read_recovered", hooks.executed_call_ids.items[0]);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try expectBodyContains(&gateway, 1, "fx did not execute that call");
@@ -15654,7 +15730,7 @@ test "processQueuedPrompt settles an interrupted local tool after a different st
     // The unexecuted tool stays unexecuted while the turn retries.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in 1s (try 2)");
     try expectRecovered(&hooks, 4);
     try expectFailedLifecycleContains(
         hooks.lifecycle_events.items,
@@ -15805,7 +15881,7 @@ test "processQueuedPrompt reconciles ReadFailed after provider-executed tool sta
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     // Reconciling an uncertain provider-executed tool never offers tools.
@@ -15842,7 +15918,7 @@ test "processQueuedPrompt restarts failed response without committing its partia
     try std.testing.expectEqual(@as(usize, 1), countText(&hooks, "DISCARDED_PREVIEW software"));
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Gateway error · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try std.testing.expectEqualStrings("A complete replacement response.", hooks.history_turns.items[0].assistant.assistant);
@@ -15873,7 +15949,7 @@ test "processQueuedPrompt recovers provider error after streamed tool start" {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Gateway error · retrying (try 2)");
     try expectRecovered(&hooks, 2);
     try expectBodyContains(&gateway, 1, "fx did not execute that call");
@@ -18006,7 +18082,7 @@ test "processQueuedPrompt resends a login the gateway refuses after a refresh th
     for (gateway.request_api_keys.items[1..]) |key| try std.testing.expectEqualStrings("token-after", key);
     // No sign-in: the login just refreshed is good.
     try std.testing.expect(needUserText(&hooks) == null);
-    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · retrying in "));
+    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · in "));
     // Each resend reads the stored login again, and its 401 reads it once
     // more and forces a refresh of its own while the store still holds the
     // refused token, so the login is checked again on every resend.
@@ -18332,7 +18408,7 @@ test "processQueuedPrompt waits for a sign-in when a refused login's refresh sto
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
-    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · retrying in "));
+    try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · in "));
     const asked = needUserText(&hooks) orelse return error.TestExpectedSignInWait;
     try std.testing.expect(std.mem.startsWith(u8, asked, "Sign-in expired · waiting "));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(runtime_deps.CredentialRefreshMode, hooks.credential_refresh_modes.items, &.{.force}));
@@ -19093,7 +19169,7 @@ test "processQueuedPrompt keeps retrying past the old budget without invoking ro
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expect(hooks.route_recovery_statuses.items.len >= 1);
-    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · in ");
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
 
@@ -20550,6 +20626,102 @@ test "processQueuedPrompt raises an unset limit once after a cut reply and keeps
     }
 }
 
+test "processQueuedPrompt omits unset retry maxOutputTokens when observed output exceeds fallback" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        catalog_listed: bool,
+        window: u32,
+        limit: ?u32,
+        observed: u64,
+        retry_json: ?[]const u8,
+        trace_raised: []const u8,
+        raised_metric: ?u32,
+        notice: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 1_000, .retry_json = "\"maxOutputTokens\":32000", .trace_raised = "raised_to=32000", .raised_metric = 32_000, .notice = "The next requests allow 32000 output tokens." },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 32_000, .retry_json = "\"maxOutputTokens\":32000", .trace_raised = "raised_to=32000", .raised_metric = 32_000, .notice = "The next requests allow 32000 output tokens." },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = 32_001, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 1_000_000, .limit = null, .observed = 90_000, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = false, .window = 256_000, .limit = null, .observed = @as(u64, std.math.maxInt(u32)) + 1, .retry_json = null, .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 256_000, .limit = 16_000, .observed = 1_000, .retry_json = "\"maxOutputTokens\":16000", .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+        .{ .catalog_listed = true, .window = 256_000, .limit = 16_000, .observed = 50_000, .retry_json = "\"maxOutputTokens\":16000", .trace_raised = "raised_to=null", .raised_metric = null, .notice = null },
+    };
+    for (cases) |case| {
+        diagnostics.resetForTest();
+        defer diagnostics.resetForTest();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut-floor.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = "provider/model",
+            .capabilities = .{ .catalog_listed = case.catalog_listed, .context_window = case.window, .max_output_tokens = case.limit },
+        }};
+        const completions = [_]FakeCompletion{
+            .{ .content = "partial", .finish_reason = .length, .usage = .{ .output_tokens = case.observed } },
+            .{ .content = " done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("provider/model");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        debug_trace.shutdown();
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        if (case.retry_json) |expected| {
+            try expectBodyContains(&gateway, 1, expected);
+        } else {
+            try expectBodyNotContains(&gateway, 1, "\"maxOutputTokens\"");
+        }
+        var stops: [1]diagnostics.OutputLimitStop = undefined;
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotOutputLimitStops(&stops));
+        try std.testing.expectEqual(case.raised_metric, stops[0].raisedTo());
+        if (case.notice) |expected| {
+            try expectShownText(&hooks, expected);
+        } else {
+            for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, "The next requests allow") == null);
+        }
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, case.trace_raised) != null);
+    }
+
+    // A shorter second cut after an over-fallback cut keeps the limit unset instead of lowering it.
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/model",
+        .capabilities = .{ .context_window = 256_000, .max_output_tokens = null },
+    }};
+    const completions = [_]FakeCompletion{
+        .{ .content = "part1 ", .finish_reason = .length, .usage = .{ .output_tokens = 90_000 } },
+        .{ .content = "part2 ", .finish_reason = .length, .usage = .{ .output_tokens = 1_000 } },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("provider/model");
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    for (0..3) |index| try expectBodyNotContains(&gateway, index, "\"maxOutputTokens\"");
+}
+
 test "processQueuedPrompt joins an answer cut at its output limit with the reply that finishes it" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -21447,4 +21619,181 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
         try std.testing.expectEqual(@as(usize, 2), saved.kept_turns);
         try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
     }
+}
+
+test "provider compaction fit check discards block when active prompt or JSON escaping exceeds usable" {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+
+    // Active prompt pushes a medium OpenAI block past usable_tokens when kept turns are empty.
+    {
+        const model = "openai/gpt-6.3-astra";
+        const pad = try alloc.alloc(u8, 64_000);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+        var step = [_]types.ToolExecutionStep{.{ .assistant = pad }};
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("u1") }, .assistant = @constCast("a1"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u2") }, .assistant = @constCast("a2") } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u3") }, .assistant = @constCast("a3") } },
+        };
+        const prompt_prefix = "ACTIVE_PROMPT ";
+        const active_prompt = try alloc.alloc(u8, prompt_prefix.len + 40_000);
+        defer alloc.free(active_prompt);
+        @memcpy(active_prompt[0..prompt_prefix.len], prompt_prefix);
+        @memset(active_prompt[prompt_prefix.len..], 'x');
+        const encrypted = try alloc.alloc(u8, 72_000);
+        defer alloc.free(encrypted);
+        @memset(encrypted, 'A');
+        const block_json = try std.mem.concat(alloc, u8, &.{
+            "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"ACTIVE_BLOCK_",
+            encrypted,
+            "\"}}}]",
+        });
+        defer alloc.free(block_json);
+        const completions = [_]FakeCompletion{
+            .{ .content = "Compacted.", .provider_state_json = block_json, .generation_id = "gen_block" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Done" },
+            .{ .content = "Done" },
+        };
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        job.prompt = active_prompt;
+        job.history = &history;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        const saved = try savedCompaction(&hooks);
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+        try std.testing.expect(saved.kept_without_reasoning);
+        try std.testing.expect(gateway.request_bodies.items.len >= 3);
+        try expectBodyContains(&gateway, 0, "\"compactionTrigger\":true");
+        try expectBodyNotContains(&gateway, gateway.request_bodies.items.len - 1, "ACTIVE_BLOCK_");
+    }
+
+    // JSON escaping expands an Anthropic block past usable_tokens while raw bytes fit.
+    for ([_]struct { marker: []const u8, ch: u8 }{
+        .{ .marker = "NL_BLOAT_", .ch = '\n' },
+        .{ .marker = "QT_BLOAT_", .ch = '"' },
+    }) |case| {
+        const model = "anthropic/claude-fable-5.2";
+        const pad = try alloc.alloc(u8, 64_000);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+        var step = [_]types.ToolExecutionStep{.{ .assistant = pad }};
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("u1") }, .assistant = @constCast("a1"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u2") }, .assistant = @constCast("a2"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u3") }, .assistant = @constCast("a3") } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u4") }, .assistant = @constCast("a4") } },
+        };
+        const block_text = try alloc.alloc(u8, case.marker.len + 60_000);
+        defer alloc.free(block_text);
+        @memcpy(block_text[0..case.marker.len], case.marker);
+        @memset(block_text[case.marker.len..], case.ch);
+        try std.testing.expect(token_estimate.textTokens(block_text) < 20_000);
+        const parts_json = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+        defer alloc.free(parts_json);
+        const completions = [_]FakeCompletion{
+            .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Done" },
+            .{ .content = "Done" },
+        };
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000 } }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        job.history = &history;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        const saved = try savedCompaction(&hooks);
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+        try std.testing.expect(saved.kept_without_reasoning);
+        try std.testing.expect(gateway.request_bodies.items.len >= 3);
+        try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+        try expectBodyNotContains(&gateway, gateway.request_bodies.items.len - 1, case.marker);
+    }
+}
+
+test "provider compaction fit check discards escaped block shorter in raw bytes than plain fallback" {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-fable-5.2";
+    const user_plain = try alloc.alloc(u8, 36_000);
+    defer alloc.free(user_plain);
+    @memset(user_plain, 'w');
+    const reply_plain = try alloc.alloc(u8, 36_000);
+    defer alloc.free(reply_plain);
+    @memset(reply_plain, 'r');
+    const active_prompt = try alloc.alloc(u8, 280_000);
+    defer alloc.free(active_prompt);
+    @memset(active_prompt, 'p');
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = user_plain }, .assistant = reply_plain } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent1") }, .assistant = @constCast("ans1") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent2") }, .assistant = @constCast("ans2") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent3") }, .assistant = @constCast("ans3") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent4") }, .assistant = @constCast("ans4") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent5") }, .assistant = @constCast("ans5") } },
+    };
+    const marker = "DIFF_BLOAT_";
+    const block_text = try alloc.alloc(u8, marker.len + 60_000);
+    defer alloc.free(block_text);
+    @memcpy(block_text[0..marker.len], marker);
+    @memset(block_text[marker.len..], '\n');
+    const parts_json = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+    defer alloc.free(parts_json);
+    const completions = [_]FakeCompletion{
+        .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
+        .{ .content = "Done" },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 100_000, .max_output_tokens = 4_000 } }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.prompt = active_prompt;
+    job.history = &history;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    const saved = try savedCompaction(&hooks);
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+    try std.testing.expect(saved.kept_without_reasoning);
+    const rendered = (try compactor.modelText(arena_state.allocator(), saved.summary, null)).?;
+    try std.testing.expect(rendered.len >= 65_000);
+    try std.testing.expect(block_text.len + parts_json.len < rendered.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+    try expectBodyNotContains(&gateway, 1, marker);
 }

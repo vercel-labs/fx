@@ -64,6 +64,7 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
@@ -74,6 +75,7 @@ test {
     _ = @import("core/agent/runtime/output_limit.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/prompt_context.zig");
+    _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/request_recovery.zig");
     _ = @import("core/agent/runtime/resend_strategy.zig");
@@ -435,6 +437,8 @@ test {
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/monitor/schedule.zig");
+    _ = @import("core/net_steps/net_steps.zig");
+    _ = @import("core/network_watch/network_watch.zig");
     _ = @import("core/notifications/sound.zig");
     _ = @import("core/output/activity_runtime.zig");
     _ = @import("core/output/activity_status.zig");

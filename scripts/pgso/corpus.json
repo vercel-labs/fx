@@ -455,6 +455,18 @@
       ],
       "test_file": "tui-terminal-replies-composer.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-session-usage-sync",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-usage-sync.test.ts"
+      ],
+      "test_file": "session-usage-sync.test.ts",
+      "requires_tmux": false
     }
   ],
   "pr_ci_only_scenarios": [
@@ -546,6 +558,18 @@
         "./gateway-stream-lifecycle.test.ts"
       ],
       "test_file": "gateway-stream-lifecycle.test.ts"
+    },
+    {
+      "name": "verify-subagent-retry-budget",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-retry-budget.test.ts"
+      ],
+      "test_file": "subagent-retry-budget.test.ts",
+      "requires_tmux": false
     },
     {
       "name": "verify-session-title",
@@ -745,6 +769,40 @@
         "./tui-native-clear-recovery.test.ts"
       ],
       "test_file": "tui-native-clear-recovery.test.ts"
+    },
+    {
+      "name": "verify-network-chaos-sandbox",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-chaos-sandbox.test.ts"
+      ],
+      "test_file": "network-chaos-sandbox.test.ts"
+    },
+    {
+      "name": "verify-network-recovery-rsi",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-recovery-rsi.test.ts"
+      ],
+      "test_file": "network-recovery-rsi.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-network-recovery-rsi",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-network-recovery-rsi.test.ts"
+      ],
+      "test_file": "tui-network-recovery-rsi.test.ts"
     },
     {
       "name": "verify-tui-gateway-stream-lifecycle",
@@ -1304,6 +1362,52 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-tui-cache-warming-stop",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-cache-warming-stop.test.ts"
+      ],
+      "test_file": "tui-cache-warming-stop.test.ts"
+    },
+    {
+      "name": "verify-imitated-turn",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./imitated-turn.test.ts"
+      ],
+      "test_file": "imitated-turn.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-imitated-turn-providers",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./imitated-turn-providers.test.ts"
+      ],
+      "test_file": "imitated-turn-providers.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-imitated-turn",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-imitated-turn.test.ts"
+      ],
+      "test_file": "tui-imitated-turn.test.ts"
     }
   ]
 }

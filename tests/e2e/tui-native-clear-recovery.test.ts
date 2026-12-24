@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeShellRun, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeShellRun, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const PASTE_START = ["1b", "5b", "32", "30", "30", "7e"] as const;
@@ -690,3 +690,99 @@ tmuxTest("Ctrl+Z and fg during local streaming keeps native-clear detection acti
     gateway.stop();
   }
 }, 45_000);
+
+tmuxTest("Ctrl+Z and fg at random moments of a reply lose no text and no typed key", async () => {
+  const cases = 3;
+  let state = 0x5800;
+  const random = (limit: number) => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return Math.floor((state / 2 ** 32) * limit);
+  };
+  const lines = Array.from({ length: 120 }, (_, index) => `FZ_LINE_${String(index + 1).padStart(3, "0")}`);
+  const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+
+  for (let round = 1; round <= cases; round += 1) {
+    const stops = Array.from({ length: 1 + random(3) }, () => ({
+      run_ms: random(350),
+      key: String.fromCharCode(97 + random(26)),
+      key_at: (["before_stop", "with_fg", "after_fg"] as const)[random(3)],
+      stopped_ms: random(900),
+    }));
+    const label = `case ${round} ${JSON.stringify(stops)}`;
+    const dir = mkdtempSync(join(tmpdir(), "fx-ctrlz-random-"));
+    temp_dirs.push(dir);
+    const stderr_path = join(dir, "stderr.log");
+    mkdirSync(join(dir, ".fx"), { recursive: true });
+    writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    const gateway = startFakeGateway([() => new Response(new ReadableStream({
+      async start(controller) {
+        const encoder = new TextEncoder();
+        for (const line of lines) {
+          controller.enqueue(encoder.encode(event({ type: "text-delta", id: "random_ctrlz", delta: `${line}\n` })));
+          await Bun.sleep(25);
+        }
+        controller.enqueue(encoder.encode(`${event({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}data: [DONE]\n\n`));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream; charset=utf-8" } })]);
+    const active = await TmuxSession.create({
+      cmd: "/bin/bash --norc --noprofile -i",
+      cwd: dir,
+      isolated: true,
+      width: 100,
+      height: 30,
+      env: {
+        HOME: dir,
+        PS1: "FZ_SHELL> ",
+        AI_GATEWAY_API_KEY: "fake-ctrlz-random-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_THEME: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        TMUX: undefined,
+      },
+    });
+    session = active;
+    try {
+      const at_shell = (pane: string) => pane.trimEnd().endsWith("FZ_SHELL>");
+      await active.waitForPane(at_shell, 10_000);
+      await active.sendText(`env -u TMUX ${shellQuote(FX_BIN)} 2>${shellQuote(stderr_path)}`);
+      await active.waitForComposer(10_000);
+      await active.sendLiteral("stream random");
+      await active.sendKeys("Enter");
+      await active.waitForText(lines[0], 10_000);
+
+      let draft = "";
+      const drafts = (pane: string) =>
+        pane.split("\n").filter((row) => row.startsWith("┃")).map((row) => row.slice(1).trim());
+      for (const stop of stops) {
+        await Bun.sleep(stop.run_ms);
+        if (stop.key_at === "before_stop") await active.sendLiteral(stop.key);
+        await active.sendKeys("C-z");
+        await active.waitForPane(at_shell, 10_000);
+        await Bun.sleep(stop.stopped_ms);
+        await active.sendText("fg");
+        if (stop.key_at === "with_fg") await active.sendLiteral(stop.key);
+        if (stop.key_at !== "after_fg") draft += stop.key;
+        await active.waitForPane((pane) => !at_shell(pane) && drafts(pane).includes(draft), 10_000);
+        if (stop.key_at === "after_fg") {
+          await active.sendLiteral(stop.key);
+          draft += stop.key;
+        }
+      }
+      await active.waitForScrollbackText(lines[lines.length - 1], 15_000);
+      const pane = await active.waitForPane((text) => turnSettled(text) && drafts(text).includes(draft), 10_000);
+      expect(drafts(pane), label).toEqual([draft]);
+      const history = await active.captureFullScrollback();
+      expect(history.match(/FZ_LINE_\d+/g), label).toEqual(lines);
+      expect(readFileSync(stderr_path, "utf8"), label).toBe("");
+    } finally {
+      gateway.stop();
+      await active.kill();
+      session = null;
+    }
+  }
+}, 60_000);
