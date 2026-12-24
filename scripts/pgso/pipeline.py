@@ -2824,7 +2824,12 @@ def _converge_cold_pre_minsize(
             raise PgsoError(
                 f"cold pre-minsize did not converge within {COLD_PRE_MINSIZE_MAX_ROUNDS} rounds"
             )
-        previous_cold_mark = frozenset(cold_mark)
+        previous_warning_state = (
+            frozenset(cold_mark),
+            frozenset(pinned_unmarked),
+            frozenset(force_cold_warned),
+            frozenset(hot_cone_pinned),
+        )
         apply_warning_round_update(
             converge_targets,
             attempt=attempt,
@@ -2837,11 +2842,20 @@ def _converge_cold_pre_minsize(
             prep_insns=ctx.prep_insns,
             hot_cone_pinned=hot_cone_pinned,
         )
-        if cold_mark == previous_cold_mark:
+        current_warning_state = (
+            frozenset(cold_mark),
+            frozenset(pinned_unmarked),
+            frozenset(force_cold_warned),
+            frozenset(hot_cone_pinned),
+        )
+        # apply_warning_round_update expands hops = min(attempt, 4), so only
+        # once attempt >= 4 and all four mutable sets are unchanged is the next
+        # warning round guaranteed to repeat identically.
+        if attempt >= 4 and current_warning_state == previous_warning_state:
             require_zero_hash_warnings(probe_stderr)
-            check_profile_use_stderr(probe_stderr)
+            validate_stderr(probe_stderr)
             raise PgsoError(
-                f"cold pre-minsize did not converge after round {attempt}: cold mark set unchanged"
+                f"cold pre-minsize did not converge after round {attempt}: warning state unchanged"
             )
 
     _require_bitcode_header(candidate_bc)
