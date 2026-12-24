@@ -289,6 +289,7 @@ const ignored_list_entries = [_][]const u8{
     "dist",
     "build",
     "coverage",
+    "target",
 };
 
 fn dupeUniqueSkillBindingsFromTokens(

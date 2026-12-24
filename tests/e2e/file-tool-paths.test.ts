@@ -3002,9 +3002,7 @@ describe("filesystem path handling", () => {
       const root = createIsolatedRoot();
       try {
         mkdirSync(join(root.workspace, "src"), { recursive: true });
-        mkdirSync(join(root.workspace, "target"), { recursive: true });
         writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
-        writeFileSync(join(root.workspace, "target", "artifact.rs"), "fn art() {}\n");
         writeFileSync(join(root.workspace, "one.txt"), "TOKEN_CTRL first\nTOKEN_CTRL second\n");
         writeFileSync(join(root.workspace, "two.txt"), "TOKEN_CTRL third\n");
         writeFileSync(join(root.workspace, "heavy.txt"), "COUNT_ONLY\n".repeat(2500));
