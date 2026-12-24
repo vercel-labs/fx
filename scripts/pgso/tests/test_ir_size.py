@@ -6019,3 +6019,47 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         self.assertNotIn("skipped", s_only)
         self.assertNotIn("pgso.error_name", self._dis_verified(out_only))
 
+    def test_run_passes_matches_sequential_invocations(self) -> None:
+        ir = (
+            '@g = internal constant [32 x i8] zeroinitializer, align 8\n'
+            'define i1 @f(i32 %a, i32 %b) {\n'
+            '  %p = getelementptr i8, ptr getelementptr inbounds (i8, ptr @g, i64 8), i64 4\n'
+            '  %v = load i8, ptr %p, align 1\n'
+            '  %ext = zext i8 %v to i32\n'
+            '  %sum = add i32 %a, %ext\n'
+            '  %cmp = icmp ugt i32 %sum, %b\n'
+            '  %sel = select i1 %cmp, i16 7, i16 9\n'
+            '  %ok = icmp ne i16 %sel, 0\n'
+            '  ret i1 %ok\n'
+            '}\n'
+        )
+        source = self.assemble("fuse_prep", ir)
+        _, s1 = self.run_pass("expand-constant-exprs", source)
+        _, s2 = self.run_pass("swap-compares", s1)
+        _, seq_out = self.run_pass("widen-constants", s2)
+
+        res, fused_out = self.run_pass(
+            "run-passes",
+            source,
+            extra_args=[
+                "--pass",
+                "expand-constant-exprs",
+                "--pass",
+                "swap-compares",
+                "--pass",
+                "widen-constants",
+            ],
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual("run-passes", summary["pass"])
+        self.assertEqual(
+            ["expand-constant-exprs", "swap-compares", "widen-constants"],
+            list(summary["passes"].keys()),
+        )
+        def strip_header(text: str) -> str:
+            return "\n".join(line for line in text.splitlines() if not line.startswith("; ModuleID = "))
+
+        self.assertEqual(strip_header(self._dis_verified(seq_out)), strip_header(self._dis_verified(fused_out)))
+        self.assertEqual(seq_out.read_bytes(), fused_out.read_bytes())
+

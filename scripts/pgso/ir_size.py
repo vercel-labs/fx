@@ -21,6 +21,7 @@
     ir_size.py --libllvm <libLLVM.dylib> compress-cold-rodata [--exclude-functions <names.txt>] [--max-chunk-bytes N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling [--exclude-functions <names.txt>] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> run-passes --pass <name> [--pass <name> ...] <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -5543,6 +5544,105 @@ def _display_rule() -> Callable[[str], str]:
     return display_line
 
 
+class _SharedModuleLlvm:
+    """Proxy over `Llvm` that reuses one loaded `(ctx, mod)` across fused passes."""
+
+    def __init__(self, llvm: Llvm, ctx, mod) -> None:
+        self._llvm = llvm
+        self._ctx = ctx
+        self._mod = mod
+
+    def __getattr__(self, name: str):
+        return getattr(self._llvm, name)
+
+    def load(self, path: pathlib.Path):
+        return self._ctx, self._mod
+
+    def save(self, mod, path: pathlib.Path) -> None:
+        self._mod = mod
+
+
+FUSABLE_PASSES = (
+    "sparse-constants",
+    "overlay-constants",
+    "overlay-pointer-constants",
+    "zero-fill-globals",
+    "compact-error-names",
+    "expand-constant-exprs",
+    "swap-compares",
+    "widen-constants",
+    "tail-merge-strings",
+    "cold-memops",
+    "compress-cold-rodata",
+    "cold-arm64-scheduling",
+)
+
+
+def run_passes(
+    llvm: Llvm,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    passes: list[str],
+    *,
+    min_bytes: int = COLD_MEMOP_MIN_BYTES,
+    fixed_helpers: bool = False,
+    max_helper_bytes: int = COLD_MEMOP_MAX_HELPER_BYTES,
+    min_helper_uses: int = COLD_MEMOP_MIN_HELPER_USES,
+    cold_rodata_exclude_functions: pathlib.Path | None = None,
+    max_chunk_bytes: int = COLD_RODATA_MAX_CHUNK_BYTES,
+    cold_sched_exclude_functions: pathlib.Path | None = None,
+) -> dict:
+    if not passes:
+        raise PassError("run-passes requires at least one --pass")
+    unknown = [name for name in passes if name not in FUSABLE_PASSES]
+    if unknown:
+        raise PassError(f"unsupported pass for run-passes: {', '.join(unknown)}")
+    ctx, mod = llvm.load(source)
+    session = _SharedModuleLlvm(llvm, ctx, mod)
+    simple = {
+        "sparse-constants": sparse_constants,
+        "overlay-constants": overlay_constants,
+        "overlay-pointer-constants": overlay_pointer_constants,
+        "zero-fill-globals": zero_fill_globals,
+        "compact-error-names": compact_error_names,
+        "expand-constant-exprs": expand_constant_exprs,
+        "swap-compares": swap_compares,
+        "widen-constants": widen_constants,
+        "tail-merge-strings": tail_merge_strings,
+    }
+    summaries: dict[str, dict] = {}
+    for name in passes:
+        if name == "cold-memops":
+            summaries[name] = cold_memops(
+                session,
+                source,
+                output,
+                min_bytes=min_bytes,
+                fixed_helpers=fixed_helpers,
+                max_helper_bytes=max_helper_bytes,
+                min_helper_uses=min_helper_uses,
+            )
+        elif name == "compress-cold-rodata":
+            summaries[name] = compress_cold_rodata(
+                session,
+                source,
+                output,
+                exclude_functions=cold_rodata_exclude_functions,
+                max_chunk_bytes=max_chunk_bytes,
+            )
+        elif name == "cold-arm64-scheduling":
+            summaries[name] = cold_arm64_scheduling(
+                session,
+                source,
+                output,
+                exclude_functions=cold_sched_exclude_functions,
+            )
+        else:
+            summaries[name] = simple[name](session, source, output)
+    llvm.save(session._mod, output)
+    return {"pass": "run-passes", "passes": summaries}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -5569,12 +5669,16 @@ def main(argv: list[str] | None = None) -> int:
             "compress-cold-rodata",
             "cold-arm64-scheduling",
             "zeroext-i16",
+            "run-passes",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path, nargs="?")
     parser.add_argument("--functions", type=pathlib.Path)
     parser.add_argument("--exclude-functions", type=pathlib.Path)
+    parser.add_argument("--pass", dest="passes", action="append", choices=FUSABLE_PASSES, metavar="PASS")
+    parser.add_argument("--cold-rodata-exclude-functions", type=pathlib.Path)
+    parser.add_argument("--cold-sched-exclude-functions", type=pathlib.Path)
     parser.add_argument("--min-bytes", type=int)
     parser.add_argument("--fixed-helpers", action="store_true")
     parser.add_argument("--max-helper-bytes", type=int)
@@ -5585,24 +5689,63 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
     if (args.functions is None) == (args.command in ("no-outline", "opt-size")):
         parser.error("--functions goes with no-outline and opt-size, and only with them")
+    if (args.passes is None) == (args.command == "run-passes"):
+        parser.error("--pass goes with run-passes, and only with it")
+    active_passes = tuple(args.passes or ())
     if args.exclude_functions is not None and args.command not in (
         "cold-arm64-scheduling",
         "compress-cold-rodata",
     ):
         parser.error("--exclude-functions goes only with cold-arm64-scheduling or compress-cold-rodata")
-    if args.min_bytes is not None and args.command != "cold-memops":
+    if args.cold_rodata_exclude_functions is not None and (
+        args.command != "run-passes" or "compress-cold-rodata" not in active_passes
+    ):
+        parser.error("--cold-rodata-exclude-functions requires run-passes with compress-cold-rodata")
+    if args.cold_sched_exclude_functions is not None and (
+        args.command != "run-passes" or "cold-arm64-scheduling" not in active_passes
+    ):
+        parser.error("--cold-sched-exclude-functions requires run-passes with cold-arm64-scheduling")
+    has_cold_memops = args.command == "cold-memops" or (
+        args.command == "run-passes" and "cold-memops" in active_passes
+    )
+    has_compress_rodata = args.command == "compress-cold-rodata" or (
+        args.command == "run-passes" and "compress-cold-rodata" in active_passes
+    )
+    if args.min_bytes is not None and not has_cold_memops:
         parser.error("--min-bytes goes only with cold-memops")
-    if args.fixed_helpers and args.command != "cold-memops":
+    if args.fixed_helpers and not has_cold_memops:
         parser.error("--fixed-helpers goes only with cold-memops")
     if (args.max_helper_bytes is not None or args.min_helper_uses is not None) and (
-        args.command != "cold-memops" or not args.fixed_helpers
+        not has_cold_memops or not args.fixed_helpers
     ):
         parser.error("--max-helper-bytes and --min-helper-uses require cold-memops --fixed-helpers")
-    if args.max_chunk_bytes is not None and args.command != "compress-cold-rodata":
+    if args.max_chunk_bytes is not None and not has_compress_rodata:
         parser.error("--max-chunk-bytes goes only with compress-cold-rodata")
     try:
         llvm = Llvm(args.libllvm)
-        if args.command == "check-outlined":
+        if args.command == "run-passes":
+            min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
+            max_helper_bytes = (
+                COLD_MEMOP_MAX_HELPER_BYTES if args.max_helper_bytes is None else args.max_helper_bytes
+            )
+            min_helper_uses = (
+                COLD_MEMOP_MIN_HELPER_USES if args.min_helper_uses is None else args.min_helper_uses
+            )
+            max_chunk = COLD_RODATA_MAX_CHUNK_BYTES if args.max_chunk_bytes is None else args.max_chunk_bytes
+            summary = run_passes(
+                llvm,
+                args.source,
+                args.output,
+                list(active_passes),
+                min_bytes=min_bytes,
+                fixed_helpers=args.fixed_helpers,
+                max_helper_bytes=max_helper_bytes,
+                min_helper_uses=min_helper_uses,
+                cold_rodata_exclude_functions=args.cold_rodata_exclude_functions,
+                max_chunk_bytes=max_chunk,
+                cold_sched_exclude_functions=args.cold_sched_exclude_functions,
+            )
+        elif args.command == "check-outlined":
             summary = check_outlined(llvm, args.source)
         elif args.command == "dropped-outputs":
             summary = dropped_outputs(llvm, args.source)

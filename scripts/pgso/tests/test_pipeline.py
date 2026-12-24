@@ -1120,7 +1120,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'bitcode')""",
 
         self.assertEqual(paths.profile_use_bitcode, result)
         lines = actions.read_text().splitlines()
-        self.assertEqual(12, len(lines))
+        self.assertEqual(9, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc ", lines[0])
         self.assertTrue(lines[0].endswith(f"-o {paths.profile_use_base_bitcode}"))
         base = paths.profile_use_base_bitcode
@@ -1133,15 +1133,12 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'bitcode')""",
         self.assertIn(f"-passes=iroutliner {widened} -o {paths.profile_use_bitcode}", lines[4])
         self.assertTrue(lines[5].endswith(f"dropped-outputs {paths.profile_use_bitcode}"))
         self.assertTrue(lines[6].endswith(f"check-outlined {paths.profile_use_bitcode}"))
-        self.assertIn(f"sparse-constants {paths.profile_use_bitcode} ", lines[7])
-        sparse = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".sparse")
-        overlaid = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".overlaid")
-        zero_filled = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".zero-filled")
-        compacted = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".compacted")
-        self.assertIn(f"overlay-constants {sparse} {overlaid}", lines[8])
-        self.assertIn(f"zero-fill-globals {overlaid} {zero_filled}", lines[9])
-        self.assertIn(f"compact-error-names {zero_filled} {compacted}", lines[10])
-        self.assertIn(f"-passes=globaldce {compacted} -o {paths.profile_use_bitcode}", lines[11])
+        pre_merge = paths.profile_use_bitcode.with_name(paths.profile_use_bitcode.name + ".size-pre-merge")
+        self.assertIn(
+            f"--pass sparse-constants --pass overlay-constants --pass zero-fill-globals --pass compact-error-names run-passes {paths.profile_use_bitcode} {pre_merge}",
+            lines[7],
+        )
+        self.assertIn(f"-passes=globaldce {pre_merge} -o {paths.profile_use_bitcode}", lines[8])
 
     def test_profile_use_stops_when_the_outliner_folds_a_nested_constant(self) -> None:
         actions = self.root / "folded-actions"
@@ -2784,7 +2781,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(23, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
         self.assertEqual("nm", lines[2])
@@ -2815,7 +2812,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(22, len(lines))
+        self.assertEqual(16, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
@@ -2843,19 +2840,19 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[10])
         self.assertTrue(lines[11].startswith("ir_size --libllvm "))
-        self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[11])
-        self.assertIn("overlay-constants ", lines[12])
-        self.assertIn("zero-fill-globals ", lines[13])
-        self.assertIn("compact-error-names ", lines[14])
-        self.assertIn("tail-merge-strings ", lines[15])
-        self.assertIn("cold-memops ", lines[16])
-        self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("compress-cold-rodata ", lines[18])
-        self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertIn("-passes=globaldce ", lines[20])
-        self.assertTrue(lines[20].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[21])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid"):
+        self.assertIn(
+            f"--pass sparse-constants --pass overlay-constants --pass zero-fill-globals --pass compact-error-names --pass tail-merge-strings --pass cold-memops run-passes {self.paths.profile_use_bitcode} ",
+            lines[11],
+        )
+        self.assertTrue(lines[12].startswith("merge-similar-cold --libllvm "))
+        self.assertIn(
+            "--pass compress-cold-rodata --pass overlay-pointer-constants run-passes ",
+            lines[13],
+        )
+        self.assertIn("-passes=globaldce ", lines[14])
+        self.assertTrue(lines[14].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[15])
+        for suffix in (".size-pre-merge", ".merged-similar", ".size-post-merge"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -2881,15 +2878,22 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     )
                     rewrite_sparse_constants(toolchain, paths)
                     lines = actions.read_text().splitlines()
-                    compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
-                    overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    post_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
                     verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce " in line)
-                    self.assertLess(compress_idx, overlay_idx, lines)
-                    self.assertLess(overlay_idx, verify_idx, lines)
+                    post_line = lines[post_idx]
+                    self.assertLess(
+                        post_line.index("--pass compress-cold-rodata"),
+                        post_line.index("--pass overlay-pointer-constants"),
+                        lines,
+                    )
+                    self.assertLess(post_idx, verify_idx, lines)
                     if target == "aarch64-linux":
-                        sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
-                        self.assertLess(overlay_idx, sched_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid"):
+                        self.assertLess(
+                            post_line.index("--pass overlay-pointer-constants"),
+                            post_line.index("--pass cold-arm64-scheduling"),
+                            lines,
+                        )
+                    for suffix in (".size-pre-merge", ".merged-similar", ".size-post-merge"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
@@ -2981,7 +2985,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
         sched_lines = [line for line in actions.read_text().splitlines() if "cold-arm64-scheduling " in line]
         self.assertEqual(1, len(sched_lines), sched_lines)
-        self.assertIn(f"--exclude-functions {startup_order}", sched_lines[0])
+        self.assertIn(f"--cold-sched-exclude-functions {startup_order}", sched_lines[0])
 
         # Without a startup-order list (for example unit_tests), no exclude list is passed.
         ut_actions = self.root / "sched-startup-ut-actions.log"
@@ -3128,7 +3132,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             if line.startswith("ir_size ") and "compress-cold-rodata" in line
         ]
         self.assertEqual(1, len(cold_lines))
-        self.assertIn(f"--exclude-functions {no_merge_path}", cold_lines[0])
+        self.assertIn(f"--cold-rodata-exclude-functions {no_merge_path}", cold_lines[0])
 
     def test_cold_rodata_exclude_collects_cli_and_tui_probes_and_macos_startup_exclude(self) -> None:
         from scripts.pgso import macos as macos_platform
