@@ -99,6 +99,7 @@ from scripts.pgso.pipeline import (
     collect_no_merge_functions,
     exempt_cold_startup_functions,
     GENERATION_FLAGS,
+    TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
     instrumentation_argv,
     link_candidate,
     merge_profile_batch,
@@ -499,7 +500,15 @@ def read_night_records(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, 
     text = paths.logs / "stale-night-profile.proftext"
     try:
         run_checked(
-            (str(toolchain.llvm_profdata), "merge", "--text", str(paths.merged_profile), "-o", str(text)),
+            (
+                str(toolchain.llvm_profdata),
+                "merge",
+                "--text",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
+                str(paths.merged_profile),
+                "-o",
+                str(text),
+            ),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -554,7 +563,15 @@ def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleR
     write_text(zero, text, "stale zero-count records")
     merged = paths.merged_profile.with_name("stale-merged.profdata")
     run_checked(
-        (str(toolchain.llvm_profdata), "merge", str(paths.merged_profile), str(zero), "-o", str(merged)),
+        (
+            str(toolchain.llvm_profdata),
+            "merge",
+            TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
+            str(paths.merged_profile),
+            str(zero),
+            "-o",
+            str(merged),
+        ),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=300,
@@ -807,8 +824,9 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
         startup_scenarios=startup_exclude_scenarios,
         startup_profile_dir=paths.startup_profiles,
     )
+    startup_exemption = None
     if startup_scenarios:
-        exempt_cold_startup_functions(
+        startup_exemption = exempt_cold_startup_functions(
             toolchain,
             paths,
             bitcode_sha256,
@@ -854,6 +872,7 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
             },
             "profile": {
                 "sha256": read_sha256(paths.merged_profile, "refreshed stale profile"),
+                **({"startup_exemption": startup_exemption} if startup_exemption is not None else {}),
             },
             "training_corpus": training_evidence,
         },

@@ -314,7 +314,16 @@ class TreatmentTests(unittest.TestCase):
         self.assertEqual((1, ["Io.Writer.print__func_27"], {"unique": 1, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 1}), (added, unknown, generics))
         self.assertEqual(len(found.renumbered), sum(generics.values()))
         text_call, text_options = next((argv, options) for argv, options in calls if "--text" in argv)
-        self.assertEqual(["/llvm/bin/llvm-profdata", "merge", "--text", str(paths.merged_profile)], text_call[:4])
+        self.assertEqual(
+            [
+                "/llvm/bin/llvm-profdata",
+                "merge",
+                "--text",
+                pipeline.TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
+                str(paths.merged_profile),
+            ],
+            text_call[:5],
+        )
         self.assertIs(True, text_options.get("require_empty_stderr"))
         self.assertFalse((paths.logs / "stale-night-profile.proftext").exists())
         self.assertIn("fx;mem.Allocator.free__func_12\n# Func Hash:\n582517997505570919\n# Num Counters:\n2\n# Counter Values:\n2526\n2492\n", (paths.logs / "stale-zero-records.proftext").read_text())
@@ -340,7 +349,10 @@ class TreatmentTests(unittest.TestCase):
         # No renumbered generic, so the night's profile is not read as text.
         self.assertFalse(any("--text" in argv for argv, _ in calls))
         merge = next(argv for argv, _ in calls if "merge" in argv)
-        self.assertEqual(["/llvm/bin/llvm-profdata", "merge"], merge[:2])
+        self.assertEqual(
+            ["/llvm/bin/llvm-profdata", "merge", pipeline.TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG],
+            merge[:3],
+        )
         self.assertIn("fx;norec\n", (paths.logs / "stale-zero-records.proftext").read_text())
         self.assertEqual(b"merged", paths.merged_profile.read_bytes())
         self.assertEqual(b"BC\xc0\xde unmarked", paths.bitcode.read_bytes())
@@ -2087,6 +2099,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                     self.assertEqual((), tuple(benchmark_profiles))
                     paths.startup_exempt.write_text("core.start\n", encoding="utf-8")
                     paths.startup_order.write_text("core.start\n", encoding="utf-8")
+                    return {"exempt_functions": 1}
 
                 def fake_no_merge(_tc, paths, *, benchmark_profiles=(), startup_scenarios=()):
                     self.assertEqual((), tuple(benchmark_profiles))
@@ -2136,6 +2149,13 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                 self.assertEqual(stale.STALE_PROFILE_STAGE, payload["stage"])
                 self.assertIs(False, payload["eligible"])
                 self.assertEqual("stale-refresh", payload["profile_source"])
+                if startup_scenarios:
+                    self.assertEqual(
+                        {"exempt_functions": 1},
+                        payload["evidence"]["profile"]["startup_exemption"],
+                    )
+                else:
+                    self.assertNotIn("startup_exemption", payload["evidence"]["profile"])
                 loaded = stale.load_night_profile(out_dir, target)
                 self.assertEqual("refresh", loaded.source)
                 self.assertEqual("e" * 40, loaded.source_sha)

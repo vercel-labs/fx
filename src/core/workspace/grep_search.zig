@@ -15,6 +15,10 @@ pub const output_cap: usize = 200;
 /// Maximum number of matching lines collected before grep stops scanning.
 pub const collection_cap: usize = 2000;
 
+/// Maximum number of unique matching files collected before `files_with_matches`
+/// stops scanning (`RULES.md` R3.7).
+pub const file_collection_cap: usize = collection_cap;
+
 /// Bytes read from a file at a time. A line up to this long is matched in
 /// place; a longer one is matched piece by piece, and a match keeps only its
 /// first `chunk_bytes` bytes plus one, enough for the output to mark the cut.
@@ -31,11 +35,25 @@ pub const Match = struct {
 /// Reason a grep collection stopped before exhausting the search root.
 const TruncatedReason = enum {
     collection_cap,
+    file_collection_cap,
 };
 
 /// Owned-in-arena result of a grep search collection pass.
 pub const Result = struct {
     matches: []const Match,
+    truncated_reason: ?TruncatedReason = null,
+    candidate_count: usize = 0,
+    candidate_cap: usize = tool_files.default_candidate_cap,
+    candidate_incomplete: bool = false,
+    candidate_cap_reached: bool = false,
+    candidate_visit_limit_reached: bool = false,
+    skipped_overlong: usize = 0,
+    skipped_by_name: tool_files.SkippedByName = .{},
+};
+
+/// Owned-in-arena result of a grep `files_with_matches` pass.
+pub const FilesResult = struct {
+    files: []const []const u8,
     truncated_reason: ?TruncatedReason = null,
     candidate_count: usize = 0,
     candidate_cap: usize = tool_files.default_candidate_cap,
@@ -89,6 +107,19 @@ pub fn collectDirectoryMatchesWithIgnored(
     return collectDirectoryMatchesWithOptions(scratch, arena, workspace_root, absolute_root, pattern, case_insensitive, ignored_names, include, .{});
 }
 
+pub fn collectDirectoryFilesWithIgnored(
+    scratch: Allocator,
+    arena: Allocator,
+    workspace_root: []const u8,
+    absolute_root: []const u8,
+    pattern: []const u8,
+    case_insensitive: bool,
+    ignored_names: []const []const u8,
+    include: ?glob_pattern.Pattern,
+) !FilesResult {
+    return collectDirectoryFilesWithOptions(scratch, arena, workspace_root, absolute_root, pattern, case_insensitive, ignored_names, include, .{});
+}
+
 pub fn countDirectoryMatchesWithIgnored(
     scratch: Allocator,
     arena: Allocator,
@@ -118,6 +149,24 @@ fn collectDirectoryMatchesWithOptions(
     errdefer matches.deinit(arena);
     const truncated_reason = try scanCandidateList(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &matches);
     return finishMatches(arena, &matches, truncated_reason, .fromListing(listing));
+}
+
+fn collectDirectoryFilesWithOptions(
+    scratch: Allocator,
+    arena: Allocator,
+    workspace_root: []const u8,
+    absolute_root: []const u8,
+    pattern: []const u8,
+    case_insensitive: bool,
+    ignored_names: []const []const u8,
+    include: ?glob_pattern.Pattern,
+    list_options: tool_files.Options,
+) !FilesResult {
+    const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
+    var files: std.ArrayList([]const u8) = .empty;
+    errdefer files.deinit(arena);
+    const truncated_reason = try scanCandidateFiles(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &files);
+    return finishFiles(arena, &files, truncated_reason, .fromListing(listing));
 }
 
 fn countDirectoryMatchesWithOptions(
@@ -189,6 +238,39 @@ pub fn collectRegularFileRoot(
     });
 }
 
+/// Checks whether a single regular-file root contains at least one literal match.
+pub fn collectRegularFileRootMatch(
+    arena: Allocator,
+    workspace_root: []const u8,
+    absolute_path: []const u8,
+    pattern: []const u8,
+    case_insensitive: bool,
+    include: ?glob_pattern.Pattern,
+) !FilesResult {
+    var files: std.ArrayList([]const u8) = .empty;
+    errdefer files.deinit(arena);
+
+    if (!try fileRootIncluded(arena, workspace_root, absolute_path, include)) {
+        return finishFiles(arena, &files, null, .{
+            .cap = tool_files.default_candidate_cap,
+        });
+    }
+
+    const file = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute_path, .follow);
+    defer file.close(io_mod.getIo());
+    var buffers: ScanBuffers = undefined;
+    buffers.init();
+    defer buffers.deinit(arena);
+    if (try fileHasMatchAt(arena, absolute_path, file, pattern, case_insensitive, &buffers)) {
+        try files.append(arena, try arena.dupe(u8, absolute_path));
+    }
+
+    return finishFiles(arena, &files, null, .{
+        .count = 1,
+        .cap = tool_files.default_candidate_cap,
+    });
+}
+
 /// Counts literal line matches from a single regular-file root.
 pub fn countRegularFileRoot(
     arena: Allocator,
@@ -251,6 +333,20 @@ const CandidateStats = struct {
 fn finishMatches(arena: Allocator, matches: *std.ArrayList(Match), truncated_reason: ?TruncatedReason, stats: CandidateStats) !Result {
     return .{
         .matches = try matches.toOwnedSlice(arena),
+        .truncated_reason = truncated_reason,
+        .candidate_count = stats.count,
+        .candidate_cap = stats.cap,
+        .candidate_incomplete = stats.incomplete,
+        .candidate_cap_reached = stats.cap_reached,
+        .candidate_visit_limit_reached = stats.visit_limit_reached,
+        .skipped_overlong = stats.skipped_overlong,
+        .skipped_by_name = stats.skipped_by_name,
+    };
+}
+
+fn finishFiles(arena: Allocator, files: *std.ArrayList([]const u8), truncated_reason: ?TruncatedReason, stats: CandidateStats) !FilesResult {
+    return .{
+        .files = try files.toOwnedSlice(arena),
         .truncated_reason = truncated_reason,
         .candidate_count = stats.count,
         .candidate_cap = stats.cap,
@@ -365,12 +461,13 @@ const batch_files: usize = 16;
 const parallel_min_files: usize = 64;
 const max_scan_workers: usize = 8;
 
-const ScanMode = enum { matches, count };
+const ScanMode = enum { matches, files_with_matches, count };
 
 /// One selected candidate's outcome, written only by the worker that owns its
 /// batch and read only after every worker has joined.
 const FileOutcome = struct {
     matches: []const Match = &.{},
+    matched: bool = false,
     matching_lines: usize = 0,
 };
 
@@ -442,6 +539,14 @@ const ParallelScan = struct {
                 };
                 self.outcomes[index] = .{ .matches = local.items };
             },
+            .files_with_matches => {
+                const matched = fileHasMatchAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    logScanSkipped(candidate.display_path, err);
+                    return;
+                };
+                self.outcomes[index] = .{ .matched = matched };
+            },
             .count => {
                 const file_count = countFileAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -457,12 +562,24 @@ const ParallelScan = struct {
     /// they hold the collection cap the remaining work stops. Matches past the
     /// cut are never buffered beyond the batches already running.
     fn finishBatch(self: *ParallelScan, first: usize, last: usize) void {
+        const cap: ?usize = switch (self.mode) {
+            .matches => collection_cap,
+            .files_with_matches => file_collection_cap,
+            .count => null,
+        };
+        const limit = cap orelse return;
         var batch_matches: usize = 0;
-        for (self.outcomes[first..last]) |outcome| batch_matches += outcome.matches.len;
+        for (self.outcomes[first..last]) |outcome| {
+            batch_matches += switch (self.mode) {
+                .matches => outcome.matches.len,
+                .files_with_matches => @intFromBool(outcome.matched),
+                .count => unreachable,
+            };
+        }
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.done_matches += batch_matches;
-        if (self.mode == .matches and self.done_matches >= collection_cap) self.stop.store(true, .release);
+        if (self.done_matches >= limit) self.stop.store(true, .release);
     }
 };
 
@@ -561,6 +678,42 @@ fn mergeMatches(arena: Allocator, scan: *const ParallelScan, matches: *std.Array
     return null;
 }
 
+fn scanCandidateFiles(
+    scratch: Allocator,
+    arena: Allocator,
+    workspace_root: []const u8,
+    provider_root: []const u8,
+    candidates: []const []const u8,
+    pattern: []const u8,
+    case_insensitive: bool,
+    include: ?glob_pattern.Pattern,
+    files: *std.ArrayList([]const u8),
+) !?TruncatedReason {
+    var work_state = std.heap.ArenaAllocator.init(scratch);
+    defer work_state.deinit();
+    const work = work_state.allocator();
+    const selected = try selectCandidates(work, candidates, include);
+    var scan = try initParallelScan(work, scratch, workspace_root, provider_root, selected, pattern, case_insensitive, .files_with_matches);
+    defer scan.deinit();
+    runParallelScan(&scan);
+    return mergeFiles(arena, &scan, files);
+}
+
+/// Appends matching file paths in candidate order up to `file_collection_cap`.
+/// Running out of memory fails the search only when the cut is not reached
+/// before the file where it happened.
+fn mergeFiles(arena: Allocator, scan: *const ParallelScan, files: *std.ArrayList([]const u8)) Allocator.Error!?TruncatedReason {
+    for (scan.outcomes, 0..) |outcome, index| {
+        if (scan.out_of_memory_from) |from| if (index >= from) return error.OutOfMemory;
+        if (!outcome.matched) continue;
+        if (files.items.len >= file_collection_cap) return .file_collection_cap;
+        const absolute = try std.Io.Dir.path.join(arena, &.{ scan.provider_root, scan.files[index] });
+        try files.append(arena, absolute);
+        if (files.items.len >= file_collection_cap) return .file_collection_cap;
+    }
+    return null;
+}
+
 fn countCandidateList(
     scratch: Allocator,
     workspace_root: []const u8,
@@ -605,6 +758,32 @@ fn resolveDirectoryEntryTarget(arena: Allocator, workspace_root: []const u8, abs
         return null;
     }
     return resolved;
+}
+
+/// Returns whether `file` contains at least one matching line, stopping on the
+/// first match so large files are not read past it.
+fn fileHasMatchAt(
+    scratch: Allocator,
+    display_path: []const u8,
+    file: std.Io.File,
+    pattern: []const u8,
+    case_insensitive: bool,
+    buffers: *ScanBuffers,
+) !bool {
+    var finder: struct {
+        matched: bool = false,
+
+        pub fn line(self: *@This(), number: usize, text: []const u8) Allocator.Error!bool {
+            _ = number;
+            _ = text;
+            self.matched = true;
+            return true;
+        }
+    } = .{};
+    return switch (try scanLines(scratch, display_path, file, pattern, case_insensitive, buffers, &finder)) {
+        .done, .stopped => finder.matched,
+        .not_text => false,
+    };
 }
 
 /// `scratch` holds the window for matching across the pieces of a line
@@ -1896,4 +2075,37 @@ test "grep fails for running out of memory only before the cut" {
     before.out_of_memory_from = batch_files;
     var partial: std.ArrayList(Match) = .empty;
     try std.testing.expectError(error.OutOfMemory, mergeMatches(work, &before, &partial));
+}
+
+test "files_with_matches stops at file_collection_cap and respects OOM order" {
+    var work_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer work_state.deinit();
+    const work = work_state.allocator();
+    const total = file_collection_cap + batch_files;
+    const files = try work.alloc([]const u8, total);
+    for (files, 0..) |*file, i| {
+        file.* = try work.print("f-{d:0>4}.txt", .{i});
+    }
+
+    var scan = try initParallelScan(work, std.testing.allocator, "/w", "/w", files, "x", false, .files_with_matches);
+    defer scan.deinit();
+    for (0..file_collection_cap) |i| scan.outcomes[i] = .{ .matched = true };
+    scan.finishBatch(0, file_collection_cap);
+    try std.testing.expect(scan.stop.load(.acquire));
+
+    // OOM past the file cap leaves the truncated result intact.
+    scan.out_of_memory_from = file_collection_cap;
+    var kept: std.ArrayList([]const u8) = .empty;
+    try std.testing.expectEqual(@as(?TruncatedReason, .file_collection_cap), try mergeFiles(work, &scan, &kept));
+    try std.testing.expectEqual(file_collection_cap, kept.items.len);
+
+    // Below the cap, finishBatch does not stop and OOM fails the merge.
+    var short = try initParallelScan(work, std.testing.allocator, "/w", "/w", files, "x", false, .files_with_matches);
+    defer short.deinit();
+    for (0..file_collection_cap - 1) |i| short.outcomes[i] = .{ .matched = true };
+    short.finishBatch(0, file_collection_cap - 1);
+    try std.testing.expect(!short.stop.load(.acquire));
+    short.out_of_memory_from = file_collection_cap - 1;
+    var partial: std.ArrayList([]const u8) = .empty;
+    try std.testing.expectError(error.OutOfMemory, mergeFiles(work, &short, &partial));
 }
