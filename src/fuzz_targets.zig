@@ -37,10 +37,10 @@ test {
     _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
+    _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/response_language.zig");
-    _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/auth/grok_oauth.zig");
@@ -83,6 +83,7 @@ test {
     _ = @import("core/mcp/features/tools.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/toolbox.zig");
+    _ = @import("core/tooling/tool_admission.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
     _ = @import("core/mcp/tool_names.zig");

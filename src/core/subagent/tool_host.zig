@@ -10511,6 +10511,132 @@ test "wait returns error.Cancelled when nudgeWaiter follows an external cancel_f
     try expectBlockedWaitCancelledByExternalFlag(true);
 }
 
+test "parallel batch contract: two wait calls serialize and do not deadlock on the single waiter slot" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const parallel_execution = @import("../agent/runtime/parallel_execution.zig");
+    const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "silent", .report = "never" } }, "call-1", &worker);
+    try waitForRuns(&fixture, 1);
+    defer {
+        fixture.release.set(io_mod.getIo());
+        // Cleanup-only in defer; defer cannot propagate errors.
+        waitUntilQuiet(runtime) catch {};
+    }
+
+    const DualWaitBlocking = struct {
+        var count = std.atomic.Value(usize).init(0);
+        var target: usize = 0;
+        var reached: std.Io.Event = .unset;
+
+        fn arm(want: usize) void {
+            count.store(0, .seq_cst);
+            target = want;
+            reached = .unset;
+            end_test_controls.test_wait_blocking = note;
+        }
+
+        fn disarm() void {
+            end_test_controls.test_wait_blocking = null;
+        }
+
+        fn note() void {
+            if (count.fetchAdd(1, .seq_cst) + 1 >= target) reached.set(io_mod.getIo());
+        }
+    };
+
+    const WaitTask = struct {
+        runtime: *Runtime,
+        worker: *worker_runtime.WorkerRuntime,
+        invocation_id: []const u8,
+        err: ?anyerror = null,
+        body: ?[]u8 = null,
+        done: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            defer self.done.set(io_mod.getIo());
+            var wait_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer wait_arena.deinit();
+            if (runWaitWithCancel(self.runtime, wait_arena.allocator(), self.invocation_id, self.worker, &self.worker.worker_cancel_requested)) |result| {
+                self.body = std.testing.allocator.dupe(u8, result.body) catch null;
+            } else |e| {
+                self.err = e;
+            }
+        }
+    };
+
+    const tools = [_]tool_dispatch.Tool{builtin_tools.subagent};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+    const wait_calls = [_]types.ToolCall{
+        .{ .id = "w1", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" },
+        .{ .id = "w2", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" },
+    };
+    const group = parallel_execution.leadingParallelGroup(alloc, registry, &wait_calls);
+
+    if (group.len > 1) {
+        // Two concurrent waits share one waiter slot and one consumed nudge flag.
+        DualWaitBlocking.arm(2);
+        defer DualWaitBlocking.disarm();
+        var w1 = WaitTask{ .runtime = runtime, .worker = &worker, .invocation_id = "w1" };
+        var w2 = WaitTask{ .runtime = runtime, .worker = &worker, .invocation_id = "w2" };
+        defer if (w1.body) |b| alloc.free(b);
+        defer if (w2.body) |b| alloc.free(b);
+        var t1 = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestCancel), WaitTask.run, .{&w1});
+        defer t1.end();
+        var t2 = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestCancel), WaitTask.run, .{&w2});
+        defer t2.end();
+        DualWaitBlocking.reached.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitNeverBlocked, "both waits to block");
+        fixture.release.set(io_mod.getIo());
+        try waitUntilQuiet(runtime);
+        const bound: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } };
+        const w1_done = if (w1.done.waitTimeout(io_mod.getIo(), bound)) true else |_| false;
+        const w2_done = if (w2.done.waitTimeout(io_mod.getIo(), bound)) true else |_| false;
+        if (!w1_done or !w2_done) {
+            const waiter_null = blk: {
+                runtime.waiter_mutex.lockUncancelable(io_mod.getIo());
+                defer runtime.waiter_mutex.unlock(io_mod.getIo());
+                break :blk runtime.waiter == null;
+            };
+            std.debug.print("dual-wait deadlock: w1_done={} w2_done={} waiter_null={}\n", .{ w1_done, w2_done, waiter_null });
+            return error.DualWaitDeadlock;
+        }
+        return error.ExpectedSerializedWaits;
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), group.len);
+    DualWaitBlocking.arm(1);
+    defer DualWaitBlocking.disarm();
+    var w1 = WaitTask{ .runtime = runtime, .worker = &worker, .invocation_id = "w1" };
+    defer if (w1.body) |b| alloc.free(b);
+    var t1 = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestCancel), WaitTask.run, .{&w1});
+    defer t1.end();
+    DualWaitBlocking.reached.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitNeverBlocked, "first wait to block");
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    w1.done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.Timeout, "first wait to return");
+    t1.join();
+    try std.testing.expectEqual(@as(?anyerror, null), w1.err);
+    try expectBodyHas(w1.body.?, "\"ok\":true");
+
+    const w2 = try runWaitWithCancel(runtime, arena, "w2", &worker, &worker.worker_cancel_requested);
+    try expectBodyHas(w2.body, "\"ok\":true");
+    try expectBodyHas(w2.body, nothing_can_arrive);
+}
+
 /// A report sink that keeps each report in a hand-off until the test gives
 /// it to the caller's worker, as the app's does until its main loop runs
 /// (`deliverReports` in src/core/app/app_agents_runtime.zig).

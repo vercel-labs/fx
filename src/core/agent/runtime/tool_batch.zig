@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const observation = @import("observation.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -128,8 +129,9 @@ pub fn appendToolResultContent(
     // final output, so a hook's replacement keeps the escalation text.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
-            if (accounting.increment_error and accounting.escalate) {
-                const failure_count = try escalation.observe(arena, tool_call, true, content);
+            const record_failure = accounting.increment_error and accounting.escalate;
+            if (record_failure or result_status == .success) {
+                const failure_count = try escalation.observe(arena, tool_call, record_failure, if (record_failure) content else "");
                 if (failure_count >= 2) {
                     content = try runtime_tool_admission.appendIdenticalFailureEscalation(
                         arena,
@@ -137,8 +139,6 @@ pub fn appendToolResultContent(
                         failure_count,
                     );
                 }
-            } else if (result_status == .success) {
-                _ = try escalation.observe(arena, tool_call, false, "");
             }
         }
     }
@@ -260,6 +260,15 @@ pub fn prepareParallelPrecomputed(
         slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, max_tool_result_bytes, call, execution) else null;
     }
     return prepared;
+}
+
+// libfx artifacts start no subagent host, so live-authority rejections never occur there.
+const live_tool_authority_built = !build_options.libfx;
+
+pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
+    if (comptime !live_tool_authority_built) return false;
+    return execution.failure_kind == .denied and
+        std.mem.eql(u8, execution.model_output, types.deferred_tool_result_output);
 }
 
 pub fn assembleParallelToolResults(
@@ -400,7 +409,19 @@ pub fn assembleParallelToolResults(
         for (execution.context_notices) |notice| {
             try hooks.pushContextNotice(notice);
         }
+        if (execution.system_notice) |notice| {
+            try appendToolNotice(arena, batch, notice);
+        }
+        if (execution.interactive_notice) |notice| {
+            if (hooks.push_interactive_notice) |push_notice| {
+                try push_notice(hooks.ctx, notice);
+            } else {
+                try hooks.push_system_notice(hooks.ctx, notice.body);
+            }
+        }
         debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
+        // Subsumes `isLiveAuthorityNotExecuted` (also `.failure_kind == .denied`).
+        const is_denied = precomputed != null and execution.failure_kind == .denied;
         try appendToolResultContent(
             arena,
             within_turn_suffix,
@@ -409,7 +430,11 @@ pub fn assembleParallelToolResults(
             original_call,
             safe_tool_output,
             prepared.memory,
-            .{
+            if (is_denied) .{
+                .increment_total = false,
+                .increment_error = false,
+                .status = .failure,
+            } else .{
                 .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
                 .record_completion = execution.status == .success,
                 .post_hook = precomputed == null,
