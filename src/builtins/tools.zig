@@ -12,6 +12,7 @@ const tool_specs = @import("../core/tooling/tool_specs.zig");
 const types = @import("../core/shared/types.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
 const compactor = @import("../core/compactor/compactor.zig");
+const result_store = @import("../core/session/result_store.zig");
 const capability_retrieval = @import("../core/tooling/capability_retrieval.zig");
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
 const question_answer = @import("../core/agent/question_answer.zig");
@@ -781,7 +782,8 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
     .{ .name = "handle", .json_type = .string, .description = "From a truncated result, or a saved ID such as T12." },
     .{ .name = "query", .json_type = .string, .description = "Text to find in the handle's output." },
     .{ .name = "start_byte", .json_type = .integer, .description = "1-based." },
-    .{ .name = "byte_count", .json_type = .integer },
+    // No maximum bound: decode clamps oversized values instead of rejecting.
+    .{ .name = "byte_count", .json_type = .integer, .description = std.fmt.comptimePrint("Bytes to read. Default {d}, max {d} (clamped for the response wrapper).", .{ result_store.read_default_bytes, result_store.read_max_bytes }) },
     .{
         .name = "search",
         .json_type = .array,
@@ -1003,9 +1005,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "80cea2b634cbee3a8b69c964ddd6a49547abd7728fbeaf5fb90eba8d51cbc620"
+            "2e1b8200ce913c1bebeb44bf4288ed47870df050abd8c7dc40b0c98c0c220d5c"
         else
-            "555aeaed82e48ebc510fbc16a4bcc51414ef3c9fcf57defadb88686698fe9c0b",
+            "f3312893af004a9f3eaee239f2a5e2cb7e701d13a2a04950465300d5d29292f7",
         &actual_hex,
     );
 }
@@ -1791,6 +1793,12 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
         "Without a handle: phrases to find in turns and tool calls saved by compaction. The first 6 are searched; the result names any others, to search in another call.",
         properties.get("search").?.object.get("description").?.string,
     );
+    const byte_count_prop = properties.get("byte_count").?.object;
+    try std.testing.expect(byte_count_prop.get("maximum") == null);
+    const byte_count_desc = byte_count_prop.get("description") orelse return error.TestExpectedByteCountDescription;
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "8192") != null);
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "65536") != null);
+    try std.testing.expect(std.mem.find(u8, byte_count_desc.string, "clamped") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);

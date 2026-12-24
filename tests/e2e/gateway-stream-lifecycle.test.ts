@@ -10729,7 +10729,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
               expect(page).toContain(token);
-              expect(page).toContain("stopped at 65536-byte limit after 1 matches");
+              expect(page.length).toBeLessThanOrEqual(2500);
+              expect(page).toContain("...");
               expect(page).toContain("</command_output_query>");
               expect(page.length).toBeLessThanOrEqual(65536);
               expect(page).not.toContain(tail);
@@ -10808,7 +10809,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               page.body.startsWith("<command_output_query ") &&
               Buffer.byteLength(page.body) <= 65536 &&
               page.body.includes(token) &&
-              page.body.includes("stopped at 65536-byte limit after 1 matches") &&
+              Buffer.byteLength(page.body) <= 2500 &&
+              page.body.includes("...") &&
               page.body.includes("</command_output_query>") &&
               !page.body.includes(tail),
           );
