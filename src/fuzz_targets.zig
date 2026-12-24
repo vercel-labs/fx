@@ -38,6 +38,7 @@ test {
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
+    _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
     _ = @import("core/agent/worker_runtime.zig");

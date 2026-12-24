@@ -266,6 +266,10 @@
     {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
     {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000},
     {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000},
-    {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000}
+    {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000},
+    {"name": "image_limits_policy", "module": "fx", "test": "image limits policy stays within valid tiers and ignores ASCII case on fuzzed model ids", "iterations": 500000},
+    {"name": "project_native_images", "module": "fx", "test": "projectNativeImages keeps dimension, count, cliff, and block_sizes laws on fuzzed messages", "iterations": 100000},
+    {"name": "content_contains_path", "module": "fx", "test": "contentContainsPath matches plain and JSON-quoted search on fuzzed bytes", "iterations": 500000},
+    {"name": "saved_images_notice", "module": "fx", "test": "projectSavedImagesNotice is strictly idempotent and prefixes only tool messages with handles on fuzzed bytes", "iterations": 500000}
   ]
 }

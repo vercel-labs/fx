@@ -1056,3 +1056,98 @@ test "imageLimits resolves all seven provider and model matrix rows" {
     try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-sonnet-4.6"));
     try std.testing.expectEqual(@as(?u32, null), contextWindowSize("claude-sonnet-4.6"));
 }
+
+const image_limits_policy_buffer_bytes = 128;
+
+fn expectValidImageLimitsTier(limits: image_data.ImageLimits) !void {
+    try std.testing.expect(limits.max_images == 100 or
+        limits.max_images == 600 or
+        limits.max_images == 1500 or
+        limits.max_images == 3000);
+    try std.testing.expect(limits.max_dimension_px == 8000 or limits.max_dimension_px == 8192);
+    if (limits.cliff) |cliff| {
+        const is_conservative = cliff.max_full_res_images == 20 and cliff.max_dimension_px == 2000;
+        const is_deepseek = cliff.max_full_res_images == 14 and cliff.max_dimension_px == 4096;
+        try std.testing.expect(is_conservative or is_deepseek);
+    }
+}
+
+fn isDeepSeekVisionId(model: []const u8) bool {
+    const tail = modelTail(model);
+    return (std.ascii.startsWithIgnoreCase(model, "deepseek/") or std.ascii.startsWithIgnoreCase(tail, "deepseek-")) and
+        ascii_case.containsIgnoreCase(tail, "flash");
+}
+
+fn fuzzImageLimitsPolicy(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [image_limits_policy_buffer_bytes]u8 = undefined;
+    const input = input_buf[0..@intCast(smith.slice(&input_buf))];
+    var upper_buf: [image_limits_policy_buffer_bytes]u8 = undefined;
+    var lower_buf: [image_limits_policy_buffer_bytes]u8 = undefined;
+    for (input, 0..) |byte, i| {
+        upper_buf[i] = std.ascii.toUpper(byte);
+        lower_buf[i] = std.ascii.toLower(byte);
+    }
+    const upper = upper_buf[0..input.len];
+    const lower = lower_buf[0..input.len];
+
+    const gw = gatewayImageLimits(input);
+    const co = configuredOpenAIImageLimits(input);
+    const ca = configuredAnthropicImageLimits(input);
+    const oa = fromOpenAIOrAnthropic(input);
+
+    try expectValidImageLimitsTier(gw);
+    try expectValidImageLimitsTier(co);
+    try expectValidImageLimitsTier(ca);
+
+    try std.testing.expectEqual(gw, gatewayImageLimits(upper));
+    try std.testing.expectEqual(gw, gatewayImageLimits(lower));
+    try std.testing.expectEqual(co, configuredOpenAIImageLimits(upper));
+    try std.testing.expectEqual(co, configuredOpenAIImageLimits(lower));
+    try std.testing.expectEqual(ca, configuredAnthropicImageLimits(upper));
+    try std.testing.expectEqual(ca, configuredAnthropicImageLimits(lower));
+    try std.testing.expectEqual(oa, fromOpenAIOrAnthropic(upper));
+    try std.testing.expectEqual(oa, fromOpenAIOrAnthropic(lower));
+
+    const conservative: image_data.ImageLimits = .conservative;
+    try std.testing.expect(std.meta.eql(ca, conservative) or
+        std.meta.eql(ca, anthropic_large_image_limits) or
+        std.meta.eql(ca, deepseek_vision_image_limits));
+
+    var prefixed_buf: [16 + image_limits_policy_buffer_bytes]u8 = undefined;
+    const acme = joined(&prefixed_buf, &.{ "acme/", input });
+    if (isDeepSeekVisionId(acme)) {
+        try std.testing.expectEqual(deepseek_vision_image_limits, gatewayImageLimits(acme));
+    } else {
+        try std.testing.expectEqual(conservative, gatewayImageLimits(acme));
+    }
+
+    for ([_][]const u8{ "anthropic/", "openai/", "google/", "deepseek/" }) |prefix| {
+        const model = joined(&prefixed_buf, &.{ prefix, input });
+        try expectValidImageLimitsTier(gatewayImageLimits(model));
+        try expectValidImageLimitsTier(configuredOpenAIImageLimits(model));
+        const anth = configuredAnthropicImageLimits(model);
+        try std.testing.expect(std.meta.eql(anth, conservative) or
+            std.meta.eql(anth, anthropic_large_image_limits) or
+            std.meta.eql(anth, deepseek_vision_image_limits));
+        _ = fromOpenAIOrAnthropic(model);
+    }
+}
+
+test "image limits policy stays within valid tiers and ignores ASCII case on fuzzed model ids" {
+    try std.testing.fuzz({}, fuzzImageLimitsPolicy, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "anthropic/claude-opus-4.6",
+            "deepseek/deepseek-v4.1-flash",
+            "private/DEEPSEEK-v4-Flash",
+            "openai/gpt-5",
+            "google/gemini-2.5-pro",
+            "claude-mythos-5.1",
+            "us.anthropic.claude-sonnet-4-6",
+        }) ++ @import("fuzz_corpus").image_limits_policy.*),
+    });
+}
+
+test "every saved input of the image_limits_policy fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").image_limits_policy, image_limits_policy_buffer_bytes);
+}

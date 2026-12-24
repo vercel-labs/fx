@@ -3812,3 +3812,115 @@ test "unsaved MCP results produce the exact same head+tail preview bytes as save
         try std.testing.expectEqualStrings(expected_preview, u_mcp.model_output[p_start..p_end]);
     }
 }
+
+const saved_images_notice_buffer_bytes = 256;
+
+fn expectOptSliceIdentical(a: ?[]const u8, b: ?[]const u8) !void {
+    if (a) |sa| {
+        const sb = b orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(sa.ptr, sb.ptr);
+        try std.testing.expectEqual(sa.len, sb.len);
+    } else {
+        try std.testing.expectEqual(@as(?[]const u8, null), b);
+    }
+}
+
+fn fuzzSavedImagesNotice(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [saved_images_notice_buffer_bytes]u8 = undefined;
+    var plan = FuzzPlan{ .bytes = input_buf[0..@intCast(smith.slice(&input_buf))] };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const roles = [_]types.ChatRole{ .system, .user, .assistant, .tool };
+    const count = plan.below(7);
+    var msgs_buf: [6]ChatMessage = undefined;
+    const Snap = struct {
+        role: types.ChatRole,
+        content: ?[]const u8,
+        has_mem: bool,
+        handle: ?[]const u8,
+    };
+    var snaps: [6]Snap = undefined;
+
+    for (0..count) |i| {
+        const role = roles[plan.below(roles.len)];
+        const content: ?[]const u8 = switch (plan.below(4)) {
+            0 => null,
+            1 => plan.text(),
+            2 => try std.mem.concat(arena, u8, &.{ result_store.saved_images_prefix, plan.text() }),
+            else => "",
+        };
+        const mem: ?types.ToolResultMemory = switch (plan.below(4)) {
+            0 => null,
+            1 => .{ .tool_image_handle = null },
+            2 => .{ .tool_image_handle = plan.text() },
+            else => .{ .tool_image_handle = "" },
+        };
+        msgs_buf[i] = .{ .role = role, .content = content, .tool_result_memory = mem };
+        snaps[i] = .{
+            .role = role,
+            .content = content,
+            .has_mem = mem != null,
+            .handle = if (mem) |m| m.tool_image_handle else null,
+        };
+    }
+
+    const msgs = msgs_buf[0..count];
+    const once = try projectSavedImagesNotice(arena, msgs);
+    const twice = try projectSavedImagesNotice(arena, once);
+
+    try std.testing.expectEqual(once.ptr, twice.ptr);
+    try std.testing.expectEqual(once.len, twice.len);
+    try std.testing.expectEqual(msgs.len, once.len);
+
+    for (snaps[0..count], msgs) |s, m| {
+        try std.testing.expectEqual(s.role, m.role);
+        try expectOptSliceIdentical(s.content, m.content);
+        try std.testing.expectEqual(s.has_mem, m.tool_result_memory != null);
+        if (m.tool_result_memory) |mem| {
+            try expectOptSliceIdentical(s.handle, mem.tool_image_handle);
+        }
+    }
+
+    var expected_changed = false;
+    for (msgs, once) |orig, out| {
+        try std.testing.expectEqual(orig.role, out.role);
+        const orig_handle = if (orig.tool_result_memory) |mem| mem.tool_image_handle else null;
+        if (orig.role == .tool and orig_handle != null) {
+            const handle = orig_handle.?;
+            const out_content = out.content orelse return error.TestUnexpectedResult;
+            try std.testing.expect(std.mem.startsWith(u8, out_content, result_store.saved_images_prefix));
+            const orig_text = orig.content orelse "";
+            if (std.mem.startsWith(u8, orig_text, result_store.saved_images_prefix)) {
+                try expectOptSliceIdentical(orig.content, out.content);
+            } else {
+                expected_changed = true;
+                try std.testing.expect(std.mem.endsWith(u8, out_content, orig_text));
+                const expected_notice = try result_store.formatSavedImagesNotice(arena, handle);
+                try std.testing.expectEqualStrings(expected_notice, out_content[0 .. out_content.len - orig_text.len]);
+            }
+        } else {
+            try expectOptSliceIdentical(orig.content, out.content);
+        }
+    }
+    if (!expected_changed) {
+        try std.testing.expectEqual(msgs.ptr, once.ptr);
+    }
+}
+
+test "projectSavedImagesNotice is strictly idempotent and prefixes only tool messages with handles on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSavedImagesNotice, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x02\x03\x00\x02\x00\x05\x01\x01\x02\x00\x05img-1",
+            "\x03\x03\x02\x00\x04\x02\x00\x04\x03\x01\x00\x02\x03\x00\x00\x00h123",
+            "\x01\x03\x03\x03",
+        }) ++ @import("fuzz_corpus").saved_images_notice.*),
+    });
+}
+
+test "every saved input of the saved_images_notice fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").saved_images_notice, saved_images_notice_buffer_bytes);
+}

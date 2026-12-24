@@ -1028,3 +1028,449 @@ test "count caps at 601, 1501, 3001, and 3601 and ImageRefusals 3600 cap + OOM s
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
+
+const project_native_images_buffer_bytes = 512;
+const content_contains_path_buffer_bytes = 256;
+
+const fuzz_overflow_keys: [ImageRefusals.max_accepted_images + 16]u64 = blk: {
+    @setEvalBranchQuota(20_000);
+    var keys: [ImageRefusals.max_accepted_images + 16]u64 = undefined;
+    for (&keys, 0..) |*k, i| k.* = i + 1;
+    break :blk keys;
+};
+
+const BudgetFuzzReader = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn byte(self: *BudgetFuzzReader) u8 {
+        if (self.at >= self.bytes.len) return 0;
+        defer self.at += 1;
+        return self.bytes[self.at];
+    }
+
+    fn below(self: *BudgetFuzzReader, n: usize) usize {
+        return self.byte() % n;
+    }
+
+    fn u16Val(self: *BudgetFuzzReader) u16 {
+        return (@as(u16, self.byte()) << 8) | self.byte();
+    }
+
+    fn slice(self: *BudgetFuzzReader, max_len: usize) []const u8 {
+        const want = @min(self.byte(), max_len);
+        const avail = self.bytes.len - self.at;
+        const n = @min(want, avail);
+        defer self.at += n;
+        return self.bytes[self.at..][0..n];
+    }
+
+    fn dimension(self: *BudgetFuzzReader) u32 {
+        const presets = [_]u32{ 0, 1, 64, 1999, 2000, 2001, 4095, 4096, 4097, 7999, 8000, 8001, 8192, 8193, 65535 };
+        const tag = self.byte();
+        if (tag < 220) return presets[tag % presets.len];
+        return (@as(u32, self.u16Val()) << 1) | (tag & 1);
+    }
+
+    fn mediaType(self: *BudgetFuzzReader) []const u8 {
+        const presets = [_][]const u8{
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/svg+xml",
+            "application/octet-stream",
+            "",
+        };
+        const tag = self.byte();
+        if (tag < 224) return presets[tag % presets.len];
+        return self.slice(24);
+    }
+
+    fn imageLimits(self: *BudgetFuzzReader) image_data.ImageLimits {
+        return switch (self.below(8)) {
+            0 => .conservative,
+            1 => .{ .max_images = 600, .max_dimension_px = 8192, .cliff = .{ .max_full_res_images = 14, .max_dimension_px = 4096 } },
+            2 => .{ .max_images = 600 },
+            3 => .{ .max_images = 1500, .cliff = null },
+            4 => .{ .max_images = 3000, .cliff = null },
+            else => .{
+                .max_images = self.below(11),
+                .max_dimension_px = self.dimension(),
+                .cliff = if ((self.byte() & 1) == 0) null else .{
+                    .max_full_res_images = self.below(11),
+                    .max_dimension_px = self.dimension(),
+                },
+            },
+        };
+    }
+
+    fn learnedBytes(self: *BudgetFuzzReader) ?usize {
+        return switch (self.below(8)) {
+            0 => null,
+            1 => 0,
+            2 => 1,
+            3 => 128,
+            4 => default_max_request_bytes - 1,
+            5 => default_max_request_bytes,
+            6 => default_max_request_bytes + 4096,
+            else => std.math.maxInt(usize),
+        };
+    }
+
+    fn toolTextLimit(self: *BudgetFuzzReader) usize {
+        return switch (self.below(8)) {
+            0 => 0,
+            1 => 1,
+            2 => 16,
+            3 => 64,
+            4 => 256,
+            5 => 512,
+            6 => 4096,
+            else => std.math.maxInt(usize),
+        };
+    }
+};
+
+const MsgSnapshot = struct {
+    role: types.ChatRole,
+    content: ?[]const u8,
+    images_ptr: [*]const types.ImageAttachment,
+    images_len: usize,
+    has_memory: bool,
+    tool_images_ptr: ?[*]const types.ToolImage,
+    tool_images_len: usize,
+    handle: ?[]const u8,
+};
+
+fn expectBudgetOptSliceSame(a: ?[]const u8, b: ?[]const u8) !void {
+    if (a) |sa| {
+        const sb = b orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(sa.ptr, sb.ptr);
+        try std.testing.expectEqual(sa.len, sb.len);
+    } else {
+        try std.testing.expectEqual(@as(?[]const u8, null), b);
+    }
+}
+
+fn containsSizeLimit(s: ?[]const u8) bool {
+    const text = s orelse return false;
+    return std.mem.find(u8, text, "size limit") != null;
+}
+
+fn snapshotMessages(out: *[8]MsgSnapshot, messages: []const ChatMessage) void {
+    for (messages, 0..) |m, i| {
+        out[i] = .{
+            .role = m.role,
+            .content = m.content,
+            .images_ptr = m.images.ptr,
+            .images_len = m.images.len,
+            .has_memory = m.tool_result_memory != null,
+            .tool_images_ptr = if (m.tool_result_memory) |mem| mem.tool_images.ptr else null,
+            .tool_images_len = if (m.tool_result_memory) |mem| mem.tool_images.len else 0,
+            .handle = if (m.tool_result_memory) |mem| mem.tool_image_handle else null,
+        };
+    }
+}
+
+fn expectSnapshotsUnchanged(snaps: []const MsgSnapshot, messages: []const ChatMessage) !void {
+    try std.testing.expectEqual(snaps.len, messages.len);
+    for (snaps, messages) |s, m| {
+        try std.testing.expectEqual(s.role, m.role);
+        try expectBudgetOptSliceSame(s.content, m.content);
+        try std.testing.expectEqual(s.images_ptr, m.images.ptr);
+        try std.testing.expectEqual(s.images_len, m.images.len);
+        try std.testing.expectEqual(s.has_memory, m.tool_result_memory != null);
+        if (m.tool_result_memory) |mem| {
+            try std.testing.expectEqual(s.tool_images_ptr.?, mem.tool_images.ptr);
+            try std.testing.expectEqual(s.tool_images_len, mem.tool_images.len);
+            try expectBudgetOptSliceSame(s.handle, mem.tool_image_handle);
+        }
+    }
+}
+
+fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [project_native_images_buffer_bytes]u8 = undefined;
+    var reader = BudgetFuzzReader{ .bytes = input_buf[0..@intCast(smith.slice(&input_buf))] };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const provider_limits = reader.imageLimits();
+    const learned_bytes = reader.learnedBytes();
+    const tool_text_limit = reader.toolTextLimit();
+    const cut_hint = reader.byte();
+    const route_flags = reader.byte();
+    const msg_count = reader.below(9);
+
+    const roles = [_]types.ChatRole{ .system, .user, .assistant, .tool };
+    var msgs_buf: [8]ChatMessage = undefined;
+    var msg_has_size_limit_input: [8]bool = @splat(false);
+
+    for (0..msg_count) |mi| {
+        const role = roles[reader.below(roles.len)];
+        const att_count = reader.below(7);
+        const attachments = try arena.alloc(types.ImageAttachment, att_count);
+        for (attachments) |*att| {
+            const id = reader.u16Val();
+            const mt = try arena.dupe(u8, reader.mediaType());
+            const kind = reader.below(4);
+            var inline_data: ?[]u8 = null;
+            var blob_path: ?[]u8 = null;
+            var snapshot_path: ?[]u8 = null;
+            if (kind == 0) {
+                const raw = image_data.testPngHeader(reader.dimension(), reader.dimension());
+                inline_data = try arena.dupe(u8, &raw);
+            } else if (kind == 1) {
+                const raw = image_data.testJpeg(@intCast(@min(reader.dimension(), std.math.maxInt(u16))), @intCast(@min(reader.dimension(), std.math.maxInt(u16))));
+                inline_data = try arena.dupe(u8, &raw);
+            } else if (kind == 2) {
+                inline_data = try arena.dupe(u8, reader.slice(32));
+            }
+            const path_mode = reader.below(4);
+            if (inline_data != null) {
+                // With inline_data present, attachmentDimensions never touches the filesystem,
+                // so blob_path exercises arbitrary savedPath() strings hermetically.
+                if (path_mode == 1) {
+                    blob_path = try arena.dupe(u8, reader.slice(32));
+                } else if (path_mode == 2) {
+                    blob_path = try arena.dupe(u8, "/tmp/img \"a\" \\b.bin");
+                }
+            } else {
+                // Keep paths relative so openSnapshotFileNoFollow rejects them without syscalls.
+                if (path_mode == 1) {
+                    blob_path = try std.mem.concat(arena, u8, &.{ "rel/", reader.slice(16) });
+                } else if (path_mode == 2) {
+                    snapshot_path = try std.mem.concat(arena, u8, &.{ "rel/", reader.slice(16) });
+                }
+            }
+            const sha = if ((reader.byte() & 3) == 0) try arena.dupe(u8, reader.slice(8)) else null;
+            const src_ref = if ((reader.byte() & 7) == 0) try arena.dupe(u8, reader.slice(16)) else null;
+            const display_path = try arena.dupe(u8, "/tmp/u.bin");
+            att.* = .{
+                .id = id,
+                .path = display_path,
+                .media_type = mt,
+                .snapshot_path = snapshot_path,
+                .snapshot_sha256 = sha,
+                .inline_data = inline_data,
+                .source_ref = src_ref,
+                .blob_path = blob_path,
+            };
+            if (containsSizeLimit(mt) or containsSizeLimit(att.savedPath()) or containsSizeLimit(src_ref)) {
+                msg_has_size_limit_input[mi] = true;
+            }
+        }
+
+        var mem: ?types.ToolResultMemory = null;
+        if ((reader.byte() & 1) == 1) {
+            const ti_count = reader.below(7);
+            const tool_images = try arena.alloc(types.ToolImage, ti_count);
+            for (tool_images) |*ti| {
+                const mt = try arena.dupe(u8, reader.mediaType());
+                const kind = reader.below(4);
+                const data: []u8 = switch (kind) {
+                    0 => blk: {
+                        const raw = image_data.testPngHeader(reader.dimension(), reader.dimension());
+                        const enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+                        _ = std.base64.standard.Encoder.encode(enc, &raw);
+                        break :blk enc;
+                    },
+                    1 => blk: {
+                        const raw = image_data.testJpeg(@intCast(@min(reader.dimension(), std.math.maxInt(u16))), @intCast(@min(reader.dimension(), std.math.maxInt(u16))));
+                        const enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+                        _ = std.base64.standard.Encoder.encode(enc, &raw);
+                        break :blk enc;
+                    },
+                    2 => try arena.dupe(u8, reader.slice(32)),
+                    else => try arena.dupe(u8, ""),
+                };
+                const src_ref = if ((reader.byte() & 7) == 0) try arena.dupe(u8, reader.slice(16)) else null;
+                ti.* = .{ .data = data, .mime_type = mt, .source_ref = src_ref };
+                if (containsSizeLimit(mt) or containsSizeLimit(src_ref)) {
+                    msg_has_size_limit_input[mi] = true;
+                }
+            }
+            const handle: ?[]const u8 = switch (reader.below(3)) {
+                0 => null,
+                1 => try arena.dupe(u8, reader.slice(24)),
+                else => try arena.dupe(u8, "image-result-fuzz"),
+            };
+            if (containsSizeLimit(handle)) msg_has_size_limit_input[mi] = true;
+            mem = .{ .tool_images = tool_images, .tool_image_handle = handle };
+        }
+
+        const content: ?[]const u8 = switch (reader.below(4)) {
+            0 => null,
+            1 => try arena.dupe(u8, ""),
+            2 => try arena.dupe(u8, reader.slice(32)),
+            else => if (attachments.len > 0 and attachments[0].savedPath() != null)
+                attachments[0].savedPath().?
+            else if (mem != null and mem.?.tool_image_handle != null)
+                mem.?.tool_image_handle.?
+            else
+                try arena.dupe(u8, "body"),
+        };
+        if (containsSizeLimit(content)) msg_has_size_limit_input[mi] = true;
+
+        msgs_buf[mi] = .{
+            .role = role,
+            .content = content,
+            .images = attachments,
+            .tool_result_memory = mem,
+        };
+    }
+
+    const messages = msgs_buf[0..msg_count];
+    var snaps: [8]MsgSnapshot = undefined;
+    snapshotMessages(&snaps, messages);
+
+    const total_before = image_data.countRequestImages(messages);
+    var cache: image_attachments.AttachmentDimensionCache = .empty;
+    defer cache.deinit(arena);
+
+    const proj = try projectNativeImages(arena, arena, &cache, messages, provider_limits, learned_bytes, tool_text_limit);
+    try expectSnapshotsUnchanged(snaps[0..msg_count], messages);
+    try std.testing.expectEqual(messages.len, proj.messages.len);
+
+    const total_after = image_data.countRequestImages(proj.messages);
+    try std.testing.expect(total_after <= total_before);
+    try std.testing.expectEqual(total_before - total_after, proj.absolute_withheld + proj.prebuild_withheld + proj.cliff_withheld);
+    try std.testing.expect(total_after <= provider_limits.max_images);
+    if (provider_limits.max_images == 0) try std.testing.expectEqual(@as(usize, 0), total_after);
+    try std.testing.expectEqual(proj.prebuild_withheld + total_after, proj.block_sizes.len);
+
+    for (proj.messages) |m| {
+        for (m.images) |att| {
+            const dims = (try image_attachments.attachmentDimensions(arena, &cache, att)) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(!dims.exceeds(provider_limits.max_dimension_px));
+            try std.testing.expect(image_attachments.attachmentFitsEncodedLimit(att));
+            try std.testing.expect(image_data.supportedMediaType(att.media_type));
+        }
+        if (m.tool_result_memory) |mem| {
+            for (mem.tool_images) |ti| {
+                try std.testing.expect(execution_memory.requestToolImageFits(ti, provider_limits.max_dimension_px));
+            }
+        }
+    }
+
+    if (provider_limits.cliff) |c| {
+        const pre_cliff_count = total_before - proj.absolute_withheld - proj.prebuild_withheld;
+        try std.testing.expectEqual(proj.cliff_withheld, pre_cliff_count - total_after);
+        if (proj.cliff_withheld > 0) {
+            try std.testing.expect(total_after >= c.max_full_res_images);
+        }
+        if (total_after > c.max_full_res_images) {
+            for (proj.messages) |m| {
+                for (m.images) |att| {
+                    const dims = (try image_attachments.attachmentDimensions(arena, &cache, att)) orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(!dims.exceeds(c.max_dimension_px));
+                }
+                if (m.tool_result_memory) |mem| {
+                    for (mem.tool_images) |ti| {
+                        try std.testing.expect(execution_memory.requestToolImageFits(ti, c.max_dimension_px));
+                    }
+                }
+            }
+        }
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), proj.cliff_withheld);
+    }
+
+    if (proj.prebuild_withheld > 0 and !proj.prebuild_for_bytes) {
+        for (proj.messages, 0..) |m, mi| {
+            if (!msg_has_size_limit_input[mi]) {
+                if (m.content) |text| {
+                    try std.testing.expect(std.mem.find(u8, text, "size limit") == null);
+                }
+            }
+        }
+    }
+
+    const req_limits = Limits{
+        .max_request_bytes = largestRequestBytes(learned_bytes),
+        .max_images = provider_limits.max_images,
+    };
+    const cut = cut_hint % (proj.block_sizes.len + 1);
+    const bc = blockCut(proj.block_sizes, cut, req_limits);
+    try std.testing.expect(bc >= cut and bc <= proj.block_sizes.len);
+    if (cut == 0) try std.testing.expectEqual(@as(usize, 0), bc);
+    if (bc > proj.prebuild_withheld) {
+        const extra_drop = bc - proj.prebuild_withheld;
+        const held = try withhold(arena, proj.messages, extra_drop, if (proj.prebuild_for_bytes) .size else .count, tool_text_limit);
+        try std.testing.expectEqual(total_after - extra_drop, image_data.countRequestImages(held.messages));
+        try expectSnapshotsUnchanged(snaps[0..msg_count], messages);
+    }
+
+    var refusals: ImageRefusals = .{};
+    defer refusals.clear(std.testing.allocator);
+    const keys = try imageKeys(arena, proj.messages);
+    const route: []const u8 = switch (route_flags & 3) {
+        0 => "",
+        1 => "gateway/anthropic/claude-opus-4.6",
+        2 => reader.slice(32),
+        else => text_utils.repeat("r", model_provider.max_route_key_bytes + 4),
+    };
+    try refusals.noteAccepted(std.testing.allocator, route, keys);
+    try std.testing.expect(refusals.accepted.items.len <= 3600);
+    if ((route_flags & 0x3f) == 0x3f) {
+        const over = @min(fuzz_overflow_keys.len, ImageRefusals.max_accepted_images + (reader.byte() % 17));
+        try refusals.noteAccepted(std.testing.allocator, "google/gemini", fuzz_overflow_keys[0..over]);
+        try std.testing.expect(refusals.accepted.items.len <= 3600);
+    }
+    try refusals.noteAccepted(std.testing.allocator, "other/route", keys);
+    try std.testing.expect(refusals.accepted.items.len <= 3600);
+}
+
+test "projectNativeImages keeps dimension, count, cliff, and block_sizes laws on fuzzed messages" {
+    try std.testing.fuzz({}, fuzzProjectNativeImages, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x00\x06\x02\x01\x03\x01\x01\x00\x01\x00\x02\x03\x01\x05hello\x00\x00\x01\x02\x00\x02\x00\x02\x02",
+            "\x05\x00\x04\x03\x02\x02\x01\x05\x00\x00\x01\x02\x05\x01\x00\x01\x00\x00\x02\x01\x00\x00\x03\x01",
+            "\x01\x07\x07\x01\x3f\x01\x03\x00\x01\x04\x00\x09\x09\x00\x01\x02\x00\x00\x01\x00\x02\x02\x00\x00",
+        }) ++ @import("fuzz_corpus").project_native_images.*),
+    });
+}
+
+test "every saved input of the project_native_images fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").project_native_images, project_native_images_buffer_bytes);
+}
+
+fn fuzzContentContainsPath(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [content_contains_path_buffer_bytes]u8 = undefined;
+    const bytes = input_buf[0..@intCast(smith.slice(&input_buf))];
+    const content, const path = if (bytes.len == 0)
+        .{ @as([]const u8, ""), @as([]const u8, "") }
+    else blk: {
+        const rest = bytes[1..];
+        const split = bytes[0] % (rest.len + 1);
+        break :blk .{ rest[0..split], rest[split..] };
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const actual = try contentContainsPath(arena, content, path);
+    var quoted: std.Io.Writer.Allocating = .init(arena);
+    text_utils.writeJsonCompact(path, &quoted.writer) catch return error.OutOfMemory;
+    const expected = std.mem.find(u8, content, path) != null or std.mem.find(u8, content, quoted.written()) != null;
+    try std.testing.expectEqual(expected, actual);
+}
+
+test "contentContainsPath matches plain and JSON-quoted search on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzContentContainsPath, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x0b/tmp/a.png /tmp/a.png",
+            "\x0e\"a\\\"b\\\\c\\n\"\x00a\"b\\c\n",
+            "\x04\xff\xfe\x7f\x00\xff\xfe",
+        }) ++ @import("fuzz_corpus").content_contains_path.*),
+    });
+}
+
+test "every saved input of the content_contains_path fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").content_contains_path, content_contains_path_buffer_bytes);
+}
