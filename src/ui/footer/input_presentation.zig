@@ -951,7 +951,7 @@ fn composeHintLayoutRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, layo
 }
 
 fn isMenuHintKey(word: []const u8) bool {
-    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n", "y", "pgup", "pgdn" };
+    const keys = [_][]const u8{ "↑↓", "←→", "tab", "enter", "esc", "ctrl+r", "delete", "f", "n", "y", "pgup", "pgdn", "1–2", "1–3", "wheel" };
     for (keys) |key| if (std.mem.eql(u8, key, word)) return true;
     return false;
 }

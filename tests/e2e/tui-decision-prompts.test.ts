@@ -4903,9 +4903,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const pane = await waitForPaneState(
         ctx.session,
         "approval narrow hint",
-        (value) => value.includes("enter confirm    esc cancel"),
+        (value) => value.includes("enter confirm  esc cancel"),
       );
-      expect(pane).toContain("1–3 choose now    enter confirm    esc cancel");
+      expect(pane).toContain("1–3 choose now  enter confirm  esc cancel");
 
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("approval narrow hint handled", TIMEOUT);
