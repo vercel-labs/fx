@@ -463,11 +463,11 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
           const line = waitLineOf(mainPane);
 
           await showAgentByFilter(session, "worker");
-          const workerPane = await session.waitForPane((pane) => /Gateway error · retrying in \d+s/.test(pane), 15_000);
+          const workerPane = await session.waitForPane((pane) => /Gateway error · in \d+s/.test(pane), 15_000);
 
           expect(proxy.tried).toEqual([]);
           expect(workerCalls).toBe(1);
-          expect(workerPane).toMatch(/Gateway error · retrying in \d+s/);
+          expect(workerPane).toMatch(/Gateway error · in \d+s/);
           expect(mainPane).not.toContain(SECRET_503_TOK);
           expect(mainEscapes).not.toContain(SECRET_503_TOK);
           expect(mainEscapes).not.toContain("\u001b[31m");
@@ -544,7 +544,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
             await session.waitForPane((p) => sentRow("worker").test(p), 30_000);
             // Wait for worker's own screen countdown so the TUI runtime has processed the waiting recovery event.
             await showAgentByFilter(session, "worker");
-            await session.waitForPane((p) => /Gateway error · retrying in \d+s/.test(p), 15_000);
+            await session.waitForPane((p) => /Gateway error · in \d+s/.test(p), 15_000);
             resolveWorkerWaiting();
 
             await showAgentByFilter(session, "main");
@@ -936,7 +936,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
             await session.waitForReplyAndTurnEnd("MAIN_READY_B65B", 30_000);
             await session.waitForComposer(15_000);
             await session.sendText(`${MAIN_SENTINEL} TRIGGER_MAIN_503`);
-            await session.waitForPane((p) => /Gateway error · retrying in \d+s/.test(p), 15_000);
+            await session.waitForPane((p) => /Gateway error · in \d+s/.test(p), 15_000);
 
             await openAgentList(session);
             const list = await session
@@ -1081,7 +1081,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
 
           // Switch to worker's screen during attempt 2's 10s backoff; single Esc only arms interrupt.
           await showAgentByFilter(session, "worker");
-          await session.waitForPane((p) => /Gateway error · retrying in \d+s \(try 3\)/.test(p), 10_000);
+          await session.waitForPane((p) => /Gateway error · in \d+s \(try 3\)/.test(p), 10_000);
           await session.sendKeys("Escape");
           await session.waitForText("esc again to interrupt", 10_000);
 
@@ -1134,7 +1134,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
             await session.waitForPane((p) => sentRow("runner").test(p), 30_000);
 
             await showAgentByFilter(session, "runner");
-            const runnerPane = await session.waitForPane((p) => p.includes("Waiting for safety review · retrying in"), 20_000);
+            const runnerPane = await session.waitForPane((p) => p.includes("Waiting for safety review · in "), 20_000);
             resolveReview();
 
             await showAgentByFilter(session, "main");
@@ -1147,7 +1147,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
             const runnerRow = agentRowLine(agentsPane, "runner");
 
             expect(proxy.tried).toEqual([]);
-            expect(runnerPane).toContain("Waiting for safety review · retrying in");
+            expect(runnerPane).toContain("Waiting for safety review · in ");
             expect(mainWait).toContain("waiting on 1 subagent");
             expect(mainWait).not.toMatch(/retrying/i);
             expect(mainFooter).toContain("main \u2193");

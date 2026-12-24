@@ -3112,11 +3112,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 if (child.agent.role != .subagent or child == app.agent_on_screen or viewShows(app, child)) continue;
                 if (stateOf(app, child) != .retrying) continue;
-                const cause = if (liveRecoveryOf(app, child, .live)) |rec| switch (rec) {
-                    .retrying => |c| c,
-                    .need_user => types.SafeCause{},
-                } else types.SafeCause{};
-                summary.add(cause);
+                summary.add(retryingCauseOf(app, child));
             }
             return .{ .count = summary.count, .cause = summary.format(&app.instances.retrying_note_buf) };
         }
@@ -3325,13 +3321,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 if (!ownSubagentWorking(app, screen, child)) continue;
                 subagent_count += 1;
-                if (stateOf(app, child) == .retrying) {
-                    const cause = if (liveRecoveryOf(app, child, .live)) |rec| switch (rec) {
-                        .retrying => |c| c,
-                        .need_user => types.SafeCause{},
-                    } else types.SafeCause{};
-                    retrying.add(cause);
-                }
+                if (stateOf(app, child) == .retrying) retrying.add(retryingCauseOf(app, child));
             }
             if (subagent_count == 0 and monitor_act.count == 0) return background;
             const now_ms = io_mod.milliTimestamp();
@@ -4753,6 +4743,13 @@ pub fn Runtime(comptime App: type) type {
                 return app.shell.worker_status_state().liveRecovery();
             }
             return screenOf(app, target).transcript.notebook.worker_status.liveRecovery();
+        }
+
+        fn retryingCauseOf(app: *App, child: *ChildAgent) types.SafeCause {
+            return if (liveRecoveryOf(app, child, .live)) |rec| switch (rec) {
+                .retrying => |cause| cause,
+                .need_user => .{},
+            } else .{};
         }
 
         /// Whether agent `target`'s status row, null for the first instance,
