@@ -1327,7 +1327,7 @@ test "crash panic computeElfImageRangeFromPhdrs computes base and extent for rel
         computeElfImageRangeFromPhdrs(@ptrCast(&fixed_with_phdr), 0x100_0040, stride, fixed_with_phdr.len, null),
     );
 
-    // Non-Linux ELF keeps the linker-provided base even without PT_PHDR.
+    // 4. Non-Linux ELF keeps the linker-provided base even without PT_PHDR.
     const no_phdr = [_]Phdr{
         testPhdr(.LOAD, r_flags, 0, 0x40_0000, 0x1000),
         testPhdr(.LOAD, rx_flags, 0x1000, 0x40_1000, 0x6000),
@@ -1341,7 +1341,7 @@ test "crash panic computeElfImageRangeFromPhdrs computes base and extent for rel
         computeElfImageRangeFromPhdrs(@ptrCast(&no_phdr), 0x40_0040, stride, no_phdr.len, null),
     );
 
-    // Larger entry stride and multiple executable LOAD segments.
+    // 5. Larger entry stride and multiple executable LOAD segments.
     const padded_stride = stride + 8;
     var padded_buf: [3 * padded_stride]u8 = @splat(0);
     const padded_entries = [_]Phdr{
@@ -1357,7 +1357,7 @@ test "crash panic computeElfImageRangeFromPhdrs computes base and extent for rel
         computeElfImageRangeFromPhdrs(&padded_buf, 0x2000_0040, padded_stride, padded_entries.len, null),
     );
 
-    // 7. Invalid or incomplete headers return null safely.
+    // 6. Invalid or incomplete headers return null safely.
     try std.testing.expectEqual(@as(?ImageRange, null), computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), pie_bias + 0x40, stride - 1, pie_phdrs.len, null));
     try std.testing.expectEqual(@as(?ImageRange, null), computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), pie_bias + 0x40, stride, 0, null));
     try std.testing.expectEqual(@as(?ImageRange, null), computeElfImageRangeFromPhdrs(@ptrCast(&pie_phdrs), 0x10, stride, pie_phdrs.len, null));
