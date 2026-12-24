@@ -4496,8 +4496,9 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
           const { text } = await runSlashNotice(session, cmd);
           assertPlainWordError(
             text,
-            "fx can't keep it private to you on this file system",
+            "other users can change it or its folder; restart fx to repair it",
           );
+          expect(text).not.toContain("on this file system");
           expect(text).not.toContain("echo loose*");
           expect(statSync(fx.profile).mode & 0o022).toBe(0);
           expect(statSync(fx.settingsPath).mode & 0o022).not.toBe(0);
@@ -4510,8 +4511,9 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
           const { text } = await runSlashNotice(session, cmd);
           assertPlainWordError(
             text,
-            "fx can't keep it private to you on this file system",
+            "other users can change it or its folder; restart fx to repair it",
           );
+          expect(text).not.toContain("on this file system");
           expect(text).not.toContain("echo loose*");
           // Check before /quit, because shutdown clamps the profile folder mode.
           expect(statSync(fx.profile).mode & 0o022).not.toBe(0);

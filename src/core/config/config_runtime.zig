@@ -1570,11 +1570,12 @@ const ProfilePermissionSnapshot = struct {
 pub const ProfilePermissionLoad = union(enum) {
     ok: ProfilePermissionSnapshot,
     rejected: ConfigDiagnosticCause,
+    writable_by_others,
 
     pub fn deinit(self: *ProfilePermissionLoad, alloc: Allocator) void {
         switch (self.*) {
             .ok => |*snapshot| snapshot.deinit(alloc),
-            .rejected => {},
+            .rejected, .writable_by_others => {},
         }
         self.* = undefined;
     }
@@ -1587,6 +1588,16 @@ fn reject(cause: ConfigDiagnosticCause) ProfilePermissionLoad {
 
 fn profileStoreErrorCause(err: anyerror) ConfigDiagnosticCause {
     return if (err == error.StreamTooLong) .settings_too_large else diagnosticCauseForUserStoreError(err);
+}
+
+fn profileStoreFailure(err: anyerror) Allocator.Error!ProfilePermissionLoad {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Non-tightening .read_only opens only return this error at settings_store.zig:529,911
+        // when group or other write bits are set.
+        error.PrivateStatePermissionsUnsupported => .writable_by_others,
+        else => reject(profileStoreErrorCause(err)),
+    };
 }
 
 /// Parses profile `settings.json` bytes into owned permission rules without touching disk or `.fx.json`.
@@ -1643,11 +1654,11 @@ pub fn parseProfilePermissions(alloc: Allocator, bytes: []const u8, workspace_ro
 pub fn loadProfilePermissionsReadOnly(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8, default_provider: DefaultProvider) Allocator.Error!ProfilePermissionLoad {
     const home = home_dir orelse return .{ .ok = .{} };
     var store = settings_store.Store.initFromHome(alloc, home, .read_only) catch |err| {
-        return if (err == error.OutOfMemory) error.OutOfMemory else reject(profileStoreErrorCause(err));
+        return profileStoreFailure(err);
     };
     defer store.deinit(alloc);
     var primary = store.loadPrimary(alloc) catch |err| {
-        return if (err == error.OutOfMemory) error.OutOfMemory else reject(profileStoreErrorCause(err));
+        return profileStoreFailure(err);
     };
     defer primary.deinit(alloc);
     return switch (primary) {
@@ -7469,9 +7480,32 @@ test "loadProfilePermissionsReadOnly refuses loose permissions while loadMergedS
 
     var ro = try loadProfilePermissionsReadOnly(alloc, home_root, workspace_root, .resolve);
     defer ro.deinit(alloc);
-    try std.testing.expectEqual(ConfigDiagnosticCause.private_state_permissions_unsupported, ro.rejected);
+    try std.testing.expect(ro == .writable_by_others);
     try std.testing.expectEqual(mode_before, (try tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777);
 
+    try tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o600), .{});
+    try tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o775), .{});
+    const dir_mode_before = (try tmp.dir.statFile(io, "home/.fx", .{})).permissions.toMode() & 0o777;
+    if (dir_mode_before & 0o022 == 0) return error.SkipZigTest;
+    var ro_dir = try loadProfilePermissionsReadOnly(alloc, home_root, workspace_root, .resolve);
+    defer ro_dir.deinit(alloc);
+    try std.testing.expect(ro_dir == .writable_by_others);
+    try std.testing.expectEqual(dir_mode_before, (try tmp.dir.statFile(io, "home/.fx", .{})).permissions.toMode() & 0o777);
+
+    try std.testing.expectEqual(
+        ConfigDiagnosticCause.private_state_permissions_unsupported,
+        profileStoreErrorCause(error.PrivateStatePermissionsUnsupported),
+    );
+    var diag_line: std.Io.Writer.Allocating = .init(alloc);
+    defer diag_line.deinit();
+    try writeDiagnosticLine(&diag_line.writer, .{ .layer = .user, .cause = .private_state_permissions_unsupported });
+    try std.testing.expectEqualStrings(
+        "~/.fx/settings.json is ignored: fx can't keep it private to you on this file system",
+        diag_line.written(),
+    );
+
+    try tmp.dir.setFilePermissions(io, "home/.fx", .fromMode(0o700), .{});
+    try tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o664), .{});
     var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
     defer detailed.deinit(alloc);
     const mode_after = (try tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;

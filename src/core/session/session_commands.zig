@@ -1589,7 +1589,7 @@ pub fn Commands(comptime App: type) type {
                     defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
                     break :blk !snap.effective.eql(app.permission_engine.rules);
                 },
-                .rejected => false,
+                .rejected, .writable_by_others => false,
             };
             const notice = try renderAllowlistStatus(app.alloc, view, &loaded, has_drift);
             defer app.alloc.free(notice.body);
@@ -2282,6 +2282,10 @@ fn renderAllowlistStatus(alloc: std.mem.Allocator, view: AllowlistView, loaded: 
         .rejected => |cause| {
             try config_runtime.writeDiagnosticLine(&out.writer, .{ .layer = .user, .cause = cause });
             const body = try out.toOwnedSlice();
+            return .{ .tone = .@"error", .body = body };
+        },
+        .writable_by_others => {
+            const body = try fmt_rt.allocPrint(alloc, "{s} is ignored: other users can change it or its folder; restart fx to repair it", .{config_runtime.diagnosticFile(.user)});
             return .{ .tone = .@"error", .body = body };
         },
         .ok => |snap| {
@@ -5619,7 +5623,8 @@ test "allowlist view refuses loose permissions without stripping write bits" {
 
     fx.app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
-    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "private to you");
+    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "other users can change it or its folder; restart fx to repair it");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "file system") == null);
     const file_mode_after = (try fx.tmp.dir.statFile(io, "home/.fx/settings.json", .{})).permissions.toMode() & 0o777;
     try std.testing.expectEqual(file_mode_before, file_mode_after);
     try expectBaselineRules(&fx.app);
@@ -5631,10 +5636,47 @@ test "allowlist view refuses loose permissions without stripping write bits" {
 
     fx.app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
-    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "private to you");
+    try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "other users can change it or its folder; restart fx to repair it");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "file system") == null);
     const dir_mode_after = (try fx.tmp.dir.statFile(io, "home/.fx", .{})).permissions.toMode() & 0o777;
     try std.testing.expectEqual(dir_mode_before, dir_mode_after);
     try expectBaselineRules(&fx.app);
+}
+
+test "allowlist status render distinguishes unsupported file system permissions and honors FX_HOME" {
+    const alloc = std.testing.allocator;
+    const unsupported: config_runtime.ProfilePermissionLoad = .{ .rejected = .private_state_permissions_unsupported };
+    const writable: config_runtime.ProfilePermissionLoad = .writable_by_others;
+
+    for ([_]AllowlistView{ .effective, .local, .user }) |view| {
+        const notice = try renderAllowlistStatus(alloc, view, &unsupported, false);
+        defer alloc.free(notice.body);
+        try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
+        try std.testing.expectEqualStrings(
+            "~/.fx/settings.json is ignored: fx can't keep it private to you on this file system",
+            notice.body,
+        );
+    }
+
+    try profile_paths.useFxHome("/Users/example/custom-fx", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    for ([_]AllowlistView{ .effective, .local, .user }) |view| {
+        const notice = try renderAllowlistStatus(alloc, view, &unsupported, false);
+        defer alloc.free(notice.body);
+        try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
+        try std.testing.expectEqualStrings(
+            "$FX_HOME/settings.json is ignored: fx can't keep it private to you on this file system",
+            notice.body,
+        );
+
+        const loose_notice = try renderAllowlistStatus(alloc, view, &writable, false);
+        defer alloc.free(loose_notice.body);
+        try std.testing.expectEqual(types.NoticeTone.@"error", loose_notice.tone);
+        try std.testing.expectEqualStrings(
+            "$FX_HOME/settings.json is ignored: other users can change it or its folder; restart fx to repair it",
+            loose_notice.body,
+        );
+    }
 }
 
 test "allowlist view emits drift line only when saved effective rules differ" {
@@ -5751,13 +5793,13 @@ fn fuzzAllowlistViewSettings(_: void, smith: *std.testing.Smith) !void {
     defer loaded.deinit(alloc);
     const has_drift = switch (loaded) {
         .ok => |snap| !snap.effective.eql(active),
-        .rejected => false,
+        .rejected, .writable_by_others => false,
     };
     for ([_]AllowlistView{ .effective, .local, .user }) |view| {
         const notice = try renderAllowlistStatus(alloc, view, &loaded, has_drift);
         defer alloc.free(notice.body);
         switch (loaded) {
-            .rejected => {
+            .rejected, .writable_by_others => {
                 try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
                 try std.testing.expect(std.mem.find(u8, notice.body, "settings.json") != null);
                 try std.testing.expect(std.mem.find(u8, notice.body, "(none)") == null);
