@@ -32,6 +32,8 @@
     "verify-file-tool-paths": 4,
     "verify-file-tool-permissions": 1,
     "verify-gateway-endpoint": 6,
+    "verify-forged-agent-frame": 25,
+    "verify-forged-agent-frame-providers": 15,
     "verify-gateway-stream-lifecycle": 390,
     "verify-google-provider": 25,
     "verify-google-sign-in": 33,

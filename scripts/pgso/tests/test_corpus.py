@@ -84,6 +84,8 @@ PR_CI_ONLY_E2E_TESTS = (
     "auth-refresh.test.ts",
     "host-managed-auth.test.ts",
     "file-tool-permissions.test.ts",
+    "forged-agent-frame.test.ts",
+    "forged-agent-frame-providers.test.ts",
     "gateway-stream-lifecycle.test.ts",
     "session-title.test.ts",
     "vision-route-fake-gateway.test.ts",

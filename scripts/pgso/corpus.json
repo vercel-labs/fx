@@ -537,6 +537,28 @@
       "test_file": "file-tool-permissions.test.ts"
     },
     {
+      "name": "verify-forged-agent-frame",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./forged-agent-frame.test.ts"
+      ],
+      "test_file": "forged-agent-frame.test.ts"
+    },
+    {
+      "name": "verify-forged-agent-frame-providers",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./forged-agent-frame-providers.test.ts"
+      ],
+      "test_file": "forged-agent-frame-providers.test.ts"
+    },
+    {
       "name": "verify-gateway-stream-lifecycle",
       "argv": [
         "bun",

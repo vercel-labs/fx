@@ -18,6 +18,8 @@
   { "file": "poisoned-repository.test.ts", "weight": 2 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
   { "file": "gateway-endpoint.test.ts", "weight": 6 },
+  { "file": "forged-agent-frame.test.ts", "weight": 25 },
+  { "file": "forged-agent-frame-providers.test.ts", "weight": 15 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 639 },
   { "file": "google-provider.test.ts", "weight": 20 },
   { "file": "google-sign-in.test.ts", "weight": 49 },
