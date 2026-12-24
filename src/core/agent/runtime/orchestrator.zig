@@ -887,6 +887,9 @@ fn append_pending_steering_after_assistant(
     const guidance_kind = classifySteeringGuidance(guidance);
     if (guidance_kind == .none) return .none;
 
+    if (boundary_kind == .cancelled) {
+        _ = try materializeRecordedSearches(arena, within_turn_suffix, finalization, "");
+    }
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
     // copied: a caller may pass the step's streamed text, which the step frees
@@ -914,6 +917,31 @@ fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: [
     };
 }
 
+/// Appends unrepresented completed provider-executed searches recorded for this
+/// turn before `partial_assistant` and steering guidance, returning the tail of
+/// `partial_assistant` not already placed on a search step (borrows
+/// `partial_assistant`).
+fn materializeRecordedSearches(
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    partial_assistant: []const u8,
+) ![]const u8 {
+    if (comptime build_options.libfx) return partial_assistant;
+    if (!finalization.hasRecordedSearches()) return partial_assistant;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer mem_utils.deinit_arena(scratch);
+    const existing = try runtime_execution_memory.buildExecutionMemory(scratch.allocator(), within_turn_suffix.items);
+    var added: types.ExecutionMemory = .{};
+    const folded = try finalization.foldRecordedSearches(arena, &added, existing);
+    if (folded.count == 0) return partial_assistant;
+    try session_runtime.appendExecutionMemoryChatMessages(arena, within_turn_suffix, added);
+    if (folded.consumed_prefix.len > 0 and std.mem.startsWith(u8, partial_assistant, folded.consumed_prefix)) {
+        return partial_assistant[folded.consumed_prefix.len..];
+    }
+    return partial_assistant;
+}
+
 fn append_immediate_steering_after_cancel(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -928,10 +956,11 @@ fn append_immediate_steering_after_cancel(
         .none, .handoff, .interrupt => return false,
     };
 
-    if (assistant_text.len > 0) {
+    const remaining_assistant = try materializeRecordedSearches(arena, within_turn_suffix, finalization, assistant_text);
+    if (remaining_assistant.len > 0) {
         try within_turn_suffix.append(arena, .{
             .role = .assistant,
-            .content = try arena.dupe(u8, assistant_text),
+            .content = try arena.dupe(u8, remaining_assistant),
         });
     }
     try append_steering_guidance(arena, within_turn_suffix, guidance);
@@ -1125,6 +1154,7 @@ const StepCancel = struct {
     /// text in this attempt or one cut off before it, and no answer the
     /// turn keeps for a stop.
     fn answeredNothing(self: *const StepCancel, stream_ctx: *const runtime_assistant_stream.StreamChunkContext) bool {
+        if (comptime !build_options.libfx) if (self.finalization.hasRecordedSearches()) return false;
         const wrote = stream_ctx.raw_text.items.len > 0 or stream_ctx.interruption_source_or("").len > 0 or self.stop_state.retained_candidate != null;
         return nothingAnsweredYet(self.step, self.within_turn_suffix.items, wrote, stream_ctx.saw_tool_start);
     }
@@ -1257,8 +1287,9 @@ const StepCancel = struct {
         try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         const partial_assistant = stream_ctx.interruption_source_or("");
-        if (partial_assistant.len > 0) {
-            try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, partial_assistant) });
+        const remaining_assistant = try materializeRecordedSearches(self.arena, self.within_turn_suffix, self.finalization, partial_assistant);
+        if (remaining_assistant.len > 0) {
+            try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, remaining_assistant) });
             try endReply(self.deps);
         }
         try append_steering_guidance(self.arena, self.within_turn_suffix, guidance);
@@ -3224,6 +3255,8 @@ fn agentShellWriteLeaseSessionId(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
+    // libfx's kernel never registers `.terminal` tools (`allowsNativeTools()` is false).
+    if (comptime build_options.libfx_kernel) return null;
     const tool = registry.lookup(call.name) orelse return null;
     if (tool.executor_kind != .terminal or
         !std.mem.eql(u8, tool.name, "shell")) return null;
@@ -3421,6 +3454,10 @@ fn repair_builtin_tool_calls(
     decode_ctx: tool_dispatch.DispatchContext,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
+    // libfx's kernel leaves out built-in tools (`builtin_tools == false`); host tools
+    // skip repair (`checksTool`), and `providerProjection(web_search)` has no path fields
+    // and accepts every JSON object through `host_tool_runtime.decode`.
+    if (comptime build_options.libfx_kernel) return source;
     if (!attempt_eligible) return source;
     var repaired: ?[]ToolCall = null;
     for (source, 0..) |call, index| {
@@ -7432,7 +7469,10 @@ fn appendTurnPiece(
     try append(deps.ctx, piece);
     // Every piece carries the prompt.
     finalization.prompt_unsaved = false;
-    if (deps.session_log_turns) finalization.turn_saved = true;
+    if (deps.session_log_turns) {
+        finalization.turn_saved = true;
+        if (comptime !build_options.libfx) finalization.noteEmittedAssistants(piece.saved_execution orelse piece.execution);
+    }
 }
 
 /// Every line the turn wrote reaches the disk before the next thing fx
@@ -7862,6 +7902,8 @@ fn yieldTurn(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     trace_ctx: TraceContext,
 ) bool {
+    // libfx's kernel never sets `yield_flag` or `mark_turn_yielded` (`src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return false;
     // The turn's start capture is saved first (D98), so the record and the
     // marker after it stay the turn's newest items (`interruptedRequest`).
     if (deps.start_workspace_capture) |capture| capture(deps.ctx, false, .settle);
@@ -7887,7 +7929,7 @@ fn yieldTurn(
 /// those builds leave the hold and its cancel out
 /// (`sdk/tests/package-size-ceilings.json`).
 inline fn holdForRestart(deps: *const AgentRuntimeDeps) AgentRuntimeDeps.RestartHoldEnd {
-    if (comptime host_target.is_wasm) return .stop;
+    if (comptime host_target.is_wasm or build_options.libfx) return .stop;
     const hold = deps.hold_for_restart orelse return .stop;
     return hold(deps.ctx);
 }
@@ -10374,14 +10416,23 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     // A crash can precede the reply's finish. The running record is only
     // a fallback: the finished step supersedes it by call ID (D28).
     if (comptime !build_options.libfx) {
-        if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
+        if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) record: {
             var saved = call;
             saved.provider_result = prepared.model_output;
             const text = stream.raw_text.items;
             const prefix = if (text.len > ctx.saved_search_text_len) text else null;
+            var prepared_search = ctx.finalization.prepareRecordedSearch(saved, prefix) catch |err| {
+                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+                break :record;
+            };
+            defer if (prepared_search) |*entry| entry.deinit(ctx.finalization.lease_allocator);
             if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
-                ctx.saved_search_text_len = text.len;
-                ctx.saved_running_search = true;
+                if (prepared_search) |*entry| {
+                    ctx.finalization.commitRecordedSearch(entry);
+                    prepared_search = null;
+                    ctx.saved_search_text_len = text.len;
+                    ctx.saved_running_search = true;
+                }
             } else |err| {
                 debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
             }
@@ -10936,6 +10987,8 @@ const PromptReturn = struct {
     /// whole when it can, or else as a copy, as `copy` allows. Returns what
     /// went back, now or earlier in the turn.
     fn giveBack(self: PromptReturn, job: QueuedPrompt, answered_nothing: bool, copy: Copy) Outcome {
+        // libfx's kernel has no composer and leaves `give_back_prompt`/`copy_prompt_back` null.
+        if (comptime build_options.libfx_kernel) return .kept;
         if (!answered_nothing) return if (self.finalization.given_back) .given_back else .kept;
         if (self.giveBackWhole(job)) return .given_back;
         return if (self.copyBack(job, copy)) .copied else .kept;
@@ -10945,6 +10998,7 @@ const PromptReturn = struct {
     /// (`givesPromptBack`). Returns whether it went back, now or earlier in
     /// the turn.
     fn giveBackWhole(self: PromptReturn, job: QueuedPrompt) bool {
+        if (comptime build_options.libfx_kernel) return false;
         if (self.finalization.given_back) return true;
         if (!givesPromptBack(job, self.origin)) return false;
         const give_back = self.deps.give_back_prompt orelse return false;
@@ -10962,6 +11016,7 @@ const PromptReturn = struct {
     /// Puts a copy of the person's prompt in the composer, as fx did before
     /// prompts went back whole. The text goes without its images.
     fn copyBack(self: PromptReturn, job: QueuedPrompt, copy: Copy) bool {
+        if (comptime build_options.libfx_kernel) return false;
         if (self.finalization.prompt_copied) return true;
         if (self.origin != .root or job.author != .user) return false;
         if (copy != .provider_switch and job.resumed.checkpoint != null) return false;
@@ -16204,6 +16259,7 @@ fn processQueuedPromptLoop(
                         if (comptime !build_options.libfx) {
                             if (step_saved_running_search) {
                                 try discardRunningCalls(deps, finalization, job, within_turn_suffix.items);
+                                finalization.clearRecordedSearches();
                                 provider_events.saved_running_search = false;
                                 step_saved_running_search = false;
                             }
