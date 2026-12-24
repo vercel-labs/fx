@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
@@ -394,7 +395,7 @@ fn numberStoredAnswers(arena: std.mem.Allocator, entries: []PriorToolResultEntry
     for (entries) |*entry| {
         if (entry.stored_answers) |*stored| {
             place += 1;
-            stored.read_handle = try arena.print("answers-{d}", .{place});
+            stored.read_handle = try fmt_rt.allocPrint(arena, "answers-{d}", .{place});
         }
     }
 }
@@ -1612,14 +1613,14 @@ const StoredReads = struct {
         self.bytes += end - start;
         try entry.shown.append(arena, text[start..end]);
         const shown = try text_utils.encodeTerminalSafe(arena, text[start..end], std.math.maxInt(usize));
-        return arena.print("<stored_answers handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}\n</stored_answers>", .{ entry.stored.read_handle, start + 1, end, text.len, shown.bytes });
+        return fmt_rt.allocPrint(arena, "<stored_answers handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}\n</stored_answers>", .{ entry.stored.read_handle, start + 1, end, text.len, shown.bytes });
     }
 
     /// Sends the text around each match of a literal query. A query marks
     /// no bytes sent: only ranges show the answers whole.
     fn readQuery(self: *StoredReads, arena: std.mem.Allocator, entry: *Entry, text: []const u8, query: []const u8, room: usize) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(arena);
-        try out.writer.print("<stored_answers_query handle=\"{s}\" total_bytes=\"{d}\">\n", .{ entry.stored.read_handle, text.len });
+        try fmt_rt.print(&out.writer, "<stored_answers_query handle=\"{s}\" total_bytes=\"{d}\">\n", .{ entry.stored.read_handle, text.len });
         var used: usize = 0;
         var matches: usize = 0;
         var from: usize = 0;
@@ -1635,7 +1636,7 @@ const StoredReads = struct {
             used += end - start;
             try entry.shown.append(arena, text[start..end]);
             const shown = try text_utils.encodeTerminalSafe(arena, text[start..end], std.math.maxInt(usize));
-            try out.writer.print("byte {d}: {s}\n", .{ at + 1, shown.bytes });
+            try fmt_rt.print(&out.writer, "byte {d}: {s}\n", .{ at + 1, shown.bytes });
             from = at + query.len;
         }
         if (matches == 0) {
@@ -2165,7 +2166,7 @@ fn renderPriorToolResult(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     var complete = true;
-    try out.writer.print(prior_result_label_prefix ++ "{d}].tool_call_id: ", .{index});
+    try fmt_rt.print(&out.writer, prior_result_label_prefix ++ "{d}].tool_call_id: ", .{index});
     try writeBoundedValue(
         &out.writer,
         alloc,
@@ -2173,7 +2174,7 @@ fn renderPriorToolResult(
         max_prior_tool_result_field_bytes,
         &complete,
     );
-    try out.writer.print("\nprior_tool_result[{d}].tool: ", .{index});
+    try fmt_rt.print(&out.writer, "\nprior_tool_result[{d}].tool: ", .{index});
     try writeBoundedValue(
         &out.writer,
         alloc,
@@ -2186,15 +2187,15 @@ fn renderPriorToolResult(
     if (entry.stored_answers) |stored| {
         // Only the preview is here; the reviewer reads the rest by handle.
         complete = false;
-        try out.writer.print("\n" ++ prior_result_label_prefix ++ "{d}].stored_answers_untrusted: ", .{index});
+        try fmt_rt.print(&out.writer, "\n" ++ prior_result_label_prefix ++ "{d}].stored_answers_untrusted: ", .{index});
         try writeBoundedValue(&out.writer, alloc, entry.content, max_prior_tool_result_content_bytes, &complete);
-        try out.writer.print("\n" ++ prior_result_label_prefix ++ "{d}].stored_answers_handle: ", .{index});
+        try fmt_rt.print(&out.writer, "\n" ++ prior_result_label_prefix ++ "{d}].stored_answers_handle: ", .{index});
         try writeBoundedValue(&out.writer, alloc, stored.read_handle, max_prior_tool_result_field_bytes, &complete);
-        try out.writer.print("\n" ++ prior_result_label_prefix ++ "{d}].stored_answers_bytes: {d}", .{ index, stored.bytes });
+        try fmt_rt.print(&out.writer, "\n" ++ prior_result_label_prefix ++ "{d}].stored_answers_bytes: {d}", .{ index, stored.bytes });
     } else if (try userAnswers(scratch.allocator(), entry)) |answered| {
         try writeAnsweredFields(&out.writer, scratch.allocator(), index, answered);
     } else {
-        try out.writer.print("\n" ++ prior_result_label_prefix ++ "{d}].content_untrusted: ", .{index});
+        try fmt_rt.print(&out.writer, "\n" ++ prior_result_label_prefix ++ "{d}].content_untrusted: ", .{index});
         try writeBoundedValue(
             &out.writer,
             alloc,
@@ -2232,7 +2233,7 @@ fn writeVerbatimAnsweredList(
     comptime label: []const u8,
     items: []const []const u8,
 ) !void {
-    try writer.print("\n" ++ prior_result_label_prefix ++ "{d}]." ++ label ++ ": [", .{index});
+    try fmt_rt.print(writer, "\n" ++ prior_result_label_prefix ++ "{d}]." ++ label ++ ": [", .{index});
     for (items, 0..) |item, position| {
         if (position > 0) try writer.writeByte(',');
         try writer.writeAll(item);
@@ -2316,7 +2317,7 @@ fn writeCommandEnvironment(
     environment: command_environment.Environment,
     action_complete: *bool,
 ) !void {
-    try writer.print("environment: {s}\n", .{@tagName(environment)});
+    try fmt_rt.print(writer, "environment: {s}\n", .{@tagName(environment)});
     const shell_path: []const u8, const startup: []const u8 = switch (environment) {
         .legacy, .workspace_clean => return,
         .user => |path| .{ path, "read first; aliases and functions defined in the user startup files apply and can change what the command runs" },
@@ -2328,7 +2329,7 @@ fn writeCommandEnvironment(
     } else {
         try writeBoundedField(writer, alloc, "shell", shell_path, max_shell_path_bytes, action_complete);
     }
-    try writer.print("startup_files: {s}\n", .{startup});
+    try fmt_rt.print(writer, "startup_files: {s}\n", .{startup});
 }
 
 fn serializeEvidence(
@@ -2361,7 +2362,7 @@ fn serializeEvidence(
     }
     for (request.targets) |target| {
         try checkBudget(deadline, cancel_flag);
-        try out.writer.print(target_label_prefix ++ "{s}]: ", .{target.role});
+        try fmt_rt.print(&out.writer, target_label_prefix ++ "{s}]: ", .{target.role});
         try writeBoundedValue(&out.writer, alloc, target.path, max_action_field_bytes, &action_complete);
         try out.writer.writeByte('\n');
     }
@@ -2393,12 +2394,12 @@ fn serializeEvidence(
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
             if (command.monitor_kind != .none) {
-                try out.writer.print("monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
+                try fmt_rt.print(&out.writer, "monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
                 if (command.monitor_every) |every| {
                     try writeBoundedField(&out.writer, alloc, "every", every, max_action_field_bytes, &action_complete);
                 }
                 const stop_conditions = if (command.monitor_until) |until|
-                    try alloc.print("until a line matches \"{s}\", or until stopped, ends, or 100 events", .{until})
+                    try fmt_rt.allocPrint(alloc, "until a line matches \"{s}\", or until stopped, ends, or 100 events", .{until})
                 else
                     try alloc.dupe(u8, "until stopped, ends, or 100 events");
                 defer alloc.free(stop_conditions);
@@ -2409,7 +2410,8 @@ fn serializeEvidence(
             try out.writer.writeAll("action: prepared_file_mutation\n");
             try writeBoundedField(&out.writer, alloc, "tool", file.tool_name, max_action_field_bytes, &action_complete);
             try writeBoundedField(&out.writer, alloc, "path", file.display_path, max_action_field_bytes, &action_complete);
-            try out.writer.print(
+            try fmt_rt.print(
+                &out.writer,
                 "preimage: {s}\nadditions: {d}\ndeletions: {d}\n",
                 .{ @tagName(file.preimage), file.additions, file.deletions },
             );
@@ -2425,7 +2427,7 @@ fn serializeEvidence(
                 defer viewport.deinit(alloc);
                 for (viewport.lines, 0..) |line, line_index| {
                     try checkBudget(deadline, cancel_flag);
-                    try out.writer.print(review_row_label_prefix ++ "{s}]: ", .{@tagName(line.op)});
+                    try fmt_rt.print(&out.writer, review_row_label_prefix ++ "{s}]: ", .{@tagName(line.op)});
                     try writeBoundedValue(&out.writer, alloc, line.text, max_review_evidence_bytes, &action_complete);
                     try out.writer.writeByte('\n');
                     if (out.written().len - review_start_bytes >
@@ -2433,7 +2435,8 @@ fn serializeEvidence(
                     {
                         action_complete = false;
                         const consumed_rows = start_row + line_index + 1;
-                        try out.writer.print(
+                        try fmt_rt.print(
+                            &out.writer,
                             "review_omitted_rows: {d}\n",
                             .{total_rows - consumed_rows},
                         );
@@ -2670,7 +2673,8 @@ fn buildReviewUserMessage(
     defer review_data.deinit();
 
     try checkBudget(deadline, cancel_flag);
-    try review_data.writer.print(
+    try fmt_rt.print(
+        &review_data.writer,
         "review_context_kind: {s}\nreview_origin: {s}\ntarget_tool_call_id: ",
         .{ @tagName(view), @tagName(turn.origin) },
     );
@@ -2868,7 +2872,7 @@ fn toolsJsonAlloc(alloc: std.mem.Allocator, offer: ToolOffer) ![]u8 {
     };
     const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, schema);
     defer alloc.free(schema_json);
-    return alloc.print("[{s}]", .{schema_json});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{schema_json});
 }
 
 test "automatic review model-facing tool contract stays byte exact" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const collections = @import("../shared/collections.zig");
@@ -173,7 +174,7 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
                 try writer.writeAll("inventory incomplete because root \"");
                 try writeBoundedDiagnosticPath(alloc, writer, diagnostic.path);
                 if (diagnostic.reason) |reason| {
-                    try writer.print("\" could not be read ({s}), so an unknown number of skills may be missing; fix access to the root and reload skills", .{reason});
+                    try fmt_rt.print(writer, "\" could not be read ({s}), so an unknown number of skills may be missing; fix access to the root and reload skills", .{reason});
                 } else {
                     try writer.writeAll("\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills");
                 }
@@ -183,18 +184,20 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
                 try writeBoundedDiagnosticPath(alloc, writer, diagnostic.path);
                 try writer.writeAll("\" was skipped because ");
                 switch (diagnostic.cause) {
-                    .invalid_metadata => |cause| try writer.print(
+                    .invalid_metadata => |cause| try fmt_rt.print(
+                        writer,
                         "its metadata is invalid ({s}); use one safe name and an optional inline description or a >, >-, or | block, then reload skills",
                         .{@tagName(cause)},
                     ),
                     .linked_candidate_unavailable => try writer.writeAll("its linked skill directory could not be resolved to an authorized readable directory; repair or remove the link, or authorize its external location, then reload skills"),
                     .link_not_followed => try writer.writeAll("it is a link, and fx follows no links in this folder; move the skill folder here, or link it from ~/.agents/skills instead, then reload skills"),
                     .unreadable => if (diagnostic.reason) |reason| {
-                        try writer.print("it could not be read ({s}); fix the file type or access, then reload skills", .{reason});
+                        try fmt_rt.print(writer, "it could not be read ({s}); fix the file type or access, then reload skills", .{reason});
                     } else {
                         try writer.writeAll("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills");
                     },
-                    .oversized => try writer.print(
+                    .oversized => try fmt_rt.print(
+                        writer,
                         "its frontmatter exceeds the supported {d}-byte metadata header; shorten the name/description header, then reload skills",
                         .{skill_contract.max_frontmatter_bytes},
                     ),
@@ -203,7 +206,7 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
         }
     }
     if (diagnostics.len > shown_count) {
-        try writer.print("; {d} additional diagnostic{s} omitted", .{
+        try fmt_rt.print(writer, "; {d} additional diagnostic{s} omitted", .{
             diagnostics.len - shown_count,
             if (diagnostics.len - shown_count == 1) "" else "s",
         });
@@ -1941,7 +1944,7 @@ fn refreshKnownCatalog(
 
 fn statKnownSkill(skill: Skill) !std.Io.File.Stat {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(
+    const path = try fmt_rt.bufPrint(
         &path_buffer,
         "{s}" ++ std.Io.Dir.path.sep_str ++ "SKILL.md",
         .{skill.path},
@@ -3229,7 +3232,8 @@ pub fn discoveryWarningMarker(alloc: Allocator, diagnostics: []const SkillDiagno
         .candidate => candidate_count += 1,
         .root => root_count += 1,
     };
-    return try alloc.print(
+    return try fmt_rt.allocPrint(
+        alloc,
         "<skill_discovery_warning skipped_candidate_count=\"{d}\" incomplete_root_count=\"{d}\" missing_from_incomplete_roots=\"{s}\" />\n",
         .{ candidate_count, root_count, if (root_count > 0) "unknown" else "0" },
     );
@@ -3559,7 +3563,7 @@ fn listSkillsSummaryStyled(alloc: Allocator, skills: []const Skill, styles: Skil
         ".agents skills",
     };
 
-    try out.writer.print("Visible skills ({d}):\n", .{skills.len});
+    try fmt_rt.print(&out.writer, "Visible skills ({d}):\n", .{skills.len});
     for (group_order) |group| {
         var count: usize = 0;
         for (skills) |skill| {
@@ -3567,13 +3571,13 @@ fn listSkillsSummaryStyled(alloc: Allocator, skills: []const Skill, styles: Skil
         }
         if (count == 0) continue;
 
-        try out.writer.print("\n{s} ({d}):\n", .{ group, count });
+        try fmt_rt.print(&out.writer, "\n{s} ({d}):\n", .{ group, count });
         for (skills) |skill| {
             if (!std.mem.eql(u8, skillGroupLabel(skill.source), group)) continue;
             if (skill.description.len > 0) {
-                try out.writer.print("  - {s}: {s} ", .{ skill.name, skill.description });
+                try fmt_rt.print(&out.writer, "  - {s}: {s} ", .{ skill.name, skill.description });
             } else {
-                try out.writer.print("  - {s} ", .{skill.name});
+                try fmt_rt.print(&out.writer, "  - {s} ", .{skill.name});
             }
             try writeStyledSourceLabel(&out.writer, styles, skillSourceLabel(skill.source));
             try out.writer.writeByte('\n');
@@ -3585,10 +3589,10 @@ fn listSkillsSummaryStyled(alloc: Allocator, skills: []const Skill, styles: Skil
 
 fn writeStyledSourceLabel(writer: *std.Io.Writer, styles: SkillSummaryStyles, label: []const u8) !void {
     if (styles.source_label_style.len == 0) {
-        try writer.print("[{s}]", .{label});
+        try fmt_rt.print(writer, "[{s}]", .{label});
         return;
     }
-    try writer.print("{s}[{s}]{s}", .{ styles.source_label_style, label, styles.reset_style });
+    try fmt_rt.print(writer, "{s}[{s}]{s}", .{ styles.source_label_style, label, styles.reset_style });
 }
 
 /// Whether `listed` holds a copy of `skill`: one with its name and
@@ -3655,7 +3659,7 @@ pub fn buildSkillPrompt(
     {
         errdefer section.deinit(alloc);
         if (withheld > 0) {
-            const notice = try alloc.print("{s}{d} skill{s} left out because {s} can't be shown to the model safely\n", .{
+            const notice = try fmt_rt.allocPrint(alloc, "{s}{d} skill{s} left out because {s} can't be shown to the model safely\n", .{
                 section.notice orelse "",
                 withheld,
                 if (withheld == 1) " was" else "s were",
@@ -3776,7 +3780,7 @@ fn renderSkillPrompt(
             const index = roots.items.len;
             var line: std.Io.Writer.Allocating = .init(alloc);
             defer line.deinit();
-            try line.writer.print("Root {d}: ", .{index});
+            try fmt_rt.print(&line.writer, "Root {d}: ", .{index});
             try model_context_encoding.writeScalar(&line.writer, shownPath(workspace_root, root));
             try line.writer.writeByte('\n');
             const owned = try line.toOwnedSlice();
@@ -3859,13 +3863,13 @@ fn renderSkillPrompt(
                 candidate_cost,
                 budget.cost(entry.prefix) + budget.cost(entry.suffix),
             );
-            marker_text = try std.mem.print(&marker, "Omitted skills: {d}.\n", .{entries.items.len - index - 1});
+            marker_text = try fmt_rt.bufPrint(&marker, "Omitted skills: {d}.\n", .{entries.items.len - index - 1});
             if (candidate_cost + budget.cost(marker_text) > budget.limit) break;
             retained = index + 1;
             retained_roots = candidate_roots;
             minimum_cost = candidate_cost;
         }
-        marker_text = try std.mem.print(&marker, "Omitted skills: {d}.\n", .{entries.items.len - retained});
+        marker_text = try fmt_rt.bufPrint(&marker, "Omitted skills: {d}.\n", .{entries.items.len - retained});
         minimum_cost += budget.cost(marker_text);
     }
 
@@ -3925,7 +3929,7 @@ fn renderSkillPrompt(
     const description_notice_bytes = notices.written().len;
     const budget_unit = if (budget.characters) "characters" else "bytes";
     if (catalog_shortened > 0) {
-        try notices.writer.print("{d} skill description{s} shortened to fit ", .{
+        try fmt_rt.print(&notices.writer, "{d} skill description{s} shortened to fit ", .{
             catalog_shortened, if (catalog_shortened == 1) " was" else "s were",
         });
         try context_limits.writeLimit(&notices.writer, .skill_catalog_bytes, budget.limit, budget_unit, limits.skill_catalog_bytes.source);
@@ -3934,14 +3938,14 @@ fn renderSkillPrompt(
     if (retained < skills.len) {
         const omitted = skills[retained..];
         const shown = @min(omitted.len, catalog_notice_name_count);
-        try notices.writer.print("{d} skill{s} left out of the list for the model (", .{
+        try fmt_rt.print(&notices.writer, "{d} skill{s} left out of the list for the model (", .{
             omitted.len, if (omitted.len == 1) " was" else "s were",
         });
         for (omitted[0..shown], 0..) |skill, index| {
             if (index > 0) try notices.writer.writeAll(", ");
             try writeBoundedSkillName(alloc, &notices.writer, skill.name);
         }
-        if (shown < omitted.len) try notices.writer.print(", +{d} more", .{omitted.len - shown});
+        if (shown < omitted.len) try fmt_rt.print(&notices.writer, ", +{d} more", .{omitted.len - shown});
         try notices.writer.writeAll(") to fit ");
         try context_limits.writeLimit(&notices.writer, .skill_catalog_bytes, budget.limit, budget_unit, limits.skill_catalog_bytes.source);
         try notices.writer.writeByte('\n');
@@ -3967,7 +3971,7 @@ pub fn writeListShortened(w: *std.Io.Writer, limits: context_limits.Values, cont
 /// The notice that `count` skill descriptions were cut to
 /// `skill_description_bytes`, for the skill catalog and the toolbox menu.
 pub fn writeDescriptionsShortened(w: *std.Io.Writer, count: usize, limits: context_limits.Values) std.Io.Writer.Error!void {
-    try w.print("{d} skill description{s} cut to the skill_description_bytes limit {s}\n", .{
+    try fmt_rt.print(w, "{d} skill description{s} cut to the skill_description_bytes limit {s}\n", .{
         count, if (count == 1) " was" else "s were", limits.skill_description_bytes.source.phrase(),
     });
 }
