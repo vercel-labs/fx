@@ -11,8 +11,6 @@ const domain = @import("domain.zig");
 const execution = @import("execution.zig");
 const managed_owner = @import("managed_owner.zig");
 const session_adapter = @import("../session/session_adapter.zig");
-const session_codec = @import("../session/session_codec.zig");
-const ChildChoice = session_adapter.ChildChoice;
 const agent_frame = @import("../shared/agent_frame.zig");
 const live_metrics = @import("live_metrics.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -18784,22 +18782,6 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
     try expectBodyHas(approval.body, "reviewer: waiting for an approval, reports final");
 }
 
-fn childPrefsForTest(parent: *child_state.TestParent, child_id: []const u8) !session_codec.DurableSessionPreferences {
-    return parent.store.childPreferences(std.testing.allocator, child_id);
-}
-fn saveChoiceForTest(
-    parent: *child_state.TestParent,
-    child_id: []const u8,
-    preferences: session_codec.DurableSessionPreferences,
-    choice: ChildChoice,
-) !void {
-    const child = try session_adapter.Session.openChild(std.testing.allocator, &parent.store, parent.parent.id(), child_id, parent.home, parent.seed(""));
-    defer child.close();
-    try child.setPreferencesWithChildChoice(preferences, choice);
-}
-fn readChoiceForTest(parent: *child_state.TestParent, child_id: []const u8) !ChildChoice {
-    return parent.store.childChoices(child_id);
-}
 test "an idle subagent's message starts its work with the new model and effort, and a later plain message keeps them" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -18816,7 +18798,7 @@ test "an idle subagent's message starts its work with the new model and effort, 
     try std.testing.expect(std.mem.find(u8, first, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    var prefs = try childPrefsForTest(&parent, child_id);
+    var prefs = try parent.childPrefsForTest(child_id);
     defer prefs.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-a", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("low")));
@@ -18826,7 +18808,7 @@ test "an idle subagent's message starts its work with the new model and effort, 
     const second = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "high" } }, "idle-2", null);
     try std.testing.expect(std.mem.find(u8, second, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
-    var prefs2 = try childPrefsForTest(&parent, child_id);
+    var prefs2 = try parent.childPrefsForTest(child_id);
     defer prefs2.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-a", prefs2.model);
     try std.testing.expect(prefs2.effort.eql(.literal("high")));
@@ -18835,7 +18817,7 @@ test "an idle subagent's message starts its work with the new model and effort, 
     const third = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .model = "openai/model-b" } }, "idle-3", null);
     try std.testing.expect(std.mem.find(u8, third, "\"ok\":true") != null);
     try waitUntilQuiet(runtime);
-    var prefs3 = try childPrefsForTest(&parent, child_id);
+    var prefs3 = try parent.childPrefsForTest(child_id);
     defer prefs3.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-b", prefs3.model);
     try std.testing.expect(prefs3.effort.eql(.literal("high")));
@@ -18863,7 +18845,7 @@ test "a message whose start fails leaves the subagent's old settings" {
     start_test_controls.test_fail_spawn = false;
     try std.testing.expect(std.mem.find(u8, failed, "\"ok\":false") != null);
     try std.testing.expect(std.mem.find(u8, failed, "\"error_code\":\"start_failed\"") != null);
-    var prefs = try childPrefsForTest(&parent, child_id);
+    var prefs = try parent.childPrefsForTest(child_id);
     defer prefs.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-a", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("low")));
@@ -19112,7 +19094,7 @@ test "a refused message changes no settings" {
     try std.testing.expectEqual(@as(usize, 2), fixture.admissions.items.len);
     try std.testing.expectEqualStrings("openai/model-a", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("low")));
-    var prefs = try childPrefsForTest(&parent, child_id);
+    var prefs = try parent.childPrefsForTest(child_id);
     defer prefs.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-a", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("low")));
@@ -19132,39 +19114,39 @@ test "a person's saved model or effort choice wins for its field after the sessi
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "choice-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    try saveChoiceForTest(&parent, child_id, .{
+    try parent.saveChoiceForTest(child_id, .{
         .provider = .gateway,
         .model = @constCast("openai/person-model"),
         .effort = .literal("low"),
         .fast_mode = false,
         .ultrafast_mode = false,
     }, .{ .model_by_person = true, .effort_by_person = false });
-    const saved_model = try readChoiceForTest(&parent, child_id);
+    const saved_model = try parent.readChoiceForTest(child_id);
     try std.testing.expect(saved_model.model_by_person and !saved_model.effort_by_person);
     const model_kept = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/msg-model", .effort = "high" } }, "choice-2", null);
     try std.testing.expect(std.mem.find(u8, model_kept, "\"ok\":true") != null);
     try std.testing.expect(std.mem.find(u8, model_kept, "The person chose the model, so it stays.") != null);
     try waitUntilQuiet(runtime);
-    var prefs = try childPrefsForTest(&parent, child_id);
+    var prefs = try parent.childPrefsForTest(child_id);
     defer prefs.deinit(alloc);
     try std.testing.expectEqualStrings("openai/person-model", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("high")));
     try std.testing.expectEqualStrings("openai/person-model", fixture.admissions.items[1].model);
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
-    try saveChoiceForTest(&parent, child_id, .{
+    try parent.saveChoiceForTest(child_id, .{
         .provider = .gateway,
         .model = @constCast("openai/person-model"),
         .effort = .literal("high"),
         .fast_mode = false,
         .ultrafast_mode = false,
     }, .{ .model_by_person = false, .effort_by_person = true });
-    const saved_effort = try readChoiceForTest(&parent, child_id);
+    const saved_effort = try parent.readChoiceForTest(child_id);
     try std.testing.expect(!saved_effort.model_by_person and saved_effort.effort_by_person);
     const effort_kept = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .model = "openai/msg-model-2", .effort = "low" } }, "choice-3", null);
     try std.testing.expect(std.mem.find(u8, effort_kept, "\"ok\":true") != null);
     try std.testing.expect(std.mem.find(u8, effort_kept, "The person chose the effort, so it stays.") != null);
     try waitUntilQuiet(runtime);
-    var prefs2 = try childPrefsForTest(&parent, child_id);
+    var prefs2 = try parent.childPrefsForTest(child_id);
     defer prefs2.deinit(alloc);
     try std.testing.expectEqualStrings("openai/msg-model-2", prefs2.model);
     try std.testing.expect(prefs2.effort.eql(.literal("high")));
@@ -19203,7 +19185,7 @@ test "a new model clears fast and ultrafast" {
     try std.testing.expect(first_result.success);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    var before = try childPrefsForTest(&parent, child_id);
+    var before = try parent.childPrefsForTest(child_id);
     defer before.deinit(alloc);
     try std.testing.expect(before.fast_mode);
     try std.testing.expect(before.ultrafast_mode);
@@ -19214,7 +19196,7 @@ test "a new model clears fast and ultrafast" {
     const second_result = try runtime.executeManaged(arena, &second, second_options);
     try std.testing.expect(second_result.success);
     try waitUntilQuiet(runtime);
-    var after = try childPrefsForTest(&parent, child_id);
+    var after = try parent.childPrefsForTest(child_id);
     defer after.deinit(alloc);
     try std.testing.expect(!after.fast_mode);
     try std.testing.expect(!after.ultrafast_mode);
@@ -19542,8 +19524,8 @@ test "a child choice log read error is returned, not guessed" {
     defer runtime.deinit();
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "p4b-1", null);
     try waitUntilQuiet(runtime);
-    session_adapter.Store.test_choice_error = error.Io;
-    defer session_adapter.Store.test_choice_error = null;
+    parent.setChildTestErrors(error.Io, null);
+    defer parent.setChildTestErrors(null, null);
     var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "high" } });
     defer request.deinit(alloc);
     try std.testing.expectError(error.Io, runtime.executeManaged(arena, &request, .{
@@ -19568,14 +19550,14 @@ test "a message without settings does not read the choice log" {
     defer runtime.deinit();
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "p5-1", null);
     try waitUntilQuiet(runtime);
-    const before = session_adapter.Store.test_choice_reads;
+    const before = parent.childChoiceReads();
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two" } }, "p5-2", null);
     try waitUntilQuiet(runtime);
-    try std.testing.expectEqual(before, session_adapter.Store.test_choice_reads);
-    const before_settings = session_adapter.Store.test_choice_reads;
+    try std.testing.expectEqual(before, parent.childChoiceReads());
+    const before_settings = parent.childChoiceReads();
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .effort = "high" } }, "p5-3", null);
     try waitUntilQuiet(runtime);
-    try std.testing.expect(session_adapter.Store.test_choice_reads > before_settings);
+    try std.testing.expect(parent.childChoiceReads() > before_settings);
 }
 test "closing by parent or person removes joined settings" {
     const alloc = std.testing.allocator;
@@ -19661,7 +19643,7 @@ test "a child closed between lookup and admission starts anew with its profile" 
     const child = reg.findById(new_id).?;
     try std.testing.expectEqualStrings("worker", child.profile.?);
     try std.testing.expect(child.started_with != null);
-    var prefs = try childPrefsForTest(&parent, new_id);
+    var prefs = try parent.childPrefsForTest(new_id);
     defer prefs.deinit(alloc);
     try std.testing.expectEqualStrings("openai/profile-model", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("high")));
@@ -19717,7 +19699,7 @@ test "a saved effort wish stays across a model that lacks it" {
     try std.testing.expect(to_b.success);
     try std.testing.expect(std.mem.find(u8, to_b.body, "It now uses openai/model-b with effort high, starting now.") != null);
     try waitUntilQuiet(runtime);
-    var prefs_b = try childPrefsForTest(&parent, child_id);
+    var prefs_b = try parent.childPrefsForTest(child_id);
     defer prefs_b.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-b", prefs_b.model);
     try std.testing.expect(prefs_b.effort.eql(.literal("max")));
@@ -19725,7 +19707,7 @@ test "a saved effort wish stays across a model that lacks it" {
     try std.testing.expect(to_a.success);
     try std.testing.expect(std.mem.find(u8, to_a.body, "It now uses openai/model-a with effort max, starting now.") != null);
     try waitUntilQuiet(runtime);
-    var prefs_a = try childPrefsForTest(&parent, child_id);
+    var prefs_a = try parent.childPrefsForTest(child_id);
     defer prefs_a.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-a", prefs_a.model);
     try std.testing.expect(prefs_a.effort.eql(.literal("max")));
@@ -19745,7 +19727,7 @@ test "a person's max effort is lowered in the reply for a model without it" {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "a2-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    try saveChoiceForTest(&parent, child_id, .{
+    try parent.saveChoiceForTest(child_id, .{
         .provider = .gateway,
         .model = @constCast("openai/model-a"),
         .effort = .literal("max"),
@@ -19756,7 +19738,7 @@ test "a person's max effort is lowered in the reply for a model without it" {
     try std.testing.expect(reply.success);
     try std.testing.expect(std.mem.find(u8, reply.body, "It now uses openai/model-b with effort high, starting now.") != null);
     try waitUntilQuiet(runtime);
-    var prefs = try childPrefsForTest(&parent, child_id);
+    var prefs = try parent.childPrefsForTest(child_id);
     defer prefs.deinit(alloc);
     try std.testing.expectEqualStrings("openai/model-b", prefs.model);
     try std.testing.expect(prefs.effort.eql(.literal("max")));
@@ -19862,11 +19844,11 @@ test "a work that fails before its first request keeps joined settings for the n
     fixture.hold = false;
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
-    session_adapter.Store.test_choice_error = error.Io;
-    defer session_adapter.Store.test_choice_error = null;
+    parent.setChildTestErrors(error.Io, null);
+    defer parent.setChildTestErrors(null, null);
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three" } }, "c1-3", null);
     try waitUntilQuiet(runtime);
-    session_adapter.Store.test_choice_error = null;
+    parent.setChildTestErrors(null, null);
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "four" } }, "c1-4", null);
     try waitUntilQuiet(runtime);
     try std.testing.expectEqual(@as(usize, 2), fixture.admissions.items.len);
@@ -19913,7 +19895,7 @@ test "two messages waiting for a starting child keep order and true replies" {
     defer HeldStart.release();
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "c2-1", null);
     try HeldStart.waitHeld();
-    start_test_controls.test_wait_limit_ms = 200;
+    start_test_controls.test_wait_limit_ms = 0;
     defer start_test_controls.test_wait_limit_ms = null;
     start_test_controls.test_start_wait_begins = StartWaitHook.at;
     defer start_test_controls.test_start_wait_begins = null;
@@ -19923,12 +19905,15 @@ test "two messages waiting for a starting child keep order and true replies" {
     var join_call = JoinCall{ .runtime = runtime, .arena = thread_arena_state.allocator() };
     var thread = try TestThread.start(.none, JoinCall.run, .{&join_call});
     defer thread.end();
-    StartWaitHook.event.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
-    const third = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .effort = "high" } }, "c2-3", null);
+    // The signal shows the second message began waiting for the start before
+    // the third is sent. Its wait ends at once, so it queues for the next work
+    // while the start stays held, and the third queues behind it.
+    StartWaitHook.event.waitTimeout(io_mod.getIo(), test_hold_limit) catch return error.Timeout;
     thread.join();
     try std.testing.expect(join_call.err == null);
     const second = join_call.body orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, second, "openai/model-b with effort low") != null);
+    const third = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .effort = "high" } }, "c2-3", null);
     try std.testing.expect(std.mem.find(u8, third, "openai/model-b with effort high") != null);
     HeldStart.release();
     try waitUntilQuiet(runtime);
@@ -20061,4 +20046,89 @@ test "non-root caller calling subagent wait is refused as not_owner without over
     try expectBodyHas(result.body, "\"caller_unavailable\"");
     try expectBodyHas(result.body, "Only the agent that started the subagents");
     try std.testing.expectEqual(@as(?*worker_runtime.WorkerRuntime, &root_worker), runtime.waiter);
+}
+
+test "a work whose preferences save fails keeps carried settings for the next work" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true, .steerable = true, .reads_steering = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "s1-1", null);
+    try waitForRuns(&fixture, 1);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b", .effort = "high" } }, "s1-2", null);
+    fixture.hold = false;
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    parent.setChildTestErrors(null, error.Io);
+    defer parent.setChildTestErrors(null, null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three" } }, "s1-3", null);
+    try waitUntilQuiet(runtime);
+    parent.setChildTestErrors(null, null);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "four" } }, "s1-4", null);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 2), fixture.admissions.items.len);
+    try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[1].model);
+    try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
+}
+
+const StopBeforeTurnHook = struct {
+    var armed = false;
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    fn run() void {
+        if (!armed) return;
+        armed = false;
+        entered.set(io_mod.getIo());
+        release.waitTimeout(io_mod.getIo(), test_hold_limit) catch {};
+    }
+    fn reset() void {
+        armed = false;
+        entered = .unset;
+        release = .unset;
+    }
+};
+
+test "a hosted turn stopped before it begins keeps carried settings for the next work" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var hosted_worker = worker_runtime.WorkerRuntime{};
+    defer hosted_worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .steerable = true, .reads_steering = true, .hosted = &hosted_worker };
+    defer fixture.deinit();
+    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "h1-1", null);
+    try waitForRuns(&fixture, 1);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b", .effort = "high" } }, "h1-2", null);
+    fixture.hold = false;
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    StopBeforeTurnHook.reset();
+    fixture_run_hook = StopBeforeTurnHook.run;
+    defer fixture_run_hook = null;
+    defer StopBeforeTurnHook.release.set(io_mod.getIo());
+    StopBeforeTurnHook.armed = true;
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three" } }, "h1-3", null);
+    _ = StopBeforeTurnHook.entered.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.HostNeverReachedTheGap;
+    const stopped = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "h1-stop", null);
+    try expectHas(stopped, "Stopped reviewer");
+    StopBeforeTurnHook.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "four" } }, "h1-4", null);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 3), fixture.admissions.items.len);
+    try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[2].model);
+    try std.testing.expect(fixture.admissions.items[2].effort.eql(.literal("high")));
 }

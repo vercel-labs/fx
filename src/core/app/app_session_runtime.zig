@@ -5635,7 +5635,7 @@ pub fn Runtime(comptime App: type) type {
                     if (subagent and (patch.child_model_by_person or patch.child_effort_by_person)) {
                         const existing = v2.childChoice() catch |err| {
                             result.session_error = err;
-                            warnDegraded(app, agent, err) catch {};
+                            warnDegradedBestEffort(app, agent, err);
                             return result;
                         };
                         v2.setPreferencesWithChildChoice(next, .{
@@ -5643,7 +5643,7 @@ pub fn Runtime(comptime App: type) type {
                             .effort_by_person = existing.effort_by_person or patch.child_effort_by_person,
                         }) catch |err| {
                             result.session_error = err;
-                            warnDegraded(app, agent, err) catch {};
+                            warnDegradedBestEffort(app, agent, err);
                         };
                         saved_with_choice = true;
                     }
@@ -9549,6 +9549,9 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.degraded_warning_emitted = true;
         }
 
+        noinline fn warnDegradedBestEffort(app: *App, agent: *AppAgent, err: anyerror) void {
+            warnDegraded(app, agent, err) catch |warn_err| debug_trace.logf("session", "warn failed err={s}", .{@errorName(warn_err)});
+        }
         fn warnNonDurable(
             app: *App,
             label: []const u8,

@@ -75,7 +75,6 @@ pub const EndFacts = struct {
     unrun_messages: ?usize = null,
 };
 
-/// Settings a message in flight carries to its work.
 pub const ChildSettings = struct {
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
@@ -95,7 +94,7 @@ pub const ChildSettings = struct {
         owned.* = try self.clone(alloc);
         return owned;
     }
-    pub noinline fn isEmpty(self: ChildSettings) bool {
+    pub fn isEmpty(self: ChildSettings) bool {
         return self.model == null and self.effort == null;
     }
     pub noinline fn mergeOwned(self: *ChildSettings, alloc: Allocator, newer: *ChildSettings) void {
@@ -111,7 +110,6 @@ pub const ChildSettings = struct {
         if (self.model == null and value.model != null) self.model = try alloc.dupe(u8, value.model.?);
         if (self.effort == null) self.effort = value.effort;
     }
-    /// Applies this value, skipping each field the person chose.
     pub noinline fn apply(self: ChildSettings, alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_adapter.ChildChoice) Allocator.Error!bool {
         var changed = false;
         if (!choices.model_by_person) if (self.model) |value| {
@@ -149,9 +147,11 @@ pub const ActiveWork = struct {
     /// report for that work is not owed (`reports.PendingFold`). Null for a
     /// work that continues none. Owned.
     replaces: ?[]const u8 = null,
-    /// New settings a message in flight carries to this work. Memory only.
+    /// The message's own settings, applied to this work.
     settings: ?*ChildSettings = null,
+    /// Joined settings this work took from the queue.
     carried: ?*ChildSettings = null,
+    /// True once a turn used settings, so an end does not put them back.
     settings_used: bool = false,
 
     pub fn deinit(self: *ActiveWork, alloc: Allocator) void {
@@ -195,7 +195,7 @@ pub const ActiveWork = struct {
     pub const WorkSettings = struct {
         settings: ?*ChildSettings = null,
         carried: ?*ChildSettings = null,
-        pub noinline fn deinit(self: *WorkSettings, alloc: Allocator) void {
+        pub fn deinit(self: *WorkSettings, alloc: Allocator) void {
             freeChildSettingsPair(&self.settings, &self.carried, alloc);
         }
     };
@@ -913,6 +913,7 @@ pub const V2Children = struct {
         if (!std.mem.eql(u8, active.id, work_id)) return error.StaleWork;
         active.settings_used = true;
     }
+
     /// Closes idle child `child_id` for good: appends `closeLines` under
     /// `work_id` and drops the child from this copy, so neither this process
     /// nor a later open lists it again. Its own log stays on disk. Refused
@@ -1059,6 +1060,27 @@ pub const TestParent = struct {
         errdefer child.close();
         for (history) |turn| try child.commitTurn(turn, types.ConversationLanguage.default());
         return child;
+    }
+    pub fn openChildSession(self: *TestParent, child_id: []const u8) !*session_adapter.Session {
+        return session_adapter.Session.openChild(self.alloc, &self.store, self.parent.id(), child_id, self.home, self.seed(""));
+    }
+    pub fn childPrefsForTest(self: *TestParent, child_id: []const u8) !session_codec.DurableSessionPreferences {
+        return self.store.childPreferences(std.testing.allocator, child_id);
+    }
+    pub fn saveChoiceForTest(self: *TestParent, child_id: []const u8, preferences: session_codec.DurableSessionPreferences, choice: session_adapter.ChildChoice) !void {
+        const child = try self.openChildSession(child_id);
+        defer child.close();
+        try child.setPreferencesWithChildChoice(preferences, choice);
+    }
+    pub fn readChoiceForTest(self: *TestParent, child_id: []const u8) !session_adapter.ChildChoice {
+        return self.store.childChoices(child_id);
+    }
+    pub fn setChildTestErrors(_: *TestParent, choice: ?anyerror, preferences: ?anyerror) void {
+        session_adapter.Store.test_choice_error = choice;
+        session_adapter.Store.test_preferences_error = preferences;
+    }
+    pub fn childChoiceReads(_: *TestParent) usize {
+        return session_adapter.Store.test_choice_reads;
     }
 };
 
@@ -5201,7 +5223,7 @@ fn fuzzChildSettings(_: void, smith: *std.testing.Smith) anyerror!void {
                 model.waiting_effort = null;
                 if (carried) |value| {
                     if (joined != null) {
-                        joined.?.fillMissingFrom(alloc, &value) catch {};
+                        try joined.?.fillMissingFrom(alloc, &value);
                         childSettingsFuzzClear(alloc, &carried);
                     } else {
                         joined = value;

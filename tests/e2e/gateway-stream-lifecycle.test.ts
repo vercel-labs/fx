@@ -23616,7 +23616,7 @@ test("shellResult parses a tool result after a mid-turn <fx-context-update>", as
   }
 }, 40_000);
 
-// Outside fuzz for messages that change an existing subagent's settings.
+// Sends random sequences of messages, stops, and closes to subagents, then checks what each reply says, which settings each turn uses, and that every message arrives once or is refused.
 const FZ_MAIN_MODEL = MODEL;
 const FZ_KNOWN_MODELS = [
   "anthropic/claude-opus-4.6",
@@ -23698,6 +23698,11 @@ function fzParseSeed(): number {
   return parsed >>> 0;
 }
 
+const FZ_FIXED_SEEDS = [1, 0x51f7e1d3, 0x2f6a1c3d, 0x9e3779b9, 0x5eed1234] as const;
+function fzSeeds(): number[] {
+  const raw = process.env.FX_DELIVER_FUZZ_SEED;
+  return raw === undefined || raw === "" ? [...FZ_FIXED_SEEDS] : [fzParseSeed()];
+}
 function fzChildAgent(body: string): string | undefined {
   const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
   const system = (request.prompt ?? []).filter((m) => m.role === "system").map((m) => contentText(m.content)).join("\n");
@@ -23717,8 +23722,7 @@ function fzCollectResults(body: string, results: Map<string, string>) {
   }
 }
 
-test("subagent settings: random messages to idle and working subagents obey delivery, next-turn settings, replies, and arrivals", async () => {
-  const seed = fzParseSeed();
+async function runFzSeed(seed: number) {
   const seedHex = (seed >>> 0).toString(16);
   const rng = fzRng(seed);
   const root = createFixtureRoot(`subagent-settings-fuzz-${seedHex}`);
@@ -24294,6 +24298,10 @@ test("subagent settings: random messages to idle and working subagents obey deli
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
+}
+
+test("subagent settings: random messages to idle and working subagents obey delivery, next-turn settings, replies, and arrivals", async () => {
+  for (const seed of fzSeeds()) await runFzSeed(seed);
 }, 20_000);
 
 test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested preview artifacts or resume collapse, and documents byte_count default and max", async () => {

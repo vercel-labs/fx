@@ -294,11 +294,8 @@ fn processId() i64 {
 // Store: one per process
 
 pub const Store = struct {
-    /// Test builds only: how many times childChoices read a log.
     pub var test_choice_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
-    /// Test builds only: when set, childChoices returns this error.
     pub var test_choice_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
-    /// Test builds only: when set, setPreferences returns this error.
     pub var test_preferences_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
     manager: *sm.Manager,
     /// `$HOME`, owned: the base of `~/.fx/sessions/v2` and of the side folders.
@@ -633,7 +630,6 @@ pub const Store = struct {
         return found.yielded or found.closed;
     }
 
-    /// A child's newest saved person choice, or none.
     pub noinline fn childChoices(store: *Store, child_id: []const u8) !ChildChoice {
         if (builtin.is_test) {
             test_choice_reads += 1;
@@ -2695,7 +2691,7 @@ pub const Session = struct {
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
 
-    pub noinline fn childChoice(self: *Session) !ChildChoice {
+    pub fn childChoice(self: *Session) !ChildChoice {
         return self.store.childChoices(self.id());
     }
     /// A child's instructions (D34), or empty. Borrowed until `close`.

@@ -45,7 +45,6 @@ const subagent_reports = @import("../subagent/reports.zig");
 const subagent_delivery_test_controls = @import("../subagent/delivery_test_controls.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const session_adapter = @import("../session/session_adapter.zig");
 const loop_wake = @import("../agent/loop_wake.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
@@ -5992,8 +5991,6 @@ pub fn Runtime(comptime App: type) type {
             finishRun(run, completionOf(ended));
         }
 
-        /// Syncs the child's worker and run to its admission, then saves what
-        /// the person did not choose; a failure leaves the turn running.
         pub noinline fn applyChildAdmissionSettings(app: *App, child: *ChildAgent, run: *agents.ChildRun) void {
             if (comptime runtime_profile.allows(App, .subagents)) {
                 applyChildAdmissionSettingsInner(app, child, run) catch |err| {
@@ -7057,8 +7054,6 @@ test "agentWaitsForSignIn sees a hidden worker's sign-in wait before its status 
     try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
 }
 
-/// A subagent on a real host and session, with one installed run and one set
-/// of joined-turn settings, for the UI's admission-settings write.
 const ChildAdmissionSettingsTest = struct {
     const subagent_domain = @import("../subagent/domain.zig");
 
@@ -7125,7 +7120,6 @@ const ChildAdmissionSettingsTest = struct {
     app: App,
     child: ChildAgent = undefined,
     child_id: [7]u8 = "child-1".*,
-    session: *session_adapter.Session = undefined,
     turn: subagent_execution.TurnContext = undefined,
     saved_model: []u8 = &.{},
 
@@ -7135,8 +7129,8 @@ const ChildAdmissionSettingsTest = struct {
         errdefer self.parent.deinit();
         self.host = try subagent_tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = hostAuthorityCapture }, .{});
         errdefer self.host.deinit();
-        self.session = try session_adapter.Session.openChild(alloc, &self.parent.store, self.parent.parent.id(), &self.child_id, self.parent.home, self.parent.seed(""));
-        errdefer self.session.close();
+        const session = try self.parent.openChildSession(&self.child_id);
+        errdefer session.close();
         {
             var registry = try self.host.managed.state_store.load(alloc);
             defer registry.deinit(alloc);
@@ -7151,7 +7145,7 @@ const ChildAdmissionSettingsTest = struct {
         }
         self.saved_model = try alloc.dupe(u8, "openai/model-a");
         errdefer alloc.free(self.saved_model);
-        try self.session.setPreferences(.{
+        try session.setPreferences(.{
             .provider = .gateway,
             .model = self.saved_model,
             .effort = types.ReasoningEffort.literal("low"),
@@ -7165,7 +7159,7 @@ const ChildAdmissionSettingsTest = struct {
         };
         self.child.session_attached = true;
         self.child.view_built = true;
-        self.child.agent.session_persistence.v2 = self.session;
+        self.child.agent.session_persistence.v2 = session;
         self.child.agent.session_persistence.session_preferences = .{
             .provider = .gateway,
             .model = try alloc.dupe(u8, self.saved_model),
@@ -7203,7 +7197,7 @@ const ChildAdmissionSettingsTest = struct {
         self.child.agent.worker.deinit(std.heap.c_allocator);
         if (self.child.agent.session_persistence.session_preferences) |*prefs| prefs.deinit(alloc);
         alloc.free(self.saved_model);
-        self.session.close();
+        if (self.child.agent.session_persistence.v2) |session| session.close();
         self.app.main_agent.session_persistence.subagent_host = null;
         for (self.app.notices.items) |item| alloc.free(item);
         self.app.notices.deinit(alloc);
@@ -7228,8 +7222,8 @@ test "a main message still runs when child settings cannot be read" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
-    session_adapter.Store.test_choice_error = error.Io;
-    defer session_adapter.Store.test_choice_error = null;
+    t.parent.setChildTestErrors(error.Io, null);
+    defer t.parent.setChildTestErrors(null, null);
     var post = Post{ .turn = &t.turn, .message = "from main" };
     try ChildAdmissionSettingsTest.Agents.startInContext(.{ .post = &post, .child = &t.child }, &t.app, &t.child.agent);
     try std.testing.expectEqual(@as(usize, 1), t.app.messages.items.len);
@@ -7242,8 +7236,8 @@ test "child settings save failure keeps the turn's new admission and old saved p
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
-    session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
-    defer session_adapter.Store.test_preferences_error = null;
+    t.parent.setChildTestErrors(null, error.NoSpaceLeft);
+    defer t.parent.setChildTestErrors(null, null);
     ChildAdmissionSettingsTest.Agents.applyChildAdmissionSettings(&t.app, &t.child, &t.child.agent.child_run.?);
     try std.testing.expectEqualStrings("openai/model-a", t.child.agent.session_persistence.session_preferences.?.model);
     try std.testing.expect(t.child.agent.session_persistence.session_preferences.?.effort.eql(types.ReasoningEffort.literal("low")));
@@ -7259,8 +7253,8 @@ test "a typed turn keeps its run when child settings cannot be saved" {
     try t.addJoined();
     t.child.agent.child_run.?.deinit(std.testing.allocator);
     t.child.agent.child_run = null;
-    session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
-    defer session_adapter.Store.test_preferences_error = null;
+    t.parent.setChildTestErrors(null, error.NoSpaceLeft);
+    defer t.parent.setChildTestErrors(null, null);
     try ChildAdmissionSettingsTest.Agents.admitOwnTurn(&t.app, &t.child);
     try std.testing.expect(t.child.agent.child_run != null);
     try std.testing.expect(t.child.agent.child_run.?.admission.effort.eql(types.ReasoningEffort.literal("high")));
@@ -7272,8 +7266,8 @@ test "a failed join and a failed later message do not leave joined settings for 
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
-    session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
-    defer session_adapter.Store.test_preferences_error = null;
+    t.parent.setChildTestErrors(null, error.NoSpaceLeft);
+    defer t.parent.setChildTestErrors(null, null);
     ChildAdmissionSettingsTest.Agents.applyChildAdmissionSettings(&t.app, &t.child, &t.child.agent.child_run.?);
     const run = &t.child.agent.child_run.?;
     t.alloc.free(run.admission.model);
