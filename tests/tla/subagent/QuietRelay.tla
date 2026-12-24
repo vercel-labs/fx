@@ -22,10 +22,10 @@
 (* between the check and the post, which the post does not see; the host   *)
 (* holds no lock across the post (the app's sink takes its own). An active *)
 (* crossing is normally withheld earlier in managed_execution.zig until    *)
-(* the first idle wait in the spell; dropping an active crossing here also *)
-(* keeps the spell eligible to cross once idle (defense in depth). A note  *)
-(* the full mailbox refuses is dropped. Each drop writes a debug_trace     *)
-(* line (`quiet_note_dropped`).                                            *)
+(* the first idle wait in the spell (`QuietWait.tla`); if one reaches      *)
+(* `noteChildQuiet` directly, it is dropped and logged here (defense in    *)
+(* depth). A note the full mailbox refuses is dropped. Each drop writes a  *)
+(* debug_trace line (`quiet_note_dropped`).                                *)
 (*                                                                         *)
 (* The parent's wait registers as the waiter first, then checks the        *)
 (* mailbox, then blocks; a post or a close wakes a registered waiter.      *)
@@ -145,9 +145,7 @@ Output(c) ==
 \* fx's check of a crossing result (noteChildQuiet / quietRelayDropReason).
 \* `m` is the live report/starter mode read under admission_mutex + state_store
 \* lock; `isActive` is whether the crossing carried active CPU or write flags.
-\* Active crossings are dropped once per spell here (keeping the spell eligible
-\* to cross again once idle); closed, report_never, and user_turn notes are
-\* dropped and logged.
+\* Active, closed, report_never, and user_turn notes are dropped and logged.
 RelayCheckWith(c, m, isActive) ==
     LET verdict == IF isActive THEN "active"
                    ELSE IF ~open[c] THEN "closed"
@@ -162,18 +160,14 @@ RelayCheckWith(c, m, isActive) ==
     IN
     /\ pending[c] # 0
     /\ ~checked[c]
-    /\ isActive => (pending[c] \notin logged[c] /\ relays[c][pending[c]] = 0)
     /\ IF dropped
        THEN /\ logged' = [logged EXCEPT ![c] = @ \cup {pending[c]}]
             /\ pending' = [pending EXCEPT ![c] = 0]
-            /\ crossed' = IF verdict = "active" /\ pending[c] = spell[c]
-                          THEN [crossed EXCEPT ![c] = FALSE]
-                          ELSE crossed
             /\ UNCHANGED <<checked, checkedVerdict>>
        ELSE /\ checked' = [checked EXCEPT ![c] = TRUE]
             /\ checkedVerdict' = [checkedVerdict EXCEPT ![c] = verdict]
-            /\ UNCHANGED <<logged, pending, crossed>>
-    /\ UNCHANGED <<open, spell, crossings, relays, lost, postedBad, mailbox, parent>>
+            /\ UNCHANGED <<logged, pending>>
+    /\ UNCHANGED <<open, spell, crossed, crossings, relays, lost, postedBad, mailbox, parent>>
 
 \* Idle parent-started relay check (used by QuietRelayTrace for nominal walks).
 RelayCheck(c) == RelayCheckWith(c, "relay", FALSE)
