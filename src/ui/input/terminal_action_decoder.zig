@@ -76,6 +76,13 @@ pub const Decoder = struct {
     /// Previous byte fed into the currently pending CSI sequence, used to
     /// distinguish DECRPM (`$y`) from a non-reply `'y'` completing a held CSI.
     csi_prev_byte: u8 = 0,
+    /// Captures the bytes of an in-flight escape/CSI sequence (up to 32 bytes)
+    /// so untrusted CSI completion on a focused decision surface can
+    /// distinguish exact canonical replies (DA1/DECRPM/DEC-2031) from replies
+    /// that could have absorbed a user key (`RULES.md` R3.8, R4.1).
+    csi_buf: [32]u8 = undefined,
+    csi_len: u8 = 0,
+    csi_overflow: bool = false,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
@@ -114,6 +121,11 @@ pub const Decoder = struct {
         /// entered after parameters already arrived.
         paste_next: ?u8 = null,
         dropped_bytes: u32 = 0,
+        /// Set when `consumeOrphanCsiByte` exited on a non-CSI byte (`\r`, Ctrl+C)
+        /// without observing a CSI final byte (`0x40..0x7E`), so closing the
+        /// decision surface preserves unterminated private-CSI provenance for any
+        /// later decision surface (`RULES.md` R4.1).
+        ended_without_final: bool = false,
     };
 
     const OrphanControlString = struct {
@@ -622,6 +634,9 @@ pub const Decoder = struct {
                     debug_trace.logf("input", "discard pending paste start marker reason=escape", .{});
                 } else if (escape_parser.isCsiStage(prior_stage)) {
                     debug_trace.logf("input", "discard pending control sequence reason=escape", .{});
+                    if (context.decision_surface_focused) {
+                        ingress.discarded = .before_byte;
+                    }
                 }
                 self.started_ms = context.now_ms;
                 self.escape_arrival_ms = context.escape_arrival_ms orelse context.now_ms;
@@ -660,6 +675,18 @@ pub const Decoder = struct {
 
             const seq_untrusted = self.pending_untrusted or self.second_escape_untrusted or untrusted;
             const seq_from_reply_hold = self.pending_from_reply_hold or context.from_reply_hold;
+            if (prior_stage == 0) {
+                self.csi_len = 0;
+                self.csi_overflow = false;
+            }
+            if (prior_stage != 0 or self.stage != 0) {
+                if (self.csi_len < self.csi_buf.len) {
+                    self.csi_buf[self.csi_len] = byte;
+                    self.csi_len += 1;
+                } else {
+                    self.csi_overflow = true;
+                }
+            }
             if (self.stage != 0) {
                 self.started_ms = context.now_ms;
                 self.pending_untrusted = seq_untrusted;
@@ -713,21 +740,50 @@ pub const Decoder = struct {
                     self.orphan_csi = .{ .active = true, .paste_next = null };
                     debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
                 }
-                const held_csi_non_reply = was_held_csi_gap and
+                const held_csi_non_reply = (was_held_csi_gap or byte < 0x20) and
                     self.stage == 0 and
                     context.decision_surface_focused and
                     resolved == .ignore and
                     escape_parser.isCsiStage(prior_stage) and
                     !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
+                const bare_esc_swallowed_key = (escape_parser.isBareEscapeStage(prior_stage) or
+                    escape_parser.isDoubleBareEscapeStage(prior_stage)) and
+                    self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    byte >= 0x20 and byte < 0x7f;
+                const csi_bytes: []const u8 = if (self.csi_overflow) "" else self.csi_buf[0..self.csi_len];
+                const is_private_csi = !self.csi_overflow and
+                    csi_bytes.len >= 3 and
+                    std.mem.startsWith(u8, csi_bytes, "\x1b[?");
+                const recognized_single_read_private_csi = is_private_csi and
+                    !seq_untrusted and
+                    !was_held_csi_gap and
+                    isRecognizedPrivateCsiReply(csi_bytes, context.canonical_da1);
+                const untrusted_or_malformed_csi_discard = self.stage == 0 and
+                    context.decision_surface_focused and
+                    resolved == .ignore and
+                    escape_parser.isCsiStage(prior_stage) and
+                    (was_held_csi_gap or
+                        seq_untrusted or
+                        (is_private_csi and !recognized_single_read_private_csi));
                 const reply_hold_ignored_seq = seq_from_reply_hold and
                     self.stage == 0 and
                     context.decision_surface_focused and
                     resolved == .ignore and
                     prior_stage != 0;
-                if (held_csi_non_reply) {
-                    debug_trace.logf("input", "held csi completed by non-reply byte", .{});
-                    ingress.discarded = .all;
-                } else if (reply_hold_ignored_seq) {
+                if (self.stage == 0) {
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                }
+                if (held_csi_non_reply or bare_esc_swallowed_key or untrusted_or_malformed_csi_discard or reply_hold_ignored_seq) {
+                    if (held_csi_non_reply) {
+                        debug_trace.logf("input", "held csi completed by non-reply byte", .{});
+                    } else if (bare_esc_swallowed_key) {
+                        debug_trace.logf("input", "bare escape swallowed printable key on decision surface", .{});
+                    } else if (untrusted_or_malformed_csi_discard) {
+                        debug_trace.logf("input", "untrusted csi discarded on decision surface", .{});
+                    }
                     ingress.discarded = .all;
                 }
                 appendAction(
@@ -735,7 +791,7 @@ pub const Decoder = struct {
                     resolved,
                     was_cancel_pending,
                     if (seq_untrusted) null else chord,
-                    seq_untrusted or held_csi_non_reply or reply_hold_ignored_seq,
+                    seq_untrusted or held_csi_non_reply or bare_esc_swallowed_key or reply_hold_ignored_seq,
                 );
                 return ingress;
             }
@@ -750,7 +806,7 @@ pub const Decoder = struct {
                         self.orphan_csi = .{ .active = true, .paste_next = null };
                         debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
                     }
-                    const held_csi_non_reply = was_held_csi_gap and
+                    const held_csi_non_reply = (was_held_csi_gap or byte < 0x20) and
                         context.decision_surface_focused and
                         escape_parser.isCsiStage(prior_stage) and
                         !isRecognizedTerminalCsiReplyFinal(byte, prev_csi_byte);
@@ -959,9 +1015,10 @@ pub const Decoder = struct {
             return true;
         }
         // Any byte outside CSI grammar (such as Enter or Ctrl-C) ends orphan
-        // CSI immediately and decodes normally.
+        // CSI immediately and decodes normally, while preserving that no CSI
+        // final byte was seen yet.
         debug_trace.logf("input", "orphan csi ended bytes={d} reason=non_csi_byte", .{self.orphan_csi.dropped_bytes});
-        self.orphan_csi = .{};
+        self.orphan_csi = .{ .ended_without_final = true };
         return false;
     }
 
@@ -1161,10 +1218,17 @@ pub const Decoder = struct {
 
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
+            const is_private_csi = !self.csi_overflow and self.csi_len >= 3 and
+                std.mem.startsWith(u8, self.csi_buf[0..self.csi_len], "\x1b[?");
             self.reset();
             if (enter_orphan_csi) {
                 self.orphan_csi = .{ .active = true, .paste_next = null };
                 debug_trace.logf("input", "orphan csi entered introducer=false", .{});
+            } else if (is_private_csi) {
+                // Retain abandoned private-CSI provenance across composer-side
+                // expiry so a later decision surface adopts fail-closed orphan
+                // CSI before delayed status digits can select an option (R4.1).
+                self.orphan_csi.ended_without_final = true;
             }
             ingress.discarded = .all;
             return ingress;
@@ -1215,6 +1279,8 @@ pub const Decoder = struct {
             const late_at = escape_parser.pasteStartMarkerNextIndex(self.stage, self.param, self.param2);
             const introducer = late_at != null and late_at.? == 1;
             const incomplete_csi = escape_parser.isIncompleteCsiStage(self.stage);
+            const is_private_csi = !self.csi_overflow and self.csi_len >= 3 and
+                std.mem.startsWith(u8, self.csi_buf[0..self.csi_len], "\x1b[?");
             const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
             self.reset();
             if (enter_orphan_csi and incomplete_csi) {
@@ -1223,6 +1289,11 @@ pub const Decoder = struct {
                     .paste_next = if (introducer) 1 else null,
                 };
                 debug_trace.logf("input", "orphan csi entered introducer={}", .{introducer});
+            } else if (incomplete_csi and is_private_csi) {
+                // Retain abandoned private-CSI provenance across composer-side
+                // expiry so a later decision surface adopts fail-closed orphan
+                // CSI before delayed status digits can select an option (R4.1).
+                self.orphan_csi.ended_without_final = true;
             } else if (late_at) |at| {
                 self.late_marker = LateMarker.open(at, now_ms, no_idle);
             }
@@ -1503,6 +1574,9 @@ pub const Decoder = struct {
         self.stage = 1;
         self.param = 0;
         self.param2 = 0;
+        self.csi_buf[0] = 0x1b;
+        self.csi_len = 1;
+        self.csi_overflow = false;
         self.mouse.reset();
         self.started_ms = now_ms;
         self.escape_arrival_ms = now_ms;
@@ -1533,6 +1607,34 @@ pub const Decoder = struct {
         return pending;
     }
 };
+
+fn isRecognizedPrivateCsiReply(bytes: []const u8, canonical_da1: []const u8) bool {
+    if (bytes.len < 4 or !std.mem.startsWith(u8, bytes, "\x1b[?")) return false;
+    if (std.mem.eql(u8, bytes, "\x1b[?997;1n") or
+        std.mem.eql(u8, bytes, "\x1b[?997;2n") or
+        std.mem.eql(u8, bytes, "\x1b[?996n"))
+    {
+        return true;
+    }
+    // DECRPM (`\x1b[?<digits>;<0-4>$y`)
+    if (bytes.len >= 8 and std.mem.endsWith(u8, bytes, "$y")) {
+        const semi = std.mem.findScalarPos(u8, bytes, 3, ';') orelse return false;
+        if (semi == 3 or semi + 4 != bytes.len) return false;
+        for (bytes[3..semi]) |b| if (b < '0' or b > '9') return false;
+        return bytes[semi + 1] >= '0' and bytes[semi + 1] <= '4';
+    }
+    // DA1 (`\x1b[?<digits/semicolons>c`): only trusted in a single read when
+    // byte-identical to the session's canonical DA1 learned outside decision surfaces.
+    if (bytes[bytes.len - 1] == 'c' and bytes.len >= 5) {
+        return canonical_da1.len > 0 and std.mem.eql(u8, bytes, canonical_da1);
+    }
+    // Kitty keyboard query reply (`\x1b[?<0-31>u`)
+    if (bytes[bytes.len - 1] == 'u' and bytes.len >= 5 and bytes.len <= 6) {
+        const num = std.fmt.parseUnsigned(u8, bytes[3 .. bytes.len - 1], 10) catch return false;
+        return num <= 31;
+    }
+    return false;
+}
 
 fn isRecognizedTerminalCsiReplyFinal(byte: u8, prev_byte: u8) bool {
     return switch (byte) {
