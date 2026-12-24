@@ -2476,6 +2476,162 @@ describe("provider compaction", () => {
       expect(edits).toEqual([]);
     });
   }, 240_000);
+
+  const paddedMessage = (tag: string, targetBytes: number): string => {
+    const head = `BEGIN_${tag}`, tail = ` END_${tag}`;
+    const unit = " alpha_beta_gamma_delta_epsilon_0123456789.";
+    const reps = Math.max(0, Math.ceil((targetBytes - head.length - tail.length) / unit.length));
+    return head + unit.repeat(reps) + tail;
+  };
+
+  const hasOpenAiCompactionBlock = (message: Message | undefined): boolean =>
+    message?.role === "assistant" && Array.isArray(message.content) &&
+    (message.content as any[]).some((part) => part?.type === "custom" && part?.kind === "openai.compaction");
+
+  const singleCompactedEntry = (home: string, sessionId: string): { removed_turn_count: number; keep_from_turn: number | null } => {
+    const entries = (logLines(home, sessionId) as any[]).filter((line) => line.kind === "compacted");
+    expect(entries).toHaveLength(1);
+    return typeof entries[0].data === "string" ? JSON.parse(entries[0].data) : entries[0].data;
+  };
+
+  const runCompactionCase = async (
+    config: { model: string; contextWindow: number; maxTokens: number; turnBytes: [number, number][]; overflowOnTurn?: number },
+    check: (result: { home: string; sessionId: string; overflowSent: boolean; gateway: Gateway }) => void,
+  ) => {
+    const { root, home, cwd } = fixture(config.model);
+    let overflowSent = false;
+    const started = startProviderGateway({
+      models: [{ id: config.model, type: "language", tags: ["tool-use", "reasoning"], context_window: config.contextWindow, max_tokens: config.maxTokens }],
+      defaultModel: config.model,
+      step: (request) => {
+        const turn = Number(lastUserText(request.body).match(/BEGIN_TURN_(\d+)_USER/)?.[1] ?? 0);
+        if (config.overflowOnTurn === turn && !overflowSent) {
+          overflowSent = true;
+          return { kind: "overflow" };
+        }
+        return { kind: "final", text: paddedMessage(`TURN_${turn}_ASST`, config.turnBytes[turn - 1]?.[1] ?? 200) };
+      },
+      compaction: () => ({ kind: "block" }),
+    });
+    const { gateway } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      ...sanitizerOptions(),
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: config.model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+      FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/gemini`,
+    };
+    try {
+      let sessionId = "";
+      for (let index = 0; index < config.turnBytes.length; index += 1) {
+        const turn = index + 1;
+        const result = await ask(env, cwd, root, `t${turn}`, sessionId ? ["--resume", sessionId] : [], paddedMessage(`TURN_${turn}_USER`, config.turnBytes[index]![0]));
+        expect(result.code).toBe(0);
+        sessionId ||= result.json.session_id;
+      }
+      expect(started.observed.length).toBeGreaterThan(0);
+      expect(gateway.requests.length).toBe(started.observed.length);
+      expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(Array(gateway.requests.length).fill(config.model));
+      expect(started.observed.map((request) => request.model)).toEqual(Array(started.observed.length).fill(config.model));
+      check({ home, sessionId, overflowSent, gateway: started });
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  const expectWholeCompaction = (home: string, sessionId: string, { observed, counts, edits }: Gateway, priorTurns: number) => {
+    expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+    const compaction = observed.find((request) => request.kind === "compaction")!;
+    expect(compaction.body.providerOptions?.openai?.compactionTrigger).toBe(true);
+    const older = conversationOf(compaction.body);
+    expect(older.length).toBe(priorTurns * 2);
+    const olderText = JSON.stringify(older);
+    for (let turn = 1; turn <= priorTurns; turn += 1) {
+      expect(olderText).toContain(`BEGIN_TURN_${turn}_USER`);
+      expect(olderText).toContain(`BEGIN_TURN_${turn}_ASST`);
+    }
+
+    const cut = singleCompactedEntry(home, sessionId);
+    expect(cut.removed_turn_count).toBe(priorTurns);
+    expect(cut.keep_from_turn).toBe(priorTurns + 1);
+
+    const after = observed.slice(compaction.index + 1).find((request) => request.kind === "agent")!;
+    const conversation = conversationOf(after.body);
+    expect(conversation.length).toBe(2);
+    expect(hasOpenAiCompactionBlock(conversation[0])).toBe(true);
+    expect(blockKeyOf(conversation[0]!)).toBe(compaction.block!);
+    const afterBlock = JSON.stringify(conversation.slice(1));
+    for (let turn = 1; turn <= priorTurns; turn += 1) {
+      expect(afterBlock).not.toContain(`BEGIN_TURN_${turn}_USER`);
+      expect(afterBlock).not.toContain(`BEGIN_TURN_${turn}_ASST`);
+    }
+    expect(afterBlock).toContain(`BEGIN_TURN_${priorTurns + 1}_USER`);
+    expect(edits).toEqual([]);
+  };
+
+  // GPT-6.3 Astra drops reasoning after its own compaction block, so its fast
+  // variant also compacts every prior turn and keeps none verbatim after it.
+  // At 8,600 bytes per message inside a 40,000 token window (8,000 reserved for
+  // output), turn 5 stays below the default 80 percent trigger and turn 6 crosses it.
+  const astraAutoTurns: [number, number][] = Array.from({ length: 6 }, () => [8_600, 8_600]);
+
+  test("openai/gpt-6.3-astra-fast compacts all prior turns automatically and keeps none after its block", async () => {
+    await runCompactionCase(
+      { model: "openai/gpt-6.3-astra-fast", contextWindow: 40_000, maxTokens: 8_000, turnBytes: astraAutoTurns },
+      ({ home, sessionId, gateway }) => expectWholeCompaction(home, sessionId, gateway, 5),
+    );
+  }, 240_000);
+
+  test("openai/gpt-6.3-astra-fast compacts all prior turns after a context overflow and keeps none after its block", async () => {
+    await runCompactionCase(
+      {
+        model: "openai/gpt-6.3-astra-fast",
+        contextWindow: 200_000,
+        maxTokens: 8_000,
+        turnBytes: [[60_000, 60_000], [200, 200], [200, 200], [200, 200], [200, 200]],
+        overflowOnTurn: 5,
+      },
+      ({ home, sessionId, overflowSent, gateway }) => {
+        expect(overflowSent).toBe(true);
+        expectWholeCompaction(home, sessionId, gateway, 4);
+      },
+    );
+  }, 240_000);
+
+  for (const model of ["openai/gpt-6.2-astra-fast", "openai/gpt-6.3-astra-mini"]) {
+    test(`${model} keeps recent turns after its automatic provider compaction block`, async () => {
+      await runCompactionCase(
+        { model, contextWindow: 40_000, maxTokens: 8_000, turnBytes: astraAutoTurns },
+        ({ home, sessionId, gateway: { observed, counts, edits } }) => {
+          expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+          const compaction = observed.find((request) => request.kind === "compaction")!;
+          expect(compaction.body.providerOptions?.openai?.compactionTrigger).toBe(true);
+          const older = conversationOf(compaction.body);
+          expect(older.length).toBeGreaterThan(0);
+          expect(older.length).toBeLessThan(10);
+          const cut = singleCompactedEntry(home, sessionId);
+          expect(cut.removed_turn_count).toBeGreaterThan(0);
+          expect(cut.removed_turn_count).toBeLessThan(5);
+          expect(cut.keep_from_turn).not.toBeNull();
+          expect(cut.keep_from_turn!).toBeLessThan(6);
+
+          const after = observed.slice(compaction.index + 1).find((request) => request.kind === "agent")!;
+          const conversation = conversationOf(after.body);
+          expect(hasOpenAiCompactionBlock(conversation[0])).toBe(true);
+          expect(blockKeyOf(conversation[0]!)).toBe(compaction.block!);
+          const afterBlock = JSON.stringify(conversation.slice(1));
+          expect(afterBlock).toContain("BEGIN_TURN_5_USER");
+          expect(afterBlock).toContain("BEGIN_TURN_5_ASST");
+          expect(afterBlock).toContain("BEGIN_TURN_6_USER");
+          expect(edits).toEqual([]);
+        },
+      );
+    }, 240_000);
+  }
 });
 
 // A provider block keeps the instructions the conversation was sent with, and

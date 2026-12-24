@@ -597,7 +597,7 @@ pub const CapabilityResolver = struct {
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
         // A load for other access, such as one before sign-in that failed for
         // want of a credential, is not the answer for this access.
-        if (!self.holdsLiveCatalogFor(provider, input.access)) try self.loadWithin(alloc, provider, input, wait_ms);
+        if (!self.holdsLiveCatalogFor(provider, input.access)) try self.loadWithin(alloc, provider, input, wait_ms, .first_load);
         return self.resolve(alloc, provider, input, model, fallback);
     }
 
@@ -631,6 +631,7 @@ pub const CapabilityResolver = struct {
         defer self.load_mutex.unlock(io_mod.getIo());
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         if (self.pending_load != null) return;
+        if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
         self.pending_load = self.startPendingLoadLocked(alloc, provider, input) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
             return;
@@ -766,6 +767,11 @@ pub const CapabilityResolver = struct {
     /// one given up on fails as any failed refresh does, so the catalog
     /// already loaded for the same access stays in use until the next
     /// refresh is due.
+    const LoadTrigger = enum {
+        first_load,
+        refresh,
+    };
+
     pub fn refreshWithin(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -774,7 +780,7 @@ pub const CapabilityResolver = struct {
         wait_ms: i64,
     ) model_capabilities.ResolveError!void {
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
-        try self.loadWithin(alloc, provider, input, wait_ms);
+        try self.loadWithin(alloc, provider, input, wait_ms, .refresh);
     }
 
     /// Loads the catalog on a thread of its own, because on a dead network
@@ -795,6 +801,7 @@ pub const CapabilityResolver = struct {
         provider: model_catalog.Provider,
         input: model_catalog.FetchInput,
         wait_ms: i64,
+        trigger: LoadTrigger,
     ) model_capabilities.ResolveError!void {
         if (comptime builtin.single_threaded) return self.refreshIfDue(alloc, provider, input);
         if (!provider.reports_connection) {
@@ -810,6 +817,11 @@ pub const CapabilityResolver = struct {
         defer if (locked) self.load_mutex.unlock(io);
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         const load = self.pending_load orelse started: {
+            const needed = switch (trigger) {
+                .first_load => !self.holdsLiveCatalogFor(provider, input.access),
+                .refresh => self.loadDue(provider, .init(input.access), model_catalog.clockMs()),
+            };
+            if (!needed) return;
             const started = self.startPendingLoadLocked(alloc, provider, input) catch |err| {
                 self.load_mutex.unlock(io);
                 locked = false;
@@ -2470,6 +2482,34 @@ test "CapabilityResolver.resolveWithin serializes adoption across concurrent wai
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
 }
 
+test "CapabilityResolver.loadWithin skips a duplicate fetch when another caller already adopted the catalog" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true, .honors_cancel = true };
+    gated.released.store(true, .seq_cst);
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var provider = gated.provider();
+    provider.refresh_interval_ms = 60_000;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    var empty_owned: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    resolver.adoptOwnedCatalog(alloc, provider, input.access, &empty_owned);
+
+    // Simulates a caller that passed the unlocked `holdsCatalogFor` / `loadDue`
+    // check before another caller adopted the catalog and cleared `pending_load`.
+    try resolver.loadWithin(alloc, provider, input, 5_000, .first_load);
+    try resolver.loadWithin(alloc, provider, input, 5_000, .refresh);
+    try std.testing.expectEqual(@as(usize, 0), gated.calls.load(.seq_cst));
+
+    // Once the refresh interval expires, `.refresh` still starts a new load.
+    resolver.lockAdoption();
+    resolver.last_attempt_ms -= 60_001;
+    resolver.unlockAdoption();
+    try resolver.loadWithin(alloc, provider, input, 5_000, .refresh);
+    try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+}
+
 test "CapabilityResolver.adoptEndedLoad publishes adoption to all concurrent callers once finished" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -2627,7 +2667,7 @@ test "CapabilityResolver stale same-access load cannot overwrite newer adoption 
             failed: bool = false,
 
             fn run(self: *@This()) void {
-                self.resolver.loadWithin(self.alloc, self.provider, self.input, 5_000) catch {
+                self.resolver.loadWithin(self.alloc, self.provider, self.input, 5_000, .first_load) catch {
                     self.failed = true;
                 };
             }
@@ -2682,7 +2722,7 @@ test "CapabilityResolver stale same-access load cannot overwrite newer adoption 
         resolver.provider_id = provider.provider_id;
         resolver.unlockAdoption();
 
-        try resolver.loadWithin(alloc, provider, input, 0);
+        try resolver.loadWithin(alloc, provider, input, 0, .first_load);
         try std.testing.expect(resolver.pending_load == null);
         try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
         try std.testing.expect(resolver.last_failure == null);
