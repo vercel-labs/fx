@@ -6,8 +6,8 @@
 //!
 //! On Google the levels are the ones its adapter fixes in code
 //! (`google_gemini_models.fixedEfforts`), known before any catalog answers:
-//! by default low on Hydrogen, minimal on Flash-Lite, and none on a model
-//! outside its table, and a named level the model does not take gives way to
+//! by default low on Hydrogen, minimal on Helium and Flash-Lite, and none on a
+//! model outside its table, and a named level the model does not take gives way to
 //! that default, so no steer fails on the level fx chose.
 //!
 //! On a custom connection the levels are the ones its settings declare for
@@ -248,6 +248,7 @@ test "on Google the Talker takes the model's own lowest level at once, whether o
     defer google.deinit();
     const Case = struct { settings: []const u8, model: []const u8, effort: ?[]const u8 };
     const cases = [_]Case{
+        .{ .settings = "{\"google\":{\"model\":\"gemini-helium\"}}", .model = "gemini-helium", .effort = "minimal" },
         // Hydrogen takes no minimal: low.
         .{ .settings = "{}", .model = "gemini-4-hydrogen", .effort = "low" },
         .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .effort = "minimal" },

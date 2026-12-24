@@ -1544,7 +1544,7 @@ pub fn Runtime(comptime App: type) type {
             const monitor_abandoned = monitor.takeAbandonedControlString();
             const clipboard_abandoned = reader.takeAbandonedOsc();
             const csi_abandoned = monitor.takeAbandonedPrivateCsi() or
-                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final;
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
             if (monitor_abandoned == null and !clipboard_abandoned and !csi_abandoned) return;
             if (monitor_abandoned != null or clipboard_abandoned) {
                 const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
@@ -1610,6 +1610,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn pollThemeMonitor(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
             if (monitor.due(now) and terminalInputWaiting(app)) return;
             monitor.poll(now);
             noteThemeMonitorHeldDecisionInput(app);
@@ -1659,6 +1660,10 @@ pub fn Runtime(comptime App: type) type {
                 {
                     rt.terminal_theme_monitor.abandoned_private_csi = true;
                     rt.terminal_action_decoder.orphan_csi.ended_without_final = false;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+                } else if (rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe) {
+                    rt.terminal_theme_monitor.abandoned_private_csi_from_cursor_probe = true;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
                 }
                 if (rt.terminal_action_decoder.orphan_control_string.active) {
                     rt.terminal_theme_monitor.noteAbandonedControlString("\x1b]11;");
@@ -31574,6 +31579,7 @@ fn feedThroughThemeMonitorAt(app: *RoutingFakeApp, bytes: []const u8, now_ms: i6
     defer app.test_clock_ms = prev_clock;
     const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
     for (bytes) |byte| {
+        monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
         Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
         const decision_focused = Runtime(RoutingFakeApp).decisionSurfaceFocusedForThemeMonitor(app);
         switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
@@ -32844,5 +32850,63 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
                 }
             }
         }
+    }
+}
+
+test "expected single-read DECXCPR on approval allows first key while unsolicited or split latches guard" {
+    const alloc = std.testing.allocator;
+
+    // 1. Expected single-read DECXCPR pair leaves no guard and allows immediate Once '1'.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.decision_cpr_fence_committed = true;
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R", 50);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+        try feedThroughThemeMonitorAt(&app, "1", 60);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+    }
+
+    // 2. Unsolicited DECXCPR pair while idle latches guard and Enter never approves.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R\r", 50);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 3. Split expected DECXCPR across a read gap on a focused approval still latches guard before Enter.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;", 50);
+        try feedThroughThemeMonitorAt(&app, "1R\x1b[?3;2R\r", 70);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
     }
 }

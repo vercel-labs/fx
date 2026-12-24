@@ -29,6 +29,7 @@ pub const response_idle_timeout_ms: i64 = 100;
 /// so they wait 400 ms of silence to keep external-clear detection alive across
 /// 120-300 ms SSH links and split CPR reads without leaking fragments.
 pub const native_clear_idle_timeout_ms: i64 = 400;
+const min_resumed_late_window_ms: i64 = 50;
 /// Late-discard window used ONLY after a partial CSI introducer or col-1 half
 /// was already observed before timeout, so slow links with 1000–2000 ms chunk
 /// gaps still discard the late CPR tail cleanly without affecting silent
@@ -207,6 +208,12 @@ pub const Parser = struct {
         return self.mode != .idle;
     }
 
+    /// Whether this parser is actively waiting for or discarding a late private
+    /// DECXCPR (`CSI ? row ; col R`) reply (`RULES.md` R4.1).
+    pub fn expectsPrivateResponse(self: *const Parser) bool {
+        return self.protocol == .private and (self.mode == .waiting or self.mode == .discarding_late);
+    }
+
     pub fn hasPendingInput(self: *const Parser) bool {
         return self.candidate_len > 0 or
             self.pending_response_len > 0 or
@@ -354,10 +361,15 @@ pub const Parser = struct {
     /// Refreshes the late-response discard window after a job-control resume so
     /// an unread pre-suspend CPR reply waiting in the PTY buffer is discarded
     /// safely instead of leaking bytes into user input (`RULES.md` R2.1).
-    pub fn refreshLateWindow(self: *Parser, now_ms: i64) void {
+    /// A terminal with a known answer time keeps the window only that long, as
+    /// an external clear stays unseen while it is open. A half-read reply keeps
+    /// the full window, so its held bytes never take the next typed key.
+    pub fn refreshLateWindow(self: *Parser, now_ms: i64, known_rtt_ms: ?i64) void {
         if (self.mode != .discarding_late) return;
         const window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
             late_csi_discard_timeout_ms
+        else if (known_rtt_ms) |rtt_ms|
+            @min(self.idle_timeout_ms, @max(min_resumed_late_window_ms, rtt_ms *| 2))
         else
             self.idle_timeout_ms;
         self.deadline_ms = addMillis(now_ms, window_ms);
@@ -458,8 +470,7 @@ pub const Parser = struct {
         // `;2`) can still be our CPR reply; other columns like `\x1b[3;9` must
         // fall through to normal invalidation so non-CPR sequences stay verbatim.
         if (semi_opt) |semi| {
-            const col_part = params[semi + 1 ..];
-            if (!(col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2"))) {
+            if (!isTaggedColumnPrefix(params[semi + 1 ..])) {
                 return false;
             }
         }
@@ -993,6 +1004,33 @@ fn csiParameterStart(bytes: []const u8) ?usize {
         0x9b => 1,
         else => std.math.maxInt(usize),
     };
+}
+
+/// Whether `bytes` is a complete, tagged private DECXCPR reply (`col` 1 or 2)
+/// emitted in response to `CSI ? 6 n` (`RULES.md` R1.8, R4.1).
+pub fn isTaggedPrivateResponse(bytes: []const u8) bool {
+    return switch (classifyPrivateCandidate(bytes)) {
+        .complete => |position| position.col == first_tag_column or
+            position.col == confirmation_tag_column,
+        .prefix, .invalid => false,
+    };
+}
+
+fn isTaggedColumnPrefix(col_part: []const u8) bool {
+    return col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2");
+}
+
+/// Whether `bytes` is an incomplete prefix of a tagged private DECXCPR reply
+/// (`ESC [ ? <digits> [; [1|2]]`), restricting post-`;` digits to tag columns 1
+/// and 2 (`RULES.md` R1.8, R4.1).
+pub fn isTaggedPrivateResponsePrefix(bytes: []const u8) bool {
+    if (bytes.len < 3 or bytes[0] != 0x1b or bytes[1] != '[' or bytes[2] != '?') return false;
+    if (classifyPrivateCandidate(bytes) != .prefix) return false;
+    const params = bytes[3..];
+    if (std.mem.findScalar(u8, params, ';')) |semi| {
+        return isTaggedColumnPrefix(params[semi + 1 ..]);
+    }
+    return true;
 }
 
 fn classifyPrivateCandidate(bytes: []const u8) CandidateStatus {
@@ -1812,4 +1850,40 @@ test "abandoned tail invalidation propagates held_across_gap and keeps fresh Ctr
         try std.testing.expectEqualStrings("~", res.forward.slice());
         try std.testing.expectEqual(@as(u8, 0), res.forward.held_prefix_len);
     }
+}
+
+test "decxcpr private response helpers gate on waiting mode and tag columns" {
+    var probe = Parser{};
+    try std.testing.expect(!probe.expectsPrivateResponse());
+
+    try probe.begin(.ansi_tagged, 100);
+    try std.testing.expect(!probe.expectsPrivateResponse());
+    probe.cancel();
+
+    try probe.begin(.private, 100);
+    try std.testing.expect(probe.expectsPrivateResponse());
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(100));
+    try std.testing.expect(probe.expectsPrivateResponse());
+    probe.cancel();
+    try std.testing.expect(!probe.expectsPrivateResponse());
+
+    try std.testing.expect(isTaggedPrivateResponse("\x1b[?3;1R"));
+    try std.testing.expect(isTaggedPrivateResponse("\x1b[?55;2R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;0R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;3R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;21R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;1;1R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[3;1R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?997;1n"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;1"));
+
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3;"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3;1"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3;2"));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b["));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;3"));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;12"));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;1R"));
 }

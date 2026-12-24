@@ -2062,7 +2062,10 @@ const App = struct {
     fn resumeNativeClearProbeAfterJobControl(self: *App) void {
         const now_ms = io_mod.milliTimestamp();
         if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
-            self.terminal_input_runtime.terminal_cursor_probe.refreshLateWindow(now_ms);
+            self.terminal_input_runtime.terminal_cursor_probe.refreshLateWindow(
+                now_ms,
+                self.terminal_input_runtime.native_clear_probe.lastRttMs(),
+            );
             if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
                 self.terminal_input_runtime.native_clear_probe.finishLateResponse();
             }
@@ -4717,6 +4720,10 @@ const App = struct {
         const probe = &self.terminal_input_runtime.terminal_cursor_probe;
         if (probe.takeConsumedDeferredPrefix()) {
             self.terminal_input_runtime.terminal_action_decoder.discardPendingPastePrefixForConsumedCpr();
+            if (probe.protocol == .private) {
+                self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                self.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+            }
         }
         if (probe.takeCompletedAcrossGap()) {
             InputAppRuntime.latchDecisionGuardForHeldCpr(self);
@@ -5659,6 +5666,10 @@ const App = struct {
         // Every byte deferred by `terminal_cursor_probe` was previously held
         // as a partial CPR candidate; mark replay provenance so raw bytes can
         // never authorize a decision or auth surface (`RULES.md` R4.1).
+        const decoder = &self.terminal_input_runtime.terminal_action_decoder;
+        const prev = decoder.receiving_private_cursor_probe_deferred;
+        decoder.receiving_private_cursor_probe_deferred = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
+        defer decoder.receiving_private_cursor_probe_deferred = prev;
         try self.handleTerminalInputByteWithReplay(byte, true);
     }
 
@@ -5803,6 +5814,7 @@ const App = struct {
         const probe_now_ms = io_mod.milliTimestamp();
         self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(probe_now_ms);
         const probe_was_held_across_gap = self.terminal_input_runtime.terminal_cursor_probe.candidate_held_across_gap;
+        const probe_was_private = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
         const feed_result = self.feedCursorProbeByte(byte);
         switch (feed_result) {
             .pending => {
@@ -5815,12 +5827,18 @@ const App = struct {
                 if (probe_was_held_across_gap) {
                     InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
                 }
+                if (probe_was_private) {
+                    self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
+                }
                 self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(probe_now_ms);
                 shell_runtime.completeResizeCursorProbe(&self.shell, position);
             },
             .late_response => {
                 if (probe_was_held_across_gap) {
                     InputAppRuntime.noteReplyHoldPrefixReleased(self, 1);
+                }
+                if (probe_was_private) {
+                    self.terminal_input_runtime.terminal_theme_monitor.clearCursorProbeAbandonedPrivateCsi();
                 }
                 if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
                     if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
@@ -5886,6 +5904,7 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
+        monitor.expectPrivateCursorReply(self.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
         self.noteOwnBackground();
         // If an abandoned control string persisted from composer focus, adopt
         // it into fail-closed orphan discard before handling this byte on a
@@ -9382,6 +9401,67 @@ test "native clear probe timeout backs off instead of disabling forever after st
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
     for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
     try std.testing.expect(app.shell.terminal_reset_pending);
+}
+
+test "native clear probe waits for an open reply after a stop only as long as the terminal needs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-stop-open-reply", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const Case = struct { rtt_ms: ?i64, read: []const u8 = "", waits_ms: i64 };
+    for ([_]Case{
+        .{ .rtt_ms = 2, .waits_ms = 50 },
+        .{ .rtt_ms = 60, .waits_ms = 120 },
+        .{ .rtt_ms = 5_000, .waits_ms = cursor_probe.native_clear_idle_timeout_ms },
+        .{ .rtt_ms = null, .waits_ms = cursor_probe.native_clear_idle_timeout_ms },
+        // The held half of a reply must not take the next typed key.
+        .{ .rtt_ms = 2, .read = "\x1b[19;", .waits_ms = 2_500 },
+    }) |case| {
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+        app.maybeProbeNativeClearBeforeFrame(false, false, true);
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+        app.terminal_input_runtime.native_clear_probe.last_rtt_ms = case.rtt_ms;
+        for (case.read) |byte| try app.handleAfterLaunchCursorByte(byte);
+        app.suspendNativeClearProbeForJobControl();
+        const resumed_ms = io_mod.milliTimestamp();
+        app.resumeNativeClearProbeAfterJobControl();
+        const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+        try std.testing.expect(probe.deadline_ms >= resumed_ms + case.waits_ms);
+        try std.testing.expect(probe.deadline_ms <= io_mod.milliTimestamp() + case.waits_ms);
+
+        if (case.read.len > 0) {
+            try app.handleAfterLaunchCursorByte('z');
+            try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+            continue;
+        }
+
+        // The shell took the reply during the stop, so the wait just ends.
+        probe.deadline_ms = io_mod.milliTimestamp() - 1;
+        try app.collectNativeClearProbeFacts();
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+        try app.handleAfterLaunchCursorByte('z');
+        try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+        for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+        try std.testing.expect(app.shell.terminal_reset_pending);
+    }
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
