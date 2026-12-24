@@ -1434,11 +1434,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (knownSlashCommand(app, submission)) |command| {
                 return .{ .command = command, .submission = submission, .text = left_trimmed, .image_prefix = null };
             }
-            const command_start = pendingImagesPrefixEnd(
+            const command_start = app.input_runtime.entities.pendingImagesPrefixEnd(
                 app.input_runtime.edit_state.input.items,
                 expanded_text,
-                app.input_runtime.entities.pasted_blocks.items,
-                app.input_runtime.entities.image_tokens.items,
                 agent.pending_images.items,
             ) orelse return null;
             const command_text = expanded_text[command_start..];
@@ -1539,59 +1537,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             var command_end: usize = 1;
             while (command_end < submission.len and !std.ascii.isWhitespace(submission[command_end])) : (command_end += 1) {}
             return std.mem.trim(u8, submission[command_end..], " \t\r\n").len > 0;
-        }
-
-        fn pendingImagesPrefixEnd(
-            raw_input: []const u8,
-            expanded_text: []const u8,
-            pasted_blocks: []const paste_blocks.PastedBlock,
-            image_tokens: []const entity_spans.ImageTokenSpan,
-            images: []const types.ImageAttachment,
-        ) ?usize {
-            var index: usize = 0;
-            while (index < expanded_text.len and std.ascii.isWhitespace(expanded_text[index])) : (index += 1) {}
-
-            var saw_placeholder = false;
-            while (projectedImageTokenAt(
-                raw_input,
-                pasted_blocks,
-                image_tokens,
-                images,
-                index,
-            )) |projected| {
-                saw_placeholder = true;
-                index = projected.end;
-                while (index < expanded_text.len and std.ascii.isWhitespace(expanded_text[index])) : (index += 1) {}
-            }
-            if (!saw_placeholder) return null;
-            return index;
-        }
-
-        fn projectedImageTokenAt(
-            raw_input: []const u8,
-            pasted_blocks: []const paste_blocks.PastedBlock,
-            image_tokens: []const entity_spans.ImageTokenSpan,
-            images: []const types.ImageAttachment,
-            expanded_start: usize,
-        ) ?Span {
-            for (image_tokens) |token| {
-                if (!validRawImageToken(raw_input, token)) continue;
-                if (image_attachments.findImageIndexById(images, token.id) == null) continue;
-                const start = paste_blocks.projectOffsetThroughExpansion(
-                    raw_input,
-                    pasted_blocks,
-                    token.span.raw_start,
-                ) orelse continue;
-                if (start < expanded_start) continue;
-                if (start > expanded_start) return null;
-                const end = paste_blocks.projectOffsetThroughExpansion(
-                    raw_input,
-                    pasted_blocks,
-                    token.span.raw_end,
-                ) orelse return null;
-                return .{ .start = start, .end = end };
-            }
-            return null;
         }
 
         fn submitSlashCommand(

@@ -7972,7 +7972,7 @@ test "core.app_render_runtime projects only the visible inline completion suffix
     try std.testing.expectEqual(@as(usize, 0), ctx.input.entities.skill_tokens.items.len);
 }
 
-test "core.app_render_runtime projects an inline slash completion suffix after text" {
+test "core.app_render_runtime does not project an inline slash completion suffix after prose" {
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -7996,7 +7996,7 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
     );
 
     try std.testing.expectEqualStrings("/help", ctx.slash_registry.commandText(ctx.slash_registry.commands[0]));
-    try std.testing.expectEqualStrings("lp", ctx.inline_completion_suffix);
+    try std.testing.expectEqualStrings("", ctx.inline_completion_suffix);
     try std.testing.expectEqualStrings("explain /he", ctx.input.edit_state.input.items);
 }
 

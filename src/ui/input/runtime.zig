@@ -1841,17 +1841,6 @@ test "active inline skill query reads the $ word at the cursor, as the @ query d
     }
 }
 
-test "active inline slash query recognizes a later whitespace-delimited prefix" {
-    var runtime = InputRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-
-    try runtime.textReplacementState().replace(std.testing.allocator, "explain /he");
-
-    const query = runtime.picker.activeInlineSlashQuery(&runtime.edit_state).?;
-    try std.testing.expectEqualStrings("/he", query.prefix);
-    try std.testing.expectEqual(picker_state.InlinePickerKind.slash, runtime.picker.inlinePickerTriggerKind(&runtime.edit_state).?);
-}
-
 test "slash picker trigger recognizes a root query after multiline whitespace" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
@@ -1861,26 +1850,24 @@ test "slash picker trigger recognizes a root query after multiline whitespace" {
     try std.testing.expectEqual(picker_state.InlinePickerKind.slash, runtime.picker.inlinePickerTriggerKind(&runtime.edit_state).?);
 }
 
-test "active inline slash query preserves leading menu and rejects incomplete tokens" {
+test "active inline slash query rejects incomplete image-prefixed command tokens" {
     const cases = [_][]const u8{
-        "/he",
-        "  /he",
-        "explain /",
-        "explain/he",
-        "explain /help ",
+        "[Image #1]/",
+        "[Image #1]he",
+        "[Image #1]/help ",
     };
     for (cases) |input| {
         var runtime = InputRuntime{};
         defer runtime.deinit(std.testing.allocator);
         try runtime.textReplacementState().replace(std.testing.allocator, input);
-        try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), runtime.picker.activeInlineSlashQuery(&runtime.edit_state));
+        try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), runtime.picker.activeInlineSlashQuery(&runtime.edit_state, "[Image #1]".len));
     }
 
     var mid_cursor = InputRuntime{};
     defer mid_cursor.deinit(std.testing.allocator);
-    try mid_cursor.textReplacementState().replace(std.testing.allocator, "explain /help later");
-    mid_cursor.edit_state.cursor = "explain /he".len;
-    try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), mid_cursor.picker.activeInlineSlashQuery(&mid_cursor.edit_state));
+    try mid_cursor.textReplacementState().replace(std.testing.allocator, "[Image #1]/help later");
+    mid_cursor.edit_state.cursor = "[Image #1]/he".len;
+    try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), mid_cursor.picker.activeInlineSlashQuery(&mid_cursor.edit_state, "[Image #1]".len));
 }
 
 test "an inline skill list that Esc hid shows again on the next edit of its word" {
