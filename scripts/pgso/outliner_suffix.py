@@ -101,8 +101,50 @@ _WS_RUN_RE = re.compile(r"\s+")
 _GPR64_RE = re.compile(r"^(?:x(?:[0-9]|[12][0-9]|30)|xzr)$")
 # Single branch-target symbol: quoted symbol or unquoted non-dot, non-digit name.
 _ASM_SYM_TOKEN_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)+"|[A-Za-z_$][A-Za-z0-9_.$]*)$')
-_X16_RE = re.compile(r"\b[xw]16\b")
-_X30_RE = re.compile(r"\b[xw]30\b")
+# Maximum estimated executable `.text` size for x16/x17-sensitive outlining
+# (jump-table and prolog-fusion helpers). Kept at half of AArch64's +/-128 MiB
+# direct-branch range so linkers never insert range-extension veneers that
+# clobber x16/x17 before a helper reads its live registers.
+MAX_X16_OUTLINING_TEXT_BYTES = 64 * 1024 * 1024
+
+_X16_RE = re.compile(r"\b[xw]16\b", re.IGNORECASE)
+_X30_RE = re.compile(r"\b(?:[xw]30|lr)\b", re.IGNORECASE)
+_BARE_RET_RE = re.compile(r"^ret$", re.IGNORECASE)
+_PAC_RE = re.compile(
+    r"\b(?:autia\w*|autib\w*|autda\w*|autdb\w*|pacia\w*|pacib\w*|pacga|"
+    r"retaa|retab|braa\w*|brab\w*|blraa\w*|blrab\w*|xpaci|xpacd|xpaclri|"
+    r"hint\s+#(?:7|2[4-9]|3[01])|hint\s+#0x(?:7|1[89a-f]))\b",
+    re.IGNORECASE,
+)
+_BRANCH_OR_CALL_OP_RE = re.compile(
+    r"^(?:b(?:\.[a-z]{2})?|bl|blr|br|braa\w*|brab\w*|blraa\w*|blrab\w*|"
+    r"cbz|cbnz|tbz|tbnz|ret\w*|eret\w*)\b",
+    re.IGNORECASE,
+)
+# Instructions whose sole destination (first operand) is unconditionally
+# overwritten without reading its prior value. (Writing w16 zero-extends into x16.)
+_PURE_SINGLE_DEST_OPS = frozenset(
+    "adc adcs add adds adr adrp and ands asr bic bics cinc cinv cls clz cneg "
+    "csel csinc csinv csneg cset csetm eon eor extr fmov ldar ldarb ldarh "
+    "ldapr ldaprb ldaprh ldaxr ldaxrb ldaxrh ldr ldrb ldrh ldrsb ldrsh ldrsw "
+    "ldur ldurb ldurh ldursb ldursh ldursw ldxr ldxrb ldxrh lsl lsr madd mov "
+    "movn movz mrs msub mul mvn neg negs orn orr rbit rev rev16 rev32 ror sbc "
+    "sbcs sbfiz sbfx sdiv smaddl smsubl smulh smull sub subs sxtb sxth sxtw "
+    "ubfiz ubfx udiv umaddl umsubl umulh umull uxtb uxth".split()
+)
+_PURE_PAIR_DEST_OPS = frozenset(("ldp", "ldnp", "ldpsw", "ldaxp", "ldxp"))
+_DATA_DIRECTIVE_SIZES: dict[str, int] = {
+    ".byte": 1,
+    ".2byte": 2,
+    ".short": 2,
+    ".hword": 2,
+    ".4byte": 4,
+    ".long": 4,
+    ".word": 4,
+    ".8byte": 8,
+    ".quad": 8,
+    ".xword": 8,
+}
 _REG_NUM = r"([0-9]|[12][0-9]|30)"
 _JT_LDRB_RE = re.compile(rf"^ldrb\s+w{_REG_NUM}\s*,\s*\[\s*x{_REG_NUM}\s*,\s*x{_REG_NUM}\s*\]$")
 _JT_LDRH_RE = re.compile(
@@ -745,10 +787,10 @@ def _is_safe_prolog_helper(lines: list[str], start: int, end: int, *, is_macos: 
             return False
         if saw_ret or insn_count >= MAX_HELPER_INSNS:
             return False
-        if _X16_RE.search(code):
+        if _X16_RE.search(code) or _X30_RE.search(code) or _PAC_RE.search(code):
             return False
         parts = code.split(None, 1)
-        op = parts[0]
+        op = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
         if op == "ret" and not rest:
             saw_ret = True
@@ -794,6 +836,112 @@ def _is_non_aarch64_insn(code: str, *, has_quote: bool) -> bool:
     return False
 
 
+def _is_pure_x16_def(code: str) -> bool:
+    """Return True if `code` unconditionally overwrites x16/w16 without reading
+    its previous value (in AArch64, writing w16 zero-extends into all 64 bits)."""
+    parts = code.split(None, 1)
+    if len(parts) != 2:
+        return False
+    op = parts[0].lower()
+    rest = parts[1]
+    if op in _PURE_SINGLE_DEST_OPS:
+        comma = rest.find(",")
+        if comma < 0:
+            return False
+        dest = rest[:comma].strip()
+        rhs = rest[comma + 1 :]
+        return _X16_RE.fullmatch(dest) is not None and _X16_RE.search(rhs) is None
+    if op in _PURE_PAIR_DEST_OPS:
+        first = rest.find(",")
+        if first < 0:
+            return False
+        second = rest.find(",", first + 1)
+        if second < 0:
+            return False
+        d0 = rest[:first].strip()
+        d1 = rest[first + 1 : second].strip()
+        rhs = rest[second + 1 :]
+        return (
+            (_X16_RE.fullmatch(d0) is not None or _X16_RE.fullmatch(d1) is not None)
+            and _X16_RE.search(rhs) is None
+        )
+    return False
+
+
+def _estimate_directive_bytes(directive: str, rest: str) -> int:
+    """Conservative upper bound on bytes emitted by an assembler directive inside
+    an executable section. Non-constant or unbounded directives fail closed above
+    `MAX_X16_OUTLINING_TEXT_BYTES`."""
+    over = MAX_X16_OUTLINING_TEXT_BYTES + 1
+    elem_size = _DATA_DIRECTIVE_SIZES.get(directive)
+    if elem_size is not None:
+        return elem_size * (rest.count(",") + 1) if rest else 0
+    if directive in (".space", ".skip", ".zero"):
+        if not rest:
+            return over
+        try:
+            count = int(rest.split(",", 1)[0].strip(), 0)
+        except ValueError:
+            return over
+        return count if count >= 0 else over
+    if directive == ".fill":
+        if not rest:
+            return over
+        args = [part.strip() for part in rest.split(",")]
+        try:
+            repeat = int(args[0], 0)
+            size = int(args[1], 0) if len(args) > 1 and args[1] else 1
+        except ValueError:
+            return over
+        if repeat < 0 or size < 0:
+            return over
+        return repeat * min(size, 8)
+    if directive in (".p2align", ".align"):
+        if not rest:
+            return 0
+        args = [part.strip() for part in rest.split(",")]
+        try:
+            power = int(args[0], 0)
+        except ValueError:
+            return over
+        if power < 0 or power > 26:
+            return over
+        pad = 1 << power
+        if len(args) >= 3 and args[2]:
+            try:
+                max_pad = int(args[2], 0)
+            except ValueError:
+                return over
+            if max_pad < 0:
+                return over
+            return min(pad, max_pad)
+        return pad
+    if directive in (".balign", ".balignw", ".balignl"):
+        if not rest:
+            return 0
+        args = [part.strip() for part in rest.split(",")]
+        try:
+            align = int(args[0], 0)
+        except ValueError:
+            return over
+        if align < 0:
+            return over
+        if len(args) >= 3 and args[2]:
+            try:
+                max_pad = int(args[2], 0)
+            except ValueError:
+                return over
+            if max_pad < 0:
+                return over
+            return min(align, max_pad)
+        return align
+    if directive in (".ascii", ".asciz", ".string"):
+        return len(rest) + 1
+    if directive in (".org", ".incbin"):
+        return over
+    return 0
+
+
 _JtKey = tuple[str, str, str, str, str]
 _PrologKey = tuple[str, int, int]
 
@@ -803,6 +951,10 @@ class _FnScanState:
     eligible: bool
     has_cfi: bool = False
     has_x30_after_entry: bool = False
+    has_x16_read_before_write: bool = False
+    in_entry_block: bool = True
+    x16_clobbered_in_entry: bool = False
+    x16_defined_here: bool = False
     has_unsafe_after_entry: bool = False
     entry_open: bool = True
     entry_step: int = 0
@@ -844,6 +996,7 @@ def _scan_cold_patterns(
     prev_sec: tuple[bool, bool] = (False, False)
     sec_stack: list[tuple[tuple[bool, bool], tuple[bool, bool]]] = []
     seen_section = False
+    est_text_bytes = 0
     cur_fn: _FnScanState | None = None
     pending_noncold_label = False
 
@@ -858,6 +1011,7 @@ def _scan_cold_patterns(
                 cur_fn.prolog_candidate is not None
                 and not cur_fn.has_cfi
                 and not cur_fn.has_x30_after_entry
+                and not cur_fn.has_x16_read_before_write
                 and not cur_fn.has_unsafe_after_entry
             ):
                 pkey, bl_idx, sub_idx = cur_fn.prolog_candidate
@@ -915,7 +1069,7 @@ def _scan_cold_patterns(
             continue
 
         has_quote = '"' in code
-        if code[0] == ".":
+        if code[0] == "." and _LABEL_DEF_RE.match(code) is None:
             parts = code.split(None, 1)
             directive = parts[0]
             if directive in _NON_AARCH64_DIRECTIVES:
@@ -946,20 +1100,27 @@ def _scan_cold_patterns(
                 flush_fn()
                 pending_noncold_label = False
                 cur_sec, prev_sec = prev_sec, cur_sec
-            elif cur_fn is not None:
-                if directive.startswith(".cfi_"):
-                    cur_fn.has_cfi = True
-                if directive in (".size", ".cfi_endproc"):
-                    flush_fn()
-                    pending_noncold_label = False
-                else:
-                    cur_fn.jt_stage = 0
-                    cur_fn.prev_was_loh_label = False
-                    if directive not in (".loc", ".file"):
-                        cur_fn.entry_open = False
+            else:
+                if (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                    est_text_bytes += _estimate_directive_bytes(
+                        directive, parts[1].strip() if len(parts) > 1 else ""
+                    )
+                if cur_fn is not None:
+                    if directive.startswith(".cfi_"):
+                        cur_fn.has_cfi = True
+                    if directive in (".size", ".cfi_endproc"):
+                        flush_fn()
+                        pending_noncold_label = False
+                    else:
+                        cur_fn.jt_stage = 0
+                        cur_fn.prev_was_loh_label = False
+                        if directive not in (".loc", ".file"):
+                            cur_fn.entry_open = False
             continue
 
         if _has_unsafe_asm_syntax(code, is_macos=is_macos, has_quote=has_quote):
+            if (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                est_text_bytes += AARCH64_INSN_BYTES
             if cur_fn is not None:
                 cur_fn.jt_stage = 0
                 cur_fn.entry_open = False
@@ -973,9 +1134,14 @@ def _scan_cold_patterns(
                 cur_fn.jt_stage = 0
                 cur_fn.entry_open = False
                 cur_fn.prev_was_loh_label = code[:-1] in loh_labels
+                if cur_fn.prolog_candidate is not None:
+                    cur_fn.in_entry_block = False
+                    cur_fn.x16_defined_here = cur_fn.x16_clobbered_in_entry
             continue
 
         if _LABEL_DEF_RE.match(code) is not None:
+            if (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                est_text_bytes += AARCH64_INSN_BYTES
             if cur_fn is not None:
                 cur_fn.jt_stage = 0
                 cur_fn.entry_open = False
@@ -987,6 +1153,8 @@ def _scan_cold_patterns(
             continue
 
         if cur_sec[0] or not seen_section:
+            if est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                est_text_bytes += AARCH64_INSN_BYTES
             if _is_non_aarch64_insn(code, has_quote=has_quote):
                 return {}, {}, existing_osfx, True
 
@@ -1002,8 +1170,22 @@ def _scan_cold_patterns(
 
         # Entry homogeneous prologue + `sub sp` tracking.
         if cur_fn.prolog_candidate is not None:
-            if not cur_fn.has_x30_after_entry and "30" in code and _X30_RE.search(code) is not None:
+            if not cur_fn.has_x30_after_entry and (
+                _X30_RE.search(code) is not None
+                or _BARE_RET_RE.match(code) is not None
+                or _PAC_RE.search(code) is not None
+            ):
                 cur_fn.has_x30_after_entry = True
+            if not cur_fn.has_x16_read_before_write and not cur_fn.x16_defined_here:
+                if _X16_RE.search(code) is not None:
+                    if _is_pure_x16_def(code):
+                        cur_fn.x16_defined_here = True
+                        if cur_fn.in_entry_block:
+                            cur_fn.x16_clobbered_in_entry = True
+                    else:
+                        cur_fn.has_x16_read_before_write = True
+            if cur_fn.in_entry_block and _BRANCH_OR_CALL_OP_RE.match(code) is not None:
+                cur_fn.in_entry_block = False
         elif cur_fn.entry_open:
             if cur_fn.entry_step == 0:
                 stp_m = _PROLOG_STP_RE.match(code) if code.startswith("stp") else None
@@ -1075,6 +1257,8 @@ def _scan_cold_patterns(
             flush_fn()
 
     flush_fn()
+    if est_text_bytes > MAX_X16_OUTLINING_TEXT_BYTES:
+        return {}, {}, existing_osfx, False
     return jt_sites, prolog_sites, existing_osfx, False
 
 

@@ -2278,6 +2278,162 @@ OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29:
             text=True,
         )
 
+    def _run_prolog_case(self, body: str, *, prolog_body: str | None = None, is_macos: bool = False) -> dict[str, object]:
+        pbody = prolog_body or "\tstp\tx20, x19, [sp, #16]\n\tret\n"
+        funcs = []
+        for i in range(6):
+            funcs.append(
+                f"c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                f"{body}"
+                "\tadd\tsp, sp, #32\n"
+                "\tb\tepilog\n"
+                f"\t.size\tc{i}, .-c{i}\n"
+            )
+        asm = (
+            "\t.section\t.text.unlikely,\"ax\",@progbits\n"
+            + "".join(funcs)
+            + "OUTLINED_FUNCTION_PROLOG_safe:\n"
+            + pbody
+            + "\t.size\tOUTLINED_FUNCTION_PROLOG_safe, .-OUTLINED_FUNCTION_PROLOG_safe\n"
+        )
+        in_asm = self.root / "case.s"
+        out_asm = self.root / "case.out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        return outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=is_macos)
+
+    def test_x16_outlining_disabled_above_64_mib_text_limit(self) -> None:
+        self.assertEqual(64 * 1024 * 1024, outliner_suffix.MAX_X16_OUTLINING_TEXT_BYTES)
+
+        def build_asm(extra_text: str, extra_rodata: str = "") -> pathlib.Path:
+            jt = "".join(
+                f"j{i}:\n"
+                "\tldrb\tw8, [x16, x17]\n"
+                "\tadd\tx10, x10, x8, lsl #2\n"
+                "\tbr\tx10\n"
+                f"\t.size\tj{i}, .-j{i}\n"
+                for i in range(4)
+            )
+            prologs = "".join(
+                f"p{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\tOUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                "\tb\tepilog\n"
+                f"\t.size\tp{i}, .-p{i}\n"
+                for i in range(6)
+            )
+            asm = (
+                "\t.section\t.text.unlikely,\"ax\",@progbits\n"
+                + jt
+                + prologs
+                + "OUTLINED_FUNCTION_PROLOG_safe:\n"
+                "\tstp\tx20, x19, [sp, #16]\n"
+                "\tret\n"
+                "\t.text\n"
+                "pad:\n"
+                + extra_text
+                + "\t.rodata\n"
+                + extra_rodata
+            )
+            p = self.root / "range.s"
+            p.write_text(asm, encoding="utf-8")
+            return p
+
+        out = self.root / "range.out.s"
+        # Under 64 MiB (even with >64 MiB in non-executable .rodata): enabled.
+        ok_summary = outliner_suffix.rewrite_assembly(
+            build_asm("\t.space\t67000000\n", "\t.space\t80000000\n"),
+            out,
+            is_macos=False,
+        )
+        self.assertEqual(1, ok_summary["jt_helpers"])
+        self.assertEqual(1, ok_summary["prolog_helpers"])
+
+        # Over 64 MiB, non-constant .space, or .org in .text: fail closed.
+        for label, directive in (
+            ("over_64m_space", "\t.space\t67108864\n"),
+            ("over_64m_zero", "\t.zero\t67108868\n"),
+            ("over_64m_fill", "\t.fill\t16777216, 4, 0\n"),
+            ("over_64m_p2align", "\t.p2align\t27\n"),
+            ("nonconst_space", "\t.space\t.Lend - .Lstart\n"),
+            ("org_directive", "\t.org\t0x100\n"),
+        ):
+            with self.subTest(case=label):
+                blocked = outliner_suffix.rewrite_assembly(build_asm(directive), out, is_macos=False)
+                self.assertEqual(0, blocked["jt_helpers"], label)
+                self.assertEqual(0, blocked["prolog_helpers"], label)
+
+    def test_prolog_fusion_rejects_lr_uppercase_x30_bare_ret_pac_and_unsafe_helpers(self) -> None:
+        # Baseline clean helper + body must fuse.
+        self.assertEqual(1, self._run_prolog_case("\tadd\tx0, x0, #1\n")["prolog_helpers"])
+
+        for label, body in (
+            ("lr_read", "\tstr\tlr, [sp, #8]\n"),
+            ("LR_read", "\tstr\tLR, [sp, #8]\n"),
+            ("X30_read", "\tstr\tX30, [sp, #8]\n"),
+            ("W30_read", "\tmov\tw0, W30\n"),
+            ("bare_ret", "\tret\n"),
+            ("upper_RET", "\tRET\n"),
+            ("autiasp", "\tautiasp\n"),
+            ("autib1716", "\tautib1716\n"),
+            ("paciasp", "\tpaciasp\n"),
+            ("retaa", "\tretaa\n"),
+            ("retab", "\tretab\n"),
+            ("braaz", "\tbraaz\tx8\n"),
+            ("xpaci", "\txpaci\tx0\n"),
+            ("hint_autiasp", "\thint\t#29\n"),
+            ("hint_paciasp_hex", "\thint\t#0x19\n"),
+        ):
+            with self.subTest(body=label):
+                self.assertEqual(0, self._run_prolog_case(body)["prolog_helpers"], label)
+
+        for label, pbody in (
+            ("helper_x30", "\tstp\tx29, x30, [sp, #16]\n\tret\n"),
+            ("helper_X30", "\tstp\tx29, X30, [sp, #16]\n\tret\n"),
+            ("helper_lr", "\tstp\tx29, lr, [sp, #16]\n\tret\n"),
+            ("helper_LR", "\tstp\tx29, LR, [sp, #16]\n\tret\n"),
+            ("helper_X16", "\tstp\tX16, x19, [sp, #16]\n\tret\n"),
+            ("helper_W16", "\tstr\tW16, [sp, #16]\n\tret\n"),
+            ("helper_paciasp", "\tpaciasp\n\tstp\tx20, x19, [sp, #16]\n\tret\n"),
+        ):
+            with self.subTest(helper=label):
+                self.assertEqual(
+                    0,
+                    self._run_prolog_case("\tnop\n", prolog_body=pbody)["prolog_helpers"],
+                    label,
+                )
+
+    def test_prolog_fusion_rejects_x16_read_before_write_and_allows_write_first(self) -> None:
+        for label, body in (
+            ("mov_from_x16", "\tmov\tx0, x16\n"),
+            ("mov_from_X16", "\tmov\tx0, X16\n"),
+            ("mov_from_w16", "\tmov\tw0, w16\n"),
+            ("mov_from_W16", "\tmov\tw0, W16\n"),
+            ("str_x16", "\tstr\tx16, [sp, #8]\n"),
+            ("add_x16_rmw", "\tadd\tx16, x16, #1\n"),
+            ("mov_x16_self", "\tmov\tx16, x16\n"),
+            ("movk_x16", "\tmovk\tx16, #1, lsl #16\n"),
+            ("ldr_from_x16_base", "\tldr\tx0, [x16]\n"),
+            ("ldr_x16_from_x16_base", "\tldr\tx16, [x16, #8]\n"),
+            ("ldp_x16_base", "\tldp\tx16, x0, [x16]\n"),
+            ("cbz_x16", "\tcbz\tx16, .Lskip\n.Lskip:\n"),
+            ("branch_bypass_def", "\tcbz\tx0, .Lread\n\tmov\tx16, #1\n.Lread:\n\tmov\tx0, x16\n"),
+        ):
+            with self.subTest(reject=label):
+                self.assertEqual(0, self._run_prolog_case(body)["prolog_helpers"], label)
+
+        for label, body in (
+            ("adrp_then_add", "\tadrp\tx16, g\n\tadd\tx16, x16, :lo12:g\n"),
+            ("mov_w16_then_read", "\tmov\tw16, #5\n\tmov\tw0, w16\n"),
+            ("entry_def_across_label", "\tMOV\tX16, x0\n\tcbz\tx0, .Luse\n.Luse:\n\tmov\tx0, x16\n"),
+            ("ldp_def_then_read", "\tldp\tx0, x16, [sp]\n\tmov\tx0, x16\n"),
+        ):
+            with self.subTest(allow=label):
+                self.assertEqual(1, self._run_prolog_case(body)["prolog_helpers"], label)
+
 
 if __name__ == "__main__":
     unittest.main()
