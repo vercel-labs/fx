@@ -1502,6 +1502,28 @@ print('{{}}')""",
         )
         self.assertEqual(shared_global.resolve(), reopened.global_cache)
 
+    def test_pipeline_paths_bad_external_global_cache_leaves_output_retryable(self) -> None:
+        bad_cache = self.root / "not-a-directory"
+        bad_cache.write_text("file", encoding="utf-8")
+        good_cache = self.root / "good-global-cache"
+
+        # Case 1: output directory does not exist yet.
+        fresh_out = self.root / "retry-fresh"
+        with self.assertRaises(PgsoError):
+            PipelinePaths.create(fresh_out, selector="file_index", global_cache=bad_cache)
+        self.assertFalse(fresh_out.exists())
+        created = PipelinePaths.create(fresh_out, selector="file_index", global_cache=good_cache)
+        self.assertEqual(good_cache.resolve(), created.global_cache)
+
+        # Case 2: output directory already exists and is empty.
+        empty_out = self.root / "retry-empty"
+        empty_out.mkdir()
+        with self.assertRaises(PgsoError):
+            PipelinePaths.create(empty_out, selector="file_index", global_cache=bad_cache / "child")
+        self.assertEqual([], list(empty_out.iterdir()))
+        created_empty = PipelinePaths.create(empty_out, selector="file_index", global_cache=good_cache)
+        self.assertEqual(good_cache.resolve(), created_empty.global_cache)
+
     def test_benchmark_artifacts_use_their_existing_build_owners_and_names(self) -> None:
         cases = (
             ("file_index", "bench-file-index", "file-index-bench", "file-index.bc"),

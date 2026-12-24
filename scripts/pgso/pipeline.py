@@ -408,6 +408,16 @@ class PipelinePaths:
         try:
             if found and any(root.iterdir()):
                 raise PgsoError(f"pipeline output directory is not empty: {root}")
+        except OSError as error:
+            raise PgsoError(f"could not prepare pipeline output directory: {path_error(root, error)}") from error
+        if global_cache is not None:
+            try:
+                resolved_global_cache.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise PgsoError(
+                    f"could not prepare Zig global cache directory: {path_error(resolved_global_cache, error)}"
+                ) from error
+        try:
             for directory in (
                 root,
                 control_prefix,
@@ -421,7 +431,7 @@ class PipelinePaths:
                 runtime_home,
                 control_cache,
                 ir_cache,
-                resolved_global_cache,
+                *(() if global_cache is not None else (resolved_global_cache,)),
                 logs,
             ):
                 directory.mkdir(parents=True, exist_ok=True)
