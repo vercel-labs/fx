@@ -6,6 +6,7 @@
 //! under a lock, and never replaces or deletes a file it refused or could not
 //! read. `refusal` and `mayChange` decide from the file's stat alone.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
@@ -111,7 +112,7 @@ fn shortPlace(buffer: []u8, home: ?[]const u8, path: []const u8) []const u8 {
     if (trimmed.len == 0 or !std.mem.startsWith(u8, path, trimmed)) return path;
     const rest = path[trimmed.len..];
     if (rest.len == 0 or rest[0] != '/') return path;
-    return std.mem.print(buffer, "~{s}", .{rest}) catch path;
+    return fmt_rt.bufPrint(buffer, "~{s}", .{rest}) catch path;
 }
 
 /// Where a file named `parts` inside fx's folder is, as fx names it, with
@@ -119,11 +120,11 @@ fn shortPlace(buffer: []u8, home: ?[]const u8, path: []const u8) []const u8 {
 pub fn placeOf(buffer: []u8, home: []const u8, parts: []const []const u8) []const u8 {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&path_buffer);
-    writer.print("{s}/{s}", .{ std.mem.trimEnd(u8, profile_paths.rootParent(home), "/"), profile_paths.rootName() }) catch return parts[parts.len - 1];
-    for (parts) |part| writer.print("/{s}", .{part}) catch return parts[parts.len - 1];
+    fmt_rt.print(&writer, "{s}/{s}", .{ std.mem.trimEnd(u8, profile_paths.rootParent(home), "/"), profile_paths.rootName() }) catch return parts[parts.len - 1];
+    for (parts) |part| fmt_rt.print(&writer, "/{s}", .{part}) catch return parts[parts.len - 1];
     const place = shortPlace(buffer, if (home.len == 0) null else home, writer.buffered());
     // A place left whole still lives in this frame's buffer: copy it out.
-    if (place.ptr != buffer.ptr) return std.mem.print(buffer, "{s}", .{place}) catch parts[parts.len - 1];
+    if (place.ptr != buffer.ptr) return fmt_rt.bufPrint(buffer, "{s}", .{place}) catch parts[parts.len - 1];
     return place;
 }
 
@@ -131,11 +132,11 @@ pub fn placeOf(buffer: []u8, home: []const u8, parts: []const []const u8) []cons
 /// such as `~/.fx/api-key`, and what to do. They never hold the file's bytes.
 pub fn fixText(buffer: []u8, place: []const u8, why: Refusal) []const u8 {
     const text = switch (why) {
-        .not_a_plain_file => std.mem.print(buffer, "{s} is not a plain file, so fx does not read it. Replace it with the real file, then try again.", .{place}),
-        .other_links => std.mem.print(buffer, "{s} has another hard link, so fx does not read it. Remove the other link, then try again.", .{place}),
-        .open_to_others => std.mem.print(buffer, "{s} is open to other users, so fx does not read it. Run `chmod 600 {s}`, then try again.", .{ place, place }),
-        .other_owner => std.mem.print(buffer, "{s} belongs to another user, so fx does not read it. Run fx as that user, or remove the file if you do not need it.", .{place}),
-        .closed_to_owner => std.mem.print(buffer, "fx cannot open {s}. Run `chmod 600 {s}`, then try again.", .{ place, place }),
+        .not_a_plain_file => fmt_rt.bufPrint(buffer, "{s} is not a plain file, so fx does not read it. Replace it with the real file, then try again.", .{place}),
+        .other_links => fmt_rt.bufPrint(buffer, "{s} has another hard link, so fx does not read it. Remove the other link, then try again.", .{place}),
+        .open_to_others => fmt_rt.bufPrint(buffer, "{s} is open to other users, so fx does not read it. Run `chmod 600 {s}`, then try again.", .{ place, place }),
+        .other_owner => fmt_rt.bufPrint(buffer, "{s} belongs to another user, so fx does not read it. Run fx as that user, or remove the file if you do not need it.", .{place}),
+        .closed_to_owner => fmt_rt.bufPrint(buffer, "fx cannot open {s}. Run `chmod 600 {s}`, then try again.", .{ place, place }),
     };
     return text catch "a saved credential file is not safe to read, so fx does not read it";
 }

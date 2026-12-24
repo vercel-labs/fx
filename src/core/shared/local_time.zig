@@ -73,7 +73,7 @@ pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
     const day_seconds = epoch_secs.getDaySeconds();
     const year_day = epoch_secs.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+    return fmt_rt.bufPrint(buf, "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
         year_day.year,
         month_day.month.numeric(),
         month_day.day_index + 1,

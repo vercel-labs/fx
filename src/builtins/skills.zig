@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -294,7 +295,7 @@ fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u
     const skill_file_path = try std.Io.Dir.path.join(alloc, &.{ skill_dir, "SKILL.md" });
     errdefer alloc.free(skill_file_path);
 
-    const template = try alloc.print("---\nname: {s}\ndescription: Describe when this skill should activate\n---\n\n# {s}\n\nInstructions for this skill...\n", .{ name, name });
+    const template = try fmt_rt.allocPrint(alloc, "---\nname: {s}\ndescription: Describe when this skill should activate\n---\n\n# {s}\n\nInstructions for this skill...\n", .{ name, name });
     defer alloc.free(template);
 
     var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), skill_file_path, .{});
@@ -307,7 +308,7 @@ fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
     try io_mod.makeDirRecursive(skills_dir);
 
-    const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
+    const tmp_dir = try fmt_rt.allocPrint(alloc, "/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
     defer alloc.free(tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
@@ -571,7 +572,7 @@ fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
     if (std.mem.startsWith(u8, url, "http") or std.mem.startsWith(u8, url, "git@")) {
         return alloc.dupe(u8, url);
     }
-    return alloc.print("https://github.com/{s}.git", .{url});
+    return fmt_rt.allocPrint(alloc, "https://github.com/{s}.git", .{url});
 }
 
 /// Runs the clone in `argv` to its end, reading its output, and returns how
@@ -675,10 +676,7 @@ const InstallTransactionPaths = struct {
 
     fn init(alloc: Allocator, skills_dir: []const u8, token: [16]u8) !InstallTransactionPaths {
         const suffix = std.fmt.bytesToHex(token, .lower);
-        const root = try alloc.print(
-            "{s}/.skill-install-{s}",
-            .{ skills_dir, suffix },
-        );
+        const root = try fmt_rt.allocPrint(alloc, "{s}/.skill-install-{s}", .{ skills_dir, suffix });
         errdefer alloc.free(root);
         const staged = try std.Io.Dir.path.join(alloc, &.{ root, "staged" });
         errdefer alloc.free(staged);

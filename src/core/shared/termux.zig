@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const HostName = std.Io.net.HostName;
@@ -100,7 +101,7 @@ fn writeRequest(writer: *std.Io.Writer, host: HostName, options: HostName.Lookup
     } else 0;
     // No service, TCP stream, default network. The caller supplies the port.
     const flags: u8 = if (options.canonical_name_buffer != null) 2 else 0;
-    try writer.print("getaddrinfo {s} ^ {d} {d} 1 6 0\x00", .{ host.bytes, flags, family });
+    try fmt_rt.print(writer, "getaddrinfo {s} ^ {d} {d} 1 6 0\x00", .{ host.bytes, flags, family });
     try writer.flush();
 }
 

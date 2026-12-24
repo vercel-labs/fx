@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
@@ -58,7 +59,7 @@ fn renderWithUnavailable(alloc: Allocator, page: []const u8, reasons: []const []
         if (left_out == 1)
             try out.writer.writeAll("\"1 more MCP server is unavailable too.\"")
         else
-            try out.writer.print("\"{d} more MCP servers are unavailable too.\"", .{left_out});
+            try fmt_rt.print(&out.writer, "\"{d} more MCP servers are unavailable too.\"", .{left_out});
     }
     try out.writer.writeAll("]}");
     return out.toOwnedSlice();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -317,7 +318,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "needsUserElsewhere")) {
                 var name_buf: [32]u8 = undefined;
                 if (app.needsUserElsewhere(&name_buf)) |busy| {
-                    const notice = try app.alloc.print("update is unavailable while {s} {s}", .{ busy.name, busyPhrase(busy.doing) });
+                    const notice = try fmt_rt.allocPrint(app.alloc, "update is unavailable while {s} {s}", .{ busy.name, busyPhrase(busy.doing) });
                     defer app.alloc.free(notice);
                     try writeUpgradeNotice(app, .neutral, notice);
                     return true;
@@ -326,7 +327,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "queuedWorkElsewhere")) {
                 var queue_name_buf: [32]u8 = undefined;
                 if (app.queuedWorkElsewhere(&queue_name_buf)) |name| {
-                    const notice = try app.alloc.print("update unavailable · {s} has queued prompts", .{name});
+                    const notice = try fmt_rt.allocPrint(app.alloc, "update unavailable · {s} has queued prompts", .{name});
                     defer app.alloc.free(notice);
                     try writeUpgradeNotice(app, .neutral, notice);
                     return true;
@@ -348,10 +349,7 @@ pub fn Runtime(comptime App: type) type {
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 app.upgrader.cancelRestart();
                 debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={s}", .{@errorName(err)});
-                const notice = app.alloc.print(
-                    "restart for the update cancelled because this conversation is not safely resumable: {s}; press Ctrl+G to try again",
-                    .{@errorName(err)},
-                ) catch return false;
+                const notice = fmt_rt.allocPrint(app.alloc, "restart for the update cancelled because this conversation is not safely resumable: {s}; press Ctrl+G to try again", .{@errorName(err)}) catch return false;
                 defer app.alloc.free(notice);
                 // The notice only explains the cancel; the restart is already off.
                 writeUpgradeNotice(app, .@"error", notice) catch |notice_err| {
@@ -500,10 +498,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
-                const notice = try app.alloc.print(
-                    "update paused because this conversation is not safely resumable: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
-                    .{@errorName(err)},
-                );
+                const notice = try fmt_rt.allocPrint(app.alloc, "update paused because this conversation is not safely resumable: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance", .{@errorName(err)});
                 defer app.alloc.free(notice);
                 try writeUpgradeNotice(app, .@"error", notice);
                 return .unavailable;
@@ -514,20 +509,14 @@ pub fn Runtime(comptime App: type) type {
                 deps.ctx,
                 &executable_buf,
             ) catch |err| {
-                const notice = try app.alloc.print(
-                    "update installed, but the executable path could not be resolved: {s}; restart fx manually",
-                    .{@errorName(err)},
-                );
+                const notice = try fmt_rt.allocPrint(app.alloc, "update installed, but the executable path could not be resolved: {s}; restart fx manually", .{@errorName(err)});
                 defer app.alloc.free(notice);
                 try writeUpgradeNotice(app, .@"error", notice);
                 return .unavailable;
             };
 
             app.requestUpgradeRelaunch(executable_path) catch |err| {
-                const notice = try app.alloc.print(
-                    "update installed, but relaunch could not be prepared: {s}; restart fx manually",
-                    .{@errorName(err)},
-                );
+                const notice = try fmt_rt.allocPrint(app.alloc, "update installed, but relaunch could not be prepared: {s}; restart fx manually", .{@errorName(err)});
                 defer app.alloc.free(notice);
                 try writeUpgradeNotice(app, .@"error", notice);
                 return .unavailable;
@@ -771,11 +760,7 @@ pub fn Runtime(comptime App: type) type {
             const outcome = applyReadyUpgradeWithDeps(app, agent, deps) catch |err| {
                 debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={s}", .{@errorName(err)});
                 var msg_buf: [192]u8 = undefined;
-                const msg = std.mem.print(
-                    &msg_buf,
-                    "automatic restart failed ({s}); press ctrl+g or restart fx manually",
-                    .{@errorName(err)},
-                ) catch "automatic restart failed; press ctrl+g or restart fx manually";
+                const msg = fmt_rt.bufPrint(&msg_buf, "automatic restart failed ({s}); press ctrl+g or restart fx manually", .{@errorName(err)}) catch "automatic restart failed; press ctrl+g or restart fx manually";
                 // Best-effort notice on an already-failing restart path; auto_restart_failed suppresses retries.
                 writeUpgradeNotice(app, .@"error", msg) catch {};
                 if (comptime @hasField(App, "upgrader") and

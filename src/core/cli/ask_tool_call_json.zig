@@ -6,6 +6,7 @@
 //! cannot grow the JSON without limit.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const local_time = @import("../shared/local_time.zig");
@@ -178,8 +179,8 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
     defer alloc.free(shown.text);
     return switch (shown.cut) {
         .none => alloc.dupe(u8, shown.text),
-        .length => alloc.print("{s}…[{d} more bytes]", .{ shown.text, shown.hidden }),
-        .secret => alloc.print("{s}" ++ secret_cut_marker ++ "; {d} more bytes]", .{ shown.text, shown.hidden }),
+        .length => fmt_rt.allocPrint(alloc, "{s}…[{d} more bytes]", .{ shown.text, shown.hidden }),
+        .secret => fmt_rt.allocPrint(alloc, "{s}" ++ secret_cut_marker ++ "; {d} more bytes]", .{ shown.text, shown.hidden }),
     };
 }
 
@@ -571,7 +572,7 @@ pub const ResultPreview = struct {
     pub fn writeJson(self: ResultPreview, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("{\"text\":");
         try text_utils.writeJsonCompact(self.text, writer);
-        try writer.print(",\"bytes\":{d},\"truncated\":{s}}}", .{ self.bytes, if (self.truncated) "true" else "false" });
+        try fmt_rt.print(writer, ",\"bytes\":{d},\"truncated\":{s}}}", .{ self.bytes, if (self.truncated) "true" else "false" });
     }
 };
 
@@ -586,7 +587,7 @@ pub fn previewResult(alloc: Allocator, result_text: []const u8) Allocator.Error!
         .none, .length => shown.text,
         .secret => blk: {
             defer alloc.free(shown.text);
-            break :blk try alloc.print("{s}" ++ secret_cut_marker ++ "; {d} more bytes]", .{ shown.text, shown.hidden });
+            break :blk try fmt_rt.allocPrint(alloc, "{s}" ++ secret_cut_marker ++ "; {d} more bytes]", .{ shown.text, shown.hidden });
         },
     };
     return .{ .text = text, .bytes = result_text.len, .truncated = shown.cut != .none };
@@ -608,7 +609,7 @@ pub const CallTimes = struct {
 /// Writes `,"<name>":"<ISO 8601 UTC time>"`, or `null` for a time that
 /// `local_time.formatUtc` cannot write, such as a clock set before 1970.
 pub fn writeTimeField(writer: *std.Io.Writer, name: []const u8, ms: i64) std.Io.Writer.Error!void {
-    try writer.print(",\"{s}\":", .{name});
+    try fmt_rt.print(writer, ",\"{s}\":", .{name});
     var buf: [local_time.utc_text_max_bytes]u8 = undefined;
     const text = local_time.formatUtc(&buf, ms) catch return writer.writeAll("null");
     try text_utils.writeJsonCompact(text, writer);
@@ -618,7 +619,7 @@ pub fn writeTimeField(writer: *std.Io.Writer, name: []const u8, ms: i64) std.Io.
 pub fn writeTimes(writer: *std.Io.Writer, times: CallTimes) std.Io.Writer.Error!void {
     try writeTimeField(writer, "started_at", times.started_ms);
     try writeTimeField(writer, "ended_at", times.ended_ms);
-    try writer.print(",\"duration_ms\":{d}", .{times.durationMs()});
+    try fmt_rt.print(writer, ",\"duration_ms\":{d}", .{times.durationMs()});
 }
 
 test "maskArguments masks secrets and keeps the shape and other values" {

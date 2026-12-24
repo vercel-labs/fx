@@ -8,6 +8,7 @@
 //! A settings file may keep them forever (RULES.md R3.5); the command line
 //! takes them with a warning until the release its caller names.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiment_build = @import("experiment_build.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
@@ -73,7 +74,7 @@ pub const OlderWords = struct {
         for (std.enums.values(Placement)) |placement| {
             if (!self.used[@backingInt(placement)]) continue;
             if (written > 0) try writer.writeAll(", and ");
-            try writer.print("{s} is now {s}", .{ placement.olderWord(), @tagName(placement) });
+            try fmt_rt.print(writer, "{s} is now {s}", .{ placement.olderWord(), @tagName(placement) });
             written += 1;
         }
     }
@@ -84,7 +85,7 @@ pub const OlderWords = struct {
 /// on_demand; fx 0.0.24 stops taking the older word".
 pub fn writeCommandLineWarning(writer: *std.Io.Writer, words: OlderWords, removal: []const u8) std.Io.Writer.Error!void {
     try words.writeChanges(writer);
-    try writer.print("; fx {s} stops taking the older word{s}", .{ removal, if (words.count() == 1) "" else "s" });
+    try fmt_rt.print(writer, "; fx {s} stops taking the older word{s}", .{ removal, if (words.count() == 1) "" else "s" });
 }
 
 /// The built-in tools whose placement can change. Three kinds keep theirs:
@@ -275,7 +276,7 @@ pub const OlderEntries = struct {
     pub fn format(self: *const OlderEntries, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         for (self.slice(), 0..) |entry, index| {
             if (index > 0) try writer.writeAll("; ");
-            try writer.print("{s}{s} is {s}, now called {s}", .{
+            try fmt_rt.print(writer, "{s}{s} is {s}, now called {s}", .{
                 @tagName(entry.tool),
                 switch (entry.scope) {
                     .top_level => "",

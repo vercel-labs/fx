@@ -8,6 +8,7 @@
 //! and removing files are the edges.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -294,7 +295,7 @@ pub fn remove(alloc: Allocator, dir_path: []const u8, group_id: []const u8) !voi
 }
 
 fn filePath(alloc: Allocator, dir_path: []const u8, group_id: []const u8) ![]u8 {
-    return alloc.print("{s}/{s}.json", .{ dir_path, group_id });
+    return fmt_rt.allocPrint(alloc, "{s}/{s}.json", .{ dir_path, group_id });
 }
 
 /// A new random group id of lowercase hex.

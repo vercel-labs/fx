@@ -529,7 +529,7 @@ fn parseProjectsPage(scratch: Allocator, bytes: []const u8) ParseError![]const P
 const test_server = @import("test_server.zig");
 
 fn originFor(buffer: []u8, port_number: u16) ![]const u8 {
-    return std.mem.print(buffer, "http://127.0.0.1:{d}", .{port_number});
+    return fmt_rt.bufPrint(buffer, "http://127.0.0.1:{d}", .{port_number});
 }
 
 fn linkTo(origin: []const u8, cancel: *std.atomic.Value(bool), trace: credentials.Trace) Link {
@@ -564,11 +564,11 @@ fn teamsPageBody(arena: Allocator, first: usize, count: usize, next: ?usize) ![]
     var index: usize = first;
     while (index < first + count) : (index += 1) {
         if (index != first) try out.append(arena, ',');
-        const item = try arena.print("{{\"id\":\"team_{d}\",\"slug\":\"fake-{d}\",\"name\":\"Fake {d}\"}}", .{ index, index, index });
+        const item = try fmt_rt.allocPrint(arena, "{{\"id\":\"team_{d}\",\"slug\":\"fake-{d}\",\"name\":\"Fake {d}\"}}", .{ index, index, index });
         try out.appendSlice(arena, item);
     }
-    const cursor: []const u8 = if (next) |value| try arena.print("{d}", .{value}) else "null";
-    const tail = try arena.print("],\"pagination\":{{\"count\":{d},\"next\":{s}}}}}", .{ count, cursor });
+    const cursor: []const u8 = if (next) |value| try fmt_rt.allocPrint(arena, "{d}", .{value}) else "null";
+    const tail = try fmt_rt.allocPrint(arena, "],\"pagination\":{{\"count\":{d},\"next\":{s}}}}}", .{ count, cursor });
     try out.appendSlice(arena, tail);
     return out.toOwnedSlice(arena);
 }

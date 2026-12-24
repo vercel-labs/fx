@@ -10,6 +10,7 @@
 //! this file never sees the session manager.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -508,7 +509,7 @@ fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, p
 /// not be checked (`tests/tla/session_manager/V1Conversion.tla` NoShadow).
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
+    const path = try fmt_rt.bufPrint(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
     _ = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
@@ -1281,7 +1282,7 @@ fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *collect
     for (execution.tool_steps) |*step| for (step.tool_results) |*result| {
         if (result.output_handle == null) {
             const handle = try result_store.makeHandle(a, result.tool_call_id, result.tool_name, result.output);
-            try stored.append(a, .{ .key = try a.print("tool-results/{s}", .{handle}), .bytes = result.output });
+            try stored.append(a, .{ .key = try fmt_rt.allocPrint(a, "tool-results/{s}", .{handle}), .bytes = result.output });
             result.output_handle = handle;
             result.truncated = true;
             result.stored_output_bytes = result.output.len;

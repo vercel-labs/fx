@@ -2,6 +2,7 @@
 //! --profile <name>` or fx's own `main`, and every later one in its own.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 const toolbox = @import("../tooling/toolbox.zig");
@@ -34,7 +35,7 @@ const ProfileTools = struct {
 pub fn launchFailure(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
     const reason = try failureReason(alloc, name) orelse return null;
     defer alloc.free(reason);
-    return try alloc.print("fx: {s}\n", .{reason});
+    return try fmt_rt.allocPrint(alloc, "fx: {s}\n", .{reason});
 }
 
 /// Why profile `name` cannot be loaded, such as "no profile named 'x'.
@@ -135,7 +136,7 @@ pub const LaunchCompletion = struct {
         const offset: usize = if (has_default) 0 else 1;
         const out = try arena.alloc(command_specs.ArgumentCompletion, listed.len + offset);
         if (!has_default) out[0] = .{
-            .full = try arena.print("/launch {s}", .{defaults.profile_name}),
+            .full = try fmt_rt.allocPrint(arena, "/launch {s}", .{defaults.profile_name}),
             .description = if (listing.limited)
                 "Not in listing; list limited, type /launch <name>"
             else
@@ -145,10 +146,10 @@ pub const LaunchCompletion = struct {
         for (listed, rows, out[offset..], offset..) |entry, row, *completion, index| {
             const description = try alignedRow(arena, row, widths);
             completion.* = .{
-                .full = try arena.print("/launch {s}", .{entry.name}),
+                .full = try fmt_rt.allocPrint(arena, "/launch {s}", .{entry.name}),
                 .description = if (listing.limited and index == 0)
                     if (description) |text|
-                        try arena.print("{s}  List limited; type /launch <name>", .{text})
+                        try fmt_rt.allocPrint(arena, "{s}  List limited; type /launch <name>", .{text})
                     else
                         "List limited; type /launch <name>"
                 else

@@ -3,6 +3,7 @@
 //! file is gone. It performs no I/O; the caller stamps and reads the file.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -69,9 +70,9 @@ fn lineDiff(arena: Allocator, old: []const u8, new: []const u8) Allocator.Error!
 }
 
 fn writeHunk(writer: *std.Io.Writer, head: usize, removed: []const []const u8, added: []const []const u8) Allocator.Error!void {
-    writer.print("@@ line {d} @@\n", .{head + 1}) catch return error.OutOfMemory;
-    for (removed) |line| writer.print("-{s}\n", .{line}) catch return error.OutOfMemory;
-    for (added) |line| writer.print("+{s}\n", .{line}) catch return error.OutOfMemory;
+    fmt_rt.print(writer, "@@ line {d} @@\n", .{head + 1}) catch return error.OutOfMemory;
+    for (removed) |line| fmt_rt.print(writer, "-{s}\n", .{line}) catch return error.OutOfMemory;
+    for (added) |line| fmt_rt.print(writer, "+{s}\n", .{line}) catch return error.OutOfMemory;
 }
 
 fn splitLines(arena: Allocator, text: []const u8) Allocator.Error![]const []const u8 {

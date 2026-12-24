@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
 
 pub const StreamState = types.StreamState;
@@ -35,7 +36,7 @@ pub fn compactionProjection(
     };
     var out: std.Io.Writer = .fixed(buf);
     out.writeAll(label) catch return .{ .turn_thinking = .{ .label = label } };
-    if (percent) |value| out.print(" {d}%", .{value}) catch return .{ .turn_thinking = .{ .label = label } };
+    if (percent) |value| fmt_rt.print(&out, " {d}%", .{value}) catch return .{ .turn_thinking = .{ .label = label } };
     appendTurnElapsedSuffix(&out, compactionClock(op), now_ms) catch return .{ .turn_thinking = .{ .label = out.buffered() } };
     return .{ .turn_thinking = .{ .label = out.buffered() } };
 }

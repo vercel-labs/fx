@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -333,13 +334,13 @@ fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.Valid
 fn hostHeader(alloc: Allocator, target: url_policy.ValidatedUrl) ![]u8 {
     const host = try hostForHeader(alloc, target.canonical_host);
     defer alloc.free(host);
-    if (target.explicit_port) |port| return alloc.print("{s}:{d}", .{ host, port });
+    if (target.explicit_port) |port| return fmt_rt.allocPrint(alloc, "{s}:{d}", .{ host, port });
     return alloc.dupe(u8, host);
 }
 
 fn hostForHeader(alloc: Allocator, canonical_host: []const u8) ![]u8 {
     if (std.mem.findScalar(u8, canonical_host, ':') == null) return alloc.dupe(u8, canonical_host);
-    return alloc.print("[{s}]", .{canonical_host});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{canonical_host});
 }
 
 fn isRedirectStatus(status: std.http.Status) bool {
@@ -740,16 +741,13 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
 
 fn writeRequest(writer: *std.Io.Writer, target: PinnedTarget, options: FetchOptions) !void {
     try checkControl(options);
-    try writer.print(
-        "GET {s} HTTP/1.1\r\n" ++
-            "Host: {s}\r\n" ++
-            "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
-            "Accept: text/markdown, text/html, */*\r\n" ++
-            "Accept-Encoding: gzip, deflate, zstd\r\n" ++
-            "Connection: close\r\n" ++
-            "\r\n",
-        .{ target.url.path_query, target.host_header },
-    );
+    try fmt_rt.print(writer, "GET {s} HTTP/1.1\r\n" ++
+        "Host: {s}\r\n" ++
+        "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
+        "Accept: text/markdown, text/html, */*\r\n" ++
+        "Accept-Encoding: gzip, deflate, zstd\r\n" ++
+        "Connection: close\r\n" ++
+        "\r\n", .{ target.url.path_query, target.host_header });
 }
 
 fn readResponse(

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const vt = @import("../terminal/engine.zig");
 const io = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
@@ -55,10 +56,10 @@ const Location = struct {
     fn fragment(self: Location, buf: *[40]u8, range_supported: bool) ?[]const u8 {
         const line = self.line orelse return "";
         if (range_supported) {
-            if (self.end) |end| return std.mem.print(buf, "#{d}:1-{d}.1", .{ line, end }) catch null;
+            if (self.end) |end| return fmt_rt.bufPrint(buf, "#{d}:1-{d}.1", .{ line, end }) catch null;
         }
-        if (self.column) |col| return std.mem.print(buf, "#{d}:{d}", .{ line, col }) catch null;
-        return std.mem.print(buf, "#{d}", .{line}) catch null;
+        if (self.column) |col| return fmt_rt.bufPrint(buf, "#{d}:{d}", .{ line, col }) catch null;
+        return fmt_rt.bufPrint(buf, "#{d}", .{line}) catch null;
     }
 };
 
@@ -138,7 +139,7 @@ pub const Targets = struct {
         const base = (self.entries.get(target.path) orelse return null) orelse return null;
         var fragment_buf: [40]u8 = undefined;
         const fragment = target.fragment(&fragment_buf, self.range_supported) orelse return null;
-        const uri = if (fragment.len == 0) base else std.mem.print(buf, "{s}{s}", .{ base, fragment }) catch return null;
+        const uri = if (fragment.len == 0) base else fmt_rt.bufPrint(buf, "{s}{s}", .{ base, fragment }) catch return null;
         return if (vt.linkFits(params, uri)) uri else null;
     }
 

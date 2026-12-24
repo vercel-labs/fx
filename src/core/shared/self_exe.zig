@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
@@ -75,7 +76,7 @@ fn productionPathForPeerReexec(alloc: Allocator) ![]u8 {
                 .{ pid, @errorName(err) },
             );
         }
-        return alloc.print("/proc/{d}/exe", .{pid});
+        return fmt_rt.allocPrint(alloc, "/proc/{d}/exe", .{pid});
     }
     const path_z = try std.process.executablePathAlloc(io_mod.getIo(), alloc);
     defer alloc.free(path_z);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const clipboard_read = @import("clipboard_read.zig");
@@ -66,7 +67,7 @@ pub fn Commands(comptime App: type) type {
                 const line = switch (err) {
                     error.UnsupportedImageType => try app.alloc.dupe(u8, "unsupported image type"),
                     error.FileNotFound => try app.alloc.dupe(u8, "image file not found"),
-                    else => try app.alloc.print("failed to attach image: {s}", .{@errorName(err)}),
+                    else => try fmt_rt.allocPrint(app.alloc, "failed to attach image: {s}", .{@errorName(err)}),
                 };
                 defer app.alloc.free(line);
                 try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
@@ -101,7 +102,7 @@ pub fn Commands(comptime App: type) type {
 
             var out: std.Io.Writer.Allocating = .init(app.alloc);
             defer out.deinit();
-            try out.writer.print("{d} pending\n", .{agent.pending_images.items.len});
+            try fmt_rt.print(&out.writer, "{d} pending\n", .{agent.pending_images.items.len});
             for (agent.pending_images.items) |image| {
                 try out.writer.print(" - {f} ({s})\n", .{ text_utils.terminalSafe(std.Io.Dir.path.basename(image.path)), image.media_type });
             }
@@ -260,7 +261,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn writeClipboardPasteFailure(app: *App, err: anyerror) !void {
-            const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
+            const line = try fmt_rt.allocPrint(app.alloc, "failed to paste clipboard image: {s}", .{@errorName(err)});
             defer app.alloc.free(line);
             try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
         }

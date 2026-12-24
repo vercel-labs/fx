@@ -4,6 +4,7 @@
 //! reset time, and per-model usage shares. Pure; the caller owns all I/O.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
@@ -107,8 +108,8 @@ pub fn formatPercent(buf: *[16]u8, value: f64) []const u8 {
     const tenths: u64 = @intFromFloat(@round(value * 10.0));
     const whole = tenths / 10;
     const frac = tenths % 10;
-    if (frac == 0) return std.mem.print(buf, "{d}%", .{whole}) catch "-";
-    return std.mem.print(buf, "{d}.{d}%", .{ whole, frac }) catch "-";
+    if (frac == 0) return fmt_rt.bufPrint(buf, "{d}%", .{whole}) catch "-";
+    return fmt_rt.bufPrint(buf, "{d}.{d}%", .{ whole, frac }) catch "-";
 }
 
 /// Parses a `GET /v1alpha:getUsagePerUserQuota` JSON body. Rejects empty,

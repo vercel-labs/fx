@@ -1343,7 +1343,7 @@ fn writeRecords(w: *std.Io.Writer, files: *const FileMap) !void {
         if (!first) try w.writeAll(",");
         first = false;
         try text_utils.writeJsonCompact(entry.key_ptr.*, w);
-        try w.print(":{{\"size\":{d},\"mtime_ns\":{d},\"sha256\":", .{ entry.value_ptr.size, entry.value_ptr.mtime_ns });
+        try fmt_rt.print(w, ":{{\"size\":{d},\"mtime_ns\":{d},\"sha256\":", .{ entry.value_ptr.size, entry.value_ptr.mtime_ns });
         try text_utils.writeJsonCompact(entry.value_ptr.sha256, w);
         try w.writeAll("}");
     }

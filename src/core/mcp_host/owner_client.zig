@@ -12,6 +12,7 @@
 //! When the owner cannot be reached at all, `SharingUnavailable` lets the
 //! runtime run that server in its own engine.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -740,7 +741,7 @@ fn removeTestDir(path: []const u8) void {
 /// A short fx home under `/tmp`: a Unix socket path stops at 103 bytes and a
 /// test's tmpDir real path is longer than that.
 fn shortHome(alloc: Allocator, tag: []const u8) ![]u8 {
-    const path = try alloc.print("/tmp/fx-owner-{s}-{d}", .{ tag, std.c.getpid() });
+    const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-owner-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
     try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
     return path;

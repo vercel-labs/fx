@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -225,7 +226,7 @@ pub fn fromValue(
         .number_string => |lexeme| try Number.parse(alloc, lexeme, limits),
         .integer => |integer| blk: {
             var buffer: [64]u8 = undefined;
-            const lexeme = std.mem.print(&buffer, "{d}", .{integer}) catch
+            const lexeme = fmt_rt.bufPrint(&buffer, "{d}", .{integer}) catch
                 return error.InvalidNumber;
             break :blk try Number.parse(alloc, lexeme, limits);
         },

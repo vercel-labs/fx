@@ -9,6 +9,7 @@
 //! `oauth_session.zig` reads and writes them.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -212,7 +213,7 @@ fn writeEntry(alloc: Allocator, entry: Entry) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    try writer.print("{{\"version\":{d}", .{entry_version});
+    try fmt_rt.print(writer, "{{\"version\":{d}", .{entry_version});
     if (entry.team_id) |value| try writeName(writer, "team_id", value);
     if (entry.team_slug) |value| try writeName(writer, "team_slug", value);
     if (entry.account_id) |value| try writeName(writer, "account_id", value);
@@ -223,7 +224,7 @@ fn writeEntry(alloc: Allocator, entry: Entry) ![]u8 {
 }
 
 fn writeName(writer: *std.Io.Writer, field: []const u8, value: []const u8) !void {
-    try writer.print(",\"{s}\":", .{field});
+    try fmt_rt.print(writer, ",\"{s}\":", .{field});
     try text_utils.writeJsonCompact(value, writer);
 }
 
@@ -331,7 +332,7 @@ fn writeIndex(alloc: Allocator, index: *const Index) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    try writer.print("{{\"version\":{d},\"last\":", .{index_version});
+    try fmt_rt.print(writer, "{{\"version\":{d},\"last\":", .{index_version});
     try text_utils.writeJsonCompact(index.last, writer);
     try writer.writeAll(",\"keys\":[");
     for (index.keys.items, 0..) |key, position| {

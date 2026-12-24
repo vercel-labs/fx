@@ -6,6 +6,7 @@
 //! https://www.superlogical.com/rex/docs/build/program-status
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -328,7 +329,7 @@ pub const SubagentRecord = struct {
         self.last_hash = null;
         self.resend_due = false;
         var writer: std.Io.Writer = .fixed(buffer);
-        writer.print(prefix ++ "state=clear:id=" ++ subagent_id_prefix ++ "{s}" ++ terminator, .{id}) catch unreachable; // A valid id fits.
+        fmt_rt.print(&writer, prefix ++ "state=clear:id=" ++ subagent_id_prefix ++ "{s}" ++ terminator, .{id}) catch unreachable; // A valid id fits.
         return writer.buffered();
     }
 
@@ -386,11 +387,11 @@ const SubagentLabel = struct { id: []const u8, title: []const u8 };
 fn writeRecord(w: *std.Io.Writer, activity: Activity, settled: Settled, subagent: ?SubagentLabel) std.Io.Writer.Error!void {
     try w.writeAll(prefix ++ "state=");
     switch (activity) {
-        .blocked => |blocked| try w.print("blocked:kind={s}", .{@tagName(blocked.kind)}),
+        .blocked => |blocked| try fmt_rt.print(w, "blocked:kind={s}", .{@tagName(blocked.kind)}),
         .working => try w.writeAll("working"),
         .settled => try w.writeAll(@tagName(settled)),
     }
-    if (subagent) |label| try w.print(":id=" ++ subagent_id_prefix ++ "{s}", .{label.id});
+    if (subagent) |label| try fmt_rt.print(w, ":id=" ++ subagent_id_prefix ++ "{s}", .{label.id});
     // Each report replaces its record, so every report repeats `app` and
     // `title`.
     try w.writeAll(":app=" ++ app_name);
@@ -444,7 +445,7 @@ pub const MessageBuilder = struct {
         self.choice_count += 1;
         var number_buffer: [32]u8 = undefined;
         const separator: []const u8 = if (self.choices_len > 0) " " else "";
-        const number = std.mem.print(&number_buffer, "{s}[{d}] ", .{ separator, self.choice_count }) catch unreachable; // 32 bytes hold any usize.
+        const number = fmt_rt.bufPrint(&number_buffer, "{s}[{d}] ", .{ separator, self.choice_count }) catch unreachable; // 32 bytes hold any usize.
         var len = self.choices_len;
         if (appendBytes(&self.choices, &len, number)) {
             const label_room = @min(self.choices.len, len + max_choice_label_bytes);
@@ -473,7 +474,7 @@ pub const MessageBuilder = struct {
     pub fn finish(self: *MessageBuilder, place: ?Place, text: []const u8) []const u8 {
         var len: usize = 0;
         if (place) |at| {
-            const head = std.mem.print(&self.message, "Q{d} of {d}: ", .{ at.number, at.count }) catch unreachable; // Two numbers fit 2048 bytes.
+            const head = fmt_rt.bufPrint(&self.message, "Q{d} of {d}: ", .{ at.number, at.count }) catch unreachable; // Two numbers fit 2048 bytes.
             len = head.len;
         }
         const choices = self.choices[0..self.choices_len];

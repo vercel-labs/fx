@@ -236,7 +236,7 @@ pub const ReplyIds = struct {
         var buffer: [max_id_bytes]u8 = undefined;
         while (true) {
             // The buffer holds the prefix and the digits of any usize.
-            const candidate = std.mem.print(&buffer, fx_id_prefix ++ "{d}", .{self.next_number}) catch unreachable;
+            const candidate = fmt_rt.bufPrint(&buffer, fx_id_prefix ++ "{d}", .{self.next_number}) catch unreachable;
             self.next_number += 1;
             if (!self.taken.contains(candidate)) return self.take(candidate);
         }

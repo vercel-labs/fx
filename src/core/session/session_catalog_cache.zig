@@ -8,6 +8,7 @@
 //! A missing, corrupt, or older-version index is ignored, and every session
 //! is classified from its directory, which remains the only authority.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
@@ -503,21 +504,21 @@ fn fingerprint(dir: std.Io.Dir, id: []const u8) !?Fingerprint {
     // presence, absence, or replacement must invalidate a cached row, so bind
     // them into the digest.
     for ([_][]const u8{ "session.json", "events.jsonl", "authority.json", "authority.pending.json", "display.json" }) |name| {
-        const path = try std.mem.print(&path_buffer, "{s}/{s}", .{ id, name });
+        const path = try fmt_rt.bufPrint(&path_buffer, "{s}/{s}", .{ id, name });
         if (try statOptional(dir, path)) |stat| {
             if (stat.kind != .file or stat.nlink != 1) return null;
             digest.update(&.{1});
             addStat(&digest, stat);
         } else digest.update(&.{0});
     }
-    const child_path = try std.mem.print(&path_buffer, "{s}/subagent", .{id});
+    const child_path = try fmt_rt.bufPrint(&path_buffer, "{s}/subagent", .{id});
     const child = try statOptional(dir, child_path);
     if (child) |stat| {
         if (stat.kind != .directory) return null;
         digest.update(&.{1});
         addStat(&digest, stat);
         for ([_][]const u8{ "owner.json", "control.json" }) |name| {
-            const path = try std.mem.print(&path_buffer, "{s}/subagent/{s}", .{ id, name });
+            const path = try fmt_rt.bufPrint(&path_buffer, "{s}/subagent/{s}", .{ id, name });
             if (try statOptional(dir, path)) |marker| {
                 if (marker.kind != .file or marker.nlink != 1) return null;
                 digest.update(&.{1});

@@ -13,6 +13,7 @@
 //   compactAfterCollapsedResize, footerTopRowForExtra
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -406,7 +407,7 @@ fn foldedLineBytes(alloc: Allocator, text: []const u8, stream: command_output_co
 
 fn padAnsiBytesToRows(alloc: Allocator, bytes: []const u8, missing_rows: u16) ![]u8 {
     std.debug.assert(missing_rows > 0);
-    return alloc.print("{s}\x1b[{d}B\x1b[2K", .{ bytes, missing_rows });
+    return fmt_rt.allocPrint(alloc, "{s}\x1b[{d}B\x1b[2K", .{ bytes, missing_rows });
 }
 
 fn logRenderedTranscriptRow(row: u16, rows_painted: u16, line_index: usize, kind_name: []const u8, partial_skip_rows: u16, text: []const u8) void {

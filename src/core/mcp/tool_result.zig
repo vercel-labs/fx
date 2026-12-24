@@ -162,9 +162,9 @@ const ByteSize = struct {
 
     pub fn format(self: ByteSize, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const mib = 1024 * 1024;
-        if (self.bytes >= mib and self.bytes % mib == 0) return writer.print("{d} MiB", .{self.bytes / mib});
-        if (self.bytes >= 1024 and self.bytes % 1024 == 0) return writer.print("{d} KiB", .{self.bytes / 1024});
-        return writer.print("{d} bytes", .{self.bytes});
+        if (self.bytes >= mib and self.bytes % mib == 0) return fmt_rt.print(writer, "{d} MiB", .{self.bytes / mib});
+        if (self.bytes >= 1024 and self.bytes % 1024 == 0) return fmt_rt.print(writer, "{d} KiB", .{self.bytes / 1024});
+        return fmt_rt.print(writer, "{d} bytes", .{self.bytes});
     }
 };
 

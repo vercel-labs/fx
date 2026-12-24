@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const Allocator = std.mem.Allocator;
 const display_width = @import("../../shared/display_width.zig");
 const ansi = @import("ansi.zig");
@@ -426,7 +427,7 @@ pub fn parseTablePayloadWithFootnotes(
 
 pub fn writeFootnoteDefinitionMarker(alloc: Allocator, out: *std.ArrayList(u8), number: usize) !void {
     var marker: [32]u8 = undefined;
-    const bytes = try std.mem.print(&marker, "[{d}] ", .{number});
+    const bytes = try fmt_rt.bufPrint(&marker, "[{d}] ", .{number});
     try ansi.writeDim(alloc, out, bytes);
 }
 
@@ -446,7 +447,7 @@ pub fn writeFootnoteBody(
         if (!is_first) {
             try out.append(alloc, '\n');
             var marker: [32]u8 = undefined;
-            const marker_bytes = try std.mem.print(&marker, "[{d}] ", .{number});
+            const marker_bytes = try fmt_rt.bufPrint(&marker, "[{d}] ", .{number});
             @memset(marker[0..marker_bytes.len], ' ');
             try ansi.writeDim(alloc, out, marker[0..marker_bytes.len]);
         }

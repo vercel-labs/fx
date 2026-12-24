@@ -1,5 +1,6 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const link_rows = @import("../../core/shared/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -155,7 +156,7 @@ fn cardFillStyle(
     const target: u8 = if (light) 0 else 255;
     const percent = if (light) light_tint_percent else dark_tint_percent;
     var writer: std.Io.Writer = .fixed(buf);
-    writer.print("\x1b[48;2;{d};{d};{d}m", .{
+    fmt_rt.print(&writer, "\x1b[48;2;{d};{d};{d}m", .{
         tintChannel(bg.r, target, percent),
         tintChannel(bg.g, target, percent),
         tintChannel(bg.b, target, percent),

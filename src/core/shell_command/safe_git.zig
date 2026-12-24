@@ -1571,7 +1571,7 @@ fn runStoreWith(
             for (entries) |entry| {
                 try validateOid(entry.oid);
                 if (!repo_path.isValid(entry.path)) return error.InvalidArgument;
-                try input.print(arena, "{s} {s}\t{s}\x00", .{ entry.mode.text(), entry.oid, entry.path });
+                try fmt_rt.appendPrint(&input, arena, "{s} {s}\t{s}\x00", .{ entry.mode.text(), entry.oid, entry.path });
             }
             has_input = true;
             reads_paths = true;
@@ -1613,10 +1613,10 @@ fn runStoreWith(
             // tree, so its tree is named instead. Each one is a `^` line:
             // `--stdin` takes `--not` only since git 2.42, and the store
             // route supports git back to 2.29.
-            try input.print(arena, "{s}\n", .{list.tree});
+            try fmt_rt.appendPrint(&input, arena, "{s}\n", .{list.tree});
             for (list.except) |commit| {
                 try validateOid(commit);
-                try input.print(arena, "^{s}^{{tree}}\n", .{commit});
+                try fmt_rt.appendPrint(&input, arena, "^{s}^{{tree}}\n", .{commit});
             }
             has_input = true;
         },
@@ -1628,7 +1628,7 @@ fn runStoreWith(
             try argv.appendSlice(arena, &.{ "pack-objects", "-q", "--window=0", try std.Io.Dir.path.join(arena, &.{ store.git_dir, "objects", "pack", "pack" }) });
             for (objects) |oid| {
                 try validateOid(oid);
-                try input.print(arena, "{s}\n", .{oid});
+                try fmt_rt.appendPrint(&input, arena, "{s}\n", .{oid});
             }
             has_input = true;
         },

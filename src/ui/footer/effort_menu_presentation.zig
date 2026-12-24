@@ -5,6 +5,7 @@
 //! fit, the list scrolls with the highlight.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const effort_menu = @import("../../core/input/effort_menu.zig");
 const list_window = @import("../../core/shared/list_window.zig");
@@ -105,7 +106,7 @@ fn composeHeaderRow(alloc: Allocator, projection: Projection, width: u16) !std.A
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     var title_buf: [32]u8 = undefined;
-    const title = std.mem.print(&title_buf, "Effort {d}", .{projection.levels.len}) catch "Effort";
+    const title = fmt_rt.bufPrint(&title_buf, "Effort {d}", .{projection.levels.len}) catch "Effort";
     try row.appendSlice(alloc, ui_render.selected_completion_style);
     try row_text.appendClipped(alloc, &row, title, width);
     try row.appendSlice(alloc, ui_render.reset_style);

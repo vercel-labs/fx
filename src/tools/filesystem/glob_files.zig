@@ -266,7 +266,7 @@ fn formatMatches(
         fmt_rt.print(&out.writer, "[glob] {d} matches for {s}\n", .{ matches.len, pattern }) catch return error.OutOfMemory;
     }
     for (matches) |match| {
-        out.writer.print(" - {s}\n", .{match}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, " - {s}\n", .{match}) catch return error.OutOfMemory;
     }
     if (output_truncated) {
         fmt_rt.print(&out.writer, "... truncated to first {d} matches\n", .{max_list_entries}) catch return error.OutOfMemory;
@@ -644,7 +644,7 @@ fn createNumberedFiles(tmp: *std.testing.TmpDir, count: usize) !void {
     var i: usize = 0;
     while (i < count) : (i += 1) {
         var name_buf: [64]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "many/file-{d:0>4}.txt", .{i});
+        const name = try fmt_rt.bufPrint(&name_buf, "many/file-{d:0>4}.txt", .{i});
         if (std.Io.Dir.path.dirname(name)) |parent| {
             try tmp.dir.createDirPath(io_mod.getIo(), parent);
         }

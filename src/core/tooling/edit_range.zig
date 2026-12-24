@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const version_prefix = "v1:";
 const digest_len: usize = 32;
@@ -71,11 +72,7 @@ pub fn create(
 /// Formats `token` into `buf` in its canonical ASCII form and returns the slice.
 pub fn format(token: Token, buf: *[max_token_bytes]u8) []const u8 {
     const hex = std.fmt.bytesToHex(token.digest, .lower);
-    return std.mem.print(
-        buf,
-        "{s}{d}:{d}:{s}",
-        .{ version_prefix, token.start_line, token.line_count, &hex },
-    ) catch unreachable;
+    return fmt_rt.bufPrint(buf, "{s}{d}:{d}:{s}", .{ version_prefix, token.start_line, token.line_count, &hex }) catch unreachable;
 }
 
 /// Strictly decodes a canonical `edit_range` token or returns null.

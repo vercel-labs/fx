@@ -2,6 +2,7 @@
 //! call against the input schema the model was shown.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const tool_repair = @import("../tool_repair/tool_repair.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -107,7 +108,7 @@ pub fn describeApplied(arena: Allocator, applied: []const tool_repair.Applied) A
     var out: std.ArrayList(u8) = .empty;
     for (applied, 0..) |item, index| {
         if (index != 0) try out.append(arena, ',');
-        try out.print(arena, "{s}:{s}", .{ item.field, @tagName(item.kind) });
+        try fmt_rt.appendPrint(&out, arena, "{s}:{s}", .{ item.field, @tagName(item.kind) });
     }
     return out.items;
 }

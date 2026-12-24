@@ -11,6 +11,7 @@
 //! frame never does.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const row_text = @import("row_text.zig");
@@ -173,7 +174,7 @@ pub fn composePreparedRow(alloc: Allocator, spec: Spec, prepared: Prepared, inde
 
     if (list_index + 1 == frame.list_rows and frame.hidden_below > 0) {
         var buf: [48]u8 = undefined;
-        const more = std.mem.print(&buf, "↓ {d} more", .{frame.hidden_below}) catch "↓ more";
+        const more = fmt_rt.bufPrint(&buf, "↓ {d} more", .{frame.hidden_below}) catch "↓ more";
         try appendDimLine(alloc, &row, more, width, row_indent);
     }
     return row;

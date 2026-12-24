@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_boundaries = @import("../../core/input/text_boundaries.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -28,7 +29,7 @@ pub const option_row_indent = "    ";
 
 pub fn optionPrefixWidth(index: usize) usize {
     var ordinal_buf: [16]u8 = undefined;
-    const ordinal = std.mem.print(&ordinal_buf, "{d}) ", .{index + 1}) catch "";
+    const ordinal = fmt_rt.bufPrint(&ordinal_buf, "{d}) ", .{index + 1}) catch "";
     return display_width.visibleWidth(option_row_indent) + display_width.visibleWidth(ordinal);
 }
 

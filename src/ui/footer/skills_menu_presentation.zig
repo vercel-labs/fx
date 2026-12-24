@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
@@ -124,7 +125,7 @@ fn emptyText(projection: SkillsMenuProjection, buf: []u8) EmptyText {
     if (projection.items.len == 0) return .{ .message = "no skills.", .hint = "add one to ~/.fx/skills." };
     if (projection.query.len > 0) return .{ .message = "no matching skills." };
     if (projection.source_filter == .all) return .{ .message = "no skills." };
-    const message = std.mem.print(buf, "no {s} skills.", .{
+    const message = fmt_rt.bufPrint(buf, "no {s} skills.", .{
         skill_runtime.skillMenuFilterLabel(projection.source_filter),
     }) catch "no skills.";
     return .{ .message = message, .hint = "press tab to change the source." };

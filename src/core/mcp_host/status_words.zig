@@ -5,6 +5,7 @@
 //! Pure: the words depend only on the `Status` passed in. It does no I/O, reads no clock, and allocates only in
 //! the arena it is given.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const runtime = @import("runtime.zig");
 const login_words = @import("login_words.zig");
 const display_width = @import("../shared/display_width.zig");
@@ -187,8 +188,8 @@ fn writeWords(w: *Writer, s: Status, form: Form) Writer.Error!void {
     switch (word) {
         .ready => try writeReadyFacts(w, s),
         .idle => try writeIdleFacts(w, s, form),
-        .missing_env, .invalid_env => if (s.missing) |name| try w.print(" ${s}", .{name}) else try w.writeAll(" a variable"),
-        .needs_login => if (login_words.rowWords(s.reason.kind)) |why| try w.print("{s}{s}", .{ separator, why }),
+        .missing_env, .invalid_env => if (s.missing) |name| try fmt_rt.print(w, " ${s}", .{name}) else try w.writeAll(" a variable"),
+        .needs_login => if (login_words.rowWords(s.reason.kind)) |why| try fmt_rt.print(w, "{s}{s}", .{ separator, why }),
         else => {},
     }
 }
@@ -198,9 +199,9 @@ fn writeWords(w: *Writer, s: Status, form: Form) Writer.Error!void {
 fn writeReadyFacts(w: *Writer, s: Status) Writer.Error!void {
     if (countUnknown(s)) return;
     if (s.tools_error == null) return writeCount(w, s.tools);
-    if (s.tools == 0) return w.print("{s}{s}", .{ separator, faultText(s, .tool_list, .whole) });
+    if (s.tools == 0) return fmt_rt.print(w, "{s}{s}", .{ separator, faultText(s, .tool_list, .whole) });
     try writeCount(w, s.tools);
-    try w.print("{s}{s}", .{ separator, faultText(s, .newer_list, .whole) });
+    try fmt_rt.print(w, "{s}{s}", .{ separator, faultText(s, .newer_list, .whole) });
 }
 
 /// `· 3 tools` once fx knows the list, `· starts on demand` for a server fx starts, or `· command not found` for one
@@ -209,9 +210,9 @@ fn writeIdleFacts(w: *Writer, s: Status, form: Form) Writer.Error!void {
     if (s.tools_known) try writeCount(w, s.tools);
     if (form == .with_count) return;
     if (commandMissing(s)) {
-        try w.print("{s}{s}", .{ separator, command_missing_words });
-    } else if (s.transport == .stdio) try w.print("{s}starts on demand", .{separator});
-    if (holdsSavedLogin(s)) try w.print("{s}saved login", .{separator});
+        try fmt_rt.print(w, "{s}{s}", .{ separator, command_missing_words });
+    } else if (s.transport == .stdio) try fmt_rt.print(w, "{s}starts on demand", .{separator});
+    if (holdsSavedLogin(s)) try fmt_rt.print(w, "{s}saved login", .{separator});
 }
 
 /// A ready server that fx has no list of yet (`Status.tools_known`): its `tools` says 0 only because no list came,
@@ -222,7 +223,7 @@ fn countUnknown(s: Status) bool {
 }
 
 fn writeCount(w: *Writer, tools: usize) Writer.Error!void {
-    try w.print("{s}{d} tool{s}", .{ separator, tools, if (tools == 1) "" else "s" });
+    try fmt_rt.print(w, "{s}{d} tool{s}", .{ separator, tools, if (tools == 1) "" else "s" });
 }
 
 fn holdsSavedLogin(s: Status) bool {

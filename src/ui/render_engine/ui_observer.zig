@@ -5,6 +5,7 @@
 //! honors a one-shot file latch used by the tmux scenario runner.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -215,34 +216,28 @@ pub const UiObserver = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        try out.writer.print(
-            "{{\"sequence\":{d},\"kind\":\"normal_frame\",\"rows\":{d},\"cols\":{d},\"bands\":{{\"transcript\":[{d},{d}],\"activity\":[{d},{d}],\"footer\":[{d},{d}]}},\"activity\":",
-            .{
-                sequence,
-                input.surface.rows,
-                input.surface.cols,
-                input.plan.transcript_band.top,
-                input.plan.transcript_band.bottom,
-                input.plan.activity_band.top,
-                input.plan.activity_band.bottom,
-                input.plan.footer_band.top,
-                input.plan.footer_band.bottom,
-            },
-        );
+        try fmt_rt.print(&out.writer, "{{\"sequence\":{d},\"kind\":\"normal_frame\",\"rows\":{d},\"cols\":{d},\"bands\":{{\"transcript\":[{d},{d}],\"activity\":[{d},{d}],\"footer\":[{d},{d}]}},\"activity\":", .{
+            sequence,
+            input.surface.rows,
+            input.surface.cols,
+            input.plan.transcript_band.top,
+            input.plan.transcript_band.bottom,
+            input.plan.activity_band.top,
+            input.plan.activity_band.bottom,
+            input.plan.footer_band.top,
+            input.plan.footer_band.bottom,
+        });
         try writeActivityJson(&out.writer, input.activity);
-        try out.writer.print(
-            ",\"stream_active\":{s},\"completed_assistant_presentation_tail\":{s},\"visible_rows\":[",
-            .{
-                if (input.stream_active) "true" else "false",
-                if (input.completed_assistant_presentation_tail) "true" else "false",
-            },
-        );
+        try fmt_rt.print(&out.writer, ",\"stream_active\":{s},\"completed_assistant_presentation_tail\":{s},\"visible_rows\":[", .{
+            if (input.stream_active) "true" else "false",
+            if (input.completed_assistant_presentation_tail) "true" else "false",
+        });
 
         var rows = try ObservedRowIterator.init(alloc, input);
         defer rows.deinit();
         while (try rows.next()) |observed| {
             if (observed.row > 1) try out.writer.writeByte(',');
-            try out.writer.print("{{\"row\":{d},\"owner\":", .{observed.row});
+            try fmt_rt.print(&out.writer, "{{\"row\":{d},\"owner\":", .{observed.row});
             try text_utils.writeJsonCompact(
                 @tagName(observed.owner),
                 &out.writer,
@@ -265,19 +260,16 @@ pub const UiObserver = struct {
     ) !void {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try out.writer.print(
-            "{{\"sequence\":{d},\"kind\":\"alternate_screen\",\"request_id\":{d},\"rows\":{d},\"cols\":{d},\"file_identity_visible\":{s},\"all_decision_controls_visible\":{s},\"changed_or_notice_visible\":{s},\"document_scrollable\":{s}}}\n",
-            .{
-                sequence,
-                input.request_id,
-                input.rows,
-                input.cols,
-                if (input.file_identity_visible) "true" else "false",
-                if (input.all_decision_controls_visible) "true" else "false",
-                if (input.changed_or_notice_visible) "true" else "false",
-                if (input.document_scrollable) "true" else "false",
-            },
-        );
+        try fmt_rt.print(&out.writer, "{{\"sequence\":{d},\"kind\":\"alternate_screen\",\"request_id\":{d},\"rows\":{d},\"cols\":{d},\"file_identity_visible\":{s},\"all_decision_controls_visible\":{s},\"changed_or_notice_visible\":{s},\"document_scrollable\":{s}}}\n", .{
+            sequence,
+            input.request_id,
+            input.rows,
+            input.cols,
+            if (input.file_identity_visible) "true" else "false",
+            if (input.all_decision_controls_visible) "true" else "false",
+            if (input.changed_or_notice_visible) "true" else "false",
+            if (input.document_scrollable) "true" else "false",
+        });
         try self.writeFrameBytes(out.written(), false);
     }
 
@@ -324,19 +316,16 @@ pub const UiObserver = struct {
 
         var summary: std.Io.Writer.Allocating = .init(alloc);
         defer summary.deinit();
-        try summary.writer.print(
-            "sequence: {d}\nkind: alternate_screen\nrequest_id: {d}\nrows: {d}\ncols: {d}\nfile_identity_visible: {s}\nall_decision_controls_visible: {s}\nchanged_or_notice_visible: {s}\ndocument_scrollable: {s}\n",
-            .{
-                sequence,
-                input.request_id,
-                input.rows,
-                input.cols,
-                if (input.file_identity_visible) "true" else "false",
-                if (input.all_decision_controls_visible) "true" else "false",
-                if (input.changed_or_notice_visible) "true" else "false",
-                if (input.document_scrollable) "true" else "false",
-            },
-        );
+        try fmt_rt.print(&summary.writer, "sequence: {d}\nkind: alternate_screen\nrequest_id: {d}\nrows: {d}\ncols: {d}\nfile_identity_visible: {s}\nall_decision_controls_visible: {s}\nchanged_or_notice_visible: {s}\ndocument_scrollable: {s}\n", .{
+            sequence,
+            input.request_id,
+            input.rows,
+            input.cols,
+            if (input.file_identity_visible) "true" else "false",
+            if (input.all_decision_controls_visible) "true" else "false",
+            if (input.changed_or_notice_visible) "true" else "false",
+            if (input.document_scrollable) "true" else "false",
+        });
         try self.writeFrameBytes("", true);
         try self.writeArtifact(alloc, "frame-summary.txt", summary.written());
         try self.writeCheckpointAndWait(alloc, sequence, &arm);
@@ -351,30 +340,24 @@ pub const UiObserver = struct {
     ) !void {
         var summary: std.Io.Writer.Allocating = .init(alloc);
         defer summary.deinit();
-        try summary.writer.print(
-            "sequence: {d}\nkind: normal_frame\nrows: {d}\ncols: {d}\nstream_active: {s}\ncompleted_assistant_presentation_tail: {s}\n",
-            .{
-                sequence,
-                input.surface.rows,
-                input.surface.cols,
-                if (input.stream_active) "true" else "false",
-                if (input.completed_assistant_presentation_tail) "true" else "false",
-            },
-        );
+        try fmt_rt.print(&summary.writer, "sequence: {d}\nkind: normal_frame\nrows: {d}\ncols: {d}\nstream_active: {s}\ncompleted_assistant_presentation_tail: {s}\n", .{
+            sequence,
+            input.surface.rows,
+            input.surface.cols,
+            if (input.stream_active) "true" else "false",
+            if (input.completed_assistant_presentation_tail) "true" else "false",
+        });
 
         var rows = try ObservedRowIterator.init(alloc, input);
         defer rows.deinit();
         while (try rows.next()) |observed| {
-            try summary.writer.print(
-                "{d: >3} {s}",
-                .{ observed.row, @tagName(observed.owner) },
-            );
+            try fmt_rt.print(&summary.writer, "{d: >3} {s}", .{ observed.row, @tagName(observed.owner) });
             if (observed.provenance) |source| {
                 try summary.writer.writeByte(' ');
                 try writeProvenanceSummary(&summary.writer, source);
             }
             if (observed.text.len > 0) {
-                try summary.writer.print(" {s}", .{observed.text});
+                try fmt_rt.print(&summary.writer, " {s}", .{observed.text});
             }
             try summary.writer.writeByte('\n');
         }
@@ -392,10 +375,7 @@ pub const UiObserver = struct {
     ) !void {
         var label: std.Io.Writer.Allocating = .init(alloc);
         defer label.deinit();
-        try label.writer.print(
-            "ui-observer:{s}:{s}:frame:{d}",
-            .{ arm.scenario, arm.checkpoint, sequence },
-        );
+        try fmt_rt.print(&label.writer, "ui-observer:{s}:{s}:frame:{d}", .{ arm.scenario, arm.checkpoint, sequence });
         record_tape.recordMarker(label.written());
 
         var checkpoint: std.Io.Writer.Allocating = .init(alloc);
@@ -407,10 +387,7 @@ pub const UiObserver = struct {
         try text_utils.writeJsonCompact(arm.scenario, &checkpoint.writer);
         try checkpoint.writer.writeAll(",\"checkpoint\":");
         try text_utils.writeJsonCompact(arm.checkpoint, &checkpoint.writer);
-        try checkpoint.writer.print(
-            ",\"sequence\":{d},\"kind\":",
-            .{sequence},
-        );
+        try fmt_rt.print(&checkpoint.writer, ",\"sequence\":{d},\"kind\":", .{sequence});
         try text_utils.writeJsonCompact(@tagName(arm.kind), &checkpoint.writer);
         try checkpoint.writer.writeAll("}\n");
         try self.writeArtifact(alloc, "checkpoint.json", checkpoint.written());
@@ -663,7 +640,7 @@ fn writeActivityJson(
             try writer.writeByte('}');
         },
         .tool_slot => |tool| {
-            try writer.print("{{\"kind\":\"tool_slot\",\"entry_id\":{d},\"active\":{s},\"tool_kind\":", .{
+            try fmt_rt.print(writer, "{{\"kind\":\"tool_slot\",\"entry_id\":{d},\"active\":{s},\"tool_kind\":", .{
                 tool.entry_id,
                 if (tool.active) "true" else "false",
             });
@@ -691,7 +668,7 @@ fn writeProvenanceJson(
     };
     switch (source) {
         .entry => |entry| {
-            try writer.print("{{\"kind\":\"entry\",\"entry_id\":{d},\"entry_class\":", .{entry.entry_id});
+            try fmt_rt.print(writer, "{{\"kind\":\"entry\",\"entry_id\":{d},\"entry_class\":", .{entry.entry_id});
             try text_utils.writeJsonCompact(@tagName(entry.entry_class), writer);
             try writer.writeAll("}");
         },
@@ -708,7 +685,7 @@ fn writeProvenanceJson(
         .folded_command_output => |output| {
             try writer.writeAll("{\"kind\":\"folded_command_output\",\"entry_id\":");
             if (output.entry_id) |entry_id| {
-                try writer.print("{d}", .{entry_id});
+                try fmt_rt.print(writer, "{d}", .{entry_id});
             } else {
                 try writer.writeAll("null");
             }
@@ -724,21 +701,12 @@ fn writeProvenanceSummary(
     source: transcript_blocks.LineProvenance,
 ) !void {
     switch (source) {
-        .entry => |entry| try writer.print(
-            "entry:{d}:{s}",
-            .{ entry.entry_id, @tagName(entry.entry_class) },
-        ),
+        .entry => |entry| try fmt_rt.print(writer, "entry:{d}:{s}", .{ entry.entry_id, @tagName(entry.entry_class) }),
         .folded_command_output => |output| {
             if (output.entry_id) |entry_id| {
-                try writer.print(
-                    "folded_command_output:{d}:{s}",
-                    .{ entry_id, @tagName(output.stream) },
-                );
+                try fmt_rt.print(writer, "folded_command_output:{d}:{s}", .{ entry_id, @tagName(output.stream) });
             } else {
-                try writer.print(
-                    "folded_command_output:none:{s}",
-                    .{@tagName(output.stream)},
-                );
+                try fmt_rt.print(writer, "folded_command_output:none:{s}", .{@tagName(output.stream)});
             }
         },
         else => try writer.writeAll(@tagName(source)),

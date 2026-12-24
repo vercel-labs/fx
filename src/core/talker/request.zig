@@ -18,6 +18,7 @@
 //! JSON stays valid.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const task_snapshot = @import("../task_snapshot/task_snapshot.zig");
 
@@ -70,9 +71,9 @@ fn writeMessage(
     revision: u64,
     snapshot: ?*const task_snapshot.Snapshot,
 ) WriteError!void {
-    try w.print("{{\"input\":{d},\"text\":", .{input});
+    try fmt_rt.print(w, "{{\"input\":{d},\"text\":", .{input});
     try writeText(scratch, w, text);
-    try w.print(",\"facts_revision\":{d},\"goal\":", .{revision});
+    try fmt_rt.print(w, ",\"facts_revision\":{d},\"goal\":", .{revision});
     const facts = snapshot orelse {
         try w.writeAll("null,\"facts\":[],\"omitted\":0}");
         return;
@@ -87,14 +88,14 @@ fn writeMessage(
         if (index > 0) try w.writeByte(',');
         try writeFact(scratch, w, fact);
     }
-    try w.print("],\"omitted\":{d}}}", .{facts.omitted});
+    try fmt_rt.print(w, "],\"omitted\":{d}}}", .{facts.omitted});
 }
 
 fn writeFact(scratch: Allocator, w: *std.Io.Writer, fact: *const task_snapshot.Fact) WriteError!void {
     try w.print("{{\"kind\":\"{t}\",\"from\":\"{t}\",\"key\":", .{ fact.kind, fact.source });
     try writeText(scratch, w, fact.key.text());
     try w.print(",\"result\":\"{t}\"", .{fact.result});
-    if (fact.exit_code) |code| try w.print(",\"exit_code\":{d}", .{code});
+    if (fact.exit_code) |code| try fmt_rt.print(w, ",\"exit_code\":{d}", .{code});
     try w.writeAll(",\"text\":");
     try writeText(scratch, w, fact.text.text());
     try w.print(",\"text_cut\":{}", .{fact.text.cut});

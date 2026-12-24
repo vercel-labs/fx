@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const experiment_build = @import("../../core/config/experiment_build.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
@@ -435,11 +436,7 @@ fn composeOnboardingPickerRow(
         const selected = view.choiceIsSelected(choice);
         try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
         var label_buf: [96]u8 = undefined;
-        const label = std.mem.print(
-            &label_buf,
-            "{s}{s}",
-            .{ if (selected) "   › " else "     ", view.choiceLabel(choice) },
-        ) catch view.choiceLabel(choice);
+        const label = fmt_rt.bufPrint(&label_buf, "{s}{s}", .{ if (selected) "   › " else "     ", view.choiceLabel(choice) }) catch view.choiceLabel(choice);
         try row_text.appendClipped(alloc, &row, label, width);
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
@@ -471,11 +468,7 @@ fn composeOnboardingPickerRow(
 /// grid reads, or the row is too narrow for it.
 fn vercelOpenLabel(buf: []u8, url: []const u8, width: u16) ?[]const u8 {
     if (!text_utils.isLinkTarget(url) or !vt_emulator.linkFits("id=fx-vercel-auth", url)) return null;
-    const label = std.mem.print(
-        buf,
-        "   Open   \x1b]8;id=fx-vercel-auth;{s}\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\",
-        .{url},
-    ) catch return null;
+    const label = fmt_rt.bufPrint(buf, "   Open   \x1b]8;id=fx-vercel-auth;{s}\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\", .{url}) catch return null;
     return if (display_width.visibleWidthIgnoringAnsi(label) <= width) label else null;
 }
 
@@ -726,11 +719,7 @@ fn composeApiKeyPickerRow(
         2 => try row_text.appendClipped(alloc, &row, "   enter saves · esc cancels", width),
         3 => {
             var label_buf: [128]u8 = undefined;
-            const label = std.mem.print(
-                &label_buf,
-                "   Saves to {s}",
-                .{view.api_key_backend_label},
-            ) catch "   Saves to configured credential store";
+            const label = fmt_rt.bufPrint(&label_buf, "   Saves to {s}", .{view.api_key_backend_label}) catch "   Saves to configured credential store";
             try row_text.appendClipped(alloc, &row, label, width);
         },
         else => {},
@@ -1511,7 +1500,7 @@ pub fn composeListMoreRow(alloc: Allocator, start_col: u16, hidden_below: usize,
     if (before_label_width >= width) return row;
     try row_text.appendAbsoluteColumn(alloc, &row, label_col);
     var buf: [48]u8 = undefined;
-    const more = std.mem.print(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
+    const more = fmt_rt.bufPrint(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
     try row.appendSlice(alloc, ui_render.dim_style);
     try row_text.appendClipped(alloc, &row, more, @intCast(@as(usize, width) - before_label_width));
     try row.appendSlice(alloc, ui_render.reset_style);

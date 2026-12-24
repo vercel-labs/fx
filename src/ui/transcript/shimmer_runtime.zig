@@ -1,6 +1,7 @@
 // Activity rendering is surface-owned.
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const render_request = @import("../render_request.zig");
@@ -588,7 +589,7 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
     }
     var w: std.Io.Writer = .fixed(out);
     if (marker_visible) {
-        w.print("{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style }) catch return label;
+        fmt_rt.print(&w, "{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style }) catch return label;
     } else {
         w.writeAll(" ") catch return label;
     }
@@ -596,7 +597,7 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
     // The token suffix recedes into the muted gray; the verb and elapsed
     // counter keep the brighter label gray.
     if (std.mem.find(u8, rest, " (↑")) |token_suffix| {
-        w.print("{s}{s}{s}{s}{s}", .{
+        fmt_rt.print(&w, "{s}{s}{s}{s}{s}", .{
             ui_render.permission_auto_style,
             rest[0..token_suffix],
             ui_render.dim_style,
@@ -604,7 +605,7 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
             ui_render.reset_style,
         }) catch return label;
     } else {
-        w.print("{s}{s}{s}", .{
+        fmt_rt.print(&w, "{s}{s}{s}", .{
             ui_render.permission_auto_style,
             rest,
             ui_render.reset_style,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
@@ -328,7 +329,7 @@ fn composeModelListHeader(alloc: Allocator, projection: SettingsMenuProjection, 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
     try row.appendSlice(alloc, ui_render.selected_completion_style);
     var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Settings {d}", .{count}) catch "Settings";
+    const title = fmt_rt.bufPrint(&buf, "Settings {d}", .{count}) catch "Settings";
     try row.appendSlice(alloc, title);
     try row.appendSlice(alloc, ui_render.reset_style);
 }

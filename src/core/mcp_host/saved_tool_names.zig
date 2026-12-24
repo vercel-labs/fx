@@ -5,6 +5,7 @@
 //! search still starts the server and reads its own list.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
@@ -120,7 +121,7 @@ pub fn freeNames(alloc: Allocator, names: []const []u8) void {
 }
 
 fn filePath(buf: []u8, dir: []const u8, key: Key) error{NameTooLong}![]const u8 {
-    return std.mem.print(buf, "{s}/{s}.json", .{ dir, key }) catch error.NameTooLong;
+    return fmt_rt.bufPrint(buf, "{s}/{s}.json", .{ dir, key }) catch error.NameTooLong;
 }
 
 /// The names kept in the absolute folder `dir` for `key`, or null when none
@@ -193,7 +194,7 @@ pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);
     var name_buf: [@typeInfo(Key).array.len + ".json".len]u8 = undefined;
-    const name = std.mem.print(&name_buf, "{s}.json", .{key}) catch unreachable;
+    const name = fmt_rt.bufPrint(&name_buf, "{s}.json", .{key}) catch unreachable;
     if (matchesExistingPrivateFile(alloc, dir, name, bytes)) return;
     const io = io_mod.getIo();
     try io_mod.makeDirRecursive(dir);

@@ -13,6 +13,7 @@
 //! setting out: their host supplies the Gateway credential.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
@@ -219,7 +220,7 @@ fn fromProfileValue(alloc: Allocator, root: std.json.Value, base_url_override: ?
     const config = parse(value) catch |err| return .{ .unusable = err };
     if (config.source == .bearer_file) {
         var chat: [max_base_url_bytes + chat_path.len]u8 = undefined;
-        const expected = std.mem.print(&chat, "{s}{s}", .{ config.origin.slice(), chat_path }) catch return .{ .unusable = error.GatewayEndpointInvalid };
+        const expected = fmt_rt.bufPrint(&chat, "{s}{s}", .{ config.origin.slice(), chat_path }) catch return .{ .unusable = error.GatewayEndpointInvalid };
         if (conflicts(base_url_override, config.origin.slice()) or conflicts(chat_override, expected))
             return .{ .unusable = error.GatewayEndpointAddressConflict };
     }

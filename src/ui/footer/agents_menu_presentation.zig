@@ -12,6 +12,7 @@
 //!   └ tester      Run the auth tests  idle            gpt-5.4-mini  tester
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const monitor_supported = @import("../../core/monitor/monitor.zig").supported;
 const display_width = @import("../../core/shared/display_width.zig");
 const picker_presentation = @import("picker_presentation.zig");
@@ -131,7 +132,7 @@ fn detailColumnLabel(row: AgentsMenuRow, buf: *[model_label_bytes]u8) []const u8
     var compact_buf: [96]u8 = undefined;
     const model = ui_render.compactModelLabel(row.model, &compact_buf);
     const separator = if (row.effort.len > 0) " " else "";
-    return std.mem.print(buf, "{s}{s}{s}", .{ model, separator, row.effort }) catch row.model;
+    return fmt_rt.bufPrint(buf, "{s}{s}{s}", .{ model, separator, row.effort }) catch row.model;
 }
 
 /// The width of each column, the same for every row of the list. A width of
@@ -251,11 +252,11 @@ fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: 
     }
     var buf: [48]u8 = undefined;
     const text = if (!monitor_supported or monitor_count == 0)
-        std.mem.print(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents"
+        fmt_rt.bufPrint(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents"
     else if (agent_count == 0)
-        std.mem.print(&buf, "Monitors {d}", .{monitor_count}) catch "Monitors"
+        fmt_rt.bufPrint(&buf, "Monitors {d}", .{monitor_count}) catch "Monitors"
     else
-        std.mem.print(&buf, "Agents {d} · Monitors {d}", .{ agent_count, monitor_count }) catch "Agents · Monitors";
+        fmt_rt.bufPrint(&buf, "Agents {d} · Monitors {d}", .{ agent_count, monitor_count }) catch "Agents · Monitors";
     return row_text.composeTextRow(alloc, text, width, ui_render.selected_completion_style, indentWidth(width));
 }
 

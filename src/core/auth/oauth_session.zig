@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -1675,8 +1676,8 @@ pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
         var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const place = store_file.placeOf(&place_buffer, home, &.{login_index_file_name});
         return switch (err) {
-            error.NewerLoginIndex => std.mem.print(buffer, "{s} was saved by a newer fx, so this fx does not change it. Sign in with the newer fx, or move the file away, then try again.", .{place}) catch null,
-            error.LoginIndexTooLarge => std.mem.print(buffer, "{s} is larger than fx reads, so fx does not change it. Move the file away, then try again.", .{place}) catch null,
+            error.NewerLoginIndex => fmt_rt.bufPrint(buffer, "{s} was saved by a newer fx, so this fx does not change it. Sign in with the newer fx, or move the file away, then try again.", .{place}) catch null,
+            error.LoginIndexTooLarge => fmt_rt.bufPrint(buffer, "{s} is larger than fx reads, so fx does not change it. Move the file away, then try again.", .{place}) catch null,
             error.InsecureAuthFile => store_file.refusalTextIn(buffer, home, login_index_file_name, .record),
             else => null,
         };

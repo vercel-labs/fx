@@ -13,6 +13,7 @@
 //! shows the name as the model typed it when the guess is null.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_names = @import("tool_names.zig");
@@ -39,7 +40,7 @@ pub fn words(scratch: Allocator, alias: []const u8, name: ?types.McpToolName, se
 pub fn missingText(alloc: Allocator, alias: []const u8, name: ?types.McpToolName) Allocator.Error![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    return alloc.print("fx can't find {s}.", .{try words(scratch.allocator(), alias, name, "")});
+    return fmt_rt.allocPrint(alloc, "fx can't find {s}.", .{try words(scratch.allocator(), alias, name, "")});
 }
 
 /// The words from the names fx gave a tool's call: sure of the server and
@@ -87,8 +88,8 @@ fn partsOf(text: []const u8) ?Parts {
 /// A definition is not a call. Its name must not imply that anything ran.
 pub fn definition(scratch: Allocator, text: []const u8) Allocator.Error![]const u8 {
     const parts = partsOf(text) orelse return text;
-    if (std.mem.eql(u8, parts.tool, "search messages")) return scratch.print("{s} message search", .{parts.server});
-    return scratch.print("{s} {s} tool", .{ parts.server, parts.tool });
+    if (std.mem.eql(u8, parts.tool, "search messages")) return fmt_rt.allocPrint(scratch, "{s} message search", .{parts.server});
+    return fmt_rt.allocPrint(scratch, "{s} {s} tool", .{ parts.server, parts.tool });
 }
 
 pub const Verb = struct { base: []const u8, active: []const u8, done: []const u8 };

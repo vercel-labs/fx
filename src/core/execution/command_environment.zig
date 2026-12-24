@@ -110,7 +110,7 @@ fn writeProjectId(writer: *std.Io.Writer, id: []const u8) !void {
         if (std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-') {
             try writer.writeByte(byte);
         } else {
-            try writer.print("%{x:0>2}", .{byte});
+            try fmt_rt.print(writer, "%{x:0>2}", .{byte});
         }
     }
 }
@@ -138,14 +138,8 @@ pub fn placementPermissionCommandIdentity(
     const destination_text = text.written();
     return switch (placement) {
         .local => unreachable,
-        .remote => alloc.print(
-            placement_permission_identity_prefix ++ remote_placement_tag ++ "{s}:{s}",
-            .{ destination_text, identity },
-        ),
-        .isolated => alloc.print(
-            placement_permission_identity_prefix ++ isolated_placement_tag ++ "{s}:{s}:{s}",
-            .{ profile orelse default_profile_name, destination_text, identity },
-        ),
+        .remote => fmt_rt.allocPrint(alloc, placement_permission_identity_prefix ++ remote_placement_tag ++ "{s}:{s}", .{ destination_text, identity }),
+        .isolated => fmt_rt.allocPrint(alloc, placement_permission_identity_prefix ++ isolated_placement_tag ++ "{s}:{s}:{s}", .{ profile orelse default_profile_name, destination_text, identity }),
     };
 }
 
@@ -194,10 +188,7 @@ fn formatPermissionCommandIdentity(
     shell_path: []const u8,
     command: []const u8,
 ) ![]u8 {
-    return alloc.print(
-        permission_identity_prefix ++ "{s}:{d}:{s}::{s}",
-        .{ profile, shell_path.len, shell_path, command },
-    );
+    return fmt_rt.allocPrint(alloc, permission_identity_prefix ++ "{s}:{d}:{s}::{s}", .{ profile, shell_path.len, shell_path, command });
 }
 
 /// Removes the opaque placement and environment prefixes only for configured permission-rule
@@ -286,8 +277,8 @@ pub fn writeApprovalDisplay(writer: *std.Io.Writer, approval_command: []const u8
     switch (line.environment) {
         .legacy => try writer.writeAll("# runs in the default shell"),
         .workspace_clean => try writer.writeAll("# runs in a clean shell at the workspace root"),
-        .clean => |shell| try writer.print("# runs in a clean shell ({s})", .{shell}),
-        .user => |shell| try writer.print("# runs in your shell ({s})", .{shell}),
+        .clean => |shell| try fmt_rt.print(writer, "# runs in a clean shell ({s})", .{shell}),
+        .user => |shell| try fmt_rt.print(writer, "# runs in your shell ({s})", .{shell}),
     }
     try writer.writeAll(approval_command[line.line_end..]);
 }

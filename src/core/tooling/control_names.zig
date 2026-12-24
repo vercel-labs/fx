@@ -11,6 +11,7 @@
 //! an allow written with them gives nothing that is not already free.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const wildcard = @import("../shared/wildcard.zig");
@@ -106,7 +107,7 @@ pub fn writeRuleWarning(
         if (rule.action == .allow) {
             try writer.writeAll("Remove the rule.");
         } else {
-            try writer.print("Write {s} web_search instead.", .{@tagName(rule.action)});
+            try fmt_rt.print(writer, "Write {s} web_search instead.", .{@tagName(rule.action)});
         }
         return true;
     }
@@ -240,7 +241,7 @@ fn writeServerToolsPattern(writer: *std.Io.Writer, server: []const u8, server_te
 /// acts on it only when its pattern matches `*`.
 fn writeSearchRule(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule, earlier: []const types.PermissionRule) std.Io.Writer.Error!void {
     const pattern = text_utils.terminalSafe(rule.pattern);
-    try writer.print("{s} rule {s} capability_search", .{ article, @tagName(rule.action) });
+    try fmt_rt.print(writer, "{s} rule {s} capability_search", .{ article, @tagName(rule.action) });
     if (rule.pattern.len == 0) {
         try writer.writeAll(" with an empty pattern does nothing: a capability_search rule acts on a search only when its pattern matches *. Remove the rule.");
         return;
@@ -276,11 +277,11 @@ fn writeOpenRule(
     const target = text_utils.terminalSafe(rule.pattern);
     // An empty pattern matches no server's or tool's name.
     if (rule.pattern.len == 0) {
-        try writer.print("{s} rule {s} mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.", .{ article, @tagName(rule.action) });
+        try fmt_rt.print(writer, "{s} rule {s} mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.", .{ article, @tagName(rule.action) });
         return;
     }
     if (rule.action == .allow) {
-        try writer.print("{s} rule allow mcp_select_tool", .{article});
+        try fmt_rt.print(writer, "{s} rule allow mcp_select_tool", .{article});
         if (!every) try writer.print(" for {f}", .{target});
         if (undoesEarlier(rule, earlier, .open)) {
             try writer.writeAll(" only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.");
@@ -291,7 +292,7 @@ fn writeOpenRule(
     }
     const deny = rule.action == .deny;
     const action = @tagName(rule.action);
-    try writer.print("{s} rule {s} mcp_select_tool", .{ article, action });
+    try fmt_rt.print(writer, "{s} rule {s} mcp_select_tool", .{ article, action });
     if (!every) try writer.print(" for {f}", .{target});
 
     const wild = hasWildcard(rule.pattern);
@@ -310,7 +311,7 @@ fn writeOpenRule(
         } else if (one_tool) {
             try writer.writeAll(" still stops the agent from opening that tool");
         } else {
-            try writer.print(" still stops the agent from opening {s}", .{what});
+            try fmt_rt.print(writer, " still stops the agent from opening {s}", .{what});
         }
         try writer.writeAll(", but fx no longer uses the name mcp_select_tool. ");
         if (every) {
@@ -322,7 +323,7 @@ fn writeOpenRule(
         } else if (one_tool) {
             try writer.writeAll("To keep that tool from the agent, write deny ");
         } else if (names_servers and names_tools) {
-            try writer.print("To keep the {s} tools and the tools it names from the agent, write deny ", .{if (!wild) "server's" else "servers'"});
+            try fmt_rt.print(writer, "To keep the {s} tools and the tools it names from the agent, write deny ", .{if (!wild) "server's" else "servers'"});
         } else if (names_servers) {
             try writer.writeAll("To keep the tools of the servers it names from the agent, write deny ");
         } else {
@@ -336,7 +337,7 @@ fn writeOpenRule(
         } else if (one_tool) {
             try writer.writeAll(" still makes fx ask before the agent opens that tool");
         } else {
-            try writer.print(" still makes fx ask before the agent opens {s}", .{what});
+            try fmt_rt.print(writer, " still makes fx ask before the agent opens {s}", .{what});
         }
         try writer.writeAll(". fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask ");
         if (every) {
@@ -345,7 +346,7 @@ fn writeOpenRule(
         }
     }
     if (names_servers) try writeServerToolsPattern(writer, rule.pattern, .pattern);
-    if (names_servers and names_tools) try writer.print(" and {s} ", .{action});
+    if (names_servers and names_tools) try fmt_rt.print(writer, " and {s} ", .{action});
     const mcp_only = if (names_tools) try writeToolsRule(writer, rule.pattern) else true;
     if (deny) {
         try writer.writeAll(if (one_server)
@@ -364,7 +365,7 @@ fn writeOpenRule(
         } else if (one_tool) {
             try writer.writeAll(" fx ask before the agent runs that tool instead.");
         } else if (names_servers and names_tools) {
-            try writer.print(" fx ask before the agent runs the {s} tools and the tools it names instead.", .{if (!wild) "server's" else "servers'"});
+            try fmt_rt.print(writer, " fx ask before the agent runs the {s} tools and the tools it names instead.", .{if (!wild) "server's" else "servers'"});
         } else if (names_servers) {
             try writer.writeAll(" fx ask before the agent runs the tools of the servers it names instead.");
         } else {
@@ -421,7 +422,7 @@ fn writeAlsoCovers(writer: *std.Io.Writer, action: []const u8, pattern: []const 
         if (alsoCovers(tools_pattern, pattern, server)) count += 1;
     }
     if (count == 0) return;
-    try writer.print(" {s} {s} may also match tools of {s} ", .{ action, tools_pattern, if (count == 1) "server" else "servers" });
+    try fmt_rt.print(writer, " {s} {s} may also match tools of {s} ", .{ action, tools_pattern, if (count == 1) "server" else "servers" });
     var written: usize = 0;
     for (servers) |server| {
         if (!alsoCovers(tools_pattern, pattern, server)) continue;
@@ -496,7 +497,7 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
         const listed: @FieldType(tool_dispatch.Registry, "tools") = if (tools) |list| list.tools else &.{};
         for (listed) |tool| {
             if (!wildcard.match(name, tool.name)) continue;
-            try writer.print(", such as {s}{s}", .{ bang, tool.name });
+            try fmt_rt.print(writer, ", such as {s}{s}", .{ bang, tool.name });
             break;
         }
         try writer.writeByte('.');
@@ -516,7 +517,7 @@ pub fn writeHookMatcherWarning(writer: *std.Io.Writer, hook: []const u8, name: [
 
 fn writeDidYouMean(writer: *std.Io.Writer, bang: []const u8, suggestion: ?[]const u8) std.Io.Writer.Error!void {
     const name = suggestion orelse return;
-    try writer.print(" Did you mean {s}{s}?", .{ bang, name });
+    try fmt_rt.print(writer, " Did you mean {s}{s}?", .{ bang, name });
 }
 
 fn ruleText(alloc: std.mem.Allocator, rule: types.PermissionRule, earlier: []const types.PermissionRule, known: Known) !?[]u8 {

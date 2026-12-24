@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
@@ -53,14 +54,14 @@ const kitty_keyboard_pop_sequence = "\x1b[<u";
 /// terminal's own with OSC 110 when `rgb` is null.
 pub fn writeForeground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Writer.Error!void {
     const color = rgb orelse return writer.writeAll(foreground_reset_sequence);
-    try writer.print("\x1b]10;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
+    try fmt_rt.print(writer, "\x1b]10;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
 }
 
 /// Sets the terminal's background with OSC 11, or returns it to the
 /// terminal's own with OSC 111 when `rgb` is null.
 pub fn writeBackground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Writer.Error!void {
     const color = rgb orelse return writer.writeAll(background_reset_sequence);
-    try writer.print("\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
+    try fmt_rt.print(writer, "\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
 }
 pub const alternate_mouse_tracking_leave_sequence = "\x1b[?1000l\x1b[?1006l";
 
@@ -170,7 +171,7 @@ pub fn isInvalidLayoutError(err: anyerror) bool {
 }
 
 pub fn moveCursorSequence(buf: []u8, row: u16, col: u16) ![]const u8 {
-    return std.mem.print(buf, "\x1b[{d};{d}H", .{ row, col });
+    return fmt_rt.bufPrint(buf, "\x1b[{d};{d}H", .{ row, col });
 }
 
 test "moveCursorSequence formats correctly" {

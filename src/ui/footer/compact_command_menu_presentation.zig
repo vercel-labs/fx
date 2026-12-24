@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -158,17 +159,9 @@ fn composeWorkspaceRow(
         3 => blk: {
             var count_buf: [96]u8 = undefined;
             const count = if (projection.saved_suppressed)
-                std.mem.print(
-                    &count_buf,
-                    "{d} / {d} · Saved roots suppressed",
-                    .{ projection.entries.len, workspace_access.max_additional_directories },
-                ) catch "Unavailable"
+                fmt_rt.bufPrint(&count_buf, "{d} / {d} · Saved roots suppressed", .{ projection.entries.len, workspace_access.max_additional_directories }) catch "Unavailable"
             else
-                std.mem.print(
-                    &count_buf,
-                    "{d} / {d}",
-                    .{ projection.entries.len, workspace_access.max_additional_directories },
-                ) catch "Unavailable";
+                fmt_rt.bufPrint(&count_buf, "{d} / {d}", .{ projection.entries.len, workspace_access.max_additional_directories }) catch "Unavailable";
             break :blk try composeLabelValueRow(
                 alloc,
                 "Additional directories",
@@ -264,7 +257,7 @@ fn formatWorkspaceEntryStatus(
         "Launch only"
     else
         "Session";
-    return std.mem.print(buf, "{s} · {s}", .{ availability, source }) catch availability;
+    return fmt_rt.bufPrint(buf, "{s} · {s}", .{ availability, source }) catch availability;
 }
 
 fn composeWorkspaceActionRow(
@@ -444,12 +437,12 @@ fn formatDuration(buf: anytype, duration_ms: u64) []const u8 {
     const minutes = (total_seconds % 3600) / 60;
     const seconds = total_seconds % 60;
     if (hours > 0) {
-        return std.mem.print(buf, "{d}h {d}m {d}s", .{ hours, minutes, seconds }) catch "Unavailable";
+        return fmt_rt.bufPrint(buf, "{d}h {d}m {d}s", .{ hours, minutes, seconds }) catch "Unavailable";
     }
     if (minutes > 0) {
-        return std.mem.print(buf, "{d}m {d}s", .{ minutes, seconds }) catch "Unavailable";
+        return fmt_rt.bufPrint(buf, "{d}m {d}s", .{ minutes, seconds }) catch "Unavailable";
     }
-    return std.mem.print(buf, "{d}s", .{seconds}) catch "Unavailable";
+    return fmt_rt.bufPrint(buf, "{d}s", .{seconds}) catch "Unavailable";
 }
 
 test "compact status line menu renders toggled items without choose copy" {

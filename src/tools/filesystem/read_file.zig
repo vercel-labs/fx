@@ -558,7 +558,7 @@ fn formatReadOutput(
 
 fn writeRecords(writer: *std.Io.Writer, records: []const LineRecord) !void {
     for (records) |record| {
-        try writer.print("{d}\t", .{record.number});
+        try fmt_rt.print(writer, "{d}\t", .{record.number});
         try writer.writeAll(record.text);
         try writer.writeByte('\n');
     }

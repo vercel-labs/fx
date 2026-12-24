@@ -4,6 +4,7 @@
 //! in `tool_admission.zig` applies the rule. It reads no file and keeps no state.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const name_fold = @import("../shared/name_fold.zig");
@@ -354,7 +355,7 @@ fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !
             if (kind == .directory) {
                 // Most agent folders hold plain files: one lstat each, with no allocation.
                 var sub: std.Io.Writer = .fixed(&sub_buffer);
-                sub.print("{s}/{s}", .{ entry.name, file }) catch {
+                fmt_rt.print(&sub, "{s}/{s}", .{ entry.name, file }) catch {
                     if (unchecked == null) unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
                     continue;
                 };
@@ -571,7 +572,7 @@ pub fn noPersonRefusal(alloc: std.mem.Allocator, workspace_root: []const u8, con
 fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
     if (try fxFolder(arena)) |folder| {
         const root = folder.resolved;
-        if (name_fold.restInside(root, target)) |rest| return arena.print("{s}/{s}", .{ profile_paths.displayRoot(), rest });
+        if (name_fold.restInside(root, target)) |rest| return fmt_rt.allocPrint(arena, "{s}/{s}", .{ profile_paths.displayRoot(), rest });
     }
     const home = io_mod.homeDir() orelse return target;
     const resolved = resolveStored(arena, home) catch |err| switch (err) {
@@ -579,7 +580,7 @@ fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
         else => home,
     };
     const trimmed = std.mem.trimEnd(u8, resolved, "/");
-    if (name_fold.restInside(trimmed, target)) |rest| return arena.print("~/{s}", .{rest});
+    if (name_fold.restInside(trimmed, target)) |rest| return fmt_rt.allocPrint(arena, "~/{s}", .{rest});
     return target;
 }
 

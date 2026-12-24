@@ -5,6 +5,7 @@
 //! found when it is a regular file fx may run, so a path or a name longer than the system takes is not. When the file
 //! system cannot say, as for an I/O error, it counts as found, so the check never names a server that may start.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 
 const Dir = std.Io.Dir;
@@ -42,8 +43,8 @@ fn runnable(io: std.Io, cwd: ?[]const u8, dir: []const u8, name: []const u8) boo
     var buf: [Dir.max_path_bytes]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const relative = !Dir.path.isAbsolute(if (dir.len > 0) dir else name);
-    if (relative) if (cwd) |base| w.print("{s}/", .{base}) catch return true;
-    if (dir.len > 0) w.print("{s}/", .{dir}) catch return true;
+    if (relative) if (cwd) |base| fmt_rt.print(&w, "{s}/", .{base}) catch return true;
+    if (dir.len > 0) fmt_rt.print(&w, "{s}/", .{dir}) catch return true;
     w.writeAll(name) catch return true;
     const full = w.buffered();
     if (!fitsSpawn(full.len)) return true;

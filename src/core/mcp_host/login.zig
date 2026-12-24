@@ -13,6 +13,7 @@
 //! TLA+ model: `tests/tla/mcp_host/SignIn.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const browser_callback = @import("../auth/browser_callback.zig");
 
 const Allocator = std.mem.Allocator;
@@ -121,7 +122,7 @@ fn takeReturn(context: ?*anyopaque, alloc: Allocator, target: []const u8) browse
     const query_at = std.mem.findScalar(u8, target, '?') orelse return .unrelated;
     const query = target[query_at + 1 ..];
     if (!std.mem.eql(u8, target[0..query_at], "/callback") or !w.listener.isOwn(w.io, query)) return .unrelated;
-    const url = alloc.print("{s}{d}{s}", .{ w.listener.prefix(), w.listener.port, target }) catch |err| return .{ .failed = err };
+    const url = fmt_rt.allocPrint(alloc, "{s}{d}{s}", .{ w.listener.prefix(), w.listener.port, target }) catch |err| return .{ .failed = err };
     // A refusal comes back with an `error` (RFC 6749 §4.1.2.1); the engine reads
     // the rest from the address.
     return .{ .accepted = .{ .url = url, .refused = hasParam(query, "error") } };

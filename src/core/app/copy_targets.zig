@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const block = @import("../agent/presentation/block_parse.zig");
 const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
@@ -724,7 +725,7 @@ fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names,
             next.value_ptr.* += 1;
             var digits: [20]u8 = undefined;
             var writer = std.Io.Writer.fixed(&digits);
-            try writer.print("{d}", .{number});
+            try fmt_rt.print(&writer, "{d}", .{number});
             const suffix = writer.buffered();
             const base_len = @min(base.len, max_name_len - suffix.len - 1);
             const prefix = std.mem.trimEnd(u8, base[0..base_len], "_");

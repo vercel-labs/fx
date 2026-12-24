@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -368,7 +369,7 @@ pub const State = struct {
 
     fn pushReloadFailure(self: *State, err: anyerror) void {
         const sink = self.host_sink orelse return;
-        sink.push(std.heap.c_allocator.print("The MCP config changed, but fx couldn't load it: {s}. Your current servers are still active.", .{mcp_verbs.describe(err)}) catch return, true);
+        sink.push(fmt_rt.allocPrint(std.heap.c_allocator, "The MCP config changed, but fx couldn't load it: {s}. Your current servers are still active.", .{mcp_verbs.describe(err)}) catch return, true);
     }
 
     /// Asks a running reload to stop, without waiting for it: exit calls it
@@ -713,19 +714,19 @@ pub const State = struct {
                 },
                 .signed_in => |server| {
                     sink.endSignIn(server);
-                    sink.report(server, a.print("Signed in to {s}.", .{safeText(aa, server, 160)}) catch return, false);
+                    sink.report(server, fmt_rt.allocPrint(a, "Signed in to {s}.", .{safeText(aa, server, 160)}) catch return, false);
                     sink.status_dirty.store(true, .release);
                 },
                 // The login is kept, but the request that checks it got no answer about the token.
                 .signed_in_unchecked => |server| {
                     sink.endSignIn(server);
-                    sink.report(server, a.print("Signed in to {s}, but fx couldn't check the login with it.", .{safeText(aa, server, 160)}) catch return, false);
+                    sink.report(server, fmt_rt.allocPrint(a, "Signed in to {s}, but fx couldn't check the login with it.", .{safeText(aa, server, 160)}) catch return, false);
                     sink.status_dirty.store(true, .release);
                 },
                 // A refusal carries the server's own error, which can run past 240.
                 .sign_in_failed => |n| {
                     sink.endSignIn(n.server);
-                    sink.report(n.server, a.print("Couldn't sign in to {s}: {s}.", .{ safeText(aa, n.server, 160), safeText(aa, n.reason, login_words.max_failure_bytes) }) catch return, true);
+                    sink.report(n.server, fmt_rt.allocPrint(a, "Couldn't sign in to {s}: {s}.", .{ safeText(aa, n.server, 160), safeText(aa, n.reason, login_words.max_failure_bytes) }) catch return, true);
                     sink.status_dirty.store(true, .release);
                 },
                 // The status line says so for as long as it's true.
@@ -740,11 +741,11 @@ pub const State = struct {
                 },
                 .not_saved => |n| {
                     const server = safeText(aa, n.server, 160);
-                    const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
+                    const text = fmt_rt.allocPrint(a, "Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
                     sink.pushLocked(text, true);
                 },
                 .tool_left_out => |n| {
-                    const text = a.print("fx left out {s}'s tool {s}: the name fx would give it already names another tool, so the model can't use it.", .{ safeText(aa, n.server, 160), safeText(aa, n.tool, 160) }) catch return;
+                    const text = fmt_rt.allocPrint(a, "fx left out {s}'s tool {s}: the name fx would give it already names another tool, so the model can't use it.", .{ safeText(aa, n.server, 160), safeText(aa, n.tool, 160) }) catch return;
                     sink.pushLocked(text, true);
                 },
             }
@@ -813,7 +814,7 @@ pub const State = struct {
             sink.mutex.lockUncancelable(io_mod.getIo());
             _ = sink.untype(name);
             sink.mutex.unlock(io_mod.getIo());
-            sink.push(std.heap.c_allocator.print("Couldn't start signing in to {s}. Try /mcp login {s}.", .{ name, name }) catch return, true);
+            sink.push(fmt_rt.allocPrint(std.heap.c_allocator, "Couldn't start signing in to {s}. Try /mcp login {s}.", .{ name, name }) catch return, true);
         }
 
         /// Puts back the sign-in `State.signInAfterAdd` still waits on,
@@ -857,8 +858,8 @@ pub const State = struct {
         fn signInText(alloc: Allocator, arena: Allocator, server: []const u8, url: []const u8) ![]u8 {
             const name = safeText(arena, server, 160);
             if (text_utils.isLinkTarget(url) and vt_emulator.linkFits(sign_in_link_params, url))
-                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;" ++ sign_in_link_params ++ ";{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
-            return alloc.print("Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, mcp_menu.max_sign_in_text_bytes) });
+                return fmt_rt.allocPrint(alloc, "Sign in to {s} in your browser. Didn't open? \x1b]8;" ++ sign_in_link_params ++ ";{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
+            return fmt_rt.allocPrint(alloc, "Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, mcp_menu.max_sign_in_text_bytes) });
         }
     };
 
@@ -958,7 +959,7 @@ pub const State = struct {
                 .{ .verb = "reject", .ok = status.source == .workspace },
             };
             for (applies) |verb| if (verb.ok) try out.append(a, .{
-                .full = try a.print("/mcp {s} {s}", .{ verb.verb, status.name }),
+                .full = try fmt_rt.allocPrint(a, "/mcp {s} {s}", .{ verb.verb, status.name }),
                 .description = description,
             });
         }
@@ -1658,10 +1659,7 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     switch (attempt) {
         .failure => |f| {
             debug_trace.logf("mcp", "MCP trust folder failed reason={s}", .{@errorName(f.err)});
-            const message = try app.alloc.print(
-                "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.",
-                .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") },
-            );
+            const message = try fmt_rt.allocPrint(app.alloc, "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.", .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") });
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "mcp", .tone = .warning, .body = message }, true);
             return;
