@@ -16,6 +16,8 @@ pub const Classification = union(enum) {
     plan_setup_pending,
     service_disabled,
     project_not_allowlisted,
+    /// The account cannot use the request's model.
+    model_not_found,
     unsupported_location,
     stateless_required,
     unauthenticated,
@@ -156,7 +158,7 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     if (status == status_forbidden) return classifyForbidden(err.details, message);
     if (status == status_payment_required) return .not_entitled;
     if (status == status_unauthorized) return .unauthenticated;
-    if (status == status_not_found) return .project_not_allowlisted;
+    if (status == status_not_found) return if (namesModel(err, message)) .model_not_found else .project_not_allowlisted;
     if (status >= status_server_error_min and status <= status_server_error_max) return .server_error;
     return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message) } };
 }
@@ -227,6 +229,14 @@ pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
 
 fn isApiKeyInvalid(details: []const ErrorDetail, message: []const u8) bool {
     return reasonIs(errorInfoReason(details), api_key_invalid_reason) or containsIgnoreCase(message, api_key_invalid_phrase);
+}
+
+/// Google words a missing model as "The specified model was not found" with
+/// this code, or on older APIs as "models/<id> is not found for API version
+/// v1beta" and "models/<id> is no longer available to new users".
+fn namesModel(err: ErrorObject, message: []const u8) bool {
+    if (err.code) |code| if (code == .string and std.mem.eql(u8, code.string, "model_not_found")) return true;
+    return containsIgnoreCase(message, "models/");
 }
 
 fn classifyForbidden(details: []const ErrorDetail, message: []const u8) Classification {
@@ -927,6 +937,14 @@ test "gemini errors: 401 is unauthenticated" {
         .unauthenticated => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "gemini errors: a 404 that names the model is model_not_found" {
+    for ([_][]const u8{
+        "{\"error\":{\"code\":\"model_not_found\",\"message\":\"The specified model was not found.\"}}",
+        "{\"error\":{\"code\":404,\"message\":\"models/gemini-x is not found for API version v1beta.\",\"status\":\"NOT_FOUND\"}}",
+        "{\"error\":{\"code\":404,\"message\":\"This model models/gemini-x is no longer available to new users.\"}}",
+    }) |body| try std.testing.expect(classify(status_not_found, body, null) == .model_not_found);
 }
 
 test "gemini errors: 404 is project_not_allowlisted" {

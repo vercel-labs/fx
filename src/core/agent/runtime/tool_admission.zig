@@ -47,7 +47,8 @@ const CachedReviewHold = struct {
             risk: permission_auto_classifier.Risk,
             rationale: []u8,
         },
-        evidence_incomplete,
+        /// Owned copy of `PermissionOutcome.review_explanation`, when present.
+        evidence_incomplete: ?[]u8,
     },
 };
 
@@ -63,7 +64,7 @@ pub const TurnReviewCache = struct {
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
         for (self.holds.items) |entry| switch (entry.detail) {
             .caution => |caution| alloc.free(caution.rationale),
-            .evidence_incomplete => {},
+            .evidence_incomplete => |explanation| if (explanation) |text| alloc.free(text),
         };
         self.holds.deinit(alloc);
         self.* = .{};
@@ -105,10 +106,14 @@ pub const TurnReviewCache = struct {
                     } },
                 });
             },
-            .review_evidence_incomplete => try self.holds.append(alloc, .{
-                .exact_id = exact_id,
-                .detail = .evidence_incomplete,
-            }),
+            .review_evidence_incomplete => {
+                const explanation = if (outcome.review_explanation) |text| try alloc.dupe(u8, text) else null;
+                errdefer if (explanation) |text| alloc.free(text);
+                try self.holds.append(alloc, .{
+                    .exact_id = exact_id,
+                    .detail = .{ .evidence_incomplete = explanation },
+                });
+            },
             .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
         }
     }
@@ -135,9 +140,10 @@ pub const TurnReviewCache = struct {
                         .rationale = caution.rationale,
                     },
                 },
-                .evidence_incomplete => .{
+                .evidence_incomplete => |explanation| .{
                     .decision = .deny,
                     .denial_reason = .review_evidence_incomplete,
+                    .review_explanation = explanation,
                 },
             };
         }
@@ -981,6 +987,49 @@ test "turn review cache reuses only exact deterministic holds" {
         .name = "shell",
         .arguments_json = overflow_arguments,
     }) == null);
+}
+
+test "TurnReviewCache preserves and frees review_explanation on evidence_incomplete" {
+    const alloc = std.testing.allocator;
+    var cache: TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+
+    const call = ToolCall{
+        .id = "wf_1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"/tmp/big.txt\",\"content\":\"x\"}",
+    };
+    const explanation = try alloc.dupe(u8, "Serialized diff is 70000 bytes, exceeding the 64 KiB (65536-byte) automatic-review cap.");
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_evidence_incomplete,
+        .review_explanation = explanation,
+    });
+    // Cache must own its own copy independently of the caller's slice.
+    alloc.free(explanation);
+
+    const hit = cache.cached(.{
+        .id = "wf_2",
+        .name = call.name,
+        .arguments_json = call.arguments_json,
+    }) orelse return error.TestExpectedPermissionDenial;
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, hit.denial_reason.?);
+    try std.testing.expectEqualStrings(
+        "Serialized diff is 70000 bytes, exceeding the 64 KiB (65536-byte) automatic-review cap.",
+        hit.review_explanation orelse return error.TestExpectedEqual,
+    );
+
+    const bare_call = ToolCall{
+        .id = "sh_1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo x\"}",
+    };
+    try cache.remember(alloc, bare_call, .{
+        .decision = .deny,
+        .denial_reason = .review_evidence_incomplete,
+    });
+    const bare_hit = cache.cached(bare_call) orelse return error.TestExpectedPermissionDenial;
+    try std.testing.expect(bare_hit.review_explanation == null);
 }
 
 test "the same action is reviewed again after an unavailable review until the turn's budget ends" {

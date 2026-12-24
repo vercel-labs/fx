@@ -1269,6 +1269,9 @@ pub const Provider = struct {
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
+    /// Models to name when the account cannot use the request's model, best
+    /// first. Static data; empty names none.
+    fallback_models: []const []const u8 = &.{},
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does. The only answer to
     /// whether a compaction asks the provider for its block: callers ask

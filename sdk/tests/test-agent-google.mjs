@@ -28,6 +28,7 @@ const backendOptions = {
 };
 
 const interactionsUrl = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
 const planUrl = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
 
 const sse = (...events) => events.map(([name, data]) => `event: ${name}\ndata: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`).join("");
@@ -402,6 +403,29 @@ const planRequests = (log) => log.filter((entry) => entry.url === planUrl);
   assert.ok(asked.some((request) => request.sessionId === sessionId), "credentials() learns which session the plan request is for");
   assert.ok(asked.length > 0 && asked.every((request) => request.provider === "google"), "credentials() learns the provider");
   assertNoSecrets(events, ["ya29.plan-first"]);
+}
+
+// 9b. Gemini Helium takes each of its thinking levels and an attached image,
+// on the API key route and on the plan.
+for (const googlePlan of [false, true]) {
+  const endpoint = googlePlan ? planUrl : interactionsUrl;
+  for (const effort of ["minimal", "low", "medium", "high", "xhigh"]) {
+    const world = googleWorld({ endpoint });
+    const { result, text } = await runTurn({
+      model: "gemini-helium",
+      effort,
+      fetch: world.fetch,
+      credentials: () => googlePlan ? { accessToken: "ya29.helium" } : { apiKey: "gm-helium" },
+      ...(googlePlan ? { googlePlan } : {}),
+    }, [{ type: "text", text: "what is this" }, { type: "image", data: pngData, mimeType: "image/png" }]);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "libfx on google");
+    assert.deepEqual(world.log.map((entry) => entry.url), [endpoint]);
+    const payload = JSON.parse(world.log[0].body);
+    assert.equal(payload.model, "gemini-helium");
+    assert.equal(payload.generation_config.thinking_level, effort);
+    assert.deepEqual(payload.input.at(-1).content.at(-1), { type: "image", mime_type: "image/png", data: pngData });
+  }
 }
 
 // 10. Plan HTTP errors classify as plan: 429 monthly allowance, 403 not
