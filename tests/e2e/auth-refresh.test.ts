@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -7,12 +7,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -49,7 +50,16 @@ import {
   type SharedProvider,
 } from "./shared-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { anyFxLoginStored, fxLoginStoreSnapshot, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
+import {
+  OLD_RECORD_CREDENTIAL,
+  anyFxLoginStored,
+  fxLoginCredentialPath,
+  fxLoginStoreSnapshot,
+  oldFxRecord,
+  signInKeyedFxLogin,
+  storedFxLogin,
+  storedKeyedFxLogin,
+} from "./fx-login-store";
 
 // What a test here starts or makes is stopped or removed after the test, also
 // when the test throws before its own try reaches its finally or times out,
@@ -2851,3 +2861,668 @@ test("a shared-login world whose login write fails stops its issuer and gateway"
   const exitCode = await child.exited;
   expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
 }, TIMEOUT);
+
+describe("legacy auth.json concurrent second-process swaps", () => {
+  type AtomicWriteSpec = { path: string; bytes: Uint8Array; mode?: number };
+
+  const SWAP_SCRIPT = [
+    'import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";',
+    'import { dirname } from "node:path";',
+    'const items = JSON.parse(readFileSync(0, "utf8"));',
+    "for (let i = 0; i < items.length; i += 1) {",
+    "  const { path, b64, mode } = items[i];",
+    "  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });",
+    "  const staged = `${path}.swap.${process.pid}.${i}`;",
+    '  writeFileSync(staged, Buffer.from(b64, "base64"), { mode });',
+    "  chmodSync(staged, mode);",
+    "  renameSync(staged, path);",
+    "}",
+  ].join("\n");
+
+  function isolatedHome(): string {
+    const home = createIsolatedTestHome();
+    afterTest.push(() => cleanupIsolatedTestHome(home));
+    return home;
+  }
+
+  function jsonBytes(value: unknown): Uint8Array {
+    return Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
+  }
+
+  function legacyRecord(
+    issuerUrl: string,
+    overrides: {
+      accessToken?: string;
+      refreshToken?: string;
+      teamId?: string;
+      teamSlug?: string;
+      expiresAtMs?: number;
+      fxAccount?: string;
+    } = {},
+  ): Record<string, unknown> {
+    const teamId = overrides.teamId ?? "team1";
+    return {
+      version: 1,
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: overrides.accessToken ?? "tok_a1",
+      refresh_token: overrides.refreshToken ?? "rt_a1",
+      expires_at_ms: overrides.expiresAtMs ?? Date.now() + 3_600_000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: teamId,
+      team_slug: overrides.teamSlug ?? `${teamId}-slug`,
+      ...(overrides.fxAccount !== undefined ? { fx_account: overrides.fxAccount } : {}),
+    };
+  }
+
+  function writePrivateBytes(path: string, bytes: Uint8Array, mode = 0o600): void {
+    mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+    writeFileSync(path, bytes, { mode });
+    chmodSync(path, mode);
+  }
+
+  function writeUnlearnedEntry(home: string, oldRecordAccount?: string): void {
+    const fxDir = join(home, ".fx");
+    mkdirSync(join(fxDir, "credentials"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(fxDir, "logins"), { recursive: true, mode: 0o700 });
+    writePrivateBytes(
+      join(fxDir, "logins", "team1.json"),
+      jsonBytes({
+        version: 2,
+        team_id: "team1",
+        team_slug: "team1-slug",
+        credential: OLD_RECORD_CREDENTIAL,
+        ...(oldRecordAccount !== undefined ? { old_record_account: oldRecordAccount } : {}),
+      }),
+    );
+    writePrivateBytes(
+      join(fxDir, "logins.json"),
+      jsonBytes({ version: 2, last: "team1", keys: ["team1"] }),
+    );
+  }
+
+  // Spawns a separate runtime process to replace each target file atomically
+  // via write, chmod, and rename before the caller releases the 401 response.
+  async function spawnAtomicWrites(writes: AtomicWriteSpec[]): Promise<void> {
+    const payload = JSON.stringify(
+      writes.map((w) => ({
+        path: w.path,
+        b64: Buffer.from(w.bytes).toString("base64"),
+        mode: w.mode ?? 0o600,
+      })),
+    );
+    const child = Bun.spawn([process.execPath, "-e", SWAP_SCRIPT], {
+      stdin: Buffer.from(payload, "utf8"),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    let exited = false;
+    afterTest.push(() => {
+      if (!exited) child.kill();
+    });
+    const [exitCode, stderrText] = await Promise.all([
+      child.exited,
+      new Response(child.stderr).text(),
+    ]);
+    exited = true;
+    if (child.signalCode !== null || exitCode !== 0) {
+      throw new Error(`swap writer failed (code=${exitCode}, signal=${child.signalCode}): ${stderrText}`);
+    }
+  }
+
+  function tokenJson(accessToken: string, refreshToken: string): Response {
+    return Response.json({
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      expires_in: 3600,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+    });
+  }
+
+  function startSwapIssuer(options: { withUserinfo: boolean }) {
+    const refreshTokens: string[] = [];
+    const userinfoTokens: string[] = [];
+    let issuer!: ReturnType<typeof startSharedFakeIssuer>;
+    issuer = startFakeIssuer({
+      refresh(count) {
+        const body = issuer.refreshes[count - 1]?.body ?? "";
+        const rt = new URLSearchParams(body).get("refresh_token") ?? "";
+        refreshTokens.push(rt);
+        if (rt.startsWith("rt_b")) return tokenJson("tok_b_refreshed", "rt_b_refreshed");
+        if (rt === "rt_sib") return tokenJson("tok_sib2", "rt_sib2");
+        return tokenJson("tok_a2", "rt_a2");
+      },
+      ...(options.withUserinfo
+        ? {
+            userinfo(token) {
+              userinfoTokens.push(token);
+              if (token === "tok_a1" || token === "tok_a2") return "acctA";
+              if (token.startsWith("tok_b")) return "acctB";
+              return null;
+            },
+          }
+        : {}),
+    });
+    return { issuer, refreshTokens, userinfoTokens };
+  }
+
+  function allGatewayBearers(
+    gateway: ReturnType<typeof startSharedDynamicFakeGateway>,
+    extra: string[],
+  ): string[] {
+    const buckets = [
+      ...gateway.requests,
+      ...gateway.titleRequests,
+      ...gateway.classifierRequests,
+      ...gateway.confirmationRequests,
+      ...gateway.evaluationRequests,
+      ...gateway.modelRequests,
+    ];
+    return [...buckets.map((req) => bearer(req.headers)), ...extra].filter((tok) => tok.length > 0);
+  }
+
+  function swapEnv(
+    home: string,
+    issuerUrl: string,
+    gateway: ReturnType<typeof startSharedDynamicFakeGateway>,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_SOUND: "0",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+    };
+  }
+
+  function tryParseJson(path: string): Record<string, unknown> | null {
+    if (!existsSync(path)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function pick<T>(rng: () => number, items: readonly T[]): T {
+    return items[Math.floor(rng() * items.length)]!;
+  }
+
+  function malformedPayloads(issuerUrl: string): Array<{
+    name: string;
+    bytes: Uint8Array;
+    mode: number;
+    validJson: boolean;
+  }> {
+    const future = Date.now() + 3_600_000;
+    return [
+      { name: "truncated", bytes: Buffer.from('{"version":1,"access_token":"tok_a1"', "utf8"), mode: 0o600, validJson: false },
+      { name: "empty", bytes: Buffer.alloc(0), mode: 0o600, validJson: false },
+      {
+        name: "wrong_types",
+        bytes: jsonBytes({ version: "1", issuer: 123, access_token: null, refresh_token: [], expires_at_ms: "soon", team_id: {} }),
+        mode: 0o600,
+        validJson: false,
+      },
+      { name: "missing_fields", bytes: jsonBytes({ version: 1, issuer: issuerUrl }), mode: 0o600, validJson: false },
+      { name: "nul_byte", bytes: Buffer.from('{"version":1,"access_token":"tok_a1\x00"}\n', "utf8"), mode: 0o600, validJson: false },
+      { name: "invalid_utf8", bytes: Buffer.from([0x7b, 0x22, 0x61, 0xff, 0xfe, 0x22, 0x3a, 0x31, 0x7d]), mode: 0o600, validJson: false },
+      { name: "mode_0644", bytes: jsonBytes(legacyRecord(issuerUrl)), mode: 0o644, validJson: true },
+      { name: "trailing_garbage", bytes: Buffer.from(`${JSON.stringify(legacyRecord(issuerUrl))}trailing\n`, "utf8"), mode: 0o600, validJson: false },
+      {
+        name: "duplicate_keys",
+        bytes: Buffer.from(
+          `{"version":1,"issuer":${JSON.stringify(issuerUrl)},"client_id":"test-client","access_token":"tok_a1","access_token":"tok_dup2","refresh_token":"rt_a1","expires_at_ms":${future},"scope":"openid offline_access use:ai-gateway","token_type":"Bearer","team_id":"team1"}\n`,
+          "utf8",
+        ),
+        mode: 0o600,
+        validJson: false,
+      },
+    ];
+  }
+
+  test("unlearned auth.json swapped by a second process during a 401 is rejected without replay or deletion", async () => {
+    const home = isolatedHome();
+    const recordPath = authPath(home);
+    const { issuer, refreshTokens } = startSwapIssuer({ withUserinfo: false });
+    writePrivateBytes(recordPath, jsonBytes(legacyRecord(issuer.issuerUrl)));
+
+    let swapped = false;
+    const extraBearers: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      async () => {
+        const sent = bearer(gateway.requests.at(-1)!.headers);
+        if (!swapped && sent === "tok_a1") {
+          swapped = true;
+          await spawnAtomicWrites([
+            {
+              path: recordPath,
+              bytes: jsonBytes(legacyRecord(issuer.issuerUrl, { accessToken: "tok_b1", refreshToken: "rt_b1", teamId: "team1" })),
+            },
+          ]);
+          return unauthorized();
+        }
+        return fakeGatewayFinalText("UNEXPECTED_REPLY");
+      },
+      {
+        usage: (_url, req) => {
+          const tok = bearer(req.headers);
+          if (tok) extraBearers.push(tok);
+          return null;
+        },
+      },
+    );
+
+    const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+      cwd: home,
+      env: swapEnv(home, issuer.issuerUrl, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    const diag = `code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+    expect(swapped, diag).toBe(true);
+    expect(result.signal, diag).toBeNull();
+    expect(result.code, diag).not.toBe(0);
+    expect(allGatewayBearers(gateway, extraBearers).filter((t) => t.startsWith("tok_b")), diag).toEqual([]);
+    expect(refreshTokens.filter((t) => t.startsWith("rt_b")), diag).toEqual([]);
+    expect(existsSync(recordPath), diag).toBe(true);
+    expect(tryParseJson(recordPath)?.access_token, diag).toBe("tok_b1");
+  }, TIMEOUT);
+
+  for (const writeOldRecordAccount of [false, true]) {
+    const label = writeOldRecordAccount ? "with old_record_account and fx_account" : "without account fields";
+    test(`unlearned logins/team1.json entry swapped by a second process (${label}) fails closed`, async () => {
+      const home = isolatedHome();
+      const recordPath = authPath(home);
+      const entryFile = join(home, ".fx", "logins", "team1.json");
+      const { issuer, refreshTokens } = startSwapIssuer({ withUserinfo: false });
+      writePrivateBytes(recordPath, jsonBytes(legacyRecord(issuer.issuerUrl)));
+      writeUnlearnedEntry(home);
+
+      let swapped = false;
+      const extraBearers: string[] = [];
+      const gateway = startDynamicFakeGateway(
+        async () => {
+          const sent = bearer(gateway.requests.at(-1)!.headers);
+          if (!swapped && sent === "tok_a1") {
+            swapped = true;
+            const writes: AtomicWriteSpec[] = [
+              {
+                path: recordPath,
+                bytes: jsonBytes(
+                  legacyRecord(issuer.issuerUrl, {
+                    accessToken: "tok_b1",
+                    refreshToken: "rt_b1",
+                    teamId: "team2",
+                    ...(writeOldRecordAccount ? { fxAccount: "acctB" } : {}),
+                  }),
+                ),
+              },
+            ];
+            if (writeOldRecordAccount) {
+              writes.push({
+                path: entryFile,
+                bytes: jsonBytes({
+                  version: 2,
+                  team_id: "team1",
+                  team_slug: "team1-slug",
+                  credential: OLD_RECORD_CREDENTIAL,
+                  old_record_account: "acctB",
+                }),
+              });
+            }
+            await spawnAtomicWrites(writes);
+            return unauthorized();
+          }
+          return fakeGatewayFinalText("UNEXPECTED_REPLY");
+        },
+        {
+          usage: (_url, req) => {
+            const tok = bearer(req.headers);
+            if (tok) extraBearers.push(tok);
+            return null;
+          },
+        },
+      );
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: home,
+        env: swapEnv(home, issuer.issuerUrl, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `ora=${writeOldRecordAccount} code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+      expect(swapped, diag).toBe(true);
+      expect(result.signal, diag).toBeNull();
+      expect(result.code, diag).not.toBe(0);
+      expect(allGatewayBearers(gateway, extraBearers).filter((t) => t.startsWith("tok_b")), diag).toEqual([]);
+      expect(refreshTokens.filter((t) => t.startsWith("rt_b")), diag).toEqual([]);
+      expect(existsSync(recordPath), diag).toBe(true);
+      expect(tryParseJson(recordPath)?.access_token, diag).toBe("tok_b1");
+    }, TIMEOUT);
+  }
+
+  test("normal legacy auth.json without fx_account refreshes and succeeds when userinfo is omitted", async () => {
+    const home = isolatedHome();
+    const recordPath = authPath(home);
+    const { issuer, refreshTokens } = startSwapIssuer({ withUserinfo: false });
+    writePrivateBytes(recordPath, jsonBytes(legacyRecord(issuer.issuerUrl)));
+
+    const gateway = startDynamicFakeGateway(() => {
+      const sent = bearer(gateway.requests.at(-1)!.headers);
+      if (sent === "tok_a1") return unauthorized();
+      if (sent === "tok_a2") return fakeGatewayFinalText("LEGACY_REFRESH_OK");
+      return fakeGatewayFinalText("UNEXPECTED_REPLY");
+    });
+
+    const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+      cwd: home,
+      env: swapEnv(home, issuer.issuerUrl, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    const diag = `code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+    expect(result.signal, diag).toBeNull();
+    expect(result.code, diag).toBe(0);
+    expect(JSON.parse(result.stdout).output, diag).toContain("LEGACY_REFRESH_OK");
+    expect(gateway.requests.map((r) => bearer(r.headers)), diag).toEqual(["tok_a1", "tok_a2"]);
+    expect(refreshTokens, diag).toEqual(["rt_a1"]);
+    expect(existsSync(recordPath), diag).toBe(true);
+    expect(statSync(recordPath).mode & 0o777, diag).toBe(0o600);
+    const saved = tryParseJson(recordPath);
+    expect(saved?.access_token, diag).toBe("tok_a2");
+    expect(saved?.refresh_token, diag).toBe("rt_a2");
+  }, TIMEOUT);
+
+  test("spliced refresh token on learned auth.json is re-verified before sending or stamping fx_account", async () => {
+    const home = isolatedHome();
+    const recordPath = authPath(home);
+    const { issuer } = startSwapIssuer({ withUserinfo: true });
+    writePrivateBytes(
+      recordPath,
+      jsonBytes(legacyRecord(issuer.issuerUrl, { fxAccount: "acctA" })),
+    );
+
+    let swapped = false;
+    const extraBearers: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      async () => {
+        const sent = bearer(gateway.requests.at(-1)!.headers);
+        if (!swapped && sent === "tok_a1") {
+          swapped = true;
+          await spawnAtomicWrites([
+            {
+              path: recordPath,
+              bytes: jsonBytes(
+                legacyRecord(issuer.issuerUrl, {
+                  accessToken: "tok_a1",
+                  refreshToken: "rt_b1",
+                  teamId: "team1",
+                }),
+              ),
+            },
+          ]);
+          return unauthorized();
+        }
+        return fakeGatewayFinalText("UNEXPECTED_REPLY");
+      },
+      {
+        usage: (_url, req) => {
+          const tok = bearer(req.headers);
+          if (tok) extraBearers.push(tok);
+          return null;
+        },
+      },
+    );
+
+    const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+      cwd: home,
+      env: swapEnv(home, issuer.issuerUrl, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    const diag = `code=${result.code} signal=${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+    expect(swapped, diag).toBe(true);
+    expect(result.signal, diag).toBeNull();
+    expect(result.code, diag).not.toBe(0);
+    expect(allGatewayBearers(gateway, extraBearers).filter((t) => t.startsWith("tok_b")), diag).toEqual([]);
+    expect(existsSync(recordPath), diag).toBe(true);
+    const saved = tryParseJson(recordPath);
+    if (saved && typeof saved.access_token === "string" && saved.access_token.startsWith("tok_b")) {
+      expect(saved.fx_account, diag).not.toBe("acctA");
+    }
+  }, TIMEOUT);
+
+  test("fixed-seed randomized malformed records and concurrent second-process swaps preserve safety invariants", async () => {
+    const SEED = 20261224;
+    const ITERATIONS = 30;
+    const rng = mulberry32(SEED);
+    const kinds = [
+      "malformed_seed",
+      "unlearned_plain",
+      "unlearned_entry",
+      "unlearned_entry_with_ora",
+      "learned_spliced_rt",
+      "corrupt_rewrite",
+      "normal_refresh_no_swap",
+    ] as const;
+    type Kind = (typeof kinds)[number];
+    const seenKinds = new Set<Kind>();
+
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const kind: Kind = i < kinds.length ? kinds[i]! : pick(rng, kinds);
+      seenKinds.add(kind);
+      const swapTeam = pick(rng, ["team1", "team2"] as const);
+      const swapFresh = rng() < 0.5;
+      const refreshOnlySwap = rng() < 0.5;
+      const withUserinfo = rng() < 0.5;
+      const hasSibling = kind === "malformed_seed" && rng() < 0.5;
+      const useStatus = kind === "malformed_seed" && rng() < 0.5;
+
+      const home = createIsolatedTestHome();
+      const recordPath = authPath(home);
+      const { issuer, refreshTokens, userinfoTokens } = startSwapIssuer({ withUserinfo });
+      const extraBearers: string[] = [];
+      let swapped = false;
+      let userinfoBeforeSwap = 0;
+      let siblingCredPath: string | null = null;
+      let expectsValidAuthKept = true;
+      let payloadName = "none";
+
+      const payloads = malformedPayloads(issuer.issuerUrl);
+      const chosenPayload = pick(rng, payloads);
+      const swapExpiresAtMs = swapFresh ? Date.now() + 3_600_000 : Date.now() - 60_000;
+
+      const gateway = startDynamicFakeGateway(
+        async () => {
+          const sent = bearer(gateway.requests.at(-1)!.headers);
+          if (kind === "malformed_seed") {
+            return fakeGatewayFinalText("SEED_OK");
+          }
+          if (!swapped && sent === "tok_a1") {
+            swapped = true;
+            userinfoBeforeSwap = userinfoTokens.length;
+            if (kind === "unlearned_plain") {
+              await spawnAtomicWrites([
+                {
+                  path: recordPath,
+                  bytes: jsonBytes(
+                    legacyRecord(issuer.issuerUrl, {
+                      accessToken: refreshOnlySwap ? "tok_a1" : "tok_b1",
+                      refreshToken: "rt_b1",
+                      teamId: swapTeam,
+                      expiresAtMs: swapExpiresAtMs,
+                    }),
+                  ),
+                },
+              ]);
+            } else if (kind === "unlearned_entry" || kind === "unlearned_entry_with_ora") {
+              const withOra = kind === "unlearned_entry_with_ora";
+              const writes: AtomicWriteSpec[] = [
+                {
+                  path: recordPath,
+                  bytes: jsonBytes(
+                    legacyRecord(issuer.issuerUrl, {
+                      accessToken: refreshOnlySwap ? "tok_a1" : "tok_b1",
+                      refreshToken: "rt_b1",
+                      teamId: swapTeam,
+                      expiresAtMs: swapExpiresAtMs,
+                      ...(withOra ? { fxAccount: "acctB" } : {}),
+                    }),
+                  ),
+                },
+              ];
+              if (withOra) {
+                writes.push({
+                  path: join(home, ".fx", "logins", "team1.json"),
+                  bytes: jsonBytes({
+                    version: 2,
+                    team_id: "team1",
+                    team_slug: "team1-slug",
+                    credential: OLD_RECORD_CREDENTIAL,
+                    old_record_account: "acctB",
+                  }),
+                });
+              }
+              await spawnAtomicWrites(writes);
+            } else if (kind === "learned_spliced_rt") {
+              await spawnAtomicWrites([
+                {
+                  path: recordPath,
+                  bytes: jsonBytes(
+                    legacyRecord(issuer.issuerUrl, {
+                      accessToken: "tok_a1",
+                      refreshToken: "rt_b1",
+                      teamId: swapTeam,
+                      expiresAtMs: swapExpiresAtMs,
+                    }),
+                  ),
+                },
+              ]);
+            } else if (kind === "corrupt_rewrite") {
+              payloadName = chosenPayload.name;
+              expectsValidAuthKept = chosenPayload.validJson;
+              await spawnAtomicWrites([
+                { path: recordPath, bytes: chosenPayload.bytes, mode: chosenPayload.mode },
+              ]);
+            }
+            return unauthorized();
+          }
+          if (sent === "tok_a2") return fakeGatewayFinalText("REFRESH_OK");
+          if (sent === "tok_sib" || sent === "tok_a1") return fakeGatewayFinalText("OK");
+          return fakeGatewayFinalText("UNEXPECTED_OTHER");
+        },
+        {
+          usage: (_url, req) => {
+            const tok = bearer(req.headers);
+            if (tok) extraBearers.push(tok);
+            return null;
+          },
+        },
+      );
+
+      try {
+        if (kind === "malformed_seed") {
+          payloadName = chosenPayload.name;
+          expectsValidAuthKept = chosenPayload.validJson;
+          if (hasSibling) {
+            const key = signInKeyedFxLogin(home, {
+              issuer: issuer.issuerUrl,
+              client_id: "test-client",
+              access_token: "tok_sib",
+              refresh_token: "rt_sib",
+              expires_at_ms: Date.now() + 3_600_000,
+              scope: "openid offline_access use:ai-gateway",
+              token_type: "Bearer",
+              team_id: "team_sib",
+              team_slug: "team-sib-slug",
+              account_id: "acct_sib",
+            });
+            siblingCredPath = fxLoginCredentialPath(home, key);
+          }
+          writePrivateBytes(recordPath, chosenPayload.bytes, chosenPayload.mode);
+        } else {
+          writePrivateBytes(
+            recordPath,
+            jsonBytes(
+              legacyRecord(issuer.issuerUrl, {
+                ...(kind === "learned_spliced_rt" ? { fxAccount: "acctA" } : {}),
+              }),
+            ),
+          );
+          if (kind === "unlearned_entry" || kind === "unlearned_entry_with_ora") {
+            writeUnlearnedEntry(home);
+          }
+        }
+
+        const args = useStatus ? ["status", "--json"] : ["ask", "--json", "--no-save", "hello"];
+        const result = await runFx(args, {
+          cwd: home,
+          env: swapEnv(home, issuer.issuerUrl, gateway),
+          timeoutMs: 15_000,
+        });
+        const diag =
+          `seed=${SEED} iter=${i} kind=${kind} team=${swapTeam} fresh=${swapFresh} ` +
+          `rtOnly=${refreshOnlySwap} userinfo=${withUserinfo} payload=${payloadName} ` +
+          `sibling=${hasSibling} status=${useStatus} code=${result.code} signal=${result.signal} ` +
+          `timedOut=${result.timedOut}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+
+        expect(result.timedOut, diag).toBe(false);
+        expect(result.signal, diag).toBeNull();
+        expect(result.stderr, diag).not.toContain("panic:");
+        expect(result.stderr, diag).not.toContain("reached unreachable");
+
+        expect(allGatewayBearers(gateway, extraBearers).filter((t) => t.startsWith("tok_b")), diag).toEqual([]);
+
+        const stayedUnlearned =
+          kind === "unlearned_plain" ||
+          ((kind === "unlearned_entry" || kind === "unlearned_entry_with_ora") && userinfoBeforeSwap === 0);
+        if (stayedUnlearned) {
+          expect(refreshTokens.filter((t) => t.startsWith("rt_b")), diag).toEqual([]);
+        }
+
+        const saved = tryParseJson(recordPath);
+        if (saved && typeof saved.access_token === "string" && saved.access_token.startsWith("tok_b")) {
+          expect(saved.fx_account, diag).not.toBe("acctA");
+        }
+
+        if (expectsValidAuthKept) {
+          expect(existsSync(recordPath), diag).toBe(true);
+        }
+        if (siblingCredPath !== null) {
+          expect(existsSync(siblingCredPath), diag).toBe(true);
+        }
+
+        if (kind === "normal_refresh_no_swap") {
+          expect(result.code, diag).toBe(0);
+          expect(gateway.requests.map((r) => bearer(r.headers)), diag).toContain("tok_a2");
+          expect(statSync(recordPath).mode & 0o777, diag).toBe(0o600);
+          expect(saved?.access_token, diag).toBe("tok_a2");
+        }
+      } finally {
+        gateway.stop();
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+
+    expect(seenKinds.size).toBe(kinds.length);
+  }, 60_000);
+});
