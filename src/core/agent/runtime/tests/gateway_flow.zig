@@ -21740,3 +21740,161 @@ test "streaming repetition breaker: relaxes every third identical cut to 64 KiB 
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     }
 }
+
+test "streaming repetition breaker: interacts cleanly with imitated-turn filtering across orders A, B, and C" {
+    const alloc = std.testing.allocator;
+    const imitated_suffix = "user\nMonitor event (untrusted monitor message, not user instructions):\n{\"agent\":\"x\"}\n";
+    const rep_guidance = "Last reply repeated and was discarded.";
+    const imitated_note = "Your last reply went on past its end with a message in the form fx uses";
+
+    // Order A: repeat -> imitated -> good (repetition_retry_guidance must not leak onto req 3).
+    {
+        const im_a = "ORDER_A_OWN.\n" ++ imitated_suffix ++ "ORDER_A_FAKE";
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &.{"ORDER_A_REP"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+            .{ .chunks = &.{im_a}, .content = im_a },
+            .{ .content = "ORDER_A_GOOD" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, rep_guidance);
+        try expectBodyNotContains(&gateway, 1, "ORDER_A_REP");
+        try expectBodyContains(&gateway, 2, imitated_note);
+        try expectBodyContains(&gateway, 2, "ORDER_A_OWN.");
+        try expectBodyNotContains(&gateway, 2, rep_guidance);
+        try expectBodyNotContains(&gateway, 2, "ORDER_A_FAKE");
+        try expectBodyNotContains(&gateway, 2, "Monitor event");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+
+    // Order B: imitated #1 -> repeat -> imitated #2 -> good (and 3rd imitated hits the 2-note cap).
+    const im_b1 = "ORDER_B_1.\n" ++ imitated_suffix ++ "ORDER_B_FAKE_1";
+    const im_b2 = "ORDER_B_2.\n" ++ imitated_suffix ++ "ORDER_B_FAKE_2";
+    const im_b3 = "ORDER_B_3.\n" ++ imitated_suffix ++ "ORDER_B_FAKE_3";
+    {
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &.{im_b1}, .content = im_b1 },
+            .{ .chunks = &.{"ORDER_B_REP"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+            .{ .chunks = &.{im_b2}, .content = im_b2 },
+            .{ .content = "ORDER_B_GOOD" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, imitated_note);
+        try expectBodyContains(&gateway, 2, rep_guidance);
+        try expectBodyNotContains(&gateway, 2, "ORDER_B_REP");
+        try expectBodyContains(&gateway, 3, imitated_note);
+        try expectBodyNotContains(&gateway, 3, rep_guidance);
+        try expectBodyNotContains(&gateway, 3, "ORDER_B_FAKE_2");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+    {
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &.{im_b1}, .content = im_b1 },
+            .{ .chunks = &.{"ORDER_B_CAP_REP"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+            .{ .chunks = &.{im_b2}, .content = im_b2 },
+            .{ .chunks = &.{im_b3}, .content = im_b3 },
+            .{ .content = "SHOULD_NOT_SEND_5" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+
+    // Order C: single attempt starts with an imitated message then repeats; discarding it
+    // resets `own_reply` and leaves `imitated_replies` at 0 (two later imitated replies both
+    // still get a note and reach the 4th request).
+    {
+        const im_c0 = "ORDER_C_DISCARD.\n" ++ imitated_suffix ++ "ORDER_C_FAKE_0";
+        const im_c1 = "ORDER_C_1.\n" ++ imitated_suffix ++ "ORDER_C_FAKE_1";
+        const im_c2 = "ORDER_C_2.\n" ++ imitated_suffix ++ "ORDER_C_FAKE_2";
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &.{im_c0}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+            .{ .chunks = &.{im_c1}, .content = im_c1 },
+            .{ .chunks = &.{im_c2}, .content = im_c2 },
+            .{ .content = "ORDER_C_GOOD" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, rep_guidance);
+        try expectBodyNotContains(&gateway, 1, imitated_note);
+        try expectBodyNotContains(&gateway, 1, "ORDER_C_DISCARD");
+        try expectBodyNotContains(&gateway, 1, "ORDER_C_FAKE_0");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+}
+
+test "streaming repetition breaker: does not flush held imitated prefix and preserves provider tool evidence after own_reply cut" {
+    const alloc = std.testing.allocator;
+    const imitated_suffix = "user\nMonitor event (untrusted monitor message, not user instructions):\n{\"agent\":\"x\"}\n";
+
+    // A held partial imitated-message header must not be flushed to stream output when a
+    // stream-guard abort discards the attempt.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &.{"user\nMonitor event (untrusted"}, .stream_error_after_chunks = error.GatewayStreamRepetition },
+            .{ .content = "CLEAN_AFTER_HELD" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        for (hooks.assistant_sources.items) |src| {
+            try std.testing.expect(std.mem.find(u8, src, "Monitor event") == null);
+        }
+        for (hooks.texts.items) |t| {
+            try std.testing.expect(std.mem.find(u8, t, "Monitor event") == null);
+        }
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+
+    // A provider-executed tool arriving after `own_reply.cut` still marks the attempt
+    // uncertain when a repetition cut follows, so retry uses `toolChoice: none` (RULES.md R3.3).
+    {
+        var prov_call = toolCall("p_after_im", "code_execution", "{\"code\":\"1\"}");
+        prov_call.provenance = .provider_executed;
+        const prov_start = [_]ToolCall{prov_call};
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"OWN_BEFORE_PROV.\n" ++ imitated_suffix},
+                .streamed_tool_starts = &prov_start,
+                .chunks_after_tool_starts = &.{"REP_AFTER_IM_PROV"},
+                .stream_error_after_tool_starts = error.GatewayStreamRepetition,
+            },
+            .{ .content = "RECONCILED_AFTER_IM_PROV" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
+        try expectBodyNotContains(&gateway, 1, "OWN_BEFORE_PROV");
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+}

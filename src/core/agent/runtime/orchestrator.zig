@@ -9715,7 +9715,16 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .content_delta => {},
         .reasoning_delta, .reasoning_started => ctx.stream.own_reply.partEnded(),
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
-            if (ctx.stream.own_reply.cut) return;
+            if (ctx.stream.own_reply.cut) {
+                // Keep `.uncertain` provider-tool evidence even after hiding an
+                // imitated suffix so a later stream cut cannot re-run it (`RULES.md` R3.3).
+                switch (event) {
+                    .tool_started => |tool| if (tool.provider_executed) runtime_assistant_stream.noteProviderToolStart(ctx.stream, tool.name),
+                    .provider_tool_result => |call| runtime_assistant_stream.noteProviderToolStart(ctx.stream, call.name),
+                    else => {},
+                }
+                return;
+            }
             runtime_assistant_stream.onStreamToolEvent(ctx.stream);
         },
     }
@@ -15298,7 +15307,10 @@ fn processQueuedPromptLoop(
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                 request_recovery.endSend();
-                runtime_assistant_stream.finishStreamContent(&stream_ctx);
+                // Skip flushing bytes held by `own_reply` when discarding the
+                // attempt for repetition or aggregate size (`discardRepetitiveAttempt`).
+                const is_stream_guard_err = if (streamed) |_| false else |err| err == error.GatewayStreamRepetition or err == error.GatewayStreamTooLarge;
+                if (!is_stream_guard_err) runtime_assistant_stream.finishStreamContent(&stream_ctx);
                 stream_result = streamed catch |err| {
                     runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
                         debug_trace.logf("agent", "token progress publication failed source=gateway_error err={s}", .{@errorName(progress_err)});
