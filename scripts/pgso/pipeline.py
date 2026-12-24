@@ -2752,14 +2752,16 @@ def _converge_cold_pre_minsize(
                     callee_hops=min(attempt + 1, 4),
                 )
                 if unmark_targets:
+                    previous_cold_mark = frozenset(cold_mark)
                     pinned_unmarked |= unmark_targets
                     for target in unmark_targets:
                         cold_mark -= (
                             expand_hash_warning_cone(target, ctx.prep_callees, ctx.prep_insns, hops=1)
                             - force_cold_warned
                         )
-                    cand_info = None
-                    continue
+                    if cold_mark != previous_cold_mark:
+                        cand_info = None
+                        continue
             break
         if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
             require_zero_hash_warnings(probe_stderr)
@@ -2767,6 +2769,7 @@ def _converge_cold_pre_minsize(
             raise PgsoError(
                 f"cold pre-minsize did not converge within {COLD_PRE_MINSIZE_MAX_ROUNDS} rounds"
             )
+        previous_cold_mark = frozenset(cold_mark)
         apply_warning_round_update(
             converge_targets,
             attempt=attempt,
@@ -2779,6 +2782,12 @@ def _converge_cold_pre_minsize(
             prep_insns=ctx.prep_insns,
             hot_cone_pinned=hot_cone_pinned,
         )
+        if cold_mark == previous_cold_mark:
+            require_zero_hash_warnings(probe_stderr)
+            check_profile_use_stderr(probe_stderr)
+            raise PgsoError(
+                f"cold pre-minsize did not converge after round {attempt}: cold mark set unchanged"
+            )
 
     _require_bitcode_header(candidate_bc)
     if cand_info is None:
