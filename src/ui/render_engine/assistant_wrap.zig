@@ -2603,11 +2603,12 @@ fn listContinuationIndentWidth(restores: *MarkerRestores, start: usize) ?usize {
     var i = start;
     while (i < text.len and text[i] == ' ') : (i += 1) {}
     const indent = i - start;
+    // A task box takes the bullet's place, after a dim open of its own
+    // (`block_render.zig` `writeTaskListMarker`), so no box comes after the
+    // list marker's open (FXC-4410).
     if (taskMarkerWidth(restores, i)) |task_width| return indent + task_width;
     const open = markerOpenEnd(text, i, shared_theme.current().list_marker_open) orelse return null;
     i = restores.skip(open.end);
-
-    if (dimTaskMarkerWidth(restores, i)) |task_width| return indent + task_width;
 
     if (std.mem.startsWith(u8, text[i..], bullet)) {
         i += bullet.len;
@@ -3576,6 +3577,33 @@ test "wrapAssistantText finds a theme's close of several SGRs after a restore it
     const quoted = try wrapAssistantText(alloc, rail ++ bullet ++ "abcdefgh", 9);
     defer alloc.free(quoted);
     try std.testing.expectEqualStrings(rail ++ bullet ++ "abcde\n\x1b[1;3;38;5;4;48;5;0m\xe2\x94\x82 \x1b[39m\x1b[49m\x1b[22m\x1b[23m  fgh", quoted);
+}
+
+// From #6135's deep review (FXC-4410): after the list marker's open, the
+// width read a task box again, though the read before it takes every box the
+// writer writes, and it closed a theme's open with dim's close, so a theme's
+// open, a box, and dim's close, which no writer writes, read as a task marker.
+test "a list line's indent reads a task box only where the writer puts one" {
+    var theme = shared_theme.fx_dark;
+    theme.list_marker_open = "\x1b[1;38;5;2m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const Case = struct { text: []const u8, want: ?usize };
+    for ([_]Case{
+        // The writer's boxes (`block_render.zig` `writeTaskListMarker`).
+        .{ .text = "\x1b[2m\u{2610} \x1b[22mtask", .want = 2 },
+        .{ .text = "  \x1b[2m\u{2610} \x1b[22mtask", .want = 4 },
+        .{ .text = "\x1b[2m\u{2610}\x1b[22m", .want = 1 },
+        .{ .text = shared_theme.fx_dark.task_completed_open ++ "\u{2713}\x1b[39m task", .want = 2 },
+        .{ .text = "\x1b[1;38;5;2m1.\x1b[39m\x1b[22m \x1b[2m\u{2610} \x1b[22mtask", .want = 5 },
+        // A theme's open before a box, with dim's close or its own.
+        .{ .text = "\x1b[1;38;5;2m\u{2610} \x1b[22mtask", .want = null },
+        .{ .text = "\x1b[1;38;5;2m\u{2610} \x1b[39m\x1b[22mtask", .want = null },
+    }) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.text)});
+        var restores = MarkerRestores.init(case.text, 0);
+        try std.testing.expectEqual(case.want, listContinuationIndentWidth(&restores, 0));
+    }
 }
 
 test "wrapAssistantText indents paren-style ordered list continuations" {
