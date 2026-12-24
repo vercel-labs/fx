@@ -240,7 +240,53 @@ const Content = struct {
     }
 };
 
+noinline fn fieldStr(writer: *std.json.Stringify, name: []const u8, value: []const u8) !void {
+    try writer.objectField(name);
+    try writer.write(value);
+}
+
+noinline fn fieldOptStr(writer: *std.json.Stringify, name: []const u8, value: ?[]const u8) !void {
+    try writer.objectField(name);
+    try writer.write(value);
+}
+
+noinline fn fieldU64(writer: *std.json.Stringify, name: []const u8, value: u64) !void {
+    try writer.objectField(name);
+    try writer.write(value);
+}
+
+noinline fn fieldOptU64(writer: *std.json.Stringify, name: []const u8, value: ?u64) !void {
+    try writer.objectField(name);
+    try writer.write(value);
+}
+
+noinline fn fieldI64(writer: *std.json.Stringify, name: []const u8, value: i64) !void {
+    try writer.objectField(name);
+    try writer.write(value);
+}
+
+noinline fn fieldBool(writer: *std.json.Stringify, name: []const u8, value: bool) !void {
+    try writer.objectField(name);
+    try writer.write(value);
+}
+
 fn field(writer: *std.json.Stringify, name: []const u8, value: anytype) !void {
+    const T = @TypeOf(value);
+    if (comptime T == []const u8 or T == []u8) return fieldStr(writer, name, value);
+    if (comptime T == ?[]const u8 or T == ?[]u8) return fieldOptStr(writer, name, value);
+    if (comptime T == bool) return fieldBool(writer, name, value);
+    if (comptime T == u64 or T == usize or T == u32 or T == u16 or T == u8) return fieldU64(writer, name, value);
+    if (comptime T == ?u64 or T == ?usize or T == ?u32) return fieldOptU64(writer, name, if (value) |v| @as(u64, v) else null);
+    if (comptime T == i64) return fieldI64(writer, name, value);
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.size == .one and @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8) {
+                return fieldStr(writer, name, value);
+            }
+        },
+        .@"enum" => return fieldStr(writer, name, @tagName(value)),
+        else => {},
+    }
     try writer.objectField(name);
     try writer.write(value);
 }

@@ -137,7 +137,7 @@ pub const TerminalOutcome = union(enum) {
     rpc_error: jsonrpc.RpcError,
 };
 
-fn promptInputFailure(err: anyerror) anyerror!TerminalOutcome {
+noinline fn promptInputFailure(err: anyerror) anyerror!TerminalOutcome {
     return switch (err) {
         error.OutOfMemory => err,
         error.UnsupportedPromptImage => .{ .rpc_error = .{
@@ -199,7 +199,7 @@ test "a libfx prompt holds at most its limit of images and image bytes" {
     try std.testing.expect(!fitsLibfxPrompt(&over));
 }
 
-fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
+noinline fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
     return switch (err) {
         error.ModelImageCapabilityUnavailable,
         error.SubscriptionNativeImageUnavailable,
@@ -3006,7 +3006,7 @@ const PromptExitScope = struct {
     }
 };
 
-pub fn handlePromptWithInputId(
+pub noinline fn handlePromptWithInputId(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
@@ -6855,7 +6855,7 @@ fn respondToAcpMcpInput(
     return result;
 }
 
-fn requestAcpElicitation(
+noinline fn requestAcpElicitation(
     responder: *AcpElicitationResponderContext,
     alloc: Allocator,
     origin: tool_mcp_runtime.InputOrigin,
