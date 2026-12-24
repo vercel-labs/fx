@@ -22590,7 +22590,7 @@ test "painted failed subagent messages keep the same try count as unpainted ones
         defer for (texts) |text| alloc.free(text);
         errdefer std.debug.print("failures {d}: unpainted\n{s}\npainted\n{s}\n", .{ failures, texts[0], texts[1] });
         try std.testing.expectEqualStrings(texts[0], texts[1]);
-        const want = try std.fmt.allocPrint(alloc, "└ Messaged reviewer · {s} try", .{if (failures == 1) "2nd" else "3rd"});
+        const want = try alloc.print("└ Messaged reviewer · {s} try", .{if (failures == 1) "2nd" else "3rd"});
         defer alloc.free(want);
         try std.testing.expectEqualStrings(want, childLinesForTest(texts[1]));
     }
