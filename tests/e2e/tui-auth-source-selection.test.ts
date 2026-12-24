@@ -2735,7 +2735,7 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     await session!.sendKeys("Enter");
     await session!.waitForText("Browser didn't return? press tab to enter a code", TIMEOUT);
     await session!.pasteText("grok-code");
-    await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submits"), TIMEOUT);
+    await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submit"), TIMEOUT);
     expect(await session!.capturePane()).not.toContain("grok-code");
     // The code field below the composer has a bar too, but it is not the
     // composer, which stays empty until the switch puts the prompt back.
@@ -5187,12 +5187,12 @@ tmuxTest(
         pane.includes("Sign in with Codex") &&
         pane.includes("Authorize with Codex") &&
         pane.includes("Waiting for authorization") &&
-        pane.includes("enter reopens browser · esc cancels"),
+        pane.includes("enter open   esc cancel"),
       TIMEOUT,
     );
     expect(signInScreen).toMatch(/^Sign in with Codex\s+Waiting for authorization…$/m);
     expect(signInScreen).toMatch(/^  Open\s+Authorize with Codex$/m);
-    expect(signInScreen).toMatch(/^enter reopens browser · esc cancels$/m);
+    expect(signInScreen).toMatch(/^enter open   esc cancel$/m);
     expect(signInScreen).not.toContain("Code   ");
     expect(signInScreen).not.toContain(`${chatgptOauth.baseUrl}/oauth/authorize?`);
     const signInEscapes = await session.capturePaneEscapes();
@@ -7639,7 +7639,7 @@ tmuxTest(
     await session.sendText("CARD_HINT_MAIN_TASK");
     await session.waitForText("CARD_HINT_MAIN_DONE", TIMEOUT);
 
-    const pickerHint = "type to search     ↑↓ navigate     enter use     esc back";
+    const pickerHint = "↑↓ move   enter use   esc back";
     await session.sendText("CARD_HINT_SIGN_IN_TRIGGER");
     await arrived;
     releaseRefresh();
@@ -7648,7 +7648,7 @@ tmuxTest(
     releaseRefusal();
     const card = await session.waitForPane((pane) => pane.includes(cardOf("helper")) && pane.includes("Change model"), TIMEOUT);
     expect(card).not.toContain("Vercel team · Search:");
-    expect(card).not.toContain("type to search");
+    expect(card).not.toContain(pickerHint);
     expect(card).not.toContain("enter use");
 
     await session.sendKeys("Escape");
@@ -8139,7 +8139,7 @@ tmuxTest(
     // The submitted pick is the hook's now: a sign-in that opens on its own
     // while the PreModelSwitch hook holds it closes the menus, not the pick.
     releaseRefresh();
-    await session.waitForText("enter reopens browser", TIMEOUT);
+    await session.waitForText("enter open", TIMEOUT);
 
     // The hook allows the switch while the sign-in is open.
     writeFileSync(gate, "");
@@ -8696,7 +8696,7 @@ tmuxTest(
     await session.sendKeys("Down");
     await session.sendKeys("Right");
     const keyField = await session.waitForText("Paste or type a key", TIMEOUT);
-    expect(keyField).toContain("enter saves");
+    expect(keyField).toContain("enter save");
     await session.sendKeys("Escape");
     await session.waitForComposer(TIMEOUT);
 
@@ -12112,7 +12112,7 @@ tmuxTest(
         (pane) =>
           pane.includes("Authorize with Grok") &&
           pane.includes("Browser didn't return? press tab to enter a code") &&
-          pane.includes("enter reopens browser · tab enters code · esc cancels"),
+          pane.includes("enter open   tab enter code   esc cancel"),
         TIMEOUT,
       );
       expect(collapsed).toMatch(/^Sign in with Grok\s+Waiting for authorization…$/m);
@@ -12196,7 +12196,7 @@ tmuxTest(
       await session.waitForText("Browser didn't return? press tab to enter a code", TIMEOUT);
       await session.pasteText("grok-code");
       await session.waitForPane(
-        (pane) => pane.includes("•••••••••") && pane.includes("enter submits"),
+        (pane) => pane.includes("•••••••••") && pane.includes("enter submit"),
         TIMEOUT,
       );
       const expanded = await session.capturePane();
@@ -12205,17 +12205,17 @@ tmuxTest(
       const compactEntry = await session.waitForPane(
         (pane) =>
           pane.includes("•••••••••") &&
-          pane.includes("enter submits") &&
-          pane.includes("esc cancels"),
+          pane.includes("enter submit") &&
+          pane.includes("esc cancel"),
         TIMEOUT,
       );
       expect(compactEntry).not.toContain("Paste the code shown by xAI");
       await session.sendKeys("Tab");
-      const collapsedWithDraft = await session.waitForText("tab enters code", TIMEOUT);
+      const collapsedWithDraft = await session.waitForText("tab enter code", TIMEOUT);
       expect(collapsedWithDraft).not.toContain("•••••••••");
       await session.sendKeys("Tab");
       await session.waitForPane(
-        (pane) => pane.includes("•••••••••") && pane.includes("enter submits"),
+        (pane) => pane.includes("•••••••••") && pane.includes("enter submit"),
         TIMEOUT,
       );
       await session.sendKeys("Enter");
@@ -17597,10 +17597,10 @@ tmuxTest(
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     const pasteStage = await session.waitForPane(
-      (pane) => pane.includes("Paste or type a key") && pane.includes("enter saves"),
+      (pane) => pane.includes("Paste or type a key") && pane.includes("enter save"),
       TIMEOUT,
     );
-    expect(pasteStage).toContain("enter saves");
+    expect(pasteStage).toContain("enter save");
 
     await session.sendLiteralText(TEST_GEMINI_KEY);
     const maskedStage = await session.waitForPane(

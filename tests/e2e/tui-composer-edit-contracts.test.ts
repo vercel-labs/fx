@@ -2905,7 +2905,7 @@ test(
     writeToFx("\x1b[B");
     writeToFx("\r");
     await waitForOutput(
-      () => ptyText().includes("Paste or type a key") && ptyText().includes("enter saves"),
+      () => ptyText().includes("Paste or type a key") && ptyText().includes("enter save"),
       "the key field",
     );
     const beforeKey = ptyOutput.length;
@@ -2929,13 +2929,13 @@ test(
     await waitForOutput(() => ptyText(beforeTyped).includes("\u2022".repeat(7)), "the longer masked key");
     const typed = ptyScreen();
     expect(typed).toContain("┃ /provider vercel api-key");
-    expect(typed.join("\n")).toContain("enter saves");
+    expect(typed.join("\n")).toContain("enter save");
     expect(typed.join("\n")).not.toContain("[Image");
     expect(typed.join("\n")).not.toContain("zq7kx");
 
     // Escape, as a terminal sends it with the kitty keyboard protocol on.
     writeToFx("\x1b[27u");
-    await waitForOutput(() => !ptyScreen().join("\n").includes("enter saves"), "the key field to close");
+    await waitForOutput(() => !ptyScreen().join("\n").includes("enter save"), "the key field to close");
     const closed = ptyScreen().join("\n");
     expect(closed).not.toContain("[Image");
     expect(closed).not.toContain("zq7kxwv");
@@ -2978,7 +2978,7 @@ tmuxTest(
     }
     await active.waitForPane((pane) => pane.includes("› Add an API key"), TIMEOUT);
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("Paste your AI Gateway API key") && pane.includes("enter saves"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("Paste your AI Gateway API key") && pane.includes("enter save"), TIMEOUT);
     await active.sendLiteralText("zq7kx");
     await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
 
@@ -2999,7 +2999,7 @@ tmuxTest(
     expect(typed).not.toContain("zq7kx");
 
     await active.sendKeys("Escape");
-    const closed = await active.waitForPane((pane) => !pane.includes("enter saves"), TIMEOUT);
+    const closed = await active.waitForPane((pane) => !pane.includes("enter save"), TIMEOUT);
     expect(closed).not.toContain("[Image");
     expect(closed).not.toContain("zq7kxwv");
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
@@ -3047,7 +3047,7 @@ for (const tail of ["part2\x1b[201~", "part2\r\x1b[201~"]) {
       const beforeEntry = ptyOutput.length;
       writeToFx("\x1b[B");
       writeToFx("\r");
-      await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter saves"), "the key field");
+      await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter save"), "the key field");
 
       const beforeBurst = ptyOutput.length;
       writeToFx(
@@ -3219,7 +3219,7 @@ async function startPtyKeySave(): Promise<void> {
   const beforeEntry = ptyOutput.length;
   writeToFx("\x1b[B");
   writeToFx("\r");
-  await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter saves"), "the key field");
+  await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter save"), "the key field");
   const beforeKey = ptyOutput.length;
   writeToFx(SAVE_KEY);
   await waitForOutput(() => longestMask(ptyOutput.slice(beforeKey)) >= 5, "the masked key");
@@ -3339,7 +3339,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("paste a key"), TIMEOUT);
     await active.sendKeys("Down");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("enter saves"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("enter save"), TIMEOUT);
     await active.sendLiteralText(SAVE_KEY);
     await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
     await active.sendKeys("Enter");

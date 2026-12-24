@@ -2313,8 +2313,8 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     var key_field = team_picker;
     key_field.stage = .api_key;
     key_field.api_key_inline = true;
-    const team_hint = "type to search     ↑↓ navigate     enter use     esc back";
-    const key_hint = "enter saves";
+    const team_hint = "↑↓ move   enter use   esc back";
+    const key_hint = "enter save";
     const model_line = "gpt-5.1";
 
     var card: wait_card.WaitCardPrompt = .{};
@@ -2491,7 +2491,7 @@ test "the key field, and its row while the key saves, shows in the composer colu
     const provider_items = [_][]const u8{ "vercel", "google" };
     const no_annotations = [_][]const u8{ "", "" };
     const field_row = "\u{2022}\u{2022}\u{2022}";
-    const key_hint = "enter saves";
+    const key_hint = "enter save";
     const model_line = "gpt-5.1";
 
     var card: wait_card.WaitCardPrompt = .{};

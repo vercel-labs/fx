@@ -727,6 +727,8 @@ pub fn composeFooterFrame(
         cursor_col = cursor.col;
     }
 
+    const key_destination_at_bottom = input.key_field_shows and input.show_picker and input.picker_kind == .provider_stage and
+        input.picker_detail_lines.len == 0 and rows.bottom_divider -| rows.picker_start > @max(input.picker_items.len, 1);
     if (input.picker_rows > 0 and (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker)) {
         if (input.input_visible) {
             var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
@@ -1028,8 +1030,15 @@ pub fn composeFooterFrame(
         }
     }
 
+    if (key_destination_at_bottom) {
+        var destination_row = try menu_frame.composeMessageRowAt(alloc, picker_presentation.apiKeyDestination(ctx.auth_picker), shell.layout.cols, 0);
+        try pushFooterBandRow(alloc, &frame, plan, rows.bottom_divider - 1, &destination_row);
+    }
+
     const needs_bottom_divider = !input.input_visible or approval_active or question_active or wait_card_active or compact_command_active or input.show_picker;
-    var bottom_row: std.ArrayList(u8) = if (needs_bottom_divider)
+    var bottom_row: std.ArrayList(u8) = if (input.key_field_shows and !key_destination_at_bottom)
+        try menu_frame.composeMessageRowAt(alloc, picker_presentation.apiKeyDestination(ctx.auth_picker), shell.layout.cols, 0)
+    else if (needs_bottom_divider)
         try row_text.composeDividerRow(alloc, shell.layout.cols)
     else
         .empty;

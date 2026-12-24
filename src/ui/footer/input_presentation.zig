@@ -441,102 +441,89 @@ pub fn measureRawInputGeometryPreparedWithProvider(
     };
 }
 
-fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const u8 {
-    if (!view.active or view.include_skip) return null;
+fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?HintLayout {
+    if (!view.active) return null;
 
     if (view.stage == .api_key and view.api_key_inline) {
-        const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, credentials.keychain_backend_label))
-            "enter saves     esc cancels     macOS Keychain"
-        else
-            "enter saves     esc cancels     profile file";
         const key_variants = [_][]const u8{
-            full_hint,
-            "enter saves  esc cancels",
+            "enter save  esc cancel",
             "enter  esc",
         };
-        for (key_variants) |candidate| {
-            if (display_width.visibleWidth(candidate) <= width) return candidate;
-        }
-        return key_variants[key_variants.len - 1];
+        return fitHintLayout(&key_variants, width);
     }
 
+    const onboarding_variants = [_][]const u8{
+        "↑↓ move     enter open     esc dismiss",
+        "↑↓ move  enter open  esc dismiss",
+        "enter open  esc dismiss",
+        "enter esc",
+    };
     const root_variants = [_][]const u8{
-        "↑↓ navigate     enter open     esc close",
+        "↑↓ move     enter open     esc close",
         "↑↓ move  enter open  esc",
         "enter open  esc close",
         "enter esc",
     };
     const connections_variants = [_][]const u8{
-        "↑↓ navigate     enter open     esc back",
+        "↑↓ move     enter open     esc back",
         "↑↓ move  enter open  esc",
         "enter open  esc back",
         "enter esc",
     };
     const selection_variants = [_][]const u8{
-        "↑↓ navigate     enter use     esc back",
+        "↑↓ move     enter use     esc back",
         "↑↓ move  enter use  esc",
         "enter use  esc back",
         "enter esc",
     };
-    const team_variants = [_][]const u8{
-        "type to search     ↑↓ navigate     enter use     esc back",
-        "type  ↑↓ move  enter  esc",
-        "↑↓ move  enter  esc",
-        "enter esc",
-    };
     const codex_sign_in_variants = [_][]const u8{
-        "enter reopens browser · esc cancels",
-        "enter reopens  esc cancels",
+        "enter open  esc cancel",
         "enter  esc",
         "enter esc",
     };
     const grok_browser_variants = [_][]const u8{
-        "enter reopens browser · tab enters code · esc cancels",
-        "enter reopens  tab code  esc cancels",
+        "enter open  tab enter code  esc cancel",
+        "enter open  tab code  esc cancel",
         "enter  tab  esc",
         "enter tab esc",
     };
     const grok_manual_variants = [_][]const u8{
-        "enter submits code · tab returns to browser · esc cancels",
-        "enter submits  tab browser  esc cancels",
+        "enter submit  tab show browser  esc cancel",
+        "enter submit  tab browser  esc cancel",
         "enter  tab  esc",
         "enter tab esc",
     };
     const google_browser_variants = [_][]const u8{
-        "enter reopens browser · tab pastes URL · esc cancels",
-        "enter browser  tab paste url  esc cancels",
+        "enter open  tab paste url  esc cancel",
+        "enter open  tab paste  esc cancel",
         "enter  tab  esc",
         "enter tab esc",
     };
     const google_manual_variants = [_][]const u8{
-        "enter submits URL · tab returns to browser · esc cancels",
-        "enter submits  tab browser  esc cancels",
+        "enter submit url  tab show browser  esc cancel",
+        "enter submit  tab browser  esc cancel",
         "enter  tab  esc",
         "enter tab esc",
     };
-    const variants = switch (view.stage) {
-        .root => root_variants,
-        .connections => connections_variants,
-        .provider, .switch_credential => selection_variants,
-        .change_team => team_variants,
+    const variants: []const []const u8 = switch (view.stage) {
+        .root => if (view.include_skip) &onboarding_variants else &root_variants,
+        .connections => &connections_variants,
+        .provider, .switch_credential, .change_team => &selection_variants,
         .sign_in => switch (view.sign_in_source) {
-            .chatgpt_subscription => codex_sign_in_variants,
+            .chatgpt_subscription => &codex_sign_in_variants,
             .grok_subscription => if (view.sign_in_code_visible)
-                grok_manual_variants
+                &grok_manual_variants
             else
-                grok_browser_variants,
+                &grok_browser_variants,
             .google_subscription => if (view.sign_in_code_visible)
-                google_manual_variants
+                &google_manual_variants
             else
-                google_browser_variants,
+                &google_browser_variants,
             else => return null,
         },
         .api_key => return null,
     };
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) return candidate;
-    }
-    return variants[variants.len - 1];
+    return fitHintLayout(variants, width);
 }
 
 /// Whether the footer draws the sign-in picker or its key field, so the hint
@@ -560,6 +547,15 @@ pub fn composeHintRow(
         authPickerInteractionHint(ctx.auth_picker, width)
     else
         null;
+    const danger_text = dangerStatusText(approval_active, ctx, width);
+    if (auth_hint) |hint| {
+        if (question_hint == null and !ctx.esc_interrupt_armed and !ctx.esc_clear_armed and danger_text.len == 0) {
+            var row = try composeHintLayoutRow(alloc, width, ctx.ctrl_c_pending, hint);
+            errdefer row.deinit(alloc);
+            if (!ctx.ctrl_c_pending) try addStatusNote(alloc, &row, ctx, width, false);
+            return row;
+        }
+    }
     var hint_buf: [max_status_line_len]u8 = undefined;
     const base_hint_line = buildModelHintLine(approval_active, ctx, width, &hint_buf);
     var hint_line = if (question_hint) |hint|
@@ -567,13 +563,12 @@ pub fn composeHintRow(
     else if (ctx.ctrl_c_pending)
         "press ctrl+c again to exit"
     else if (auth_hint) |hint|
-        hint
+        hint.text
     else
         base_hint_line;
     var hint_is_model_line = question_hint == null and !ctx.ctrl_c_pending and auth_hint == null;
 
     const width_usize: usize = width;
-    const danger_text = dangerStatusText(approval_active, ctx, width);
     // The armed interrupt hint shrinks through compact variants so narrow
     // terminals still show the confirming-press cue; when no variant fits
     // beside the left hint, the cue owns the whole row like ctrl+c does.
@@ -980,13 +975,6 @@ const use_hint_variants = [_][]const u8{
     "enter use  esc close",
     "enter esc",
 };
-
-fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) return candidate;
-    }
-    return variants[variants.len - 1];
-}
 
 const HintLayout = struct {
     text: []const u8,
@@ -2146,22 +2134,26 @@ test "compose hint row replaces model status with setup navigation" {
 
     var root = try composeHintRow(std.testing.allocator, false, ctx, .shown, 96);
     defer root.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, root.items, "↑↓ navigate") != null);
-    try std.testing.expect(std.mem.find(u8, root.items, "enter open") != null);
-    try std.testing.expect(std.mem.find(u8, root.items, "esc close") != null);
+    try expectPlainMenuHint(root.items, 96, "↑↓ move   enter open   esc close");
     try std.testing.expect(std.mem.find(u8, root.items, "gpt-5.1") == null);
 
     // A picker that the footer does not draw keeps the model status.
     var hidden = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 96);
     defer hidden.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, hidden.items, "↑↓ navigate") == null);
+    try std.testing.expect(std.mem.find(u8, hidden.items, "↑↓ move") == null);
     try std.testing.expect(std.mem.find(u8, hidden.items, "gpt-5.1") != null);
 
     ctx.auth_picker.stage = .connections;
     ctx.auth_picker.selected_choice = .{ .action = .login };
     var child = try composeHintRow(std.testing.allocator, false, ctx, .shown, 96);
     defer child.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, child.items, "esc back") != null);
+    try expectPlainMenuHint(child.items, 96, "↑↓ move   enter open   esc back");
+
+    ctx.auth_picker.stage = .root;
+    ctx.auth_picker.include_skip = true;
+    var onboarding = try composeHintRow(std.testing.allocator, false, ctx, .shown, 96);
+    defer onboarding.deinit(std.testing.allocator);
+    try expectPlainMenuHint(onboarding.items, 96, "↑↓ move   enter open   esc dismiss");
 }
 
 test "compose hint row replaces model status with subscription sign-in controls" {
@@ -2174,27 +2166,27 @@ test "compose hint row replaces model status with subscription sign-in controls"
         .{
             .source = .chatgpt_subscription,
             .manual_code_visible = false,
-            .expected = "enter reopens browser · esc cancels",
+            .expected = "enter open   esc cancel",
         },
         .{
             .source = .grok_subscription,
             .manual_code_visible = false,
-            .expected = "enter reopens browser · tab enters code · esc cancels",
+            .expected = "enter open   tab enter code   esc cancel",
         },
         .{
             .source = .grok_subscription,
             .manual_code_visible = true,
-            .expected = "enter submits code · tab returns to browser · esc cancels",
+            .expected = "enter submit   tab show browser   esc cancel",
         },
         .{
             .source = .google_subscription,
             .manual_code_visible = false,
-            .expected = "enter reopens browser · tab pastes URL · esc cancels",
+            .expected = "enter open   tab paste url   esc cancel",
         },
         .{
             .source = .google_subscription,
             .manual_code_visible = true,
-            .expected = "enter submits URL · tab returns to browser · esc cancels",
+            .expected = "enter submit url   tab show browser   esc cancel",
         },
     };
 
@@ -2216,7 +2208,7 @@ test "compose hint row replaces model status with subscription sign-in controls"
 
         var row = try composeHintRow(alloc, false, ctx, .shown, 80);
         defer row.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, row.items, case.expected) != null);
+        try expectPlainMenuHint(row.items, 80, case.expected);
         try std.testing.expect(std.mem.find(u8, row.items, "model-status-sentinel") == null);
     }
 }
@@ -3085,7 +3077,7 @@ test "a question row shows a status note while an update, a wait, a gate, or a h
 test "a sign-in key row keeps its whole hint and shows a status note beside it, neutral or warning" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
-    const hint = "enter saves     esc cancels     profile file";
+    const hint = "enter save  esc cancel";
     const note = "Sign-in is unavailable until the current work finishes. Try again then.";
     for ([_]bool{ false, true }) |warns| {
         var ctx = testRenderContext(&input);
