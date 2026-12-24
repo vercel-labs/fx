@@ -541,7 +541,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) tooling_presentation.non_object_arguments_reason else tooling_presentation.malformed_arguments_reason },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -2562,8 +2562,8 @@ fn failureStatusDetail(
     advertised_dynamic_tool_names: []const []const u8,
 ) !?[]const u8 {
     switch (call.argument_integrity) {
-        .malformed_json => return "invalid JSON arguments",
-        .non_object_json => return "non-object arguments",
+        .malformed_json => return tooling_presentation.malformed_arguments_reason,
+        .non_object_json => return tooling_presentation.non_object_arguments_reason,
         .valid => {},
     }
     if (result.status_detail) |detail| {

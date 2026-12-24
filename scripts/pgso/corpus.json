@@ -455,6 +455,30 @@
       ],
       "test_file": "tui-terminal-replies-composer.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-session-usage-sync",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./session-usage-sync.test.ts"
+      ],
+      "test_file": "session-usage-sync.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-model-catalog-cache",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./model-catalog-cache.test.ts"
+      ],
+      "test_file": "model-catalog-cache.test.ts",
+      "requires_tmux": false
     }
   ],
   "pr_ci_only_scenarios": [
@@ -568,6 +592,18 @@
         "./gateway-stream-lifecycle.test.ts"
       ],
       "test_file": "gateway-stream-lifecycle.test.ts"
+    },
+    {
+      "name": "verify-subagent-retry-budget",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-retry-budget.test.ts"
+      ],
+      "test_file": "subagent-retry-budget.test.ts",
+      "requires_tmux": false
     },
     {
       "name": "verify-session-title",

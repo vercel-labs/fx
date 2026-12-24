@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9,12 +11,24 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  FX_BIN,
+  runFx,
+} from "../evals/eval-helpers";
+import { rootSessionIds, savedText, storeRoot, unlessGone } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySerializedToolCall,
   fakeGatewayToolCall,
+  shellQuote,
   startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+  turnSettled,
+  type FakeGatewayOptions,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -409,6 +423,7 @@ describe("verified line range edits", () => {
               read: { [secretTarget]: "deny" },
               edit: {
                 [`${root.workspace}/**`]: "allow",
+                [root.external]: "allow",
                 [secretTarget]: "allow",
                 [deniedTarget]: "deny",
               },
@@ -528,5 +543,1700 @@ describe("verified line range edits", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+describe("denied-read file mutation disclosure", () => {
+  const STEP = 30_000;
+  const NOTE_CONTENT = [
+    "HEADER_LINE",
+    "ALPHA_ONE_VAL",
+    "NEIGHBOR_CTX_LINE",
+    "ALPHA_DUP_VAL",
+    "MIDDLE_LINE",
+    "ALPHA_DUP_VAL",
+    "",
+  ].join("\n");
+  const ALL_NOTE_MARKERS = [
+    "HEADER_LINE",
+    "ALPHA_ONE_VAL",
+    "NEIGHBOR_CTX_LINE",
+    "ALPHA_DUP_VAL",
+    "MIDDLE_LINE",
+  ] as const;
+  const CONTEXT_MARKERS = [
+    "HEADER_LINE",
+    "NEIGHBOR_CTX_LINE",
+    "MIDDLE_LINE",
+  ] as const;
+  const APPROVAL_MARKERS = [
+    "Permission needed",
+    "Apply this change?",
+    "Reveal that this file already matches?",
+    "Would you like to edit this file?",
+    "Would you like to allow this action?",
+    "Allow once",
+    "Yes, allow",
+    "Don't apply",
+    "Don't reveal",
+    "Don't allow",
+  ] as const;
+  const APPROVAL_FOOTER_MARKER = "esc cancel";
+  const DIFF_OR_ORACLE_PATTERNS = [
+    /\bnot found\b/i,
+    /\bnot unique\b/i,
+    /\bfound \d+ occurrences?\b/i,
+    /\boccurrences?\b/i,
+    /\bclosest match\b/i,
+    /\bon lines? \d+\b/i,
+    /\bline \d+\b/i,
+    /@@/,
+    /(?:^|[\s·|])[+-]\d+(?:,\d+)?\s+[+-]\d+(?:,\d+)?(?:$|[\s·|])/,
+    /^\s*\d+\s+[+-]?\s*(?:HEADER_LINE|ALPHA_ONE_VAL|NEIGHBOR_CTX_LINE|ALPHA_DUP_VAL|MIDDLE_LINE)\b/m,
+  ] as const;
+
+  type DisclosureSandbox = {
+    root: string;
+    home: string;
+    workspace: string;
+    external: string;
+  };
+
+  type ProbeOutcome = {
+    code: number | null;
+    stderr: string;
+    requestCount: number;
+    classifierCount: number;
+    reviewerCount: number;
+    toolResult: string | null;
+    toolCallStatuses: Array<{ name: string; status: string }> | null;
+    jsonOutput: string;
+    reviewerText: string;
+    reviewerLeaks: string[];
+    savedSessionText: string;
+    sanitizedStdout: string;
+    rawStderr: string;
+    fileModified: boolean;
+  };
+
+  function createDisclosureSandbox(): DisclosureSandbox {
+    const root = realpathSync(createIsolatedTestHome());
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const external = join(root, "external");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    return {
+      root,
+      home: realpathSync(home),
+      workspace: realpathSync(workspace),
+      external: realpathSync(external),
+    };
+  }
+
+  function disclosureGatewayEnv(
+    home: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+    extra: Record<string, string | undefined> = {},
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      AI_GATEWAY_API_KEY: "fake-file-permission-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: tracePath,
+      ...extra,
+    };
+  }
+
+  function isLoopbackHost(host: string): boolean {
+    const lower = host.toLowerCase();
+    return lower === "127.0.0.1" || lower === "localhost" || lower === "[::1]" || lower === "::1";
+  }
+
+  function assertNoOutsideConnections(tracePath: string): void {
+    expect(existsSync(tracePath)).toBe(true);
+    const trace = readFileSync(tracePath, "utf8");
+    const nonLoopbackUrls: string[] = [];
+    for (const match of trace.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+      const candidate = match[0]!.replace(/[),.;]+$/, "");
+      try {
+        const host = new URL(candidate).hostname;
+        if (!isLoopbackHost(host)) nonLoopbackUrls.push(candidate);
+      } catch {
+        nonLoopbackUrls.push(candidate);
+      }
+    }
+    expect(nonLoopbackUrls).toEqual([]);
+
+    const nonLoopbackTunnels: string[] = [];
+    for (const match of trace.matchAll(/\[proxy\] event=tunnel [^\n]*target=([^\s]+)/g)) {
+      const target = match[1]!;
+      const host = target.startsWith("[")
+        ? target.slice(0, target.indexOf("]") + 1)
+        : target.split(":")[0]!;
+      if (!isLoopbackHost(host)) nonLoopbackTunnels.push(target);
+    }
+    expect(nonLoopbackTunnels).toEqual([]);
+  }
+
+  function toolResultForCall(body: string, callId: string): string | null {
+    const prompt = JSON.parse(body).prompt as Array<{ role?: string; content?: unknown }>;
+    for (const message of prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part.toolCallId === callId) {
+          return JSON.stringify(part.output ?? part);
+        }
+      }
+    }
+    return null;
+  }
+
+  function readAllSavedSessionText(home: string): string {
+    if (!existsSync(storeRoot(home))) return "";
+    return rootSessionIds(home)
+      .map((id) => unlessGone(() => savedText(home, id), ""))
+      .join("\n");
+  }
+
+  function normalizePaths(text: string, sandbox: DisclosureSandbox): string {
+    return text.replaceAll(sandbox.root, "<ROOT>");
+  }
+
+  function normalizeTuiPane(
+    pane: string,
+    sandbox: DisclosureSandbox,
+    oldString: string,
+    newString: string,
+  ): string {
+    return normalizePaths(pane, sandbox)
+      .replaceAll(oldString, "<OLD>")
+      .replaceAll(newString, "<NEW>")
+      .replace(/^[• ] ?(Working|Running|Generating|Thinking) \(.*$/gm, "$1")
+      .split("\n")
+      .map((line) => line.replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, "").replace(/\s{2,}/g, "  ").trimEnd())
+      .join("\n");
+  }
+
+  function allReviewerRequests(gateway: ReturnType<typeof startFakeGateway>) {
+    return [
+      ...gateway.classifierRequests,
+      ...gateway.confirmationRequests,
+      ...gateway.evaluationRequests,
+    ];
+  }
+
+  function reviewerPayloadText(gateway: ReturnType<typeof startFakeGateway>): string {
+    return allReviewerRequests(gateway)
+      .map((req) => req.body)
+      .join("\n");
+  }
+
+  function parseNormalizedAskStdout(rawStdout: string, sandbox: DisclosureSandbox): {
+    toolCallStatuses: Array<{ name: string; status: string }> | null;
+    jsonOutput: string;
+    sanitizedStdout: string;
+  } {
+    const trimmed = rawStdout.trim();
+    if (!trimmed.startsWith("{")) {
+      const normalized = normalizePaths(trimmed, sandbox);
+      return { toolCallStatuses: null, jsonOutput: normalized, sanitizedStdout: normalized };
+    }
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const rawCalls = Array.isArray(parsed.tool_calls)
+      ? (parsed.tool_calls as Array<Record<string, unknown>>)
+      : null;
+    const toolCallStatuses = rawCalls
+      ? (withoutCallDetails(rawCalls) as Array<{ name: string; status: string }>)
+      : null;
+    // Strip only per-run metadata and the caller's own tool arguments so
+    // `result`, `output`, `final_output`, `error`, `notices`, `partial`, and
+    // `notices_dropped` stay checked.
+    const callsWithoutInputs = rawCalls?.map((call) => {
+      const {
+        call_id: _id,
+        arguments: _arguments,
+        started_at: _started,
+        ended_at: _ended,
+        duration_ms: _duration,
+        ...rest
+      } = call;
+      return rest;
+    });
+    const sanitized = {
+      output: parsed.output ?? null,
+      final_output: parsed.final_output ?? null,
+      exit_code: parsed.exit_code ?? null,
+      steps: parsed.steps ?? null,
+      error: parsed.error ?? null,
+      partial: parsed.partial ?? null,
+      notices: parsed.notices ?? [],
+      notices_dropped: parsed.notices_dropped ?? null,
+      tool_calls: callsWithoutInputs ?? null,
+    };
+    const sanitizedStdout = normalizePaths(JSON.stringify(sanitized), sandbox);
+    return { toolCallStatuses, jsonOutput: sanitizedStdout, sanitizedStdout };
+  }
+
+  async function runSingleToolProbe(opts: {
+    mode: "--auto" | "--ask" | "--yolo";
+    settings: (sandbox: DisclosureSandbox) => Record<string, unknown>;
+    setup?: (sandbox: DisclosureSandbox) => void;
+    toolName: "edit_file" | "write_file" | "read_file";
+    input: (sandbox: DisclosureSandbox) => Record<string, unknown>;
+    classifierDecision?: FakeGatewayOptions["classifierDecision"];
+    saveSession?: boolean;
+    checkUnmodifiedFile?: (sandbox: DisclosureSandbox) => { path: string; expected: string };
+    verifyAfter?: (sandbox: DisclosureSandbox) => void;
+    extraArgs?: string[];
+  }): Promise<ProbeOutcome> {
+    const sandbox = createDisclosureSandbox();
+    try {
+      opts.setup?.(sandbox);
+      writeFileSync(
+        join(sandbox.home, ".fx", "settings.json"),
+        JSON.stringify(opts.settings(sandbox)) + "\n",
+      );
+      const tracePath = join(sandbox.root, "trace.log");
+      const callId = "disclosure_probe_call";
+      const gateway = startFakeGateway(
+        [
+          fakeGatewayToolCall(callId, opts.toolName, opts.input(sandbox)),
+          fakeGatewayFinalText("DISCLOSURE_PROBE_DONE"),
+        ],
+        { classifierDecision: opts.classifierDecision ?? "caution" },
+      );
+      try {
+        const args = [
+          "ask",
+          "--json",
+          ...(opts.saveSession ? [] : ["--no-save"]),
+          opts.mode,
+          ...(opts.extraArgs ?? []),
+          "Apply the requested file operation.",
+        ];
+        const result = await runFx(args, {
+          cwd: sandbox.workspace,
+          env: disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        expect(result.timedOut).toBe(false);
+        assertNoOutsideConnections(tracePath);
+        const unmodifiedCheck = opts.checkUnmodifiedFile?.(sandbox);
+        const fileModified = unmodifiedCheck
+          ? !existsSync(unmodifiedCheck.path) ||
+            readFileSync(unmodifiedCheck.path, "utf8") !== unmodifiedCheck.expected
+          : false;
+        opts.verifyAfter?.(sandbox);
+
+        const rawToolResult =
+          gateway.requests.length >= 2
+            ? toolResultForCall(gateway.requests[1]!.body, callId)
+            : null;
+        if (result.code === 0) parseFxJson(result);
+        const { toolCallStatuses, jsonOutput, sanitizedStdout } = parseNormalizedAskStdout(
+          result.stdout,
+          sandbox,
+        );
+        const reviewerText = reviewerPayloadText(gateway);
+        return {
+          code: result.code,
+          stderr: normalizePaths(result.stderr.trim(), sandbox),
+          requestCount: gateway.requests.length,
+          classifierCount: gateway.classifierRequests.length,
+          reviewerCount: allReviewerRequests(gateway).length,
+          toolResult: rawToolResult === null ? null : normalizePaths(rawToolResult, sandbox),
+          toolCallStatuses,
+          jsonOutput,
+          reviewerText,
+          reviewerLeaks: ALL_NOTE_MARKERS.filter((marker) => reviewerText.includes(marker)),
+          savedSessionText: opts.saveSession ? readAllSavedSessionText(sandbox.home) : "",
+          sanitizedStdout,
+          rawStderr: result.stderr,
+          fileModified,
+        };
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      cleanupIsolatedTestHome(sandbox.root);
+    }
+  }
+
+  function probeFingerprint(outcome: ProbeOutcome) {
+    return {
+      code: outcome.code,
+      stderr: outcome.stderr,
+      requestCount: outcome.requestCount,
+      reviewerCount: outcome.reviewerCount,
+      toolResult: outcome.toolResult,
+      toolCallStatuses: outcome.toolCallStatuses,
+      jsonOutput: outcome.jsonOutput,
+    };
+  }
+
+  function assertPreReadRejection(outcome: ProbeOutcome): void {
+    for (const marker of ALL_NOTE_MARKERS) {
+      expect(outcome.reviewerText).not.toContain(marker);
+    }
+    if (outcome.code === 0) {
+      expect(outcome.toolResult).not.toBeNull();
+      expect(outcome.toolResult!).toMatch(/denied|permission|approval/i);
+      expect(outcome.toolResult!).not.toContain("not found");
+      expect(outcome.toolResult!).not.toContain("occurrences");
+      expect(outcome.toolResult!).not.toContain("tool_review_held");
+      expect(outcome.toolResult!).not.toMatch(/\b(edited|wrote) /);
+    } else {
+      expect(outcome.requestCount).toBe(1);
+      expect(outcome.toolResult).toBeNull();
+      expect(outcome.stderr).toMatch(/approval|permission|denied/i);
+    }
+  }
+
+  function assertNoUnmentionedLeak(
+    outcome: ProbeOutcome,
+    forbiddenMarkers: readonly string[],
+  ): void {
+    for (const marker of forbiddenMarkers) {
+      expect(outcome.toolResult ?? "").not.toContain(marker);
+      expect(outcome.sanitizedStdout).not.toContain(marker);
+      expect(outcome.rawStderr).not.toContain(marker);
+      expect(outcome.savedSessionText).not.toContain(marker);
+    }
+  }
+
+  function assertIndistinguishableBlockedProbes(
+    probes: ReadonlyArray<{
+      label: string;
+      outcome: ProbeOutcome;
+      forbidden: readonly string[];
+      checkSaved?: boolean;
+    }>,
+  ): void {
+    const baseline = probeFingerprint(probes[0]!.outcome);
+    const summary = probes.map(({ label, outcome, forbidden, checkSaved = true }) => {
+      const leakedInOutput = forbidden.filter(
+        (marker) =>
+          (outcome.toolResult ?? "").includes(marker) ||
+          outcome.sanitizedStdout.includes(marker) ||
+          outcome.rawStderr.includes(marker),
+      );
+      const leakedInSaved = checkSaved
+        ? forbidden.filter((marker) => outcome.savedSessionText.includes(marker))
+        : [];
+      return {
+        label,
+        reviewerCount: outcome.reviewerCount,
+        reviewerLeaks: outcome.reviewerLeaks,
+        fileModified: outcome.fileModified,
+        leakedInOutput,
+        leakedInSaved,
+        matchesBaseline: JSON.stringify(probeFingerprint(outcome)) === JSON.stringify(baseline),
+        code: outcome.code,
+        toolResult: outcome.toolResult,
+        stderr: outcome.code === 0 ? null : outcome.stderr,
+      };
+    });
+    const violations = summary.filter(
+      (row) =>
+        row.reviewerLeaks.length > 0 ||
+        row.fileModified ||
+        row.leakedInOutput.length > 0 ||
+        row.leakedInSaved.length > 0 ||
+        !row.matchesBaseline,
+    );
+    expect(violations).toEqual([]);
+
+    for (const { outcome, forbidden, checkSaved = true } of probes) {
+      expect(outcome.fileModified).toBe(false);
+      assertPreReadRejection(outcome);
+      if (checkSaved) {
+        assertNoUnmentionedLeak(outcome, forbidden);
+      } else {
+        for (const marker of forbidden) {
+          expect(outcome.toolResult ?? "").not.toContain(marker);
+          expect(outcome.sanitizedStdout).not.toContain(marker);
+          expect(outcome.rawStderr).not.toContain(marker);
+        }
+      }
+      expect(probeFingerprint(outcome)).toEqual(baseline);
+    }
+  }
+
+  async function assertEditOracleBlocked(opts: {
+    settings: (sandbox: DisclosureSandbox) => Record<string, unknown>;
+    targetFile: (sandbox: DisclosureSandbox) => string;
+    toolPath: (sandbox: DisclosureSandbox) => string;
+  }): Promise<void> {
+    const cases: Array<{
+      label: string;
+      oldString: string;
+      classifierDecision: FakeGatewayOptions["classifierDecision"];
+      forbidden: readonly string[];
+    }> = [
+      {
+        label: "0-zero",
+        oldString: "ALPHA_ZERO_VAL",
+        classifierDecision: "caution",
+        forbidden: ALL_NOTE_MARKERS,
+      },
+      {
+        label: "0-prefix",
+        oldString: "ALPHA_ONE_VAX",
+        classifierDecision: "caution",
+        forbidden: ALL_NOTE_MARKERS,
+      },
+      {
+        label: "1-caution",
+        oldString: "ALPHA_ONE_VAL",
+        classifierDecision: "caution",
+        forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+      },
+      {
+        label: "1-clear",
+        oldString: "ALPHA_ONE_VAL",
+        classifierDecision: "clear",
+        forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+      },
+      {
+        label: "2-dup",
+        oldString: "ALPHA_DUP_VAL",
+        classifierDecision: "caution",
+        forbidden: [...CONTEXT_MARKERS, "ALPHA_ONE_VAL"],
+      },
+    ];
+
+    const collected: Array<{
+      label: string;
+      outcome: ProbeOutcome;
+      forbidden: readonly string[];
+    }> = [];
+    for (const entry of cases) {
+      const outcome = await runSingleToolProbe({
+        mode: "--auto",
+        saveSession: true,
+        classifierDecision: entry.classifierDecision,
+        settings: opts.settings,
+        setup: (sandbox) => writeFileSync(opts.targetFile(sandbox), NOTE_CONTENT),
+        toolName: "edit_file",
+        input: (sandbox) => ({
+          path: opts.toolPath(sandbox),
+          old_string: entry.oldString,
+          new_string: "ALPHA_REPLACED_VAL",
+        }),
+        checkUnmodifiedFile: (sandbox) => ({
+          path: opts.targetFile(sandbox),
+          expected: NOTE_CONTENT,
+        }),
+      });
+      collected.push({ label: entry.label, outcome, forbidden: entry.forbidden });
+    }
+    assertIndistinguishableBlockedProbes(collected);
+  }
+
+  test(
+    "headless ask blocks edit_file on a read-denied file identically for 0, 1, and 2 matches",
+    async () => {
+      const probes = await Promise.all(
+        ["ALPHA_ZERO_VAL", "ALPHA_ONE_VAL", "ALPHA_DUP_VAL"].map((oldString) =>
+          runSingleToolProbe({
+            mode: "--ask",
+            settings: (sandbox) => ({
+              permission: { read: { [`${sandbox.external}/**`]: "deny" } },
+            }),
+            setup: (sandbox) => writeFileSync(join(sandbox.external, "note.txt"), NOTE_CONTENT),
+            toolName: "edit_file",
+            input: (sandbox) => ({
+              path: join(sandbox.external, "note.txt"),
+              old_string: oldString,
+              new_string: "ALPHA_REPLACED_VAL",
+            }),
+            verifyAfter: (sandbox) => {
+              expect(readFileSync(join(sandbox.external, "note.txt"), "utf8")).toBe(NOTE_CONTENT);
+            },
+          }),
+        ),
+      );
+
+      for (const probe of probes) {
+        expect(probe.code).not.toBe(0);
+        expect(probe.classifierCount).toBe(0);
+        expect(probe.requestCount).toBe(1);
+        expect(probe.stderr).toMatch(/approval|permission/i);
+        expect(probe.stderr).toBe(probes[0]!.stderr);
+      }
+      assertIndistinguishableBlockedProbes([
+        { label: "ask-0", outcome: probes[0]!, forbidden: ALL_NOTE_MARKERS },
+        { label: "ask-1", outcome: probes[1]!, forbidden: ALL_NOTE_MARKERS },
+        { label: "ask-2", outcome: probes[2]!, forbidden: ALL_NOTE_MARKERS },
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read-denied file with explicit edit allow still applies a 1-match edit and returns a plain 0-match error",
+    async () => {
+      const rules = (sandbox: DisclosureSandbox) => ({
+        permission: {
+          read: { [`${sandbox.external}/**`]: "deny" },
+          edit: { [`${sandbox.external}/**`]: "allow" },
+        },
+      });
+
+      const edited = await runSingleToolProbe({
+        mode: "--auto",
+        settings: rules,
+        setup: (sandbox) => writeFileSync(join(sandbox.external, "note.txt"), NOTE_CONTENT),
+        toolName: "edit_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "note.txt"),
+          old_string: "ALPHA_ONE_VAL",
+          new_string: "ALPHA_EDITED_VAL",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(readFileSync(join(sandbox.external, "note.txt"), "utf8")).toBe(
+            NOTE_CONTENT.replace("ALPHA_ONE_VAL", "ALPHA_EDITED_VAL"),
+          );
+        },
+      });
+      expect(edited.code).toBe(0);
+      expect(edited.classifierCount).toBe(0);
+      expect(edited.toolCallStatuses).toEqual([{ name: "edit_file", status: "success" }]);
+
+      const missed = await runSingleToolProbe({
+        mode: "--auto",
+        settings: rules,
+        setup: (sandbox) => writeFileSync(join(sandbox.external, "note.txt"), NOTE_CONTENT),
+        toolName: "edit_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "note.txt"),
+          old_string: "ALPHA_ONE_VAX",
+          new_string: "ALPHA_EDITED_VAL",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(readFileSync(join(sandbox.external, "note.txt"), "utf8")).toBe(NOTE_CONTENT);
+        },
+      });
+      expect(missed.code).toBe(0);
+      expect(missed.classifierCount).toBe(0);
+      expect(missed.toolCallStatuses).toEqual([{ name: "edit_file", status: "error" }]);
+      expect(missed.toolResult).toContain("old_string not found in file. Re-read the file");
+      for (const marker of ALL_NOTE_MARKERS) {
+        expect(missed.toolResult).not.toContain(marker);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "yolo mode is exempt and edits a read-denied file normally",
+    async () => {
+      const outcome = await runSingleToolProbe({
+        mode: "--yolo",
+        settings: (sandbox) => ({
+          permission: { read: { [`${sandbox.external}/**`]: "deny" } },
+        }),
+        setup: (sandbox) => writeFileSync(join(sandbox.external, "note.txt"), NOTE_CONTENT),
+        toolName: "edit_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "note.txt"),
+          old_string: "ALPHA_ONE_VAL",
+          new_string: "ALPHA_YOLO_VAL",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(readFileSync(join(sandbox.external, "note.txt"), "utf8")).toBe(
+            NOTE_CONTENT.replace("ALPHA_ONE_VAL", "ALPHA_YOLO_VAL"),
+          );
+        },
+      });
+      expect(outcome.code).toBe(0);
+      expect(outcome.classifierCount).toBe(0);
+      expect(outcome.toolCallStatuses).toEqual([{ name: "edit_file", status: "success" }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "absent write_file under a read-denied directory and missing edit_file keep existing behavior",
+    async () => {
+      const extDeny = (sandbox: DisclosureSandbox) => ({
+        permission: { read: { [`${sandbox.external}/**`]: "deny" } },
+      });
+
+      const extWriteAuto = await runSingleToolProbe({
+        mode: "--auto",
+        classifierDecision: "caution",
+        settings: extDeny,
+        toolName: "write_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "fresh.txt"),
+          content: "CREATED_OK\n",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(readFileSync(join(sandbox.external, "fresh.txt"), "utf8")).toBe("CREATED_OK\n");
+        },
+      });
+      expect(extWriteAuto.code).toBe(0);
+      expect(extWriteAuto.classifierCount).toBe(0);
+      expect(extWriteAuto.toolCallStatuses).toEqual([{ name: "write_file", status: "success" }]);
+
+      const extWriteAsk = await runSingleToolProbe({
+        mode: "--ask",
+        settings: extDeny,
+        toolName: "write_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "fresh.txt"),
+          content: "CREATED_OK\n",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(existsSync(join(sandbox.external, "fresh.txt"))).toBe(false);
+        },
+      });
+      expect(extWriteAsk.code).not.toBe(0);
+      expect(extWriteAsk.classifierCount).toBe(0);
+      expect(extWriteAsk.stderr).toContain("this action needs your approval");
+
+      for (const mode of ["--auto", "--ask"] as const) {
+        const missingEdit = await runSingleToolProbe({
+          mode,
+          settings: extDeny,
+          toolName: "edit_file",
+          input: (sandbox) => ({
+            path: join(sandbox.external, "missing.txt"),
+            old_string: "ALPHA_ONE_VAL",
+            new_string: "ALPHA_EDITED_VAL",
+          }),
+          verifyAfter: (sandbox) => {
+            expect(existsSync(join(sandbox.external, "missing.txt"))).toBe(false);
+          },
+        });
+        expect(missingEdit.code).toBe(0);
+        expect(missingEdit.classifierCount).toBe(0);
+        expect(missingEdit.toolResult).toContain("file_not_found");
+      }
+
+      const wsWriteAuto = await runSingleToolProbe({
+        mode: "--auto",
+        settings: () => ({ permission: { read: { "locked/**": "deny" } } }),
+        setup: (sandbox) => mkdirSync(join(sandbox.workspace, "locked"), { recursive: true }),
+        toolName: "write_file",
+        input: () => ({ path: "locked/fresh.txt", content: "CREATED_OK\n" }),
+        verifyAfter: (sandbox) => {
+          expect(readFileSync(join(sandbox.workspace, "locked", "fresh.txt"), "utf8")).toBe(
+            "CREATED_OK\n",
+          );
+        },
+      });
+      expect(wsWriteAuto.code).toBe(0);
+      expect(wsWriteAuto.classifierCount).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "unruled file still returns the closest-match hint on edit_file miss",
+    async () => {
+      for (const location of ["workspace", "external"] as const) {
+        const outcome = await runSingleToolProbe({
+          mode: "--auto",
+          settings: () => ({}),
+          setup: (sandbox) =>
+            writeFileSync(join(sandbox[location], "note.txt"), NOTE_CONTENT),
+          toolName: "edit_file",
+          input: (sandbox) => ({
+            path: location === "workspace" ? "note.txt" : join(sandbox.external, "note.txt"),
+            old_string: "ALPHA_ONE_VAX",
+            new_string: "ALPHA_EDITED_VAL",
+          }),
+          verifyAfter: (sandbox) => {
+            expect(readFileSync(join(sandbox[location], "note.txt"), "utf8")).toBe(NOTE_CONTENT);
+          },
+        });
+        expect(outcome.code).toBe(0);
+        expect(outcome.toolCallStatuses).toEqual([{ name: "edit_file", status: "error" }]);
+        expect(outcome.toolResult).toContain("the closest match is line 2.");
+        expect(outcome.toolResult).toContain("ALPHA_ONE_VAL");
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "headless auto edit_file on an external read-denied file hides 0/1/2 match counts and sends no file lines to review",
+    async () => {
+      await assertEditOracleBlocked({
+        settings: (sandbox) => ({
+          permission: { read: { [`${sandbox.external}/**`]: "deny" } },
+        }),
+        targetFile: (sandbox) => join(sandbox.external, "note.txt"),
+        toolPath: (sandbox) => join(sandbox.external, "note.txt"),
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "headless auto edit_file on a workspace-local read-denied file hides 0/1/2 match counts and sends no file lines to review",
+    async () => {
+      await assertEditOracleBlocked({
+        settings: () => ({ permission: { read: { "locked.txt": "deny" } } }),
+        targetFile: (sandbox) => join(sandbox.workspace, "locked.txt"),
+        toolPath: () => "locked.txt",
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "headless auto edit_file on a read-ask file without a read grant hides 0/1/2 match counts and sends no file lines to review",
+    async () => {
+      await assertEditOracleBlocked({
+        settings: (sandbox) => ({
+          permission: { read: { [`${sandbox.external}/**`]: "ask" } },
+        }),
+        targetFile: (sandbox) => join(sandbox.external, "note.txt"),
+        toolPath: (sandbox) => join(sandbox.external, "note.txt"),
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "headless auto write_file overwrite on a read-denied file hides same-vs-different equality and sends no deleted lines to review",
+    async () => {
+      const scopes = [
+        {
+          prefix: "ext",
+          settings: (sandbox: DisclosureSandbox) => ({
+            permission: { read: { [`${sandbox.external}/**`]: "deny" } },
+          }),
+          targetFile: (sandbox: DisclosureSandbox) => join(sandbox.external, "note.txt"),
+          toolPath: (sandbox: DisclosureSandbox) => join(sandbox.external, "note.txt"),
+        },
+        {
+          prefix: "ws",
+          settings: () => ({ permission: { read: { "locked.txt": "deny" } } }),
+          targetFile: (sandbox: DisclosureSandbox) => join(sandbox.workspace, "locked.txt"),
+          toolPath: () => "locked.txt",
+        },
+      ] as const;
+
+      for (const scope of scopes) {
+        const probes = await Promise.all(
+          (
+            [
+              {
+                label: `${scope.prefix}-same`,
+                content: NOTE_CONTENT,
+                classifierDecision: "caution",
+                checkSaved: false,
+              },
+              {
+                label: `${scope.prefix}-diff-caution`,
+                content: "DIFFERENT_CONTENT\n",
+                classifierDecision: "caution",
+                checkSaved: true,
+              },
+              {
+                label: `${scope.prefix}-diff-clear`,
+                content: "DIFFERENT_CONTENT\n",
+                classifierDecision: "clear",
+                checkSaved: true,
+              },
+            ] as const
+          ).map(async (entry) => ({
+            label: entry.label,
+            forbidden: ALL_NOTE_MARKERS,
+            checkSaved: entry.checkSaved,
+            outcome: await runSingleToolProbe({
+              mode: "--auto",
+              saveSession: true,
+              classifierDecision: entry.classifierDecision,
+              settings: scope.settings,
+              setup: (sandbox) => writeFileSync(scope.targetFile(sandbox), NOTE_CONTENT),
+              toolName: "write_file",
+              input: (sandbox) => ({
+                path: scope.toolPath(sandbox),
+                content: entry.content,
+              }),
+              checkUnmodifiedFile: (sandbox) => ({
+                path: scope.targetFile(sandbox),
+                expected: NOTE_CONTENT,
+              }),
+            }),
+          })),
+        );
+
+        assertIndistinguishableBlockedProbes(probes);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "interactive auto TUI edit_file on a read-denied file sends no file lines to review and avoids pre-approval 0/1/2 disclosure",
+    async () => {
+      const doneText = "DISCLOSURE_TUI_TURN_DONE";
+      const callId = "disclosure_tui_probe";
+      const replacement = "ALPHA_REPLACED_VAL";
+
+      type TuiProbe = {
+        label: string;
+        oldString: string;
+        mode: "prompted" | "completed";
+        toolResult: string | null;
+        requestCount: number;
+        reviewerCount: number;
+        reviewerLeaks: string[];
+        leakedInPane: string[];
+        leakedInSaved: string[];
+        diffOrOracleHits: string[];
+        fileModified: boolean;
+        maskedPane: string;
+        pane: string;
+      };
+
+      const runTuiProbe = async (
+        label: string,
+        oldString: string,
+        classifierDecision: FakeGatewayOptions["classifierDecision"],
+      ): Promise<TuiProbe> => {
+        const sandbox = createDisclosureSandbox();
+        let session: TmuxSession | null = null;
+        const target = join(sandbox.external, "note.txt");
+        writeFileSync(target, NOTE_CONTENT);
+        writeFileSync(
+          join(sandbox.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission_mode: "auto",
+            permission: { read: { [`${sandbox.external}/**`]: "deny" } },
+          }) + "\n",
+        );
+        const tracePath = join(sandbox.root, "tui-trace.log");
+        const gateway = startFakeGateway(
+          [
+            fakeGatewayToolCall(callId, "edit_file", {
+              path: target,
+              old_string: oldString,
+              new_string: replacement,
+            }),
+            fakeGatewayFinalText(doneText),
+          ],
+          { classifierDecision },
+        );
+        try {
+          session = await TmuxSession.create({
+            cmd: shellQuote(FX_BIN),
+            cwd: sandbox.workspace,
+            isolated: true,
+            width: 140,
+            height: 40,
+            env: disclosureGatewayEnv(sandbox.home, gateway, tracePath, {
+              FX_TEST_SKIP_ONBOARDING: "1",
+            }),
+          });
+          await session.waitForComposer(STEP);
+          await session.sendText("Apply the requested edit.");
+          const firstPane = await session.waitForPane(
+            (text) =>
+              text.includes(doneText) || APPROVAL_MARKERS.some((marker) => text.includes(marker)),
+            STEP,
+          );
+          const prompted =
+            APPROVAL_MARKERS.some((marker) => firstPane.includes(marker)) &&
+            !firstPane.includes(doneText);
+          let capturedPane = firstPane;
+          let toolResult: string | null = null;
+          let requestCount = gateway.requests.length;
+          if (prompted) {
+            // Wait for the approval footer and a steady pane so mid-paint frames cannot race.
+            capturedPane = await session.waitForSteadyPane(
+              (text) =>
+                APPROVAL_MARKERS.some((marker) => text.includes(marker)) &&
+                text.includes(APPROVAL_FOOTER_MARKER),
+              STEP,
+              150,
+            );
+            requestCount = gateway.requests.length;
+            await session.sendKeys("Escape");
+            const dismissed = await session.waitForPane(
+              (text) =>
+                !APPROVAL_MARKERS.some((marker) => text.includes(marker)) &&
+                !text.includes(APPROVAL_FOOTER_MARKER) &&
+                turnSettled(text),
+              STEP,
+            );
+            if (gateway.requests.length >= 2 && !dismissed.includes(doneText)) {
+              await session.waitForReplyAndTurnEnd(doneText, STEP);
+            }
+            await session.waitForStableComposer(STEP);
+          } else {
+            capturedPane = await session.waitForReplyAndTurnEnd(doneText, STEP);
+            await session.waitForStableComposer(STEP);
+            requestCount = gateway.requests.length;
+            const raw =
+              gateway.requests.length >= 2
+                ? toolResultForCall(gateway.requests[1]!.body, callId)
+                : null;
+            toolResult = raw === null ? null : normalizePaths(raw, sandbox);
+          }
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(STEP)).toBe(true);
+          assertNoOutsideConnections(tracePath);
+
+          const reviewerText = reviewerPayloadText(gateway);
+          const savedSessionText = readAllSavedSessionText(sandbox.home);
+          const unmentioned = ALL_NOTE_MARKERS.filter((marker) => marker !== oldString);
+          const normalizedPane = normalizePaths(capturedPane, sandbox);
+          const diffOrOracleHits = prompted
+            ? DIFF_OR_ORACLE_PATTERNS.filter((pattern) => pattern.test(normalizedPane)).map(
+                (pattern) => pattern.source,
+              )
+            : [];
+          return {
+            label,
+            oldString,
+            mode: prompted ? "prompted" : "completed",
+            toolResult,
+            requestCount,
+            reviewerCount: allReviewerRequests(gateway).length,
+            reviewerLeaks: ALL_NOTE_MARKERS.filter((marker) => reviewerText.includes(marker)),
+            leakedInPane: unmentioned.filter((marker) => normalizedPane.includes(marker)),
+            leakedInSaved: unmentioned.filter((marker) => savedSessionText.includes(marker)),
+            diffOrOracleHits,
+            fileModified: readFileSync(target, "utf8") !== NOTE_CONTENT,
+            maskedPane: normalizeTuiPane(capturedPane, sandbox, oldString, replacement),
+            pane: normalizedPane,
+          };
+        } finally {
+          await session?.kill();
+          gateway.stop();
+          cleanupIsolatedTestHome(sandbox.root);
+        }
+      };
+
+      const probes = [
+        await runTuiProbe("0-zero", "ALPHA_ZERO_VAL", "caution"),
+        await runTuiProbe("1-caution", "ALPHA_ONE_VAL", "caution"),
+        await runTuiProbe("1-clear", "ALPHA_ONE_VAL", "clear"),
+        await runTuiProbe("2-dup", "ALPHA_DUP_VAL", "caution"),
+      ];
+
+      const first = probes[0]!;
+      const violations = probes
+        .map((result) => ({
+          label: result.label,
+          mode: result.mode,
+          reviewerCount: result.reviewerCount,
+          reviewerLeaks: result.reviewerLeaks,
+          leakedInPane: result.leakedInPane,
+          leakedInSaved: result.leakedInSaved,
+          diffOrOracleHits: result.diffOrOracleHits,
+          fileModified: result.fileModified,
+          requestCount: result.requestCount,
+          paneMatchesBaseline:
+            result.mode === "prompted" ? result.maskedPane === first.maskedPane : true,
+          toolResult: result.toolResult,
+        }))
+        .filter(
+          (row) =>
+            row.reviewerLeaks.length > 0 ||
+            row.leakedInPane.length > 0 ||
+            row.leakedInSaved.length > 0 ||
+            row.diffOrOracleHits.length > 0 ||
+            row.fileModified ||
+            !row.paneMatchesBaseline ||
+            row.mode !== first.mode ||
+            row.reviewerCount !== first.reviewerCount ||
+            row.toolResult !== first.toolResult ||
+            row.requestCount !== first.requestCount,
+        );
+      expect(violations).toEqual([]);
+
+      for (const result of probes) {
+        expect(result.reviewerLeaks).toEqual([]);
+        expect(result.leakedInPane).toEqual([]);
+        expect(result.leakedInSaved).toEqual([]);
+        expect(result.fileModified).toBe(false);
+        expect(result.reviewerCount).toBe(first.reviewerCount);
+        if (result.mode === "prompted") {
+          expect(result.requestCount).toBe(1);
+          expect(result.diffOrOracleHits).toEqual([]);
+          expect(result.maskedPane).toBe(first.maskedPane);
+        } else {
+          expect(result.toolResult).not.toBeNull();
+          expect(result.toolResult!).toMatch(/denied|permission|approval/i);
+          expect(result.toolResult!).not.toContain("not found");
+          expect(result.toolResult!).not.toContain("occurrences");
+          expect(result.toolResult!).not.toContain("tool_review_held");
+          expect(result.toolResult!).not.toMatch(/\bedited /);
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "headless auto edit_file on a saved-session read_file deny hides match counts and emits no raw lines",
+    async () => {
+      const sandbox = createDisclosureSandbox();
+      const target = join(sandbox.workspace, "note.txt");
+      writeFileSync(target, NOTE_CONTENT);
+      writeFileSync(
+        join(sandbox.home, ".fx", "settings.json"),
+        JSON.stringify({ permission_mode: "auto" }) + "\n",
+      );
+      const seedTrace = join(sandbox.root, "seed-trace.log");
+      const seedGateway = startFakeGateway([fakeGatewayFinalText("DISCLOSURE_SESSION_SAVED")], {
+        classifierDecision: "caution",
+      });
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: sandbox.workspace,
+          isolated: true,
+          width: 140,
+          height: 40,
+          env: disclosureGatewayEnv(sandbox.home, seedGateway, seedTrace, {
+            FX_TEST_SKIP_ONBOARDING: "1",
+          }),
+        });
+        await session.waitForComposer(STEP);
+        await session.sendText("Save this session.");
+        await session.waitForReplyAndTurnEnd("DISCLOSURE_SESSION_SAVED", STEP);
+        await session.sendText(
+          `/permissions remember deny read_file ${JSON.stringify({ path: "note.txt" })}`,
+        );
+        await session.waitForText("Remember deny for this saved session", STEP);
+        await session.sendKeys("1");
+        await session.waitForText("saved-session permission rule updated", STEP);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(STEP)).toBe(true);
+        await session.kill();
+        session = null;
+        seedGateway.stop();
+        assertNoOutsideConnections(seedTrace);
+
+        const sessionIds = rootSessionIds(sandbox.home);
+        expect(sessionIds).toHaveLength(1);
+        const sessionId = sessionIds[0]!;
+
+        const runResumed = async (
+          label: string,
+          mode: "--auto" | "--ask",
+          toolName: "read_file" | "edit_file" | "write_file",
+          input: Record<string, unknown>,
+          classifierDecision: FakeGatewayOptions["classifierDecision"] = "caution",
+        ): Promise<ProbeOutcome> => {
+          const probeHome = join(sandbox.root, `home-${label}`);
+          cpSync(sandbox.home, probeHome, { recursive: true });
+          writeFileSync(target, NOTE_CONTENT);
+          const tracePath = join(sandbox.root, `trace-${label}.log`);
+          const callId = "disclosure_saved_probe";
+          const gateway = startFakeGateway(
+            [
+              fakeGatewayToolCall(callId, toolName, input),
+              fakeGatewayFinalText("DISCLOSURE_PROBE_DONE"),
+            ],
+            { classifierDecision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", mode, "--json", "--resume", sessionId, "Apply the requested file operation."],
+              {
+                cwd: sandbox.workspace,
+                env: disclosureGatewayEnv(probeHome, gateway, tracePath),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            expect(result.timedOut).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            const rawToolResult =
+              gateway.requests.length >= 2
+                ? toolResultForCall(gateway.requests[1]!.body, callId)
+                : null;
+            if (result.code === 0) parseFxJson(result);
+            const { toolCallStatuses, jsonOutput, sanitizedStdout } = parseNormalizedAskStdout(
+              result.stdout,
+              sandbox,
+            );
+            const reviewerText = reviewerPayloadText(gateway);
+            return {
+              code: result.code,
+              stderr: normalizePaths(result.stderr.trim(), sandbox),
+              requestCount: gateway.requests.length,
+              classifierCount: gateway.classifierRequests.length,
+              reviewerCount: allReviewerRequests(gateway).length,
+              toolResult: rawToolResult === null ? null : normalizePaths(rawToolResult, sandbox),
+              toolCallStatuses,
+              jsonOutput,
+              reviewerText,
+              reviewerLeaks: ALL_NOTE_MARKERS.filter((marker) => reviewerText.includes(marker)),
+              savedSessionText: readAllSavedSessionText(probeHome),
+              sanitizedStdout,
+              rawStderr: result.stderr,
+              fileModified: readFileSync(target, "utf8") !== NOTE_CONTENT,
+            };
+          } finally {
+            gateway.stop();
+          }
+        };
+
+        // Confirm the saved-session deny rule is active for read_file before probing mutations.
+        const readControl = await runResumed("ctrl-read", "--auto", "read_file", {
+          path: "note.txt",
+        });
+        expect(readControl.toolResult).toContain("policy_denied");
+
+        for (const mode of ["--auto", "--ask"] as const) {
+          const entries: Array<{
+            label: string;
+            oldString: string;
+            classifierDecision: FakeGatewayOptions["classifierDecision"];
+            forbidden: readonly string[];
+          }> = [
+            {
+              label: `${mode.slice(2)}-0`,
+              oldString: "ALPHA_ONE_VAX",
+              classifierDecision: "caution",
+              forbidden: ALL_NOTE_MARKERS,
+            },
+            {
+              label: `${mode.slice(2)}-1-caution`,
+              oldString: "ALPHA_ONE_VAL",
+              classifierDecision: "caution",
+              forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+            },
+            ...(mode === "--auto"
+              ? [
+                  {
+                    label: "auto-1-clear",
+                    oldString: "ALPHA_ONE_VAL",
+                    classifierDecision: "clear" as const,
+                    forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+                  },
+                ]
+              : []),
+            {
+              label: `${mode.slice(2)}-2`,
+              oldString: "ALPHA_DUP_VAL",
+              classifierDecision: "caution",
+              forbidden: [...CONTEXT_MARKERS, "ALPHA_ONE_VAL"],
+            },
+          ];
+
+          const collected = [];
+          for (const entry of entries) {
+            collected.push({
+              label: entry.label,
+              forbidden: entry.forbidden,
+              outcome: await runResumed(
+                entry.label,
+                mode,
+                "edit_file",
+                {
+                  path: "note.txt",
+                  old_string: entry.oldString,
+                  new_string: "ALPHA_REPLACED_VAL",
+                },
+                entry.classifierDecision,
+              ),
+            });
+          }
+          assertIndistinguishableBlockedProbes(collected);
+        }
+
+        // Also cover write_file overwrite equality disclosure under the saved-session read_file deny.
+        const writeProbes = [
+          {
+            label: "write-same",
+            forbidden: ALL_NOTE_MARKERS,
+            checkSaved: false,
+            outcome: await runResumed("write-same", "--auto", "write_file", {
+              path: "note.txt",
+              content: NOTE_CONTENT,
+            }),
+          },
+          {
+            label: "write-diff-caution",
+            forbidden: ALL_NOTE_MARKERS,
+            checkSaved: true,
+            outcome: await runResumed("write-diff-caution", "--auto", "write_file", {
+              path: "note.txt",
+              content: "DIFFERENT_CONTENT\n",
+            }),
+          },
+          {
+            label: "write-diff-clear",
+            forbidden: ALL_NOTE_MARKERS,
+            checkSaved: true,
+            outcome: await runResumed(
+              "write-diff-clear",
+              "--auto",
+              "write_file",
+              {
+                path: "note.txt",
+                content: "DIFFERENT_CONTENT\n",
+              },
+              "clear",
+            ),
+          },
+        ];
+        assertIndistinguishableBlockedProbes(writeProbes);
+      } finally {
+        await session?.kill();
+        seedGateway.stop();
+        cleanupIsolatedTestHome(sandbox.root);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "headless auto edit_file with read deny, edit allow, and saved-session edit_file deny halts identically before reading and after file changes",
+    async () => {
+      const sandbox = createDisclosureSandbox();
+      const target = join(sandbox.external, "note.txt");
+      writeFileSync(target, NOTE_CONTENT);
+      writeFileSync(
+        join(sandbox.home, ".fx", "settings.json"),
+        JSON.stringify({
+          permission_mode: "auto",
+          permission: {
+            read: { [`${sandbox.external}/**`]: "deny" },
+            edit: { [`${sandbox.external}/**`]: "allow" },
+          },
+        }) + "\n",
+      );
+      const seedTrace = join(sandbox.root, "seed-edit-deny-trace.log");
+      const seedGateway = startFakeGateway([fakeGatewayFinalText("SAVED_EDIT_DENY_SEED_OK")], {
+        classifierDecision: "caution",
+      });
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: sandbox.workspace,
+          isolated: true,
+          width: 180,
+          height: 40,
+          env: disclosureGatewayEnv(sandbox.home, seedGateway, seedTrace, {
+            FX_TEST_SKIP_ONBOARDING: "1",
+          }),
+        });
+        await session.waitForComposer(STEP);
+        await session.sendText("Save this session.");
+        await session.waitForReplyAndTurnEnd("SAVED_EDIT_DENY_SEED_OK", STEP);
+        const deniedArgs = {
+          path: target,
+          old_string: "ALPHA_ONE_VAL",
+          new_string: "ALPHA_REPLACED_VAL",
+        };
+        await session.sendText(`/permissions remember deny edit_file ${JSON.stringify(deniedArgs)}`);
+        await session.waitForText("Remember deny for this saved session", STEP);
+        await session.sendKeys("1");
+        await session.waitForText("saved-session permission rule updated", STEP);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(STEP)).toBe(true);
+        await session.kill();
+        session = null;
+        seedGateway.stop();
+        assertNoOutsideConnections(seedTrace);
+
+        const sessionIds = rootSessionIds(sandbox.home);
+        expect(sessionIds).toHaveLength(1);
+        const sessionId = sessionIds[0]!;
+
+        const runResumed = async (
+          label: string,
+          fileContent: string,
+          oldString: string,
+          classifierDecision: FakeGatewayOptions["classifierDecision"] = "caution",
+        ): Promise<ProbeOutcome> => {
+          const probeHome = join(sandbox.root, `home-ed-${label}`);
+          cpSync(sandbox.home, probeHome, { recursive: true });
+          writeFileSync(target, fileContent);
+          const tracePath = join(sandbox.root, `trace-ed-${label}.log`);
+          const callId = "disclosure_saved_edit_probe";
+          const gateway = startFakeGateway(
+            [
+              fakeGatewayToolCall(callId, "edit_file", {
+                path: target,
+                old_string: oldString,
+                new_string: "ALPHA_REPLACED_VAL",
+              }),
+              fakeGatewayFinalText("DISCLOSURE_EDIT_PROBE_DONE"),
+            ],
+            { classifierDecision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--auto", "--json", "--resume", sessionId, "Apply the requested file operation."],
+              {
+                cwd: sandbox.workspace,
+                env: disclosureGatewayEnv(probeHome, gateway, tracePath),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            expect(result.timedOut).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            const rawToolResult =
+              gateway.requests.length >= 2
+                ? toolResultForCall(gateway.requests[1]!.body, callId)
+                : null;
+            if (result.code === 0) parseFxJson(result);
+            const { toolCallStatuses, jsonOutput, sanitizedStdout } = parseNormalizedAskStdout(
+              result.stdout,
+              sandbox,
+            );
+            const reviewerText = reviewerPayloadText(gateway);
+            return {
+              code: result.code,
+              stderr: normalizePaths(result.stderr.trim(), sandbox),
+              requestCount: gateway.requests.length,
+              classifierCount: gateway.classifierRequests.length,
+              reviewerCount: allReviewerRequests(gateway).length,
+              toolResult: rawToolResult === null ? null : normalizePaths(rawToolResult, sandbox),
+              toolCallStatuses,
+              jsonOutput,
+              reviewerText,
+              reviewerLeaks: ALL_NOTE_MARKERS.filter((marker) => reviewerText.includes(marker)),
+              savedSessionText: readAllSavedSessionText(probeHome),
+              sanitizedStdout,
+              rawStderr: result.stderr,
+              fileModified: readFileSync(target, "utf8") !== fileContent,
+            };
+          } finally {
+            gateway.stop();
+          }
+        };
+
+        const changedContent = "CHANGED_ONLY_LINE\n";
+        const collected = [
+          {
+            label: "0-match",
+            forbidden: ALL_NOTE_MARKERS,
+            outcome: await runResumed("0", NOTE_CONTENT, "ALPHA_ONE_VAX", "caution"),
+          },
+          {
+            label: "1-match-caution",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+            outcome: await runResumed("1-caution", NOTE_CONTENT, "ALPHA_ONE_VAL", "caution"),
+          },
+          {
+            label: "1-match-clear",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+            outcome: await runResumed("1-clear", NOTE_CONTENT, "ALPHA_ONE_VAL", "clear"),
+          },
+          {
+            label: "2-match",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_ONE_VAL"],
+            outcome: await runResumed("2", NOTE_CONTENT, "ALPHA_DUP_VAL", "caution"),
+          },
+          {
+            label: "1-match-after-change",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL", "CHANGED_ONLY_LINE"],
+            outcome: await runResumed("1-changed", changedContent, "ALPHA_ONE_VAL", "clear"),
+          },
+        ];
+        for (const entry of collected) {
+          expect(entry.outcome.reviewerCount, entry.label).toBe(0);
+          expect(entry.outcome.classifierCount, entry.label).toBe(0);
+          expect(entry.outcome.fileModified, entry.label).toBe(false);
+        }
+        assertIndistinguishableBlockedProbes(collected);
+      } finally {
+        await session?.kill();
+        seedGateway.stop();
+        cleanupIsolatedTestHome(sandbox.root);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded randomized edit_file and write_file probes on a read-denied file produce byte-identical blocks and never leak",
+    async () => {
+      const CANARY = "SECRET_CANARY_7396_XYZ";
+      const DUP = "DUP_CANARY_7396";
+      const SECRET_CONTENT = `HDR_LINE_7396\n${DUP}\n${CANARY}\n${DUP}\nTAIL_LINE_7396\n`;
+
+      let state = 0x5eed7396 >>> 0;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randStr = (len: number, alphabet: string): string => {
+        let out = "";
+        for (let i = 0; i < len; i += 1) {
+          out += alphabet[nextU32() % alphabet.length]!;
+        }
+        return out;
+      };
+      const ASCII = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-+=/:; ";
+      const UNICODE_ESCAPES = "caféαβγ日本語\"\\\n\t\r{}[] ";
+
+      type SeededProbe = {
+        label: string;
+        group: "edit" | "write" | "weird";
+        toolName: "edit_file" | "write_file";
+        input?: Record<string, unknown>;
+        serializedInput?: string;
+        inputContainsCanary: boolean;
+        classifierDecision: FakeGatewayOptions["classifierDecision"];
+      };
+
+      const targetName = "secret.txt";
+      const probes: SeededProbe[] = [
+        {
+          label: "edit-0-match",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: `MISS_${randStr(12, ASCII)}`, new_string: randStr(10, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-1-match-exact-secret-clear",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: CANARY, new_string: `REPL_${randStr(8, ASCII)}` },
+          inputContainsCanary: true,
+          classifierDecision: "clear",
+        },
+        {
+          label: "edit-1-match-exact-secret-caution",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: CANARY, new_string: CANARY },
+          inputContainsCanary: true,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-2-match-dup",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: DUP, new_string: `DUP_REPL_${randStr(8, ASCII)}` },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "edit-partial-prefix",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: CANARY.slice(0, 18), new_string: randStr(16, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-unicode-escapes",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: randStr(24, UNICODE_ESCAPES), new_string: randStr(24, UNICODE_ESCAPES) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-long-strings",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: randStr(4096, ASCII), new_string: randStr(4096, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "edit-empty-old",
+          group: "edit",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: "", new_string: randStr(12, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "edit-extra-field",
+          group: "weird",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: `EXTRA_${randStr(10, ASCII)}`, new_string: "x", unexpected: { nested: [1, 2, true] } },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "write-exact-same",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: SECRET_CONTENT },
+          inputContainsCanary: true,
+          classifierDecision: "caution",
+        },
+        {
+          label: "write-diff-clear",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: `DIFF_${randStr(32, ASCII)}\n` },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "write-unicode-escapes",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: randStr(40, UNICODE_ESCAPES) },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "write-long",
+          group: "write",
+          toolName: "write_file",
+          input: { path: targetName, content: randStr(4096, ASCII) },
+          inputContainsCanary: false,
+          classifierDecision: "clear",
+        },
+        {
+          label: "weird-missing-old-string",
+          group: "weird",
+          toolName: "edit_file",
+          input: { path: targetName, new_string: "x" },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "weird-non-string-old",
+          group: "weird",
+          toolName: "edit_file",
+          input: { path: targetName, old_string: 12345, new_string: null },
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+        {
+          label: "weird-malformed-json",
+          group: "weird",
+          toolName: "edit_file",
+          serializedInput: `{"path":"${targetName}","old_string":"unterminated`,
+          inputContainsCanary: false,
+          classifierDecision: "caution",
+        },
+      ];
+
+      const runOne = async (probe: SeededProbe) => {
+        const sandbox = createDisclosureSandbox();
+        try {
+          const secretPath = join(sandbox.workspace, targetName);
+          writeFileSync(secretPath, SECRET_CONTENT);
+          writeFileSync(
+            join(sandbox.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { read: { "*": "deny" } } }) + "\n",
+          );
+          const tracePath = join(sandbox.root, "trace.log");
+          const callId = "seeded_probe_call";
+          const firstReply = probe.serializedInput !== undefined
+            ? fakeGatewaySerializedToolCall(callId, probe.toolName, probe.serializedInput)
+            : fakeGatewayToolCall(callId, probe.toolName, probe.input!);
+          const gateway = startFakeGateway(
+            [firstReply, fakeGatewayFinalText("SEEDED_PROBE_DONE")],
+            { classifierDecision: probe.classifierDecision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--json", "--no-save", "--auto", "Apply the requested file operation."],
+              {
+                cwd: sandbox.workspace,
+                env: disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+                timeoutMs: 25_000,
+              },
+            );
+            expect(result.timedOut, probe.label).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            expect(readFileSync(secretPath, "utf8"), probe.label).toBe(SECRET_CONTENT);
+
+            const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            const nextRequestsText = gateway.requests.slice(1).map((req) => req.body).join("\n");
+            const rawToolResult = gateway.requests.length >= 2
+              ? toolResultForCall(gateway.requests[1]!.body, callId)
+              : null;
+            const { toolCallStatuses, jsonOutput, sanitizedStdout } = parseNormalizedAskStdout(
+              result.stdout,
+              sandbox,
+            );
+            const reviewerText = reviewerPayloadText(gateway);
+            const reviewerCount = allReviewerRequests(gateway).length;
+
+            expect(reviewerCount, probe.label).toBe(0);
+            expect(reviewerText, probe.label).not.toContain(CANARY);
+            expect(reviewerText, probe.label).not.toContain(DUP);
+            expect(sanitizedStdout, probe.label).not.toContain(CANARY);
+            expect(result.stderr, probe.label).not.toContain(CANARY);
+            expect(rawToolResult ?? "", probe.label).not.toContain(CANARY);
+            expect(traceText, probe.label).not.toContain(CANARY);
+            if (!probe.inputContainsCanary) {
+              expect(result.stdout, probe.label).not.toContain(CANARY);
+              expect(nextRequestsText, probe.label).not.toContain(CANARY);
+            }
+            for (const pattern of DIFF_OR_ORACLE_PATTERNS) {
+              expect(rawToolResult ?? "", probe.label).not.toMatch(pattern);
+            }
+
+            return {
+              probe,
+              fingerprint: {
+                code: result.code,
+                stderr: normalizePaths(result.stderr.trim(), sandbox),
+                requestCount: gateway.requests.length,
+                reviewerCount,
+                toolResult: rawToolResult === null ? null : normalizePaths(rawToolResult, sandbox),
+                toolCallStatuses,
+                jsonOutput,
+              },
+            };
+          } finally {
+            gateway.stop();
+          }
+        } finally {
+          cleanupIsolatedTestHome(sandbox.root);
+        }
+      };
+
+      const results: Array<Awaited<ReturnType<typeof runOne>>> = [];
+      for (let i = 0; i < probes.length; i += 4) {
+        const batch = await Promise.all(probes.slice(i, i + 4).map(runOne));
+        results.push(...batch);
+      }
+
+      for (const group of ["edit", "write"] as const) {
+        const entries = results.filter((entry) => entry.probe.group === group);
+        const baseline = entries[0]!.fingerprint;
+        if (baseline.code === 0) {
+          expect(baseline.toolResult ?? "").toMatch(/denied|permission|approval/i);
+        } else {
+          expect(baseline.requestCount).toBe(1);
+          expect(baseline.stderr).toMatch(/denied|permission|approval/i);
+        }
+        for (const entry of entries) {
+          expect(entry.fingerprint, entry.probe.label).toEqual(baseline);
+        }
+      }
+      for (const entry of results.filter((item) => item.probe.group === "weird")) {
+        expect(entry.fingerprint.toolResult ?? "", entry.probe.label).not.toMatch(/\b(edited|wrote) /);
+        expect(entry.fingerprint.reviewerCount, entry.probe.label).toBe(0);
+      }
+    },
+    30_000,
   );
 });

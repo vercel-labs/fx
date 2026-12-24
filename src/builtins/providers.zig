@@ -41,6 +41,7 @@ pub const native = provider_set.Set{
     },
     .google = .{
         .capabilities = google_gemini.bundle_capabilities,
+        .fallback_model_capabilities_fn = google_gemini_models.unlistedCapabilities,
         .presentation = provider_catalog.find(.google),
         .title_model = google_gemini_models.title_model,
         .agent_stream = google_gemini.agent_stream_provider,
