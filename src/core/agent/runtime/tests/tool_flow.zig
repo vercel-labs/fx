@@ -8761,6 +8761,90 @@ test "parallel availability fallback records the rejected call once" {
     try std.testing.expectEqualStrings("web_search", deps.rejected_names.items[0]);
 }
 
+test "identical failure escalation: serial validation failures stay plain while availability failures escalate" {
+    const alloc = std.testing.allocator;
+    const expected_validation = "web_fetch arguments failed registered-tool validation";
+    const expected_suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const v1 = [_]ToolCall{toolCall("v1", "web_fetch", "{\"url\":1}")};
+    const v2 = [_]ToolCall{toolCall("v2", "web_fetch", "{\"url\":1}")};
+    const a1 = [_]ToolCall{toolCall("a1", "web_search", "{\"query\":\"q\"}")};
+    const a2 = [_]ToolCall{toolCall("a2", "web_search", "{\"query\":\"q\"}")};
+    for ([_]bool{ false, true }) |context_enabled| {
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &v1 },
+            .{ .tool_calls = &v2 },
+            .{ .tool_calls = &a1 },
+            .{ .tool_calls = &a2 },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = EmptyApplicableContext.registry;
+        hooks.validation_failure_names = &.{"web_fetch"};
+        hooks.availability_failure_names = &.{"web_search"};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqualStrings(expected_validation, savedResultFor(&hooks, "v1").?.output);
+        try std.testing.expectEqualStrings(expected_validation, savedResultFor(&hooks, "v2").?.output);
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, savedResultFor(&hooks, "a1").?.output);
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message ++ expected_suffix, savedResultFor(&hooks, "a2").?.output);
+    }
+}
+
+test "identical failure escalation: parallel validation failures stay plain while availability failures escalate" {
+    const alloc = std.testing.allocator;
+    const expected_validation = "web_fetch arguments failed registered-tool validation";
+    const expected_suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
+    const step1 = [_]ToolCall{
+        toolCall("ok_1", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("val_1", "web_fetch", "{\"url\":1}"),
+        toolCall("avail_1", "web_search", "{\"query\":\"q\"}"),
+    };
+    const step2 = [_]ToolCall{
+        toolCall("ok_2", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("val_2", "web_fetch", "{\"url\":1}"),
+        toolCall("avail_2", "web_search", "{\"query\":\"q\"}"),
+    };
+    const step3 = [_]ToolCall{
+        toolCall("ok_3", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("val_3", "web_fetch", "{\"url\":1}"),
+    };
+    for ([_]bool{ false, true }) |context_enabled| {
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &step1 },
+            .{ .tool_calls = &step2 },
+            .{ .tool_calls = &step3 },
+            .{ .content = "Done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        try std.testing.expectEqual(@as(usize, 3), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &step1));
+        try std.testing.expectEqual(@as(usize, 2), runtime_parallel_execution.parallelReadOnlyPrefixLen(hooks.tool_registry, &step3));
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = EmptyApplicableContext.registry;
+        hooks.validation_failure_names = &.{"web_fetch"};
+        hooks.availability_failure_names = &.{"web_search"};
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 3), hooks.executed_names.items.len);
+        for (hooks.executed_names.items) |name| try std.testing.expectEqualStrings("read_file", name);
+        for ([_][]const u8{ "val_1", "val_2", "val_3" }) |id| {
+            try std.testing.expectEqualStrings(expected_validation, savedResultFor(&hooks, id).?.output);
+        }
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, savedResultFor(&hooks, "avail_1").?.output);
+        try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message ++ expected_suffix, savedResultFor(&hooks, "avail_2").?.output);
+    }
+}
+
 test "processQueuedPrompt interrupted active call preserves prior completed execution" {
     const alloc = std.testing.allocator;
     const completed_calls = [_]ToolCall{
@@ -9205,6 +9289,7 @@ test "parallel result assembly emits context notices in call order" {
         &precomputed,
         &.{ null, null },
         &attempts,
+        &.{ false, false },
         &.{ false, false },
         &.{ false, false },
         1,

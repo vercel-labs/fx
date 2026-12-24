@@ -2345,10 +2345,9 @@ fn restoreExecutionResultBodies(
     for (execution.tool_steps) |*step| for (step.tool_results) |*result| {
         const handle = result.output_handle orelse continue;
         if (!result.truncated and result.output.len == result.stored_output_bytes) continue;
-        const body = if (result.truncated) blk: {
-            const split = result_store.splitRestoredEscalation(result.status, result.preview orelse "", result.output_bytes, result.stored_output_bytes);
-            break :blk try result_store.formatRestoredStoredResult(alloc, handle, split.body, result.stored_output_bytes, split.suffix);
-        } else blk: {
+        const body = if (result.truncated)
+            try result_store.formatStoredResultOutput(alloc, handle, result.preview orelse "", result.stored_output_bytes)
+        else blk: {
             if (capability.* == null) {
                 const path = try io_mod.dirRealpathAlloc(alloc, dir.dir, ".");
                 defer alloc.free(path);
@@ -2901,57 +2900,4 @@ test "isConversationMetadata scans the full JSON document and uses last schema_v
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":{\"nested\":4}}"));
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"broken\":"));
     try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4} junk"));
-}
-
-test "identical failure escalation: v1 truncated restore uses spoof-safe suffix formatting" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var verified = io_mod.VerifiedDir{ .dir = tmp.dir };
-    var capability: ?session_child_store.SessionChildCapability = null;
-    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
-    const preview = "head" ++ suffix;
-    const out0 = try alloc.dupe(u8, "");
-    const out1 = alloc.dupe(u8, "") catch |err| {
-        alloc.free(out0);
-        return err;
-    };
-    var results = [_]types.PersistedToolResult{
-        .{
-            .tool_call_id = @constCast("v1-esc"),
-            .tool_name = @constCast("edit_file"),
-            .status = .failure,
-            .output = out0,
-            .output_handle = @constCast("result-v1.txt"),
-            .preview = @constCast(preview),
-            .output_bytes = 5000 + suffix.len,
-            .stored_output_bytes = 5000,
-            .truncated = true,
-        },
-        .{
-            .tool_call_id = @constCast("v1-spoof"),
-            .tool_name = @constCast("edit_file"),
-            .status = .failure,
-            .output = out1,
-            .output_handle = @constCast("result-v1.txt"),
-            .preview = @constCast(preview),
-            .output_bytes = 5000,
-            .stored_output_bytes = 5000,
-            .truncated = true,
-        },
-    };
-    defer for (results) |r| alloc.free(r.output);
-    var steps = [_]types.ToolExecutionStep{.{ .tool_results = &results }};
-    var execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try restoreExecutionResultBodies(alloc, &verified, &capability, &execution);
-
-    const base_wrap = try result_store.formatStoredResultOutput(alloc, "result-v1.txt", "head", 5000);
-    defer alloc.free(base_wrap);
-    const expected_esc = try std.mem.concat(alloc, u8, &.{ base_wrap, suffix });
-    defer alloc.free(expected_esc);
-    try std.testing.expectEqualStrings(expected_esc, results[0].output);
-
-    const expected_spoof = try result_store.formatStoredResultOutput(alloc, "result-v1.txt", preview, 5000);
-    defer alloc.free(expected_spoof);
-    try std.testing.expectEqualStrings(expected_spoof, results[1].output);
 }

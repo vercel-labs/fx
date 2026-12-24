@@ -592,27 +592,6 @@ pub fn previewResult(alloc: Allocator, result_text: []const u8) Allocator.Error!
     return .{ .text = text, .bytes = result_text.len, .truncated = shown.cut != .none };
 }
 
-/// Appends an escalation suffix to an already-masked `ResultPreview`, keeping
-/// `text.len <= text_max_bytes` and preserving any trailing `secret_cut_marker`
-/// by trimming only the prefix before it. Caller owns the returned preview.
-pub fn appendEscalationSuffix(alloc: Allocator, preview: ResultPreview, suffix: []const u8) Allocator.Error!ResultPreview {
-    const bytes = preview.bytes +| suffix.len;
-    if (suffix.len == 0 or suffix.len > text_max_bytes) {
-        return .{ .text = try alloc.dupe(u8, preview.text), .bytes = bytes, .truncated = preview.truncated or suffix.len > 0 };
-    }
-    if (preview.text.len + suffix.len <= text_max_bytes) {
-        return .{ .text = try std.mem.concat(alloc, u8, &.{ preview.text, suffix }), .bytes = bytes, .truncated = preview.truncated };
-    }
-    const head_budget = text_max_bytes - suffix.len;
-    const marker_start: ?usize = if (preview.truncated and std.mem.endsWith(u8, preview.text, " more bytes]"))
-        std.mem.findLast(u8, preview.text, secret_cut_marker)
-    else
-        null;
-    const marker = if (marker_start) |at| if (preview.text.len - at <= head_budget) preview.text[at..] else "" else "";
-    const kept = text_utils.utf8PrefixByBytes(preview.text[0 .. preview.text.len - marker.len], head_budget - marker.len);
-    return .{ .text = try std.mem.concat(alloc, u8, &.{ kept, marker, suffix }), .bytes = bytes, .truncated = true };
-}
-
 /// When fx started and ended a call, in milliseconds since the Unix epoch.
 pub const CallTimes = struct {
     started_ms: i64,
@@ -1288,36 +1267,4 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
 
 test "every saved input of the ask_tool_call_json fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").ask_tool_call_json, fuzz_input_bytes);
-}
-
-test "identical failure escalation: appendEscalationSuffix enforces 4096-byte cap and preserves secret cut marker" {
-    const alloc = std.testing.allocator;
-    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
-    const short_p = try previewResult(alloc, "boom");
-    defer short_p.deinit(alloc);
-    const short_e = try appendEscalationSuffix(alloc, short_p, suffix);
-    defer short_e.deinit(alloc);
-    try std.testing.expectEqualStrings("boom" ++ suffix, short_e.text);
-    try std.testing.expectEqual(4 + suffix.len, short_e.bytes);
-    try std.testing.expect(!short_e.truncated);
-
-    const boundary_in = text_utils.repeat("a", 4000);
-    const boundary_p = try previewResult(alloc, boundary_in);
-    defer boundary_p.deinit(alloc);
-    const boundary_e = try appendEscalationSuffix(alloc, boundary_p, suffix);
-    defer boundary_e.deinit(alloc);
-    try std.testing.expectEqual(text_max_bytes, boundary_e.text.len);
-    try std.testing.expect(std.mem.endsWith(u8, boundary_e.text, suffix));
-    try std.testing.expectEqual(4000 + suffix.len, boundary_e.bytes);
-    try std.testing.expect(boundary_e.truncated);
-
-    const secret_in = text_utils.repeat("b", 4050) ++ "\napi_key: super-secret\n";
-    const secret_p = try previewResult(alloc, secret_in);
-    defer secret_p.deinit(alloc);
-    const secret_e = try appendEscalationSuffix(alloc, secret_p, suffix);
-    defer secret_e.deinit(alloc);
-    try std.testing.expect(secret_e.text.len <= text_max_bytes);
-    try std.testing.expect(std.mem.find(u8, secret_e.text, "super-secret") == null);
-    try std.testing.expect(std.mem.find(u8, secret_e.text, secret_cut_marker) != null);
-    try std.testing.expect(std.mem.endsWith(u8, secret_e.text, suffix));
 }

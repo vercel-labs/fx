@@ -541,7 +541,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) tooling_presentation.non_object_arguments_reason else tooling_presentation.malformed_arguments_reason },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -2092,19 +2092,15 @@ fn presentedToolResult(
     activity_kind: types.ToolActivityKind,
     safe_result: []const u8,
 ) Allocator.Error![]const u8 {
-    if (comptime !@import("build_options").builtin_tools) return safe_result;
     if (activity_kind != .command or !std.mem.eql(u8, call.name, "shell")) {
         return safe_result;
     }
-    const split = tool_result_errors.splitIdenticalFailureEscalation(safe_result);
-    const json_body = if (split) |s| s.body else safe_result;
     // The result parses in scratch, so the turn's arena, which frees nothing
     // until the turn ends, keeps only the delta.
     var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch.deinit();
-    const delta = try managed_execution.modelOutputDelta(scratch.allocator(), json_body) orelse
+    const delta = try managed_execution.modelOutputDelta(scratch.allocator(), safe_result) orelse
         return safe_result;
-    if (split) |s| return try std.mem.concat(arena, u8, &.{ delta, s.suffix });
     return try arena.dupe(u8, delta);
 }
 
@@ -2139,19 +2135,6 @@ test "shell command presentation projects output delta without changing other re
     try std.testing.expectEqualStrings(
         "unchanged",
         try presentedToolResult(arena, read_call, .read, "unchanged"),
-    );
-}
-
-test "identical failure escalation: presentedToolResult preserves suffix around modelOutputDelta" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const shell_call = ToolCall{ .id = "shell-esc", .name = "shell", .arguments_json = "{}" };
-    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
-    const escalated = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"boom\\n\"}" ++ suffix;
-    try std.testing.expectEqualStrings(
-        "boom\n" ++ suffix,
-        try presentedToolResult(arena, shell_call, .command, escalated),
     );
 }
 
@@ -2579,8 +2562,8 @@ fn failureStatusDetail(
     advertised_dynamic_tool_names: []const []const u8,
 ) !?[]const u8 {
     switch (call.argument_integrity) {
-        .malformed_json => return "invalid JSON arguments",
-        .non_object_json => return "non-object arguments",
+        .malformed_json => return tooling_presentation.malformed_arguments_reason,
+        .non_object_json => return tooling_presentation.non_object_arguments_reason,
         .valid => {},
     }
     if (result.status_detail) |detail| {

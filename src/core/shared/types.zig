@@ -1,6 +1,4 @@
 const std = @import("std");
-const inline_failure_fingerprint = @import("build_options").builtin_tools;
-const FailureFingerprint = if (inline_failure_fingerprint) ?[32]u8 else void;
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
@@ -1949,18 +1947,15 @@ pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
         std.mem.eql(u8, result.output, context_deferred_tool_result_output);
 }
 
-pub fn isDeferredToolOutput(output: []const u8) bool {
-    return std.mem.eql(u8, output, deferred_tool_result_output) or
-        std.mem.eql(u8, output, context_deferred_tool_result_output) or
-        std.mem.eql(u8, output, scoped_instructions_pending_tool_result_output) or
-        std.mem.eql(u8, output, target_changed_tool_result_output) or
-        std.mem.eql(u8, output, target_unavailable_tool_result_output) or
-        std.mem.eql(u8, output, file_mutation_target_changed_tool_result_output) or
-        std.mem.eql(u8, output, non_file_mutation_tool_result_output);
-}
-
 pub fn isDeferredToolResult(result: PersistedToolResult) bool {
-    return result.status == .failure and isDeferredToolOutput(result.output);
+    return result.status == .failure and
+        (std.mem.eql(u8, result.output, deferred_tool_result_output) or
+            std.mem.eql(u8, result.output, context_deferred_tool_result_output) or
+            std.mem.eql(u8, result.output, scoped_instructions_pending_tool_result_output) or
+            std.mem.eql(u8, result.output, target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, target_unavailable_tool_result_output) or
+            std.mem.eql(u8, result.output, file_mutation_target_changed_tool_result_output) or
+            std.mem.eql(u8, result.output, non_file_mutation_tool_result_output));
 }
 
 test "persisted deferred tool result classifier is exact" {
@@ -2117,19 +2112,6 @@ pub const ToolResultMemory = struct {
     /// Uncut sanitized JSON of an answered `ask_user_question` call; live memory
     /// only so the safety reviewer applies its own size rule independent of model truncation.
     user_answer_text: ?[]const u8 = null,
-    /// Live-only semantic digest of a failed execution for identical-failure
-    /// escalation; saved sessions never write it (R3.5). Omitted when
-    /// `builtin_tools` is false so `ToolResultMemory` templates stay unchanged
-    /// in `fx-core.wasm` (32-page initial memory cap).
-    failure_fingerprint: FailureFingerprint = if (inline_failure_fingerprint) null else {},
-
-    pub fn failureFingerprint(self: ToolResultMemory) ?[32]u8 {
-        return if (comptime inline_failure_fingerprint) self.failure_fingerprint else null;
-    }
-
-    pub fn clearFailureFingerprint(self: *ToolResultMemory) void {
-        if (comptime inline_failure_fingerprint) self.failure_fingerprint = null;
-    }
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -2758,7 +2740,6 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .command_placement = memory.command_placement,
         .display_output = display_output,
         .user_answer_text = user_answer_text,
-        .failure_fingerprint = memory.failure_fingerprint,
     };
 }
 

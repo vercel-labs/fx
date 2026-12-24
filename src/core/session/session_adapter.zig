@@ -4076,6 +4076,9 @@ pub const Session = struct {
         // Under the write lock, which `admit` reads it under: from here
         // on no end of a turn that did not complete lands, whatever the turn.
         self.closing = true;
+        // Best-effort flush before `_exit`, which skips `closeLocked`, so
+        // unsynced in-turn `set.usage` survives power loss (D126, R3.1).
+        defer if (self.turn_open) self.syncWritten() catch {};
         if (!self.turn_open or self.turn_stale or self.turn_closing_marked) return false;
         // The cancel's mark is no end of the turn, so `admit` lets it through.
         if (self.cancelAskedLocked()) {
@@ -5636,6 +5639,8 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
         kept.* = next.*;
+        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D126, R3.1).
+        if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
     /// `recordUsage` while `experimental.provider_usage` is off: the D92
@@ -5652,6 +5657,8 @@ pub const Session = struct {
         const value = try std.json.Stringify.valueAlloc(sa, total, .{});
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
+        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D126, R3.1).
+        if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
     /// The providers record the log's newest `set usage` holds, now owned
@@ -9577,7 +9584,7 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
         const handle = result.output_handle orelse continue;
         if (!result.truncated and result.output.len == result.stored_output_bytes) continue;
         const body = if (result.truncated)
-            try restoredTruncatedBody(src, alloc, handle, result.status, result.preview orelse "", result.output_bytes, result.stored_output_bytes, result.view_cap_bytes)
+            try restoredTruncatedBody(src, alloc, handle, result.preview orelse "", result.stored_output_bytes, result.view_cap_bytes)
         else
             (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -9602,17 +9609,14 @@ fn restoredTruncatedBody(
     src: Source,
     alloc: Allocator,
     handle: []const u8,
-    status: types.PersistedToolStatus,
     saved_preview: []const u8,
-    output_bytes: usize,
     stored_output_bytes: usize,
     view_cap_bytes: ?usize,
 ) ![]u8 {
-    const split = result_store.splitRestoredEscalation(status, saved_preview, output_bytes, stored_output_bytes);
-    const restore_cap = view_cap_bytes orelse return try result_store.formatRestoredStoredResult(alloc, handle, split.body, stored_output_bytes, split.suffix);
+    const restore_cap = view_cap_bytes orelse return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
     if (restore_cap > result_store.summary_preview_bytes and
         restore_cap <= result_store.stored_text_max_bytes and
-        stored_output_bytes > split.body.len and
+        stored_output_bytes > saved_preview.len and
         stored_output_bytes <= result_store.stored_text_max_bytes and
         artifact_digest.blobHash(handle) != null)
     {
@@ -9627,18 +9631,18 @@ fn restoredTruncatedBody(
             const preview_budget = result_store.storedPreviewBudget(handle, bytes.len, restore_cap);
             const rebuilt_preview = try result_store.previewHeadTailText(alloc, bytes, preview_budget);
             defer alloc.free(rebuilt_preview);
-            return try result_store.formatRestoredStoredResult(alloc, handle, rebuilt_preview, bytes.len, split.suffix);
+            return try result_store.formatStoredResultOutput(alloc, handle, rebuilt_preview, bytes.len);
         }
-        return try result_store.formatRestoredStoredResult(alloc, handle, split.body, stored_output_bytes, split.suffix);
+        return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
     }
     debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_skipped session={s} cap_bytes={d} stored_bytes={d} preview_bytes={d} has_blob_hash={} fallback=saved_preview", .{
         src.id,
         restore_cap,
         stored_output_bytes,
-        split.body.len,
+        saved_preview.len,
         artifact_digest.blobHash(handle) != null,
     });
-    return try result_store.formatRestoredStoredResult(alloc, handle, split.body, stored_output_bytes, split.suffix);
+    return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
 }
 
 /// A stored result's whole body, from the blob its handle names, or the
@@ -14778,6 +14782,61 @@ test "a child's turn that fx's close marked reads as stopped by fx, after the st
     const id = try closeForId(s);
     defer testing.allocator.free(id);
     try testing.expect(try t.store.childTurnStoppedByFx(id));
+}
+
+test "markClosing and closing usage writes flush unsynced in-turn usage (D126)" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const io = io_mod.getIo();
+    const syncedSeq = struct {
+        fn get(session: *Session, io_ctx: std.Io) u64 {
+            session.handle.inner.sync_mutex.lockUncancelable(io_ctx);
+            defer session.handle.inner.sync_mutex.unlock(io_ctx);
+            return session.handle.inner.synced_seq;
+        }
+    }.get;
+    const prev_provider_usage = experiments.on(.provider_usage);
+    defer experiments.forceForTest(.provider_usage, prev_provider_usage);
+
+    // `markClosing` flushes unsynced in-turn usage, and writes while `closing` sync too.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.beginTurn();
+        experiments.forceForTest(.provider_usage, true);
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 10 }, .source = .{ .provider = "gateway", .request_id = "r1" } });
+        const after_usage = s.last_seq;
+        try testing.expect(syncedSeq(s, io) < after_usage);
+        try testing.expect(s.markClosing());
+        try testing.expect(syncedSeq(s, io) >= after_usage);
+
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 5 }, .source = .{ .provider = "gateway", .request_id = "r2" } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+        experiments.forceForTest(.provider_usage, false);
+        try s.recordUsage(.{ .usage = .{ .output_tokens = 4 } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+    }
+
+    // Once `close_latch.marksBegan()` is set, `recordUsage` and `recordTotals` sync immediately.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        defer close_latch.resetForTest();
+        try s.beginTurn();
+        experiments.forceForTest(.provider_usage, false);
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 7 } });
+        try testing.expect(syncedSeq(s, io) < s.last_seq);
+        close_latch.beginMarks();
+        try s.recordUsage(.{ .usage = .{ .output_tokens = 3 } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+        experiments.forceForTest(.provider_usage, true);
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 2 }, .source = .{ .provider = "gateway", .request_id = "r3" } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+    }
 }
 
 test "a child's turn whose request a close saved clean reads as stopped by fx, also once a reopen ended it" {
@@ -28151,76 +28210,6 @@ test "a truncated v2 result rebuilds its exact live view on restore across 8 KiB
         const out = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
         try testing.expectEqualStrings(prepared.model_output, out);
     }
-}
-
-test "identical failure escalation: v2 truncated restore appends suffix outside wrapper only when byte count matches" {
-    const alloc = testing.allocator;
-    const suffix = "\n\nThis exact call has already failed 2 times this turn with the same arguments. Do not retry it unchanged.";
-    const body = "HEAD\n" ++ @import("../shared/text_utils.zig").repeat("z", 9000) ++ "\nTAIL";
-    var t: TestHome = undefined;
-    try t.init();
-    defer t.deinit();
-    var model = "m".*;
-    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
-    defer s.close();
-    try s.beginTurn();
-
-    const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-esc", "edit_file", body.len, body, 8 * 1024);
-    defer alloc.free(prepared.model_output);
-    defer alloc.free(@constCast(prepared.memory.output_handle.?));
-    defer alloc.free(@constCast(prepared.memory.preview.?));
-
-    const kept_len = result_store.summary_preview_bytes - suffix.len;
-    const esc_preview = try std.mem.concat(alloc, u8, &.{ prepared.memory.preview.?[0..kept_len], suffix });
-    defer alloc.free(esc_preview);
-    var calls = [_]types.ToolCall{
-        .{ .id = "call-esc", .name = "edit_file", .arguments_json = "{}" },
-        .{ .id = "call-spoof", .name = "edit_file", .arguments_json = "{}" },
-    };
-    const spoof_preview = "spoof" ++ suffix;
-    var results = [_]types.PersistedToolResult{
-        .{
-            .tool_call_id = @constCast("call-esc"),
-            .tool_name = @constCast("edit_file"),
-            .status = .failure,
-            .output = @constCast(prepared.model_output),
-            .output_bytes = body.len + suffix.len,
-            .output_handle = @constCast(prepared.memory.output_handle.?),
-            .preview = esc_preview,
-            .stored_output_bytes = body.len,
-            .truncated = true,
-            .view_cap_bytes = prepared.memory.view_cap_bytes,
-        },
-        .{
-            .tool_call_id = @constCast("call-spoof"),
-            .tool_name = @constCast("edit_file"),
-            .status = .failure,
-            .output = @constCast(""),
-            .output_bytes = body.len,
-            .output_handle = @constCast(prepared.memory.output_handle.?),
-            .preview = @constCast(spoof_preview),
-            .stored_output_bytes = body.len,
-            .truncated = true,
-        },
-    };
-    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
-    try s.commitTurn(.{ .assistant = .{
-        .user = .{ .text = @constCast("edit") },
-        .assistant = @constCast("done"),
-        .execution = .{ .tool_steps = &steps },
-    } }, types.ConversationLanguage.default());
-
-    var restored = try s.restore(alloc);
-    defer restored.deinit(alloc);
-    const out_esc = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
-    const expected_esc = try std.mem.concat(alloc, u8, &.{ prepared.model_output, suffix });
-    defer alloc.free(expected_esc);
-    try testing.expectEqualStrings(expected_esc, out_esc);
-
-    const out_spoof = restored.history[0].assistant.execution.tool_steps[0].tool_results[1].output;
-    const expected_spoof = try result_store.formatStoredResultOutput(alloc, prepared.memory.output_handle.?, spoof_preview, body.len);
-    defer alloc.free(expected_spoof);
-    try testing.expectEqualStrings(expected_spoof, out_spoof);
 }
 
 test "an inline stored result writes no tool_result_view_cap item and restores whole" {

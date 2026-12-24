@@ -88,6 +88,12 @@ fn quietLimitMs() u64 {
     return quiet_notice.limitFromValue(io_mod.getenv("FX_TEST_SHELL_QUIET_NOTICE_MS"));
 }
 
+/// Minimum wait ceiling (capped below `limit_ms / 2`) for refreshing an
+/// unarmed wait's activity baseline at wait start, so a later `interact`
+/// measures its own window instead of activity between waits while a zero-ms
+/// poll keeps its previous baseline.
+const min_activity_baseline_window_ms: u64 = 1_000;
+
 /// How long a wait still runs after it starts when steering asks it to
 /// yield, so a quick command, shell startup included, returns its result
 /// instead of a session. A command already past it yields at once.
@@ -204,6 +210,7 @@ pub const OutputGap = struct {
     head_len: usize,
     tail_start: usize,
     tail_starts_line: bool,
+    omitted_bytes: u64 = 0,
 };
 
 pub const Snapshot = struct {
@@ -223,7 +230,6 @@ pub const Snapshot = struct {
     duration_ms: ?u64 = null,
     output_file: ?[]u8 = null,
     output_framed_bytes: usize = 0,
-    raw_output_sha256: ?[32]u8 = null,
     stdout_bytes: usize = 0,
     stderr_bytes: usize = 0,
     error_name: ?[]u8 = null,
@@ -235,9 +241,10 @@ pub const Snapshot = struct {
     quiet_notice: bool = false,
     quiet_activity: quiet_notice.Activity = .{},
     /// Set when a wait ends with the command still running past the quiet
-    /// limit after seeing it under the limit (`quiet_notice.crossedAt`). A
-    /// spell crosses once, so a later wait in it leaves this false
-    /// (`tests/tla/managed_execution/QuietWait.tla`).
+    /// limit after seeing it under the limit (`quiet_notice.crossedAt`), and
+    /// neither CPU nor write activity grew. An active crossing is deferred to
+    /// the first idle wait in the same spell so each spell crosses at most
+    /// once (`tests/tla/managed_execution/QuietWait.tla`).
     quiet_crossed: bool = false,
 
     pub fn deinit(self: *Snapshot, alloc: Allocator) void {
@@ -499,7 +506,6 @@ const Entry = struct {
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
     output_handle: ?[]const u8 = null,
     output_framed_bytes: usize = 0,
-    raw_output_sha256: ?[32]u8 = null,
     stdout_bytes: usize = 0,
     stderr_bytes: usize = 0,
     output_truncated: bool = false,
@@ -516,6 +522,10 @@ const Entry = struct {
     activity_tracker: ?process_tree.Tracker = null,
     activity_sample: ?process_tree.ActivitySample = null,
     activity_sampled_output_ms: ?i64 = null,
+    /// `last_output_ms` of a quiet spell whose crossing was withheld while the
+    /// command was actively using CPU or writing files; cleared once an idle
+    /// wait emits `quiet_crossed` or a new spell starts. Guarded by `mutex`.
+    quiet_deferred_output_ms: ?i64 = null,
     delivery: contract.DeliveryState = .{},
     active_waiter: ?u64 = null,
     preempted_waiter: ?u64 = null,
@@ -862,6 +872,7 @@ const Entry = struct {
             .head_len = head.len,
             .tail_start = bytes.len - tail.len,
             .tail_starts_line = self.output_tail_starts_line and tail.len == kept_tail.len,
+            .omitted_bytes = omitted,
         } };
     }
 
@@ -997,9 +1008,6 @@ const Entry = struct {
     fn finalizeReplayLocked(self: *Entry) void {
         if (self.output_handle != null) return;
         const capture = self.replay_capture orelse return;
-        if (self.raw_output_sha256 == null) {
-            self.raw_output_sha256 = capture.rawOutputDigest();
-        }
         const replay = capture.retain(self.arena.allocator()) orelse return;
         switch (replay) {
             .available => |descriptor| {
@@ -1027,6 +1035,7 @@ const Entry = struct {
         self.process_include_root = include_root;
         self.activity_sample = null;
         self.activity_sampled_output_ms = null;
+        self.quiet_deferred_output_ms = null;
     }
 
     fn onProcessExited(raw: ?*anyopaque) void {
@@ -1050,6 +1059,34 @@ const Entry = struct {
         const sample = self.sampleProcessActivityLocked() orelse return;
         self.activity_sample = sample;
         self.activity_sampled_output_ms = output_ms;
+    }
+
+    fn maybeRefreshBaselineAtWaitStartLocked(self: *Entry, armed: bool, ceiling_ms: u64, limit_ms: u64) void {
+        if (armed or self.process_pid == null) return;
+        const min_window_ms = @min(limit_ms / 2, min_activity_baseline_window_ms);
+        if (self.activity_sampled_output_ms != self.last_output_ms or ceiling_ms >= min_window_ms) {
+            self.refreshActivityBaselineLocked(self.last_output_ms);
+        }
+    }
+
+    fn resolveQuietCrossingLocked(
+        self: *Entry,
+        crossed: bool,
+        notice: bool,
+        activity: quiet_notice.Activity,
+    ) bool {
+        if (!notice) {
+            self.quiet_deferred_output_ms = null;
+            return false;
+        }
+        const deferred = self.quiet_deferred_output_ms == self.last_output_ms;
+        if (!crossed and !deferred) return false;
+        if (activity.cpu or activity.writes) {
+            self.quiet_deferred_output_ms = self.last_output_ms;
+            return false;
+        }
+        self.quiet_deferred_output_ms = null;
+        return true;
     }
 
     fn maybeRefreshActivityBaselineLocked(self: *Entry, active: bool, now_ms: i64, limit_ms: u64) void {
@@ -1219,9 +1256,7 @@ pub const Runtime = struct {
         const limit_ms = quietLimitMs();
         entry.mutex.lockUncancelable(zio);
         var quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, input.yield_time_ms, limit_ms);
-        if (!quiet_wait.armed and entry.activity_sampled_output_ms != entry.last_output_ms) {
-            entry.refreshActivityBaselineLocked(entry.last_output_ms);
-        }
+        entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, input.yield_time_ms, limit_ms);
         entry.mutex.unlock(zio);
         var quiet_crossed = false;
         while (true) {
@@ -1268,9 +1303,8 @@ pub const Runtime = struct {
             entry.waitForWorkerOrPoll(zio, poll_ms);
         }
 
-        var prepared = try self.prepareSnapshot(alloc, entry.execution_id);
-        // A command that ended as the wait finished is no crossing.
-        if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;
+        // A command that ended as the wait finished is no crossing; an active one is deferred.
+        const prepared = try self.prepareSnapshotById(alloc, entry.execution_id, quiet_crossed);
         if (builtin.is_test) {
             if (test_start_prepare_window_hook) |hook| hook.run(hook.context);
         }
@@ -1612,9 +1646,7 @@ pub const Runtime = struct {
         const wait_started_ms = io_mod.awakeMilliTimestamp();
         const yield_grace_ms = if (tool_yield_flag != null) steerYieldGraceMs() else 0;
         var quiet_wait = quiet_notice.beginWait(wait_started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
-        if (!quiet_wait.armed and entry.activity_sampled_output_ms != entry.last_output_ms) {
-            entry.refreshActivityBaselineLocked(entry.last_output_ms);
-        }
+        entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, wait_ceiling_ms, limit_ms);
         entry.mutex.unlock(zio);
         defer self.clearActiveWaiter(entry, waiter_id);
         const poll_ms = capturedWaitPollMs();
@@ -1665,10 +1697,8 @@ pub const Runtime = struct {
             }
             entry.waitForWorkerOrPoll(zio, poll_ms);
         }
-        var prepared = try self.prepareSnapshotForEntry(alloc, entry);
-        // A command that ended as the wait finished is no crossing.
-        if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;
-        return prepared;
+        // A command that ended as the wait finished is no crossing; an active one is deferred.
+        return self.prepareSnapshotForEntryWithCrossing(alloc, entry, quiet_crossed);
     }
 
     /// The host's note for a placed command (N6, N7), taken once. The first result that reports
@@ -2148,15 +2178,33 @@ pub const Runtime = struct {
         alloc: Allocator,
         execution_id: []const u8,
     ) !PreparedSnapshot {
+        return self.prepareSnapshotById(alloc, execution_id, null);
+    }
+
+    fn prepareSnapshotById(
+        self: *Runtime,
+        alloc: Allocator,
+        execution_id: []const u8,
+        wait_crossed: ?bool,
+    ) !PreparedSnapshot {
         const entry = self.acquireEntry(execution_id) orelse return error.ExecutionNotFound;
         defer self.releaseEntry(entry);
-        return self.prepareSnapshotForEntry(alloc, entry);
+        return self.prepareSnapshotForEntryWithCrossing(alloc, entry, wait_crossed);
     }
 
     fn prepareSnapshotForEntry(
         self: *Runtime,
         alloc: Allocator,
         entry: *Entry,
+    ) !PreparedSnapshot {
+        return self.prepareSnapshotForEntryWithCrossing(alloc, entry, null);
+    }
+
+    fn prepareSnapshotForEntryWithCrossing(
+        self: *Runtime,
+        alloc: Allocator,
+        entry: *Entry,
+        wait_crossed: ?bool,
     ) !PreparedSnapshot {
         const reservation_id = self.nextReservationId();
         const zio = io_mod.getIo();
@@ -2205,10 +2253,15 @@ pub const Runtime = struct {
             )
         else
             null;
-        const quiet_activity: quiet_notice.Activity = if (times) |value|
-            if (value.notice) entry.sampleQuietActivityLocked(entry.last_output_ms) else .{}
+        const notice = if (times) |value| value.notice else false;
+        const quiet_activity: quiet_notice.Activity = if (notice)
+            entry.sampleQuietActivityLocked(entry.last_output_ms)
         else
             .{};
+        const resolved_crossed = if (wait_crossed) |crossed|
+            entry.resolveQuietCrossingLocked(crossed, notice, quiet_activity)
+        else
+            false;
         return .{
             .reservation_id = reservation_id,
             .snapshot = .{
@@ -2222,15 +2275,13 @@ pub const Runtime = struct {
                 .output_delta = output_delta.bytes,
                 .output_gap = output_delta.gap,
                 .monitor_result = monitor_result,
-                .output_truncated = entry.output_truncated or
-                    if (metadata) |value| value.truncated else false,
+                .output_truncated = entry.output_truncated,
                 .output_incomplete = entry.output_incomplete or
                     if (metadata) |value| value.output_incomplete else false,
                 .prior_output_truncated = entry.ever_output_truncated,
                 .duration_ms = if (metadata) |value| value.duration_ms else null,
                 .output_file = output_file,
                 .output_framed_bytes = entry.output_framed_bytes,
-                .raw_output_sha256 = entry.raw_output_sha256,
                 .stdout_bytes = if (metadata) |value|
                     value.stdout_bytes
                 else
@@ -2242,8 +2293,9 @@ pub const Runtime = struct {
                 .error_name = error_name,
                 .running_ms = if (times) |value| value.running_ms else null,
                 .quiet_ms = if (times) |value| value.quiet_ms else null,
-                .quiet_notice = if (times) |value| value.notice else false,
+                .quiet_notice = notice,
                 .quiet_activity = quiet_activity,
+                .quiet_crossed = resolved_crossed,
             },
         };
     }
@@ -4548,6 +4600,82 @@ test "command output over the limit keeps its head and newest tail for any chunk
     }
 }
 
+test "terminal snapshot with empty delta after prior overflow clears output_truncated while keeping prior_output_truncated" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const burst_len: usize = 201;
+    const Progress = struct {
+        seen: std.atomic.Value(usize) = .init(0),
+        burst: std.Io.Event = .unset,
+
+        fn onChunk(
+            raw: *anyopaque,
+            _: ?@import("../shared/types.zig").ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            chunk: []const u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.seen.fetchAdd(chunk.len, .acq_rel) + chunk.len >= burst_len) {
+                self.burst.set(io_mod.getIo());
+            }
+        }
+    };
+    var progress: Progress = .{};
+
+    var input = StartCapturedInput{
+        .execution_id = "empty-stop-after-overflow",
+        .command = "mkfifo gate && dd if=/dev/zero bs=200 count=1 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; }",
+        .cwd = cwd,
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 64,
+        .timeout_ms = state_wait_ms,
+        .command_artifact_dir = null,
+        .output_chunk_ctx = &progress,
+        .on_output_chunk = Progress.onChunk,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try progress.burst.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } });
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+
+    var mid = try runtime.wait(alloc, input.execution_id, 0, null);
+    defer mid.deinit(alloc);
+    const started_kept: u64 = if (started.snapshot.output_gap) |g|
+        @as(u64, g.head_len) + @as(u64, started.snapshot.output_delta.len - g.tail_start)
+    else
+        started.snapshot.output_delta.len;
+    const mid_kept: u64 = if (mid.snapshot.output_gap) |g|
+        @as(u64, g.head_len) + @as(u64, mid.snapshot.output_delta.len - g.tail_start)
+    else
+        mid.snapshot.output_delta.len;
+    const total_omitted = (if (started.snapshot.output_gap) |g| g.omitted_bytes else 0) +
+        (if (mid.snapshot.output_gap) |g| g.omitted_bytes else 0);
+    try std.testing.expectEqual(@as(u64, burst_len), started_kept + mid_kept + total_omitted);
+    try std.testing.expect(total_omitted > 0);
+    try runtime.commitDelivery(mid.snapshot.execution_id, mid.reservation_id);
+
+    var stopped = try runtime.stop(alloc, input.execution_id, false);
+    defer stopped.deinit(alloc);
+    try std.testing.expectEqualStrings("", stopped.snapshot.output_delta);
+    try std.testing.expectEqual(false, stopped.snapshot.output_truncated);
+    try std.testing.expectEqual(true, stopped.snapshot.prior_output_truncated);
+    try std.testing.expectEqual(true, stopped.snapshot.output_file != null);
+    try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+}
+
 test "monitor output gap distinguishes a whole tail line from a clipped line for every chunk size" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
@@ -5148,4 +5276,132 @@ test "startCaptured retains tombstone when worker exits between prepareSnapshot 
     try std.testing.expectEqual(SnapshotState{ .completed = .{ .exit_code = 0 } }, retained.snapshot.state);
     try std.testing.expectEqualStrings("tail\n", retained.snapshot.output_delta);
     try runtime.commitDelivery(retained.snapshot.execution_id, retained.reservation_id);
+}
+
+test "active quiet crossing is deferred until the first idle wait and fires once" {
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go-idle" });
+    defer alloc.free(go_path);
+    const idled_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "idled" });
+    defer alloc.free(idled_path);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_TEST_SHELL_QUIET_NOTICE_MS", "100");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const command = try alloc.print(
+        "sh -c 'while [ ! -f \"{s}\" ]; do :; done; : > \"{s}\"; exec sleep 30'",
+        .{ go_path, idled_path },
+    );
+    defer alloc.free(command);
+
+    const execution_id = "managed-quiet-active-defer";
+    var input = StartCapturedInput{
+        .execution_id = execution_id,
+        .command = command,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 2 * state_wait_ms,
+        .command_artifact_dir = null,
+        .yield_time_ms = 500,
+    };
+    input.authority = testAuthority(input);
+    var first = try runtime.startCaptured(alloc, input);
+    defer first.deinit(alloc);
+    try runtime.commitDelivery(execution_id, first.reservation_id);
+    defer {
+        if (runtime.stop(alloc, execution_id, true)) |stopped_val| {
+            var stopped = stopped_val;
+            runtime.commitDelivery(execution_id, stopped.reservation_id) catch {
+                // Best-effort test cleanup after stopping the helper shell.
+            };
+            stopped.deinit(alloc);
+        } else |_| {
+            // Entry may already be gone if the test failed early.
+        }
+    }
+
+    try std.testing.expectEqual(SnapshotState.running, first.snapshot.state);
+    try std.testing.expect(first.snapshot.quiet_notice);
+    try std.testing.expect(first.snapshot.quiet_activity.cpu);
+    try std.testing.expect(!first.snapshot.quiet_crossed);
+
+    // A second wait while still CPU-active stays suppressed.
+    var still_busy = try runtime.wait(alloc, execution_id, 300, null);
+    defer still_busy.deinit(alloc);
+    try runtime.commitDelivery(execution_id, still_busy.reservation_id);
+    try std.testing.expect(still_busy.snapshot.quiet_notice);
+    try std.testing.expect(still_busy.snapshot.quiet_activity.cpu);
+    try std.testing.expect(!still_busy.snapshot.quiet_crossed);
+
+    // Tell the command to stop burning CPU and wait until it signals idled.
+    const zio = io_mod.getIo();
+    {
+        var file = try tmp.dir.createFile(zio, "go-idle", .{});
+        file.close(zio);
+    }
+    const deadline_ms = io_mod.awakeMilliTimestamp() + state_wait_ms;
+    while (true) {
+        if (tmp.dir.access(zio, "idled", .{})) |_| break else |_| {
+            // Marker file not created yet; keep waiting until deadline.
+        }
+        try std.testing.expect(io_mod.awakeMilliTimestamp() < deadline_ms);
+        if (runtime.acquireEntry(execution_id)) |entry| {
+            defer runtime.releaseEntry(entry);
+            entry.waitForWorkerOrPoll(zio, 10);
+        }
+    }
+
+    // First idle wait fires quiet_crossed once (and sees inactive process tree).
+    var idle_first = try runtime.wait(alloc, execution_id, 300, null);
+    defer idle_first.deinit(alloc);
+    try runtime.commitDelivery(execution_id, idle_first.reservation_id);
+    try std.testing.expect(idle_first.snapshot.quiet_notice);
+    try std.testing.expect(!idle_first.snapshot.quiet_activity.cpu);
+    try std.testing.expect(!idle_first.snapshot.quiet_activity.writes);
+    try std.testing.expect(idle_first.snapshot.quiet_crossed);
+
+    // Second idle wait in the same quiet spell does not fire again.
+    var idle_second = try runtime.wait(alloc, execution_id, 300, null);
+    defer idle_second.deinit(alloc);
+    try runtime.commitDelivery(execution_id, idle_second.reservation_id);
+    try std.testing.expect(idle_second.snapshot.quiet_notice);
+    try std.testing.expect(!idle_second.snapshot.quiet_crossed);
+}
+
+test "resolveQuietCrossingLocked defers active crossings until idle and resets on new output" {
+    var entry: Entry = undefined;
+    entry.last_output_ms = 1_000;
+    entry.quiet_deferred_output_ms = null;
+
+    // Initial crossing while CPU-active is deferred.
+    try std.testing.expect(!entry.resolveQuietCrossingLocked(true, true, .{ .cpu = true }));
+    try std.testing.expectEqual(@as(?i64, 1_000), entry.quiet_deferred_output_ms);
+    // Later wait while write-active stays deferred.
+    try std.testing.expect(!entry.resolveQuietCrossingLocked(false, true, .{ .writes = true }));
+    try std.testing.expectEqual(@as(?i64, 1_000), entry.quiet_deferred_output_ms);
+    // First idle wait fires once and clears deferral.
+    try std.testing.expect(entry.resolveQuietCrossingLocked(false, true, .{}));
+    try std.testing.expectEqual(@as(?i64, null), entry.quiet_deferred_output_ms);
+    // Subsequent idle wait in the same spell does not fire again.
+    try std.testing.expect(!entry.resolveQuietCrossingLocked(false, true, .{}));
+
+    // New output starts a new spell, invalidating any prior deferral.
+    try std.testing.expect(!entry.resolveQuietCrossingLocked(true, true, .{ .writes = true }));
+    entry.last_output_ms = 2_000;
+    try std.testing.expect(!entry.resolveQuietCrossingLocked(false, true, .{}));
+    try std.testing.expect(!entry.resolveQuietCrossingLocked(false, false, .{}));
+    try std.testing.expectEqual(@as(?i64, null), entry.quiet_deferred_output_ms);
 }
