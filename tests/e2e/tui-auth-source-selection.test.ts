@@ -12814,6 +12814,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
       if (rejected) {
         expect(result.stderr).toContain("invalid_prompt: OUTCOME_REJECTED");
         expect(result.stderr).not.toContain("retrying");
+        expect(result.stderr).not.toMatch(/· in \d+/);
         if (mode === "rejected-partial") {
           const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
           expect(detail.code).toBe(0);
@@ -12842,7 +12843,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
           expect(direct!.bodies[1]).toContain("Continue exactly where it stopped, without repeating it.");
         }
         // A retry shows the recovery module's wording, never the provider's detail.
-        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
         const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;

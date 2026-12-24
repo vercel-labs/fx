@@ -529,8 +529,8 @@ fn paintPlannedActivityRow(
         .thinking, .tool_marker => false,
     };
     const preserve_trailing_context = switch (input.style) {
-        .warning, .danger => true,
-        .thinking, .live, .tool_marker, .neutral, .success => false,
+        .live, .warning, .danger => true,
+        .thinking, .tool_marker, .neutral, .success => false,
     };
     const preview = if (static_status)
         try wrappedStaticActivityLabel(
@@ -2055,6 +2055,39 @@ test "activity surface painter blinks the live bullet with the thinking row" {
     try std.testing.expectEqual(@as(u21, '•'), visible.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'G'), hidden.surface.cellAt(4, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'G'), visible.surface.cellAt(4, 3).?.codepoint);
+}
+
+test "activity surface painter keeps trailing context when a live row truncates" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { label: []const u8, cols: u16, suffix: []const u8 }{
+        .{ .label = "• Waiting for reply (12s) · try 14", .cols = 14, .suffix = "try 14" },
+        .{ .label = "• Cannot resolve host (check network) · retrying (try 14)", .cols = 16, .suffix = "(try 14)" },
+    };
+    for (cases) |case| {
+        var plan = testPlan(
+            .{ .transient_row = .{ .row = 3, .row_count = 2, .gap_above_rows = 0 } },
+            .{ .top = 3, .bottom = 4, .owner = .activity },
+        );
+        plan.layout.cols = case.cols;
+        var fixtures = try testSurface(plan);
+        defer fixtures.surface.deinit();
+        defer fixtures.shadow.deinit();
+
+        _ = try paintActivityIntoSurface(&fixtures.surface, .{
+            .label = case.label,
+            .style = .live,
+            .shimmer_pos = 4,
+            .thinking_blink = .lit,
+        });
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        var target = try fixtures.surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+        try target.rowText(4, &row);
+        try std.testing.expect(std.mem.find(u8, row.items, "...") != null);
+        try std.testing.expect(std.mem.find(u8, row.items, case.suffix) != null);
+        try fixtures.surface.validate();
+    }
 }
 
 test "activity surface painter rejects activity over footer" {
