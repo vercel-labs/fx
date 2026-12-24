@@ -1509,6 +1509,7 @@ def _merge_profiles(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                "--num-threads=1",
                 TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 "-o",
                 str(temporary),
