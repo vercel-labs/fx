@@ -338,11 +338,13 @@ calls one internal `preserve_allcc` helper made of fixed moves, so the caller
 passes no length and keeps its registers live across the call.
 `compress-cold-rodata` runs after `merge-similar-cold` with `--codec auto`: it
 packs cold-only strings, non-relocated constants, and (when `__pgso_patch_ptrs`
-is defined) data-pointer tables into a single-chunk `zstd -22` payload via
-`__pgso_zstd_once_ro` when available, falling back to raw-deflate chunks via
-`__pgso_inflate_once_ro`, inflated lazily once into page-aligned zero-fill
-`.bss` pages that are patched and `mprotect`ed read-only before publishing
-ready state. `tail-merge-strings` then runs after `compress-cold-rodata` (so
+is defined) data-pointer tables into chunked `zstd -22` frames (default 64 KiB
+per chunk via `--max-chunk-bytes`, single-segment with 4-byte content checksums
+verified by `__pgso_zstd_once_ro`) when available, falling back cleanly to
+raw-deflate chunks via `__pgso_inflate_once_ro` if `zstd` is unavailable or fails
+under `--codec auto`. Each chunk is inflated lazily once into page-aligned
+zero-fill `.bss` pages that are patched and `mprotect`ed read-only before
+publishing ready state. `tail-merge-strings` then runs after `compress-cold-rodata` (so
 cold-only strings compress before suffix sharing merges them with hot strings),
 followed by `overlay-pointer-constants`. `globaldce,verify` then drops the dead constants.
 Benchmark artifacts receive the other size passes (excluding `cold-memops`) so

@@ -5851,13 +5851,13 @@ class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
             + "  ret void\n}\n"
         )
 
-        # Explicit --codec zstd (without __pgso_inflate_once_ro) produces a single chunk > 64 KiB.
+        # Explicit --codec zstd respects the default 64 KiB chunk cap (>= 2 chunks for > 64 KiB).
         src_z = self.assemble("ro_zstd", zstd_stub + common)
         res_z, out_z = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "zstd"])
         self.assertEqual(0, res_z.returncode, res_z.stderr)
         sum_z = json.loads(res_z.stdout)
         self.assertEqual("zstd", sum_z["codec"], sum_z)
-        self.assertEqual(1, sum_z["chunks"], sum_z)
+        self.assertGreaterEqual(sum_z["chunks"], 2, sum_z)
         self.assertGreater(sum_z["raw_bytes"], 65536, sum_z)
         self.assertEqual(1, sum_z["data_pointer_tables"], sum_z)
         self.assertGreaterEqual(sum_z["excluded_auto_inflate"], 3, sum_z)
@@ -5868,10 +5868,19 @@ class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
         self.assertNotIn("@s_b =", cleaned_z)
         self.assertNotIn("@ptr_tbl =", cleaned_z)
         self.assertIn("call void @__pgso_zstd_once_ro(", cleaned_z)
-        self.assertNotIn("pgso.ensure_cold_rodata.1", cleaned_z)
+        self.assertIn("pgso.ensure_cold_rodata.1", cleaned_z)
         self.assertIn("cold", self._fn_attrs_map(cleaned_z)["__pgso_zstd_once_ro"])
 
-        # Verify single-segment, checksum-free zstd frame header.
+        # Explicit --max-chunk-bytes 0 still allows a single chunk > 64 KiB.
+        res_z1, _ = self.run_pass(
+            "compress-cold-rodata",
+            src_z,
+            extra_args=["--codec", "zstd", "--max-chunk-bytes", "0"],
+        )
+        self.assertEqual(0, res_z1.returncode, res_z1.stderr)
+        self.assertEqual(1, json.loads(res_z1.stdout)["chunks"])
+
+        # Verify single-segment, checksummed zstd frame header (FHD bits 5 and 2 set).
         llvm = ir_size.Llvm(LIBLLVM)
         _, mod = llvm.load(out_z)
         z_glob = llvm.GetNamedGlobal(mod, b"pgso.cold_rodata.0.z")
@@ -5880,12 +5889,27 @@ class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
         self.assertEqual(b"\x28\xb5\x2f\xfd", z_raw[:4])
         fhd = z_raw[4]
         self.assertNotEqual(0, fhd & 0x20, f"expected Single_Segment_Flag=1, fhd=0x{fhd:02x}")
-        self.assertEqual(0, fhd & 0x04, f"expected checksum_flag=0, fhd=0x{fhd:02x}")
+        self.assertNotEqual(0, fhd & 0x04, f"expected checksum_flag=1, fhd=0x{fhd:02x}")
 
         # --codec auto picks zstd when __pgso_zstd_once_ro is defined.
         res_az, _ = self.run_pass("compress-cold-rodata", src_z, extra_args=["--codec", "auto"])
         self.assertEqual(0, res_az.returncode, res_az.stderr)
         self.assertEqual("zstd", json.loads(res_az.stdout)["codec"])
+
+        # --codec auto falls back to deflate (without dropping chunks) when _compress_zstd fails.
+        src_both = self.assemble("ro_auto_fail", self.INFLATE_RO_STUB + zstd_stub + common)
+        out_fb = self.root / "ro_auto_fail.out.bc"
+        with mock.patch.object(ir_size, "_compress_zstd", return_value=None):
+            sum_fb = ir_size.compress_cold_rodata(llvm, src_both, out_fb, codec="auto")
+        self.assertEqual("deflate", sum_fb["codec"], sum_fb)
+        self.assertGreaterEqual(sum_fb["chunks"], 2, sum_fb)
+        self.assertEqual(sum_z["items"], sum_fb["items"], sum_fb)
+        self.assertIn("call void @__pgso_inflate_once_ro(", self.cleaned_ir(out_fb))
+
+        # --codec auto without __pgso_inflate_once_ro raises PassError when _compress_zstd fails.
+        with mock.patch.object(ir_size, "_compress_zstd", return_value=None):
+            with self.assertRaisesRegex(ir_size.PassError, "zstd compression failed"):
+                ir_size.compress_cold_rodata(llvm, src_z, self.root / "unused_fb.bc", codec="auto")
 
         # --codec auto falls back to deflate when __pgso_zstd_once_ro is absent.
         src_d = self.assemble("ro_auto_deflate", self.INFLATE_RO_STUB + common)
@@ -5913,7 +5937,7 @@ class ColdRodataZstdAndRuntimeIndexTests(LlvmCase):
             self.assertIsNotNone(cli_out)
             self.assertEqual(b"\x28\xb5\x2f\xfd", cli_out[:4])
             self.assertNotEqual(0, cli_out[4] & 0x20)
-            self.assertEqual(0, cli_out[4] & 0x04)
+            self.assertNotEqual(0, cli_out[4] & 0x04)
 
         # --codec rejected on unrelated subcommands.
         bad, _ = self.run_pass("name-functions", src_z, extra_args=["--codec", "zstd"])

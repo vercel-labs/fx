@@ -1929,7 +1929,7 @@ def _prepare_populated_probe_home(
             "--workspace",
             str(pop_ws),
             "--sessions",
-            "4",
+            "200",
             "--log-size",
             "4096",
         ),

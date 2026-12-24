@@ -292,6 +292,10 @@ const ZstdError = error{CorruptZstd};
 
 fn inflateZstdChecked(dst: []u8, src: []const u8) ZstdError!void {
     if (dst.len == 0 and src.len == 0) return;
+    // Require a single-segment RFC 8878 frame with the 4-byte content checksum
+    // flag (FHD bit 2) set, since `zstd_decompress` only checks the checksum
+    // when the frame header advertises one.
+    if (src.len < 9 or (src[4] & 0x20) == 0 or (src[4] & 0x04) == 0) return error.CorruptZstd;
     // `zstd_decompress.Decompress` reserves 2 * block_size_max for block and
     // literal scratch and requires `window_size <= reader.buffer.len - block_size_max`.
     const buf_len = std.math.add(usize, dst.len, 3 * zstd_decompress.block_size_max) catch
@@ -301,7 +305,7 @@ fn inflateZstdChecked(dst: []u8, src: []const u8) ZstdError!void {
 
     var input = std.Io.Reader.fixed(src);
     var decompress = zstd_decompress.Decompress.init(&input, buf, .{
-        .verify_checksum = false,
+        .verify_checksum = true,
         .window_len = dst.len,
     });
     var output = std.Io.Writer.fixed(dst);
@@ -755,33 +759,35 @@ test "patchPtrsChecked rejects corrupt relocation streams without writing out of
     }
 }
 
-// Single-segment RFC 8878 Zstandard fixtures generated with zstd 1.6.0
-// using level 22, ultra mode, no checksum, and explicit stream size.
+// Single-segment RFC 8878 Zstandard fixtures generated with level 22,
+// xxHash content checksum enabled, and explicit content size.
 const zstd_empty_fixture = [_]u8{
-    0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00,
+    0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x00, 0x01, 0x00, 0x00, 0x99, 0xe9, 0xd8,
+    0x51,
 };
 const zstd_short_plain = "hello cold zstd rodata";
 const zstd_short_fixture = [_]u8{
-    0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x16, 0xb1, 0x00, 0x00, 0x68, 0x65, 0x6c,
+    0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x16, 0xb1, 0x00, 0x00, 0x68, 0x65, 0x6c,
     0x6c, 0x6f, 0x20, 0x63, 0x6f, 0x6c, 0x64, 0x20, 0x7a, 0x73, 0x74, 0x64,
-    0x20, 0x72, 0x6f, 0x64, 0x61, 0x74, 0x61,
+    0x20, 0x72, 0x6f, 0x64, 0x61, 0x74, 0x61, 0x77, 0xf7, 0xac, 0x70,
 };
 const zstd_medium_unit = "cold_rodata_entry_0123456789\x00";
 const zstd_medium_repeats: usize = 60;
 const zstd_medium_fixture = [_]u8{
-    0x28, 0xb5, 0x2f, 0xfd, 0x60, 0xcc, 0x05, 0x2d, 0x01, 0x00, 0xe8, 0x63,
+    0x28, 0xb5, 0x2f, 0xfd, 0x64, 0xcc, 0x05, 0x2d, 0x01, 0x00, 0xe8, 0x63,
     0x6f, 0x6c, 0x64, 0x5f, 0x72, 0x6f, 0x64, 0x61, 0x74, 0x61, 0x5f, 0x65,
     0x6e, 0x74, 0x72, 0x79, 0x5f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
-    0x37, 0x38, 0x39, 0x00, 0x01, 0x00, 0xb1, 0x0a, 0x7e, 0xe5, 0x04,
+    0x37, 0x38, 0x39, 0x00, 0x01, 0x00, 0xb1, 0x0a, 0x7e, 0xe5, 0x04, 0xbc,
+    0x72, 0xf4, 0x6c,
 };
 const zstd_multiblock_unit = "0123456789abcdef";
 const zstd_multiblock_repeats: usize = 16_384;
 const zstd_multiblock_fixture = [_]u8{
-    0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0x04, 0x00, 0xc4, 0x00, 0x00,
+    0x28, 0xb5, 0x2f, 0xfd, 0xa4, 0x00, 0x00, 0x04, 0x00, 0xc4, 0x00, 0x00,
     0x80, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61,
     0x62, 0x63, 0x64, 0x65, 0x66, 0x01, 0x00, 0xda, 0xff, 0x27, 0x9f, 0x4b,
-    0x44, 0x00, 0x00, 0x00, 0x01, 0x00, 0xfd, 0xff, 0x93, 0x4f, 0x20, 0x01,
-    0x00, 0x00,
+    0x45, 0x00, 0x00, 0x00, 0x01, 0x00, 0xfd, 0xff, 0x93, 0x4f, 0x20, 0x41,
+    0xeb, 0x55, 0xf8,
 };
 
 fn expectWriteFaultsForTest(target: *u8) !void {
@@ -991,6 +997,21 @@ test "inflateZstdChecked rejects corrupt, truncated, mismatched, and trailing in
     var bad_magic = zstd_short_fixture;
     bad_magic[0] ^= 0xff;
     try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &bad_magic));
+
+    // Single-bit flip in raw literal payload (would decode silently without checksum).
+    var bad_payload = zstd_short_fixture;
+    bad_payload[12] ^= 0x01;
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &bad_payload));
+
+    // Single-bit flip in the 4-byte xxHash checksum trailer.
+    var bad_checksum = zstd_short_fixture;
+    bad_checksum[bad_checksum.len - 1] ^= 0x01;
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &bad_checksum));
+
+    // Valid single-segment frame with checksum flag stripped (FHD = 0x20).
+    var no_checksum = zstd_short_fixture[0 .. zstd_short_fixture.len - 4].*;
+    no_checksum[4] &= ~@as(u8, 0x04);
+    try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&exact_dst, &no_checksum));
 
     var short_dst: [zstd_short_plain.len - 1]u8 = undefined;
     try std.testing.expectError(error.CorruptZstd, inflateZstdChecked(&short_dst, &zstd_short_fixture));

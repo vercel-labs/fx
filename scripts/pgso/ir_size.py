@@ -1052,10 +1052,10 @@ def _child_process_run():
 
 def _is_valid_zstd_single_segment(data: bytes) -> bool:
     return (
-        len(data) >= 5
+        len(data) >= 9
         and data[:4] == _ZSTD_MAGIC
         and (data[4] & 0x20) != 0
-        and (data[4] & 0x04) == 0
+        and (data[4] & 0x04) != 0
     )
 
 
@@ -1071,8 +1071,8 @@ def _zstd_available() -> bool:
 
 
 def _compress_zstd(raw: bytes) -> bytes | None:
-    """Compress `raw` as a single-segment, checksum-free zstd level 22 frame
-    with frame content size set. Returns `None` if neither Python
+    """Compress `raw` as a single-segment zstd level 22 frame with content
+    checksum and frame content size set. Returns `None` if neither Python
     `compression.zstd` nor the `zstd` CLI is available or compression fails."""
     try:
         from compression import zstd
@@ -1082,7 +1082,7 @@ def _compress_zstd(raw: bytes) -> bytes | None:
         try:
             options = {
                 zstd.CompressionParameter.compression_level: 22,
-                zstd.CompressionParameter.checksum_flag: 0,
+                zstd.CompressionParameter.checksum_flag: 1,
                 zstd.CompressionParameter.content_size_flag: 1,
             }
             out = zstd.compress(raw, options=options)
@@ -1101,7 +1101,7 @@ def _compress_zstd(raw: bytes) -> bytes | None:
                 zstd_bin,
                 "--ultra",
                 "-22",
-                "--no-check",
+                "--check",
                 "--content-size",
                 f"--stream-size={len(raw)}",
                 "-q",
@@ -5462,7 +5462,7 @@ def compress_cold_rodata(
         page_align = COLD_RODATA_PAGE_ALIGN_ELF
     bss_section = COLD_RODATA_SECTION_DARWIN if is_darwin else COLD_RODATA_SECTION_ELF
 
-    effective_max_chunk = 0 if active_codec == "zstd" else max_chunk_bytes
+    effective_max_chunk = max_chunk_bytes
     has_any_relocs = any(c["relocs"] for c in candidates)
     assign_limit = effective_max_chunk
     if has_any_relocs and effective_max_chunk > COLD_RODATA_PTR_CHUNK_HEADROOM * 2:
@@ -5485,6 +5485,7 @@ def compress_cold_rodata(
         next_chunks: list[list[dict]] = []
         plans: list[dict] = []
         changed = False
+        fallback_to_deflate = False
         for ordered, offsets, data_bytes in provisional:
             encoded = _encode_chunk_relocs(ordered, offsets, glob_to_chunk_off)
             if encoded is None or (encoded[0] and len(data_bytes) > 0xFFFFFFFF):
@@ -5506,10 +5507,13 @@ def compress_cold_rodata(
             if active_codec == "zstd":
                 z_bytes = _compress_zstd(full_raw)
                 if z_bytes is None:
-                    if codec == "zstd":
-                        raise PassError("zstd compression failed or produced a non-single-segment frame")
-                    changed = True
-                    continue
+                    if codec == "zstd" or inflate_ro is None:
+                        raise PassError("zstd compression failed or produced an invalid single-segment frame")
+                    active_codec = "deflate"
+                    ro_loader = inflate_ro
+                    active_chunks = _assign_cold_rodata_chunks(candidates, assign_limit)
+                    fallback_to_deflate = True
+                    break
             else:
                 z_bytes = zlib.compress(full_raw, level=9, wbits=-15)
             base_table_bytes = (8 + 4 * len(bases)) if bases else 0
@@ -5529,6 +5533,8 @@ def compress_cold_rodata(
                 "base_table_bytes": base_table_bytes,
                 "map_len": ((len(full_raw) + page_align - 1) // page_align) * page_align,
             })
+        if fallback_to_deflate:
+            continue
         if not changed:
             chunk_plans = plans
             break
