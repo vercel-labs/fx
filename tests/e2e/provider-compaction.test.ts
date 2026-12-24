@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
+import type { Body, Message, Observed, ProviderGatewayOptions } from "./provider-compaction-gateway";
 import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewriteLogLines, saveAsOlderFx, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -2471,6 +2471,426 @@ describe("provider compaction", () => {
       expect(eighth.code).toBe(0);
       expect(edits).toEqual([]);
     });
+  }, 240_000);
+
+  const paddedMessage = (tag: string, targetBytes: number): string => {
+    const head = `BEGIN_${tag}`, tail = ` END_${tag}`;
+    const unit = " alpha_beta_gamma_delta_epsilon_0123456789.";
+    const reps = Math.max(0, Math.ceil((targetBytes - head.length - tail.length) / unit.length));
+    return head + unit.repeat(reps) + tail;
+  };
+
+  const hasOpenAiCompactionBlock = (message: Message | undefined): boolean =>
+    message?.role === "assistant" && Array.isArray(message.content) &&
+    (message.content as any[]).some((part) => part?.type === "custom" && part?.kind === "openai.compaction");
+
+  const singleCompactedEntry = (home: string, sessionId: string): { removed_turn_count: number; keep_from_turn: number | null } => {
+    const entries = (logLines(home, sessionId) as any[]).filter((line) => line.kind === "compacted");
+    expect(entries).toHaveLength(1);
+    return typeof entries[0].data === "string" ? JSON.parse(entries[0].data) : entries[0].data;
+  };
+
+  const runCompactionCase = async (
+    config: { model: string; contextWindow: number; maxTokens: number; turnBytes: [number, number][]; overflowOnTurn?: number },
+    check: (result: { home: string; sessionId: string; overflowSent: boolean; gateway: Gateway }) => void,
+  ) => {
+    const { root, home, cwd } = fixture(config.model);
+    let overflowSent = false;
+    const started = startProviderGateway({
+      models: [{ id: config.model, type: "language", tags: ["tool-use", "reasoning"], context_window: config.contextWindow, max_tokens: config.maxTokens }],
+      defaultModel: config.model,
+      step: (request) => {
+        const turn = Number(lastUserText(request.body).match(/BEGIN_TURN_(\d+)_USER/)?.[1] ?? 0);
+        if (config.overflowOnTurn === turn && !overflowSent) {
+          overflowSent = true;
+          return { kind: "overflow" };
+        }
+        return { kind: "final", text: paddedMessage(`TURN_${turn}_ASST`, config.turnBytes[turn - 1]?.[1] ?? 200) };
+      },
+      compaction: () => ({ kind: "block" }),
+    });
+    const { gateway } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      ...sanitizerOptions(),
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: config.model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+      FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/gemini`,
+    };
+    try {
+      let sessionId = "";
+      for (let index = 0; index < config.turnBytes.length; index += 1) {
+        const turn = index + 1;
+        const result = await ask(env, cwd, root, `t${turn}`, sessionId ? ["--resume", sessionId] : [], paddedMessage(`TURN_${turn}_USER`, config.turnBytes[index]![0]));
+        expect(result.code).toBe(0);
+        sessionId ||= result.json.session_id;
+      }
+      expect(started.observed.length).toBeGreaterThan(0);
+      expect(gateway.requests.length).toBe(started.observed.length);
+      expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id"))).toEqual(Array(gateway.requests.length).fill(config.model));
+      expect(started.observed.map((request) => request.model)).toEqual(Array(started.observed.length).fill(config.model));
+      check({ home, sessionId, overflowSent, gateway: started });
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  const expectWholeCompaction = (home: string, sessionId: string, { observed, counts, edits }: Gateway, priorTurns: number) => {
+    expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+    const compaction = observed.find((request) => request.kind === "compaction")!;
+    expect(compaction.body.providerOptions?.openai?.compactionTrigger).toBe(true);
+    const older = conversationOf(compaction.body);
+    expect(older.length).toBe(priorTurns * 2);
+    const olderText = JSON.stringify(older);
+    for (let turn = 1; turn <= priorTurns; turn += 1) {
+      expect(olderText).toContain(`BEGIN_TURN_${turn}_USER`);
+      expect(olderText).toContain(`BEGIN_TURN_${turn}_ASST`);
+    }
+
+    const cut = singleCompactedEntry(home, sessionId);
+    expect(cut.removed_turn_count).toBe(priorTurns);
+    expect(cut.keep_from_turn).toBe(priorTurns + 1);
+
+    const after = observed.slice(compaction.index + 1).find((request) => request.kind === "agent")!;
+    const conversation = conversationOf(after.body);
+    expect(conversation.length).toBe(2);
+    expect(hasOpenAiCompactionBlock(conversation[0])).toBe(true);
+    expect(blockKeyOf(conversation[0]!)).toBe(compaction.block!);
+    const afterBlock = JSON.stringify(conversation.slice(1));
+    for (let turn = 1; turn <= priorTurns; turn += 1) {
+      expect(afterBlock).not.toContain(`BEGIN_TURN_${turn}_USER`);
+      expect(afterBlock).not.toContain(`BEGIN_TURN_${turn}_ASST`);
+    }
+    expect(afterBlock).toContain(`BEGIN_TURN_${priorTurns + 1}_USER`);
+    expect(edits).toEqual([]);
+  };
+
+  // GPT-6.3 Astra drops reasoning after its own compaction block, so its fast
+  // variant also compacts every prior turn and keeps none verbatim after it.
+  // At 8,600 bytes per message inside a 40,000 token window (8,000 reserved for
+  // output), turn 5 stays below the default 80 percent trigger and turn 6 crosses it.
+  const astraAutoTurns: [number, number][] = Array.from({ length: 6 }, () => [8_600, 8_600]);
+
+  test("openai/gpt-6.3-astra-fast compacts all prior turns automatically and keeps none after its block", async () => {
+    await runCompactionCase(
+      { model: "openai/gpt-6.3-astra-fast", contextWindow: 40_000, maxTokens: 8_000, turnBytes: astraAutoTurns },
+      ({ home, sessionId, gateway }) => expectWholeCompaction(home, sessionId, gateway, 5),
+    );
+  }, 240_000);
+
+  test("openai/gpt-6.3-astra-fast compacts all prior turns after a context overflow and keeps none after its block", async () => {
+    await runCompactionCase(
+      {
+        model: "openai/gpt-6.3-astra-fast",
+        contextWindow: 200_000,
+        maxTokens: 8_000,
+        turnBytes: [[60_000, 60_000], [200, 200], [200, 200], [200, 200], [200, 200]],
+        overflowOnTurn: 5,
+      },
+      ({ home, sessionId, overflowSent, gateway }) => {
+        expect(overflowSent).toBe(true);
+        expectWholeCompaction(home, sessionId, gateway, 4);
+      },
+    );
+  }, 240_000);
+
+  for (const model of ["openai/gpt-6.2-astra-fast", "openai/gpt-6.3-astra-mini"]) {
+    test(`${model} keeps recent turns after its automatic provider compaction block`, async () => {
+      await runCompactionCase(
+        { model, contextWindow: 40_000, maxTokens: 8_000, turnBytes: astraAutoTurns },
+        ({ home, sessionId, gateway: { observed, counts, edits } }) => {
+          expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+          const compaction = observed.find((request) => request.kind === "compaction")!;
+          expect(compaction.body.providerOptions?.openai?.compactionTrigger).toBe(true);
+          const older = conversationOf(compaction.body);
+          expect(older.length).toBeGreaterThan(0);
+          expect(older.length).toBeLessThan(10);
+          const cut = singleCompactedEntry(home, sessionId);
+          expect(cut.removed_turn_count).toBeGreaterThan(0);
+          expect(cut.removed_turn_count).toBeLessThan(5);
+          expect(cut.keep_from_turn).not.toBeNull();
+          expect(cut.keep_from_turn!).toBeLessThan(6);
+
+          const after = observed.slice(compaction.index + 1).find((request) => request.kind === "agent")!;
+          const conversation = conversationOf(after.body);
+          expect(hasOpenAiCompactionBlock(conversation[0])).toBe(true);
+          expect(blockKeyOf(conversation[0]!)).toBe(compaction.block!);
+          const afterBlock = JSON.stringify(conversation.slice(1));
+          expect(afterBlock).toContain("BEGIN_TURN_5_USER");
+          expect(afterBlock).toContain("BEGIN_TURN_5_ASST");
+          expect(afterBlock).toContain("BEGIN_TURN_6_USER");
+          expect(edits).toEqual([]);
+        },
+      );
+    }, 240_000);
+  }
+
+  type BlockFitState = {
+    root: string;
+    home: string;
+    cwd: string;
+    env: Record<string, string>;
+    sessionId: string;
+    before: number;
+    fifth: Awaited<ReturnType<typeof ask>>;
+    refused: boolean;
+    gateway: Gateway;
+  };
+
+  async function withBlockFitCase(
+    options: {
+      model: string;
+      contextWindow: number;
+      maxTokens: number;
+      trigger: "overflow" | "automatic";
+      turnPad: string;
+      fifthPrompt?: string;
+      blockContent: string | ((request: Observed, observed: Observed[]) => string);
+    },
+    body: (state: BlockFitState) => Promise<void>,
+  ) {
+    const { model, contextWindow, maxTokens, trigger, turnPad, fifthPrompt, blockContent } = options;
+    const { root, home, cwd } = fixture(model);
+    let refused = false;
+    let started!: Gateway;
+    started = startProviderGateway({
+      models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: contextWindow, max_tokens: maxTokens }],
+      defaultModel: model,
+      step: (request) => {
+        const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+        if (trigger === "overflow" && turn === 5 && !refused) {
+          refused = true;
+          return { kind: "overflow" };
+        }
+        if (turn <= 4) return { kind: "final", text: turnPad ? `Turn ${turn} done. ${turnPad}` : `Turn ${turn} done.` };
+        if (turn === 5) return { kind: "final", text: "RECOVERED_LOCALLY" };
+        return { kind: "final", text: "Turn 6 done." };
+      },
+      compaction: (request) => ({ kind: "block", content: typeof blockContent === "function" ? blockContent(request, started.observed) : blockContent }),
+    });
+    const { gateway, observed, counts } = started;
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+      ...sanitizerOptions(),
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    try {
+      const first = await ask(env, cwd, root, "t1", [], turnPad ? `TURN 1 ${turnPad}` : "TURN 1 Start.");
+      expect(first.code).toBe(0);
+      const sessionId: string = first.json.session_id;
+      for (let turn = 2; turn <= 4; turn += 1) {
+        const next = await ask(env, cwd, root, `t${turn}`, ["--resume", sessionId], turnPad ? `TURN ${turn} ${turnPad}` : `TURN ${turn} Continue.`);
+        expect(next.code).toBe(0);
+      }
+      expect(counts.provider).toBe(0);
+      const before = observed.length;
+      const fifthEnv = trigger === "automatic" ? { ...env, FX_AUTO_COMPACT_PERCENT: "10" } : env;
+      const fifth = await ask(fifthEnv, cwd, root, "t5", ["--resume", sessionId], fifthPrompt ?? "TURN 5 Continue.");
+      await body({ root, home, cwd, env, sessionId, before, fifth, refused, gateway: started });
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  async function expectBlockRejected(state: BlockFitState, trigger: "overflow" | "automatic", marker: string) {
+    const { root, home, cwd, env, sessionId, before, fifth, refused, gateway: { observed, counts, edits } } = state;
+    expect(fifth.code).toBe(0);
+    if (trigger === "overflow") expect(refused).toBe(true);
+    expect(counts.provider).toBe(1);
+    expect(fifth.json.final_output).toContain("RECOVERED_LOCALLY");
+    expect(JSON.stringify(fifth.json) + fifth.stderr).not.toContain("ContextCapacityExceeded");
+
+    const compacted = logLines(home, sessionId).filter((line) => line.kind === "compacted");
+    expect(compacted.length).toBeGreaterThanOrEqual(1);
+    for (const line of compacted) expect(JSON.stringify(line)).not.toContain(marker);
+    expect(savedText(home, sessionId)).not.toContain(marker);
+
+    const compaction = observed.slice(before).find((request) => request.kind === "compaction")!;
+    expect(compaction).toBeDefined();
+    const retried = observed.slice(compaction.index + 1).filter((request) => request.kind === "agent").at(-1)?.body;
+    expect(retried).toBeDefined();
+    expect(isFxSummary(conversationOf(retried!)[0]!)).toBe(true);
+    expect(JSON.stringify(retried)).not.toContain(marker);
+
+    const sixth = await ask(env, cwd, root, "t6", ["--resume", sessionId], "TURN 6 Continue.");
+    expect(sixth.code).toBe(0);
+    const sixthRequest = agentRequestFor(observed, before, 6)!;
+    expect(sixthRequest).toBeDefined();
+    expect(JSON.stringify(sixthRequest)).not.toContain(marker);
+    expect(edits).toEqual([]);
+  }
+
+  /** Mirrors `StreamingEstimator` in `src/core/shared/token_estimate.zig`. */
+  function estimateTextTokens(text: string): number {
+    let tokens = 0;
+    let span = 0;
+    for (const byte of new TextEncoder().encode(text)) {
+      if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0b || byte === 0x0c || byte === 0x0d) {
+        if (span > 0) {
+          tokens += Math.ceil(span / 4);
+          span = 0;
+        }
+      } else {
+        span += 1;
+      }
+    }
+    return tokens + Math.ceil(span / 4);
+  }
+
+  const oversizedBlockCases = [
+    {
+      name: "an oversized anthropic compaction block on overflow falls back to fx's summary without saving the block",
+      model: FAMILIES.anthropic.model,
+      trigger: "overflow" as const,
+      marker: "BLOAT_120K",
+      blockContent: `BLOAT_120K ${"x".repeat(120_000)}`,
+    },
+    {
+      name: "an oversized openai compaction block on overflow falls back to fx's summary without saving the block",
+      model: FAMILIES.openai.model,
+      trigger: "overflow" as const,
+      marker: "BLOAT_OAI_120K_",
+      blockContent: `BLOAT_OAI_120K_${"A".repeat(120_000)}`,
+    },
+    {
+      name: "an oversized anthropic compaction block on automatic compaction falls back to fx's summary without saving the block",
+      model: FAMILIES.anthropic.model,
+      trigger: "automatic" as const,
+      marker: "BLOAT_120K",
+      blockContent: `BLOAT_120K ${"x".repeat(120_000)}`,
+    },
+  ];
+
+  for (const entry of oversizedBlockCases) {
+    test(entry.name, async () => {
+      await withBlockFitCase(
+        {
+          model: entry.model,
+          contextWindow: 32_000,
+          maxTokens: 4_096,
+          trigger: entry.trigger,
+          turnPad: "note ".repeat(800),
+          blockContent: entry.blockContent,
+        },
+        (state) => expectBlockRejected(state, entry.trigger, entry.marker),
+      );
+    }, 240_000);
+  }
+
+  test("an oversized openai compaction block with a large active prompt falls back without saving the block", async () => {
+    const marker = "ACTIVE_PROMPT_BLOCK_";
+    await withBlockFitCase(
+      {
+        model: "openai/gpt-6.3-astra",
+        contextWindow: 32_000,
+        maxTokens: 4_000,
+        trigger: "overflow",
+        turnPad: "note ".repeat(200),
+        fifthPrompt: `TURN 5 ${"x".repeat(40_000)}`,
+        blockContent: marker + "A".repeat(72_000 - marker.length),
+      },
+      (state) => expectBlockRejected(state, "overflow", marker),
+    );
+  }, 240_000);
+
+  test("a json-escaped anthropic compaction block that exceeds the usable window falls back without saving the block", async () => {
+    const marker = "ESC_BLOAT";
+    const payloads = [
+      `${marker}\n${"\n".repeat(120_000)}`,
+      `${marker}${"\"".repeat(70_000)}`,
+    ];
+    for (const blockContent of payloads) {
+      await withBlockFitCase(
+        {
+          model: FAMILIES.anthropic.model,
+          contextWindow: 32_000,
+          maxTokens: 4_000,
+          trigger: "overflow",
+          turnPad: "note ".repeat(200),
+          blockContent,
+        },
+        (state) => expectBlockRejected(state, "overflow", marker),
+      );
+    }
+  }, 240_000);
+
+  test("an anthropic compaction block in the framing boundary above the usable window falls back without saving the block", async () => {
+    const contextWindow = 32_000;
+    const maxTokens = 4_000;
+    const usableTokens = contextWindow - maxTokens;
+    const marker = "BOUNDARY_BLOCK_";
+    const boundaryMarginTokens = 4;
+    await withBlockFitCase(
+      {
+        model: FAMILIES.anthropic.model,
+        contextWindow,
+        maxTokens,
+        trigger: "overflow",
+        turnPad: "note ".repeat(200),
+        blockContent: (request, observed) => {
+          const prior = observed.slice(0, request.index).filter((entry) => entry.kind === "agent").at(-1)!.body;
+          const systemCount = leadingSystem(request.body.prompt);
+          const kept = prior.prompt.slice(request.body.prompt.length);
+          const skeleton = {
+            ...prior,
+            prompt: [
+              ...prior.prompt.slice(0, systemCount),
+              {
+                role: "assistant",
+                content: [{ type: "text", text: marker, providerOptions: { anthropic: { type: "compaction", signature: "BLK_1_anthropic" } } }],
+              },
+              ...kept,
+            ],
+          };
+          const padBytes = (usableTokens - estimateTextTokens(JSON.stringify(skeleton)) + boundaryMarginTokens) * 4;
+          expect(padBytes).toBeGreaterThan(0);
+          return marker + "a".repeat(padBytes);
+        },
+      },
+      (state) => expectBlockRejected(state, "overflow", marker),
+    );
+  }, 240_000);
+
+  test("a small openai compaction block larger than the compacted turns stays accepted when it fits the usable window", async () => {
+    const marker = "SMALLOAI4K";
+    const smallBlock = marker + "A".repeat(4_000 - marker.length);
+    await withBlockFitCase(
+      {
+        model: FAMILIES.openai.model,
+        contextWindow: 200_000,
+        maxTokens: 8_000,
+        trigger: "overflow",
+        turnPad: "",
+        blockContent: smallBlock,
+      },
+      async ({ root, home, cwd, env, sessionId, before, fifth, refused, gateway: { observed, counts, edits } }) => {
+        expect(fifth.code).toBe(0);
+        expect(refused).toBe(true);
+        expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 1, blocks: 1, fx: 0 });
+        const compaction = observed.slice(before).find((request) => request.kind === "compaction")!;
+        expect(compaction).toBeDefined();
+        expect(JSON.stringify(conversationOf(compaction.body)).length).toBeLessThan(2_000);
+        expect(savedText(home, sessionId)).toContain(smallBlock);
+        const resent = observed.slice(compaction.index + 1).find((request) => request.kind === "agent")!;
+        expect(resent).toBeDefined();
+        expect(blockKeyOf(conversationOf(resent.body)[0]!)).toBe(compaction.block!);
+        expect(JSON.stringify(conversationOf(resent.body)[0]!)).toContain(smallBlock);
+        const sixth = await ask(env, cwd, root, "t6", ["--resume", sessionId], "TURN 6 Continue.");
+        expect(sixth.code).toBe(0);
+        const sixthRequest = agentRequestFor(observed, before, 6)!;
+        expect(blockKeyOf(conversationOf(sixthRequest)[0]!)).toBe(compaction.block!);
+        expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+        expect(edits).toEqual([]);
+      },
+    );
   }, 240_000);
 });
 

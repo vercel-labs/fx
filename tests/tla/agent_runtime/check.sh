@@ -18,6 +18,17 @@
 #   nudge-text        a reply with text that stops for other is nudged      NudgeOnlyAfterEmptyOther
 #   summarize-first   "Summarize what you just did." sent instead           EverySeparateEmptyNudged
 #
+# ImitatedTurn.tla is a reply that goes on past its end with the next message
+# (src/core/agent/runtime/imitated_turn.zig). imitated-turn.cfg is the design
+# and must pass. imitated-turn-today.cfg is fx before it, which ran the calls
+# of such a reply. Each imitated-turn-mutation-*.cfg plants one defect, and the
+# rule it names must catch it:
+#
+#   no-cap            a note after every such reply                         EndsAfterThird
+#   no-reset          a count that survives a reply with no imitated part   GoesOnByItself
+#   run-call          the reply's tool call runs                            ImitatedCallNeverRuns
+#   ignore-limit      a note sent with no step left                         StepsBounded
+#
 # ResponseLanguage.tla is the response language guard
 # (src/core/agent/runtime/response_language.zig). response-language.cfg is the
 # design and must pass. response-language-today.cfg is the guard before this
@@ -72,8 +83,9 @@
 #   no-reset      the cut count survives a step that was not cut  EveryCutGetsNote
 #   run-cut       a call the cut left unfinished runs           CutCallNeverRuns
 #   ignore-limit  a note sent with no step left                 StepsBounded
-#   no-raise      the turn keeps the limit that ran out         RaisedAfterCut
-#   drop-parts    the answer keeps only the reply that ended it AnswerHasEveryPart
+#   no-raise              the turn keeps the limit that ran out         RaisedAfterCut
+#   lower-below-observed  the turn caps below a first cut's output      NeverLowerBelowObserved
+#   drop-parts            the answer keeps only the reply that ended it AnswerHasEveryPart
 #
 # OutputLimitTrace.tla checks turns of the built fx binary against that
 # model; tests/tla/drivers/agent_runtime/output_limit.ts runs it.
@@ -121,7 +133,14 @@ OutputLimit output-limit-mutation-no-reset EveryCutGetsNote
 OutputLimit output-limit-mutation-run-cut CutCallNeverRuns
 OutputLimit output-limit-mutation-ignore-limit StepsBounded
 OutputLimit output-limit-mutation-no-raise RaisedAfterCut
+OutputLimit output-limit-mutation-lower-below-observed NeverLowerBelowObserved
 OutputLimit output-limit-mutation-drop-parts AnswerHasEveryPart
+ImitatedTurn imitated-turn -
+ImitatedTurn imitated-turn-today ImitatedCallNeverRuns
+ImitatedTurn imitated-turn-mutation-no-cap EndsAfterThird
+ImitatedTurn imitated-turn-mutation-no-reset GoesOnByItself
+ImitatedTurn imitated-turn-mutation-run-call ImitatedCallNeverRuns
+ImitatedTurn imitated-turn-mutation-ignore-limit StepsBounded
 ResponseLanguage response-language -
 ResponseLanguage response-language-today RequestedLanguageAccepted
 ResponseLanguage response-language-limit RequestedLanguageAccepted

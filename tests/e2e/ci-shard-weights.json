@@ -40,6 +40,7 @@
   { "file": "permission-errors.test.ts", "weight": 6 },
   { "file": "prompt-history.test.ts", "weight": 11 },
   { "file": "session-recovery.test.ts", "weight": 21 },
+  { "file": "session-usage-sync.test.ts", "weight": 25 },
   { "file": "sessions.test.ts", "weight": 326 },
   { "file": "session-title.test.ts", "weight": 21 },
   { "file": "tmux-helpers.test.ts", "weight": 73 },
@@ -117,5 +118,9 @@
   { "file": "pty-hangup.test.ts", "weight": 2 },
   { "file": "process-alive.test.ts", "weight": 2 },
   { "file": "real-path-corpus.test.ts", "weight": 1 },
-  { "file": "tui-intercom.test.ts", "weight": 30 }
+  { "file": "tui-intercom.test.ts", "weight": 30 },
+  { "file": "imitated-turn.test.ts", "weight": 5 },
+  { "file": "imitated-turn-providers.test.ts", "weight": 2 },
+  { "file": "tui-imitated-turn.test.ts", "weight": 14 },
+  { "file": "subagent-retry-budget.test.ts", "weight": 45 }
 ]

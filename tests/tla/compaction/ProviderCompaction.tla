@@ -18,8 +18,8 @@
 (* running turn's first message follows it again (WholeCompaction). When   *)
 (* the provider fails, fx writes its own summary and keeps the same turns, *)
 (* each step whose reasoning a provider binds as text, or, when the running *)
-(* turn alone did not fit, its first message and newest step as text. A    *)
-(* block one model                                                         *)
+(* turn alone did not fit, its first message and a suffix of its newest    *)
+(* steps as text. A block one model                                        *)
 (* writes keeps another model's steps after it only as text: that model    *)
 (* reads fx's summary in place of the block, so the steps' reasoning would *)
 (* follow a prefix it was never written after. A crash before the commit   *)
@@ -321,16 +321,22 @@ KeptRedecided(kept, anchor) ==
 \* items unchanged, or with fx's summary and the kept items, each step whose
 \* reasoning a provider binds sent as text, as another model's step is: its
 \* reasoning would follow a summary its model never read. When the running
-\* turn alone did not fit (whole), fx keeps its message and newest step.
+\* turn alone did not fit (whole), fx keeps its message and a suffix of its
+\* newest steps as text.
 AsText(s) ==
   [i \in 1..Len(s) |->
      IF s[i].k = "step" /\ s[i].m \notin Unbound /\ Bug # "summary_keeps_bound"
      THEN Item("text", s[i].n, s[i].m, <<>>) ELSE s[i]]
 
-FxKept ==
-  IF pending.mode = "whole"
-  THEN OpenMessage \o (IF open # 0 /\ OpenFrom < Len(ctx) THEN << ctx[Len(ctx)] >> ELSE <<>>)
-  ELSE pending.kept
+FxKeptChoices ==
+  IF pending.state = "block" THEN { <<>> }
+  ELSE IF pending.mode = "whole"
+  THEN IF open # 0 /\ OpenFrom < Len(ctx)
+       THEN IF OpenFrom + 1 = Len(ctx)
+            THEN { OpenMessage \o << ctx[Len(ctx)] >> }
+            ELSE { OpenMessage \o SubSeq(ctx, k, Len(ctx)) : k \in (OpenFrom + 2)..Len(ctx) }
+       ELSE { OpenMessage }
+  ELSE { pending.kept }
 
 \* What the provider read for the block: the older items, without the
 \* updates when it was sent again. Planted defect resend_drops_more: the
@@ -341,7 +347,7 @@ BlockCovers ==
   THEN Body(Tail(pending.older), model)
   ELSE Body(pending.older, model)
 
-Committed ==
+CommittedWith(fxKept) ==
   IF pending.state = "block" THEN
     << Block(compactions + 1, model, BlockCovers, RunsAt(pending.older, 0, TRUE), AnchorAt(ctx, 0)) >> \o
     (IF pending.mode = "whole" /\ Bug = "whole_forgets_task" THEN <<>> ELSE KeptAfterBlock(pending.kept, model))
@@ -349,7 +355,7 @@ Committed ==
     << FxSummary(compactions + 1) >> \o
     (IF Bug = "fallback_keeps" THEN
        (IF pending.mode = "whole" THEN SubSeq(ctx, OpenFrom, Len(ctx)) ELSE pending.kept)
-     ELSE AsText(FxKept))
+     ELSE AsText(fxKept))
 
 \* Where the running turn's message sits in s, 0 when it is not there.
 OpenAt(s) ==
@@ -392,11 +398,13 @@ PickBeforeReply ==
 
 Commit ==
   /\ pending.state \in {"block", "failed"}
-  /\ ctx' = Committed
-  /\ LET kept == IF Bug = "kept_redecide" /\ pending.state = "block"
-                 THEN KeptRedecided(pending.kept, AnchorAt(ctx, 0)) ELSE updateOf
-     IN updateOf' = UpdatesAfter(Committed, kept)
-  /\ stale' = StaleAfter(Committed)
+  /\ \E fxKept \in FxKeptChoices :
+       LET next == CommittedWith(fxKept)
+           kept == IF Bug = "kept_redecide" /\ pending.state = "block"
+                   THEN KeptRedecided(pending.kept, AnchorAt(ctx, 0)) ELSE updateOf
+       IN /\ ctx' = next
+          /\ updateOf' = UpdatesAfter(next, kept)
+          /\ stale' = StaleAfter(next)
   /\ pending' = None
   /\ compactions' = compactions + 1
   /\ last' = "Commit"

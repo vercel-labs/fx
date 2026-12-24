@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, realpathSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTrace, type TraceReport } from "./trace-report";
@@ -16,6 +16,7 @@ import {
 } from "./fx-login-fakes";
 import {
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayTitleDefault,
   fakeShellRun,
   startDynamicFakeGateway,
@@ -376,6 +377,159 @@ test("fx ask keeps the derived title when the title model output is unusable", a
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
+
+function watchTraceFor(tracePath: string, needle: string): { ready: Promise<void>; close: () => void } {
+  writeFileSync(tracePath, "");
+  let watcher: ReturnType<typeof watch> | undefined;
+  let settled = false;
+  let finish!: () => void;
+  const close = () => {
+    watcher?.close();
+    watcher = undefined;
+    if (!settled) {
+      settled = true;
+      finish();
+    }
+  };
+  const ready = new Promise<void>((resolve, reject) => {
+    finish = resolve;
+    const check = () => {
+      if (settled) return;
+      try {
+        if (traceHas(tracePath, needle)) close();
+      } catch (error) {
+        watcher?.close();
+        watcher = undefined;
+        settled = true;
+        reject(error);
+      }
+    };
+    watcher = watch(tracePath, check);
+    watcher.on("error", (error) => {
+      if (settled) return;
+      watcher?.close();
+      watcher = undefined;
+      settled = true;
+      reject(error);
+    });
+    check();
+  });
+  return { ready, close };
+}
+
+test("fx ask skips installing a generated title truncated by length finish reason", async () => {
+  const root = createFixtureRoot("truncated-length");
+  const tracePath = join(root.root, "trace.log");
+  const traceWatch = watchTraceFor(tracePath, "event=title_generation_done");
+  const truncatedTitle = "Truncated Titl";
+  let markTitleSent!: () => void;
+  const titleSent = new Promise<void>((resolve) => {
+    markTitleSent = resolve;
+  });
+  const gateway = startDynamicFakeGateway(async () => {
+    await titleSent;
+    await traceWatch.ready;
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    titleResponses: [() => {
+      markTitleSent();
+      return fakeGatewaySse([
+        { type: "text-delta", id: "title_1", delta: truncatedTitle },
+        {
+          type: "finish",
+          finishReason: { unified: "length", raw: "length" },
+          usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+        },
+      ]);
+    }],
+  });
+  try {
+    const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(titleRequests(gateway)).toHaveLength(1);
+    expect(traceHas(tracePath, "event=title_generation_done")).toBe(true);
+    expect(traceHas(tracePath, "reason=exit_no_wait")).toBe(false);
+    expect(traceHas(tracePath, "event=title_generation_apply result=installed")).toBe(false);
+
+    const titles = sessionTitles(root, endedLogLines);
+    expect(titles).toHaveLength(1);
+    expect(titles[0]).toContain("refactor the renderer loop");
+    expect(titles[0]).not.toContain(truncatedTitle);
+
+    const list = await runFx(["sessions", "--json"], {
+      cwd: root.workspace,
+      env: baseEnv(root, gateway),
+      timeoutMs: 15_000,
+    });
+    expect(list.code).toBe(0);
+    expect(list.stdout).toContain("refactor the renderer loop");
+    expect(list.stdout).not.toContain(truncatedTitle);
+  } finally {
+    traceWatch.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("fx ask installs a generated title when finish reason is stop", async () => {
+  const root = createFixtureRoot("finish-stop");
+  const tracePath = join(root.root, "trace.log");
+  const traceWatch = watchTraceFor(tracePath, "event=title_generation_done");
+  const completeTitle = "Clean Complete Title";
+  let markTitleSent!: () => void;
+  const titleSent = new Promise<void>((resolve) => {
+    markTitleSent = resolve;
+  });
+  const gateway = startDynamicFakeGateway(async () => {
+    await titleSent;
+    await traceWatch.ready;
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    titleResponses: [() => {
+      markTitleSent();
+      return fakeGatewaySse([
+        { type: "text-delta", id: "title_1", delta: completeTitle },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+        },
+      ]);
+    }],
+  });
+  try {
+    const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(titleRequests(gateway)).toHaveLength(1);
+    expect(traceHas(tracePath, "event=title_generation_done")).toBe(true);
+    expect(traceHas(tracePath, "reason=exit_no_wait")).toBe(false);
+    expect(sessionTitles(root, endedLogLines)).toContain(completeTitle);
+
+    const list = await runFx(["sessions", "--json"], {
+      cwd: root.workspace,
+      env: baseEnv(root, gateway),
+      timeoutMs: 15_000,
+    });
+    expect(list.code).toBe(0);
+    expect(list.stdout).toContain(completeTitle);
+  } finally {
+    traceWatch.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
 
 test("fx ask exits soon after its answer while the title request never answers", async () => {
   const root = createFixtureRoot("title-hang");
