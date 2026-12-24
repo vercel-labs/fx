@@ -1901,6 +1901,13 @@ permission mode does not rewrite a cached prompt prefix):
     The system prompt says what the block is and that its values replace
     the runtime context from then on (`src/builtins/system_prompt.md`);
     without that line, GPT-6.1 kept the instructions' permission mode.
+    When only the trailing subagent roster message changed, the
+    `<fx-context-update>` uses a roster-only preface stating that all other
+    runtime context values remain unchanged, carrying only the roster header
+    and bullet rows (or `"Runtime context: your subagents. None are open."`)
+    without the trailing static guidance; any non-roster change still emits
+    the full-replacement update, and state restoration tracks both the newest
+    full update and any newer compact roster update.
   - **Compaction:** fx's own summary starts a new prefix, so the first
     request after it captures the current runtime context, including the
     rest of the turn that wrote it. A turn that sent an earlier turn's copy

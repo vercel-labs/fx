@@ -14084,7 +14084,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         "- reviewer: idle, last work completed. For: Review src/stats.js and report every bug.",
       ].join("\n"));
       expect(opening).toContain("ask the user");
-      expect(opening).toContain("Do not close one only to shorten this list.");
+      expect(opening).not.toContain("Do not close one only to shorten this list.");
       expect(statusText).toBe([
         "builder: idle, last work completed, reports final. For: You build the parser fix for issue 12.",
         "reviewer: idle, last work completed, reports final. For: Review src/stats.js and report every bug.",
