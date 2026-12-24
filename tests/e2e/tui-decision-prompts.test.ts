@@ -5969,6 +5969,92 @@ function approvalAnswersIn(tracePath: string): string[] {
     .filter((line) => line.includes("event=permission_decision"));
 }
 
+function startDeferredDeviceIssuer() {
+  let approved = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const issuer = `http://127.0.0.1:${server.port}`;
+      if (url.pathname === "/.well-known/openid-configuration") {
+        return Response.json({
+          issuer,
+          device_authorization_endpoint: `${issuer}/oauth/device`,
+          token_endpoint: `${issuer}/oauth/token`,
+          revocation_endpoint: `${issuer}/oauth/revoke`,
+        });
+      }
+      if (url.pathname === "/oauth/device") {
+        return Response.json({
+          device_code: "device-code",
+          user_code: "TEST-CODE",
+          verification_uri: `${issuer}/verify`,
+          verification_uri_complete: `${issuer}/verify?code=TEST-CODE`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      if (url.pathname === "/oauth/token") {
+        if (!approved) {
+          return Response.json({ error: "authorization_pending" }, { status: 400 });
+        }
+        return Response.json({
+          access_token: "test-oauth-access-token",
+          refresh_token: "test-oauth-refresh-token",
+          expires_in: 3600,
+          scope: "openid offline_access use:ai-gateway",
+          token_type: "Bearer",
+        });
+      }
+      if (url.pathname === "/v2/teams") return Response.json({ teams: [] });
+      if (url.pathname === "/oauth/revoke") return Response.json({ revoked: true });
+      return new Response("not found", { status: 404 });
+    },
+  });
+  return {
+    issuerUrl: `http://127.0.0.1:${server.port}`,
+    approve() {
+      approved = true;
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+async function launchAuthPickerPty(
+  root: IsolatedRoot,
+  tracePath: string,
+  gateway: ReturnType<typeof startFakeGateway>,
+  issuerUrl: string,
+  dirName: string,
+) {
+  const ptyDir = join(root.root, dirName);
+  mkdirSync(ptyDir, { recursive: true });
+  return PtySession.launch({
+    bin: FX_BIN,
+    cwd: root.workspace,
+    dir: ptyDir,
+    cols: 120,
+    rows: 36,
+    env: definedStringEnv({
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      TERM: "xterm-ghostty",
+      TERM_PROGRAM: "ghostty",
+      TERM_PROGRAM_VERSION: "1.3.1",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "theme,input,auth,clipboard",
+      ...fakeGatewayEnv(root, gateway),
+    }),
+  });
+}
+
 // A pane too short to show a command approval's command leaves the command off
 // screen, so a yes key must wait for a frame that shows it.
 describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
@@ -6470,6 +6556,51 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   );
 
   test(
+    "a private CSI reply held when the auth picker closes stays out of the composer and later typing",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "auth-close-private-csi-trace.log");
+      const gateway = startFakeGateway([outerText("private csi handled")]);
+      gateways.push(gateway);
+      const issuer = startDeferredDeviceIssuer();
+      const pty = await launchAuthPickerPty(root, tracePath, gateway, issuer.issuerUrl, "pty-auth-csi");
+      try {
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        pty.write("\x1b[?62;22c");
+        pty.write("/login vercel oauth\r");
+        expect(await pty.waitForOutput((out) => out.includes("TEST-CODE"), TIMEOUT)).toBe(true);
+
+        pty.write("\x1b[?55");
+        await Bun.sleep(200);
+        issuer.approve();
+        await waitForTraceLine(
+          tracePath,
+          "decision_paste_events_suppressed active=false",
+          "the auth picker to close",
+        );
+
+        const closedAt = pty.output().length;
+        pty.write("22;2$y");
+        expect(await pty.waitForQuietOutput(250, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(closedAt)).not.toContain("22;2$y");
+
+        pty.write("zq9\r");
+        expect(await pty.waitForOutput((out) => out.includes("private csi handled"), TIMEOUT)).toBe(true);
+        expect(gateway.requests).toHaveLength(1);
+        expect(requestContainsExactString(gateway.requests[0]!.body, "zq9")).toBe(true);
+        expect(gateway.requests[0]!.body).not.toContain("22;2$y");
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+        issuer.stop();
+      }
+    },
+    90_000,
+  );
+
+  test(
     "orphan CSI discard latches the sticky dropped-input guard across DA1 so Deny plus Enter never approves",
     async () => {
       const appCtx = await openApprovalPrompt("orphan csi deny enter", { FX_TRACE_SCOPES: "input,permission" });
@@ -6935,74 +7066,8 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       const gateway = startFakeGateway([outerText("should never be called")]);
       gateways.push(gateway);
 
-      let approveDevice = false;
-      const issuerServer = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        async fetch(request) {
-          const url = new URL(request.url);
-          const issuer = `http://127.0.0.1:${issuerServer.port}`;
-          if (url.pathname === "/.well-known/openid-configuration") {
-            return Response.json({
-              issuer,
-              device_authorization_endpoint: `${issuer}/oauth/device`,
-              token_endpoint: `${issuer}/oauth/token`,
-              revocation_endpoint: `${issuer}/oauth/revoke`,
-            });
-          }
-          if (url.pathname === "/oauth/device") {
-            return Response.json({
-              device_code: "device-code",
-              user_code: "TEST-CODE",
-              verification_uri: `${issuer}/verify`,
-              verification_uri_complete: `${issuer}/verify?code=TEST-CODE`,
-              expires_in: 300,
-              interval: 1,
-            });
-          }
-          if (url.pathname === "/oauth/token") {
-            if (!approveDevice) {
-              return Response.json({ error: "authorization_pending" }, { status: 400 });
-            }
-            return Response.json({
-              access_token: "test-oauth-access-token",
-              refresh_token: "test-oauth-refresh-token",
-              expires_in: 3600,
-              scope: "openid offline_access use:ai-gateway",
-              token_type: "Bearer",
-            });
-          }
-          if (url.pathname === "/v2/teams") {
-            return Response.json({ teams: [] });
-          }
-          if (url.pathname === "/oauth/revoke") return Response.json({ revoked: true });
-          return new Response("not found", { status: 404 });
-        },
-      });
-
-      const ptyDir = join(root.root, "pty-auth-close");
-      mkdirSync(ptyDir, { recursive: true });
-      const pty = await PtySession.launch({
-        bin: FX_BIN,
-        cwd: root.workspace,
-        dir: ptyDir,
-        cols: 120,
-        rows: 36,
-        env: definedStringEnv({
-          PATH: process.env.PATH ?? "/usr/bin:/bin",
-          TERM: "xterm-ghostty",
-          TERM_PROGRAM: "ghostty",
-          TERM_PROGRAM_VERSION: "1.3.1",
-          FX_SOUND: "0",
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_NO_OPEN_BROWSER: "1",
-          FX_OAUTH_CLIENT_ID: "test-client",
-          FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuerServer.port}`,
-          FX_TRACE_LOG: tracePath,
-          FX_TRACE_SCOPES: "theme,input,auth,clipboard",
-          ...fakeGatewayEnv(root, gateway),
-        }),
-      });
+      const issuer = startDeferredDeviceIssuer();
+      const pty = await launchAuthPickerPty(root, tracePath, gateway, issuer.issuerUrl, "pty-auth-close");
       try {
         expect(
           await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
@@ -7024,7 +7089,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         await Bun.sleep(200);
 
         // Complete browser/device OAuth asynchronously so the auth picker closes while `ESC [` is held.
-        approveDevice = true;
+        issuer.approve();
         await waitForTraceLine(
           tracePath,
           "decision_paste_events_suppressed active=false",
@@ -7054,7 +7119,52 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         expect(pty.stderr()).toBe("");
       } finally {
         await pty.dispose();
-        issuerServer.stop(true);
+        issuer.stop();
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "Esc and Ctrl+C recover at once after the auth picker closes on a never-ending private CSI reply",
+    async () => {
+      for (const [key, label] of [["\x1b", "Escape"], ["\x03", "Ctrl+C"]] as const) {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, `auth-close-reply-${label}.log`);
+        const gateway = startFakeGateway([outerText(`${label} handled`)]);
+        gateways.push(gateway);
+        const issuer = startDeferredDeviceIssuer();
+        const pty = await launchAuthPickerPty(root, tracePath, gateway, issuer.issuerUrl, "pty-auth-recover");
+        try {
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          pty.write("\x1b[?62;22c");
+          pty.write("/login vercel oauth\r");
+          expect(await pty.waitForOutput((out) => out.includes("TEST-CODE"), TIMEOUT)).toBe(true);
+
+          pty.write("\x1b[?55");
+          await Bun.sleep(200);
+          issuer.approve();
+          await waitForTraceLine(
+            tracePath,
+            "decision_paste_events_suppressed active=false",
+            "the auth picker to close",
+          );
+
+          const sentAt = Date.now();
+          pty.write(key);
+          if (key === "\x1b") await Bun.sleep(60);
+          pty.write("zq9\r");
+          expect(await waitForCondition(() => pty.output().includes(`${label} handled`), TIMEOUT)).toBe(true);
+          expect(Date.now() - sentAt).toBeLessThan(1_500);
+          expect(gateway.requests).toHaveLength(1);
+          expect(requestContainsExactString(gateway.requests[0]!.body, "zq9")).toBe(true);
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+          issuer.stop();
+        }
       }
     },
     90_000,

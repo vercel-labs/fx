@@ -189,6 +189,10 @@ pub const Monitor = struct {
     /// composer-to-decision transitions so a late `";22c"` tail enters
     /// fail-closed `orphan_csi` instead of approving a later prompt (`RULES.md` R4.1).
     abandoned_private_csi: bool = false,
+    /// The candidate is a private CSI reply whose decision fence is gone. It has
+    /// no timer: a terminal writes a reply whole and input arrives in order, so
+    /// the next bytes are the reply's own.
+    private_csi_outlives_fence: bool = false,
     /// Latched while an expected OSC 11 reply (`\x1b]1...`) or post-cap tail is
     /// actively holding bytes so a focused decision/auth surface blocks
     /// affirmative submits until the reply completes cleanly (uncorrupted
@@ -596,14 +600,14 @@ pub const Monitor = struct {
     }
 
     pub fn hasPendingInput(self: *const Monitor) bool {
-        return self.candidate_len > 0 or
+        return (self.candidate_len > 0 and !self.private_csi_outlives_fence) or
             self.deferred_start < self.deferred_len or
             self.deferred_input_in_flight;
     }
 
     pub fn ownsInput(self: *const Monitor) bool {
         if (!self.enabled) return false;
-        if (self.hasPendingInput()) return true;
+        if (self.candidate_len > 0 or self.hasPendingInput()) return true;
         return switch (self.query_state) {
             .awaiting_response_fence, .awaiting_background => true,
             .idle, .background_ready, .awaiting_report => false,
@@ -870,25 +874,23 @@ pub const Monitor = struct {
 
     /// Clears the active decision-surface fence targets when the surface closes.
     /// Does NOT alter `da1_sent` or `da1_received`, so any still-unconsumed DA1
-    /// from this surface remains accounted for by future surfaces. Drops any
-    /// held decision-fence CSI candidate cleanly so composer typing resumes
-    /// without leaking partial reply bytes (R4.1, R3.8).
-    /// Clears the pending decision-fence hold when the decision/auth surface
-    /// closes, dropping any held private CSI reply prefix (`ESC [ ?...`) that
-    /// cannot start a bracketed paste while preserving bare `ESC [`
-    /// (`candidate_len == 2`) so the normal handoff to `terminal_action_decoder`
-    /// keeps split `\x1b[200~` pastes intact.
+    /// from this surface remains accounted for by future surfaces. A held
+    /// private CSI reply prefix (`ESC [ ?...`) stays owned until its final byte,
+    /// so its tail never reaches the composer or a later prompt. Bare `ESC [`
+    /// still hands off to `terminal_action_decoder`, which keeps split
+    /// `\x1b[200~` pastes intact (R4.1, R3.8).
     pub fn clearDecisionFence(self: *Monitor) void {
         if (self.holdsDecisionFenceCsiCandidate() and self.candidate_len >= 3) {
-            debug_trace.logf(
-                "theme",
-                "decision_fence_csi_candidate_dropped bytes={d} reason=surface_closed",
-                .{self.candidate_len},
-            );
             if (std.mem.startsWith(u8, self.candidate[0..self.candidate_len], "\x1b[?")) {
-                self.abandoned_private_csi = true;
+                self.private_csi_outlives_fence = true;
+            } else {
+                debug_trace.logf(
+                    "theme",
+                    "decision_fence_csi_candidate_dropped bytes={d} reason=surface_closed",
+                    .{self.candidate_len},
+                );
+                self.clearCandidate();
             }
-            self.clearCandidate();
         }
         self.decision_fence_target = null;
         self.cpr_fence_target = null;
@@ -940,12 +942,13 @@ pub const Monitor = struct {
 
     /// Whether `candidate` holds an incomplete CSI reply prefix (`ESC [`,
     /// `ESC [ ?`, `ESC [ ? 5522 ; ...`, `ESC [ ? 62 ; ...`, etc.) while a
-    /// decision-surface fence is pending. Retaining ownership prevents 75 ms /
-    /// 1 s expiry from forwarding or dropping the prefix so fragmented DECRPM
-    /// and DA1 replies complete cleanly and never leak digits onto a decision
-    /// surface (R4.1, R3.8).
+    /// decision-surface fence is pending, or after it when the prefix outlives
+    /// the fence. Retaining ownership prevents 75 ms / 1 s expiry from
+    /// forwarding or dropping the prefix so fragmented DECRPM and DA1 replies
+    /// complete cleanly and never leak digits onto a decision surface (R4.1,
+    /// R3.8).
     fn holdsDecisionFenceCsiCandidate(self: *const Monitor) bool {
-        return self.decisionFencePending() and
+        return (self.decisionFencePending() or self.private_csi_outlives_fence) and
             self.candidate_len >= 2 and
             self.candidate[0] == 0x1b and
             self.candidate[1] == '[';
@@ -1179,13 +1182,18 @@ pub const Monitor = struct {
                 }
             }
         }
-        if (self.holdsDecisionFenceCsiCandidate() and (byte == 0x1b or byte == 0x03)) {
+        const ends_outliving_csi = self.private_csi_outlives_fence and (byte < 0x20 or byte > 0x7e);
+        if (self.holdsDecisionFenceCsiCandidate() and (byte == 0x1b or byte == 0x03 or ends_outliving_csi)) {
             debug_trace.logf(
                 "theme",
                 "decision_fence_csi_candidate_dropped bytes={d} reason={s}",
-                .{ self.candidate_len, if (byte == 0x1b) "escape" else "ctrl_c" },
+                .{ self.candidate_len, switch (byte) {
+                    0x1b => "escape",
+                    0x03 => "ctrl_c",
+                    else => "non_csi_byte",
+                } },
             );
-            if (byte == 0x1b) self.dropped_decision_fence_csi = true;
+            if (byte != 0x03) self.dropped_decision_fence_csi = true;
             if (self.candidate_len >= 3 and std.mem.startsWith(u8, self.candidate[0..self.candidate_len], "\x1b[?")) {
                 self.abandoned_private_csi = true;
             }
@@ -1195,6 +1203,7 @@ pub const Monitor = struct {
         }
         if (self.candidate_len == self.candidate.len) {
             self.decision_fence_decrpm_confirmed = false;
+            if (self.private_csi_outlives_fence) self.abandoned_private_csi = true;
             return self.forwardCandidateWith(byte);
         }
 
@@ -1902,6 +1911,7 @@ pub const Monitor = struct {
     }
 
     fn clearCandidate(self: *Monitor) void {
+        self.private_csi_outlives_fence = false;
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
         self.candidate_started_ms = 0;
@@ -2056,6 +2066,7 @@ pub const Monitor = struct {
         }
         self.candidate[0] = 0x1b;
         self.candidate_len = 1;
+        self.private_csi_outlives_fence = false;
         self.candidate_holds_clipboard = false;
         self.candidate_synthetic_prefix_len = 0;
         self.candidate_held_for_expected_reply = false;
@@ -3851,7 +3862,7 @@ test "decision fence retains ownership of incomplete CSI reply prefixes across s
     try std.testing.expect(monitor.consumeDeferredInputDispatch());
 }
 
-test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctrl+C, and surface close" {
+test "decision fence CSI candidate drops on Escape and Ctrl+C and stays owned after surface close" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3888,7 +3899,7 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
         try std.testing.expectEqualSlices(u8, &.{0x03}, res.forward.slice());
     }
 
-    // 3. Closing the decision surface drops held CSI bytes cleanly so composer input resumes.
+    // 3. Closing the decision surface keeps the held private CSI prefix owned until a byte ends it.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -3896,9 +3907,10 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
         for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         monitor.clearDecisionFence();
         try std.testing.expect(!monitor.hasPendingInput());
+        try std.testing.expect(monitor.ownsInput());
         const res = monitor.feed('a', 400);
         try std.testing.expect(res == .forward);
-        try std.testing.expectEqualSlices(u8, "a", res.forward.slice());
+        try std.testing.expectEqualStrings("\x1b[?a", res.forward.slice());
     }
 
     debug_trace.shutdown();
@@ -3908,10 +3920,10 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=6 reason=escape") != null);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=8 reason=ctrl_c") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=surface_closed") == null);
 }
 
-test "clearDecisionFence preserves bare CSI introducer for paste handoff while dropping private CSI prefixes" {
+test "clearDecisionFence preserves bare CSI introducer for paste handoff and keeps private CSI prefixes owned" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3958,7 +3970,7 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
     }
 
     // 3. `ESC [ ?` (`candidate_len >= 3`, already distinguishable from `\x1b[200~`)
-    //    is still dropped cleanly on `clearDecisionFence` with `debug_trace`.
+    //    survives `clearDecisionFence` owned until a byte completes it.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -3966,9 +3978,10 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
         for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         monitor.clearDecisionFence();
         try std.testing.expect(!monitor.hasPendingInput());
+        try std.testing.expect(monitor.ownsInput());
         const res = monitor.feed('a', 500);
         try std.testing.expect(res == .forward);
-        try std.testing.expectEqualSlices(u8, "a", res.forward.slice());
+        try std.testing.expectEqualStrings("\x1b[?a", res.forward.slice());
     }
 
     debug_trace.shutdown();
@@ -3977,7 +3990,7 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
     const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=2") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=surface_closed") == null);
 }
 
 test "theme monitor propagates held_across_gap provenance for private CSI across 40/50/60 ms gaps" {
@@ -4175,4 +4188,304 @@ test "dribbled OSC 11 reply absorbs 1-byte and 2-byte chunks across concurrent k
         try std.testing.expect(br == .forward);
         try std.testing.expectEqualStrings("]", br.forward.slice());
     }
+}
+
+test "decision fence closed private CSI reply completes at every split after a 60 s delay" {
+    const replies = [_][]const u8{ "\x1b[?5522;2$y", "\x1b[?62;22c" };
+    for (replies) |reply| {
+        for (3..reply.len) |split| {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.beginDecisionFence();
+            for (reply[0..split]) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+            }
+            monitor.clearDecisionFence();
+            try std.testing.expect(!monitor.decisionFencePending());
+            try std.testing.expect(!monitor.hasPendingInput());
+            try std.testing.expect(monitor.ownsInput());
+            const now_ms: i64 = 61_000;
+            try std.testing.expect(!monitor.due(now_ms));
+            try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(now_ms));
+            monitor.poll(now_ms);
+            try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+            for (reply[split .. reply.len - 1]) |byte| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, now_ms));
+            }
+            const final = monitor.feed(reply[reply.len - 1], now_ms);
+            if (std.mem.startsWith(u8, reply, "\x1b[?5522;")) {
+                try std.testing.expect(final == .clipboard_mode);
+            } else {
+                try std.testing.expectEqual(FeedResult.consumed, final);
+                try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
+                try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+            }
+            try std.testing.expect(!monitor.hasPendingInput());
+            try std.testing.expect(!monitor.ownsInput());
+            try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+        }
+    }
+}
+
+test "decision fence new fence while closed private CSI held clears only on its own DA1" {
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?62;22") |byte| {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+        }
+        monitor.clearDecisionFence();
+        try std.testing.expect(!monitor.hasPendingInput());
+        try std.testing.expect(monitor.ownsInput());
+        monitor.beginDecisionFence();
+        try std.testing.expectEqual(@as(u64, 2), monitor.da1_sent);
+        try std.testing.expectEqual(FeedResult.consumed, monitor.feed('c', 61_000));
+        try std.testing.expect(monitor.decisionFencePending());
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |byte| _ = monitor.feed(byte, 62_000);
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expectEqual(@as(u64, 2), monitor.da1_received);
+    }
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?5522;2") |byte| {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+        }
+        monitor.clearDecisionFence();
+        monitor.beginDecisionFence();
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed('$', 61_000));
+        try std.testing.expect(monitor.feed('y', 61_000) == .clipboard_mode);
+        try std.testing.expect(monitor.decisionFencePending());
+        try std.testing.expect(monitor.decision_fence_decrpm_confirmed);
+        for ("\x1b[?5522;1$y\x1b[?1;2c") |byte| _ = monitor.feed(byte, 62_000);
+        try std.testing.expect(monitor.decisionFencePending());
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |byte| _ = monitor.feed(byte, 63_000);
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expectEqual(@as(u64, 2), monitor.da1_received);
+    }
+}
+
+test "decision fence closed private CSI releases on Esc Ctrl+C Enter Tab and UTF-8 bytes" {
+    const Case = struct { byte: u8, expect_forward: bool, expect_dropped: bool };
+    const cases = [_]Case{
+        .{ .byte = 0x1b, .expect_forward = false, .expect_dropped = true },
+        .{ .byte = 0x03, .expect_forward = true, .expect_dropped = false },
+        .{ .byte = '\r', .expect_forward = true, .expect_dropped = true },
+        .{ .byte = '\t', .expect_forward = true, .expect_dropped = true },
+        .{ .byte = 0xc3, .expect_forward = true, .expect_dropped = true },
+    };
+    for (cases) |case| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?55") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+        monitor.clearDecisionFence();
+        const res = monitor.feed(case.byte, 61_000);
+        if (case.expect_forward) {
+            try std.testing.expect(res == .forward);
+            try std.testing.expectEqualSlices(u8, &.{case.byte}, res.forward.slice());
+            try std.testing.expect(!monitor.hasPendingInput());
+            try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(61_000));
+        } else {
+            try std.testing.expectEqual(FeedResult.pending, res);
+            try std.testing.expectEqual(@as(u8, 0x1b), monitor.candidate[0]);
+            try std.testing.expectEqual(@as(u8, 1), monitor.candidate_len);
+            try std.testing.expect(monitor.due(61_000 + response_idle_timeout_ms));
+            try std.testing.expectEqual(@as(?i32, @intCast(response_idle_timeout_ms)), monitor.nextInputWakeMs(61_000));
+        }
+        try std.testing.expectEqual(case.expect_dropped, monitor.takeDroppedDecisionFenceCsi());
+        try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+    }
+}
+
+test "decision fence closed private CSI cursor report reaches consumer whole" {
+    const report = "\x1b[?12;40R";
+    for (3..report.len) |split| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for (report[0..split]) |byte| {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+        }
+        monitor.clearDecisionFence();
+        var out: [32]u8 = undefined;
+        var out_len: usize = 0;
+        for (report[split..]) |byte| {
+            switch (monitor.feed(byte, 61_000)) {
+                .pending => {},
+                .forward => |forwarded| {
+                    try std.testing.expectEqual(@as(usize, 0), out_len);
+                    @memcpy(out[0..forwarded.len], forwarded.slice());
+                    out_len = forwarded.len;
+                },
+                else => return error.TestUnexpectedReportResult,
+            }
+        }
+        try std.testing.expectEqualStrings(report, out[0..out_len]);
+        try std.testing.expect(!monitor.hasPendingInput());
+        try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+    }
+}
+
+test "decision fence closed private CSI tail then bracketed paste forwards intact" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.beginDecisionFence();
+    for ("\x1b[?55") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+    monitor.clearDecisionFence();
+    for ("22;2$") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 61_000));
+    try std.testing.expect(monitor.feed('y', 61_000) == .clipboard_mode);
+    try std.testing.expect(!monitor.hasPendingInput());
+    const paste = "\x1b[200~hello\x1b[201~";
+    var out: [64]u8 = undefined;
+    var out_len: usize = 0;
+    for (paste) |byte| {
+        switch (monitor.feed(byte, 62_000)) {
+            .pending => {},
+            .forward => |forwarded| {
+                @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                out_len += forwarded.len;
+            },
+            else => return error.TestUnexpectedPasteResult,
+        }
+    }
+    try std.testing.expectEqualStrings(paste, out[0..out_len]);
+    try std.testing.expect(!monitor.hasPendingInput());
+}
+
+test "decision fence closed private CSI buffer full then arrow and paste work at once" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.beginDecisionFence();
+    for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+    while (monitor.candidate_len < max_candidate_bytes) {
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed('5', 1_000));
+    }
+    monitor.clearDecisionFence();
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expect(monitor.ownsInput());
+    const overflow = monitor.feed('5', 61_000);
+    try std.testing.expect(overflow == .forward);
+    try std.testing.expectEqual(@as(usize, max_candidate_bytes + 1), overflow.forward.slice().len);
+    try std.testing.expectEqualStrings("\x1b[?", overflow.forward.slice()[0..3]);
+    try std.testing.expect(monitor.abandoned_private_csi);
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    const now_ms: i64 = 61_010;
+    var out: [64]u8 = undefined;
+    var out_len: usize = 0;
+    for ("\x1b[B") |byte| {
+        switch (monitor.feed(byte, now_ms)) {
+            .pending => {},
+            .forward => |forwarded| {
+                @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                out_len += forwarded.len;
+            },
+            else => return error.TestUnexpectedArrowResult,
+        }
+    }
+    try std.testing.expectEqualStrings("\x1b[B", out[0..out_len]);
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(now_ms));
+    try std.testing.expect(!monitor.due(now_ms + 60_000));
+
+    const paste = "\x1b[200~hi\x1b[201~";
+    out_len = 0;
+    for (paste) |byte| {
+        switch (monitor.feed(byte, now_ms + 1)) {
+            .pending => {},
+            .forward => |forwarded| {
+                @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                out_len += forwarded.len;
+            },
+            else => return error.TestUnexpectedPasteResult,
+        }
+    }
+    try std.testing.expectEqualStrings(paste, out[0..out_len]);
+    try std.testing.expect(!monitor.hasPendingInput());
+}
+
+test "decision fence closed private CSI never ends loses parameter bytes and the sequence-ending byte" {
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?5") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+        monitor.clearDecisionFence();
+        const now_ms: i64 = 61_000;
+        var first: ForwardBytes = .{};
+        var rest: [64]u8 = undefined;
+        var rest_len: usize = 0;
+        var forwards: usize = 0;
+        for ("hello") |byte| switch (monitor.feed(byte, now_ms)) {
+            .pending => {},
+            .forward => |forwarded| {
+                if (forwards == 0) {
+                    @memcpy(first.storage[0..forwarded.len], forwarded.slice());
+                    first.len = forwarded.len;
+                } else {
+                    @memcpy(rest[rest_len..][0..forwarded.len], forwarded.slice());
+                    rest_len += forwarded.len;
+                }
+                forwards += 1;
+            },
+            else => return error.TestUnexpectedTypingResult,
+        };
+        try std.testing.expectEqualStrings("\x1b[?5h", first.slice());
+        try std.testing.expectEqualStrings("ello", rest[0..rest_len]);
+        try std.testing.expectEqual(@as(usize, 5), forwards);
+        try std.testing.expect(!monitor.hasPendingInput());
+    }
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.beginDecisionFence();
+        for ("\x1b[?5") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+        monitor.clearDecisionFence();
+        const now_ms: i64 = 61_000;
+        var first: ForwardBytes = .{};
+        var rest: [64]u8 = undefined;
+        var rest_len: usize = 0;
+        var forwards: usize = 0;
+        for ("12 apples") |byte| switch (monitor.feed(byte, now_ms)) {
+            .pending => {},
+            .forward => |forwarded| {
+                if (forwards == 0) {
+                    @memcpy(first.storage[0..forwarded.len], forwarded.slice());
+                    first.len = forwarded.len;
+                } else {
+                    @memcpy(rest[rest_len..][0..forwarded.len], forwarded.slice());
+                    rest_len += forwarded.len;
+                }
+                forwards += 1;
+            },
+            else => return error.TestUnexpectedTypingResult,
+        };
+        try std.testing.expectEqualStrings("\x1b[?512 ", first.slice());
+        try std.testing.expectEqualStrings("apples", rest[0..rest_len]);
+        try std.testing.expectEqual(@as(usize, 7), forwards);
+        try std.testing.expect(!monitor.hasPendingInput());
+    }
+}
+
+test "decision fence clearDecisionFence repeated during hold keeps private CSI owned" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.beginDecisionFence();
+    for ("\x1b[?55") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 1_000));
+    monitor.clearDecisionFence();
+    monitor.clearDecisionFence();
+    monitor.clearDecisionFence();
+    try std.testing.expect(!monitor.decisionFencePending());
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expect(monitor.ownsInput());
+    try std.testing.expect(!monitor.due(61_000));
+    try std.testing.expectEqual(@as(?i32, null), monitor.nextInputWakeMs(61_000));
+    for ("22;2$") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 61_000));
+    try std.testing.expect(monitor.feed('y', 61_000) == .clipboard_mode);
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expect(!monitor.ownsInput());
 }

@@ -32846,3 +32846,102 @@ test "property: 10000 seeds of interleaved split terminal replies, user keys, an
         }
     }
 }
+
+fn pumpMonitorBytes(app: *RoutingFakeApp, bytes: []const u8, now: i64) !void {
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    for (bytes) |byte| {
+        switch (monitor.feed(byte, now)) {
+            .forward => |forwarded| {
+                const batch = forwarded.slice();
+                if (batch.len > 0 and batch[0] != 0x1b) {
+                    Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now);
+                }
+                try feedRoutingBytes(app, batch);
+            },
+            else => {},
+        }
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now);
+    }
+}
+
+test "decision fence private CSI tail after auth surface close cannot decide a command approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    app.auth.openApiKeyPicker(alloc);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+    const now = io_mod.milliTimestamp();
+    for ("\x1b[?5522;") |byte| {
+        switch (monitor.feed(byte, now)) {
+            .pending => {},
+            else => return error.TestExpectedPendingPrefix,
+        }
+    }
+    app.auth.closePicker(alloc);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expect(monitor.ownsInput());
+
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    const tail_now = now + 60_000;
+    for ("2$") |byte| {
+        switch (monitor.feed(byte, tail_now)) {
+            .pending => {},
+            else => return error.TestExpectedPendingTail,
+        }
+    }
+    try std.testing.expect(monitor.feed('y', tail_now) == .clipboard_mode);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+
+    try pumpMonitorBytes(&app, "\x1b[B", tail_now + 10);
+    try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+    showRoutingApproval(&app);
+    try pumpMonitorBytes(&app, "\r", tail_now + 20);
+    try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+}
+
+test "decision fence absorbed digit then Enter after closed private CSI cannot approve" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    app.auth.openApiKeyPicker(alloc);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+    const now = io_mod.milliTimestamp();
+    for ("\x1b[?5522;") |byte| {
+        switch (monitor.feed(byte, now)) {
+            .pending => {},
+            else => return error.TestExpectedPendingPrefix,
+        }
+    }
+    app.auth.closePicker(alloc);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    const tail_now = now + 60_000;
+    switch (monitor.feed('3', tail_now)) {
+        .pending => {},
+        else => return error.TestExpectedAbsorbedDigit,
+    }
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+
+    try pumpMonitorBytes(&app, "\r", tail_now + 10);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+
+    try pumpMonitorBytes(&app, "\x1b[B", tail_now + 20);
+    showRoutingApproval(&app);
+    try pumpMonitorBytes(&app, "\r", tail_now + 30);
+    try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+}
