@@ -381,9 +381,9 @@ jobs:
 
   # A Linux cross build with these flags gives the same bytes as a build on
   # macOS (`.github/workflows/pr.yml` `binary-size`), so the Intel binary builds here,
-  # beside PGSO, and sign-macos signs it with the arm64 candidate under one
-  # apple-signing approval. verify-macos-x86_64 runs the signed archive on an
-  # Intel Mac before release.
+  # beside PGSO, and sign-macos-x86_64 signs and notarizes it in parallel with the
+  # arm64 PGSO build. verify-macos-x86_64 runs the signed archive on an Intel Mac
+  # before release.
   build-macos-x86_64:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true'
@@ -745,9 +745,8 @@ jobs:
 
   # The signed Intel archive runs on an Intel Mac before release: the same
   # bytes that ship, checked against their SHA-256 file, signed, notarized,
-  # and executable.
-  # It also runs when sign-macos stopped for the arm64 candidate after it
-  # uploaded the Intel archive.
+  # and executable. It runs as soon as sign-macos-x86_64 uploads the Intel
+  # archive, in parallel with the arm64 PGSO build and signing.
   verify-macos-x86_64:
     needs: [check-version, sign-macos-x86_64]
     if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos-x86_64.result == 'success' }}

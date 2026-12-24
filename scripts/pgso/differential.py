@@ -240,13 +240,18 @@ def normalize_json_value(
             isinstance(value.get(field), str) and '"duration_ms"' in str(value.get(field))
             for field in ("text", "preview")
         )
-        out_dict: dict[str, object] = {}
-        for k, v in sorted(value.items(), key=lambda pair: str(pair[0])):
-            ks = str(k)
-            if has_timed_payload and ks in ("bytes", "output_bytes", "stored_bytes") and isinstance(v, int):
-                out_dict[ks] = "<TIMED_BYTES>"
+        normalized_items: list[tuple[str, object]] = []
+        for k, v in value.items():
+            raw_k = str(k)
+            norm_k = normalize_text(raw_k, roots=roots, id_map=id_map)
+            if has_timed_payload and raw_k in ("bytes", "output_bytes", "stored_bytes") and isinstance(v, int):
+                norm_v: object = "<TIMED_BYTES>"
             else:
-                out_dict[ks] = normalize_json_value(v, roots=roots, id_map=id_map, key=ks)
+                norm_v = normalize_json_value(v, roots=roots, id_map=id_map, key=raw_k)
+            normalized_items.append((norm_k, norm_v))
+        out_dict: dict[str, object] = {}
+        for norm_k, norm_v in sorted(normalized_items, key=lambda pair: pair[0]):
+            out_dict[norm_k] = norm_v
         return out_dict
     return value
 

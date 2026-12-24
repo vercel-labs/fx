@@ -11,6 +11,7 @@ import struct
 import tarfile
 import tempfile
 import unittest
+from collections.abc import Sequence
 from unittest import mock
 
 from scripts import release_guard as rg
@@ -176,6 +177,32 @@ def make_binary(
     return bytes(raw)
 
 
+_REAL_TRAINING_SCENARIOS = tuple(
+    s.name for s in rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT).scenarios
+)
+
+
+def make_measurement_dict(name: str, *, phase: str, passed: bool = True) -> dict[str, object]:
+    min_samples, max_reg = rg._workload_limits(phase, name)
+    ctrl = [0.01] * min_samples
+    cand = [0.01 if passed else 0.02] * min_samples
+    comp = qualify.compare_samples(ctrl, cand, minimum_samples=min_samples, maximum_regression=max_reg)
+    return dataclasses.asdict(
+        qualify.MeasurementResult(
+            name=name,
+            argv=(),
+            requested_samples=min_samples,
+            control_samples=tuple(ctrl),
+            candidate_samples=tuple(cand),
+            control_failures=0,
+            candidate_failures=0,
+            errors=(),
+            comparison=comp,
+            passed=comp.passed,
+        )
+    )
+
+
 def make_manifest(
     *,
     target: str,
@@ -190,8 +217,9 @@ def make_manifest(
 ) -> dict[str, object]:
     ceiling = platforms.for_target(target).SIZE_CEILING_MIB
     size_ev = dataclasses.asdict(model.size_gate(len(binary), ceiling))
-    startup = [{"name": f"startup-{name}", "passed": True} for name, _ in qualify.STARTUP_COMMANDS]
-    heavy = [{"name": w.name, "passed": True} for plan in qualify.BENCHMARK_PLANS for w in plan.workloads]
+    startup = [make_measurement_dict(f"startup-{name}", phase="startup") for name, _ in qualify.STARTUP_COMMANDS]
+    heavy = [make_measurement_dict(w.name, phase="heavy_workloads") for plan in qualify.BENCHMARK_PLANS for w in plan.workloads]
+    scenario_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
     evidence: dict[str, object] = {
         "identity": {
             "source_sha": commit,
@@ -207,6 +235,10 @@ def make_manifest(
         "runtime": {},
         "artifacts": {
             "warnings": warnings,
+            "control": {
+                "sha256": "a" * 64,
+                "size_bytes": len(binary) + 1024,
+            },
             "candidate": {
                 "version": version,
                 "sha256": hashlib.sha256(binary).hexdigest(),
@@ -216,8 +248,8 @@ def make_manifest(
         "profile": {"sha256": "c" * 64, "size_bytes": 128, "merged_raw_profiles": 1},
         "corpus": {
             "manifest_sha256": corpus_sha,
-            "training": {"passed": 1, "failed": 0, "skipped": 0, "results": [{"name": "direct-help", "status": "passed"}]},
-            "candidate": {"passed": 1, "failed": 0, "skipped": 0, "results": [{"name": "direct-help", "status": "passed"}]},
+            "training": {"passed": len(scenario_results), "failed": 0, "skipped": 0, "results": list(scenario_results)},
+            "candidate": {"passed": len(scenario_results), "failed": 0, "skipped": 0, "results": list(scenario_results)},
         },
         "startup": startup,
         "heavy_workloads": heavy,
@@ -997,34 +1029,44 @@ class FastReleaseGuardTests(unittest.TestCase):
 
     def _make_interactive_results(self, *, passed: bool = True) -> list[dict[str, object]]:
         return [
-            {
-                "name": name,
-                "passed": passed,
-                "comparison": {
-                    "control_p50": 0.01,
-                    "candidate_p50": 0.01 if passed else 0.02,
-                    "p50_change": 0.0 if passed else 1.0,
-                    "p95_change": 0.0 if passed else 1.0,
-                    "passed": passed,
-                },
-                "aa_noise": {
-                    "control_p50": 0.01,
-                    "candidate_p50": 0.01,
-                    "p50_change": 0.0,
-                    "p95_change": 0.0,
-                    "passed": True,
-                },
-            }
+            make_measurement_dict(name, phase="interactive_workloads", passed=passed)
             for name in rg.FAST_INTERACTIVE_WORKLOADS
         ]
 
-    def _make_differential_evidence(self, *, passed_count: int = 18, failed: int = 0, mismatches: int = 0) -> dict[str, object]:
+    def _make_aa_noise(self) -> dict[str, dict[str, dict[str, object]]]:
+        return {
+            "startup": {
+                f"startup-{name}": {"samples": rg.FAST_STARTUP_AA_SAMPLES, "p50_change": 0.0, "p95_change": 0.0}
+                for name, _ in qualify.STARTUP_COMMANDS
+            },
+            "heavy_workloads": {
+                w.name: {"samples": rg.FAST_HEAVY_AA_SAMPLES, "p50_change": 0.0, "p95_change": 0.0}
+                for p in qualify.BENCHMARK_PLANS
+                for w in p.workloads
+            },
+            "interactive": {
+                name: {
+                    "samples": rg.FAST_FIRST_FRAME_RUNS if name in ("ff-bare", "ff-pop") else rg.FAST_ASK_ROUNDS,
+                    "p50_change": 0.0,
+                    "p95_change": 0.0,
+                }
+                for name in rg.FAST_INTERACTIVE_WORKLOADS
+            },
+        }
+
+    def _make_differential_evidence(
+        self,
+        *,
+        scenarios: Sequence[str] = _REAL_TRAINING_SCENARIOS,
+        failed: int = 0,
+        mismatches: int = 0,
+    ) -> dict[str, object]:
         return {
             "status": "passed" if (failed == 0 and mismatches == 0) else "failed",
-            "passed": passed_count,
+            "passed": len(scenarios),
             "failed": failed,
             "mismatches": mismatches,
-            "results": [{"name": f"s{i}", "status": "passed", "mismatches": []} for i in range(passed_count)],
+            "results": [{"name": name, "status": "passed", "mismatches": []} for name in scenarios],
         }
 
     def _make_fast_manifest(self, *, target: str, binary: bytes) -> dict[str, object]:
@@ -1037,7 +1079,8 @@ class FastReleaseGuardTests(unittest.TestCase):
         assert isinstance(profile, dict)
         profile["supplements"] = self._make_supplements()
         ev["interactive_workloads"] = self._make_interactive_results(passed=True)
-        ev["differential"] = self._make_differential_evidence(passed_count=2, failed=0, mismatches=0)
+        ev["differential"] = self._make_differential_evidence()
+        ev["aa_noise"] = self._make_aa_noise()
         return m
 
     def test_fast_manifest_passes_fast_mode_and_fails_full_mode(self) -> None:
@@ -1161,7 +1204,9 @@ class FastReleaseGuardTests(unittest.TestCase):
     def test_archive_tar_gz_ratchet_enforces_previous_release_ceiling(self) -> None:
         ratchet_data = json.loads(rg.DEFAULT_ARCHIVE_RATCHET.read_text(encoding="utf-8"))
         self.assertEqual("v0.0.21", ratchet_data["baseline_release"])
-        self.assertEqual(5_541_599, ratchet_data["archives"]["fx-macos-aarch64.tar.gz"])
+        # Decision 112 pins only fx-macos-aarch64.tar.gz to v0.0.21 while keeping
+        # the JSON format extensible to other archives later.
+        self.assertEqual({"fx-macos-aarch64.tar.gz": 5_541_599}, ratchet_data["archives"])
 
         # Real archive under the ratchet passes; +1 byte over fails with clear message.
         custom_ratchet = self.root / "ratchet.json"
@@ -1174,6 +1219,13 @@ class FastReleaseGuardTests(unittest.TestCase):
         ok = rg.check_archive_ratchet(small_archive, "fx-macos-aarch64.tar.gz", ratchet_path=custom_ratchet)
         self.assertEqual(1000, ok["size_bytes"])
         self.assertEqual(1000, ok["max_bytes"])
+
+        # Plain macOS x86_64 archive (8,846,605 B on main) is not blocked by the
+        # macOS arm64 ratchet.
+        intel_archive = self.root / "fx-macos-x86_64.tar.gz"
+        intel_archive.write_bytes(b"y" * 2000)
+        ok_intel = rg.check_archive_ratchet(intel_archive, "fx-macos-x86_64.tar.gz", ratchet_path=rg.DEFAULT_ARCHIVE_RATCHET)
+        self.assertIsNone(ok_intel["max_bytes"])
 
         custom_ratchet.write_text(
             json.dumps({"baseline_release": "v0.0.21", "archives": {"fx-macos-aarch64.tar.gz": 999}}),
@@ -1193,9 +1245,6 @@ class FastReleaseGuardTests(unittest.TestCase):
                 "baseline_release": "v0.0.21",
                 "archives": {
                     "fx-macos-aarch64.tar.gz": macos_tar.stat().st_size - 1,
-                    "fx-linux-aarch64.tar.gz": 99_999_999,
-                    "fx-linux-x86_64.tar.gz": 99_999_999,
-                    "fx-macos-x86_64.tar.gz": 99_999_999,
                 },
             }),
             encoding="utf-8",
@@ -1212,9 +1261,166 @@ class FastReleaseGuardTests(unittest.TestCase):
                 archive_ratchet_path=tight_ratchet,
             )
 
+    def test_verify_manifest_rejects_vacuous_samples_missing_aa_noise_and_partial_results(self) -> None:
+        binary = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx-forgery"
+        bpath.write_bytes(binary)
+        mpath = self.root / "manifest-forgery.json"
+
+        def assert_rejected(mutate, pattern: str, label: str) -> None:
+            with self.subTest(case=label):
+                m = self._make_fast_manifest(target="aarch64-linux", binary=binary)
+                mutate(m)
+                mpath.write_text(json.dumps(m), encoding="utf-8")
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    rg.check_candidate(
+                        manifest_path=mpath,
+                        binary_path=bpath,
+                        target="aarch64-linux",
+                        commit_sha=COMMIT,
+                        version=VERSION,
+                        corpus_path=self.corpus,
+                        mode="fast",
+                    )
+
+        # A9: 0 requested samples / empty sample arrays
+        assert_rejected(
+            lambda m: m["evidence"]["startup"][0].__setitem__("requested_samples", 0),
+            "requested_samples",
+            "A9-zero-requested-samples",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["startup"][0].__setitem__("control_samples", []),
+            "samples missing or below minimum",
+            "A9-empty-control-samples",
+        )
+        # A10: missing comparison or comparison.passed=False
+        assert_rejected(
+            lambda m: m["evidence"]["heavy_workloads"][0].__setitem__("comparison", None),
+            "comparison missing",
+            "A10-missing-comparison",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["heavy_workloads"][0]["comparison"].__setitem__("passed", False),
+            "comparison missing or did not pass",
+            "A10-comparison-failed",
+        )
+        # A11: forged passed=True with regressed samples (+50%)
+        assert_rejected(
+            lambda m: m["evidence"]["interactive_workloads"][0].__setitem__(
+                "candidate_samples", [0.015] * rg.FAST_FIRST_FRAME_RUNS
+            ),
+            "recorded samples fail",
+            "A11-forged-pass-with-slow-samples",
+        )
+        # A12/A13/A14: missing aa_noise or missing subgroup
+        assert_rejected(
+            lambda m: m["evidence"].pop("aa_noise"),
+            "aa_noise",
+            "A12-missing-aa-noise",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"].pop("startup"),
+            "aa_noise.startup",
+            "A13-missing-aa-startup",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"].pop("heavy_workloads"),
+            "aa_noise.heavy_workloads",
+            "A13b-missing-aa-heavy",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["aa_noise"].pop("interactive"),
+            "aa_noise.interactive",
+            "A14-missing-aa-interactive",
+        )
+        # A16/A19/A20: partial differential, empty results, or failing scenario inside results
+        assert_rejected(
+            lambda m: m["evidence"].__setitem__(
+                "differential", self._make_differential_evidence(scenarios=_REAL_TRAINING_SCENARIOS[:2])
+            ),
+            "differential scenarios",
+            "A16-partial-differential",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["differential"].__setitem__("results", []),
+            "differential.results count",
+            "A19-empty-differential-results",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["differential"]["results"][0].__setitem__("status", "failed"),
+            "differential has non-passing",
+            "A20-failing-scenario-in-differential",
+        )
+        # A21/A22: partial corpus.training or corpus.candidate (<18)
+        assert_rejected(
+            lambda m: m["evidence"]["corpus"].__setitem__(
+                "training",
+                {"passed": 1, "failed": 0, "skipped": 0, "results": [{"name": "direct-help", "status": "passed"}]},
+            ),
+            "corpus.training scenarios",
+            "A21-partial-training-corpus",
+        )
+        assert_rejected(
+            lambda m: m["evidence"]["corpus"].__setitem__(
+                "candidate",
+                {"passed": 1, "failed": 0, "skipped": 0, "results": [{"name": "direct-help", "status": "passed"}]},
+            ),
+            "corpus.candidate scenarios",
+            "A22-partial-candidate-corpus",
+        )
+        # Control == candidate SHA in manifest
+        assert_rejected(
+            lambda m: m["evidence"]["artifacts"]["control"].__setitem__(
+                "sha256", m["evidence"]["artifacts"]["candidate"]["sha256"]
+            ),
+            "control.sha256 must differ",
+            "control-matches-candidate-sha",
+        )
+
+    def test_startup_aa_uses_explicit_sample_count_without_clamping_to_tail_samples(self) -> None:
+        ctrl = self.root / "ctrl-aa.sh"
+        ctrl.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        ctrl.chmod(0o755)
+        fake_hf = self.root / "fake-hf-aa"
+        fake_hf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_hf.chmod(0o755)
+        seen_runs: list[int] = []
+
+        def fake_run(argv, **kwargs):
+            import subprocess as _subprocess
+
+            runs_idx = argv.index("--runs") + 1
+            count = int(argv[runs_idx])
+            seen_runs.append(count)
+            export_path = pathlib.Path(argv[argv.index("--export-json") + 1])
+            export_path.write_text(
+                json.dumps({
+                    "results": [
+                        {"command": "control", "times": [0.001] * count, "user": 0.0005, "system": 0.0005},
+                        {"command": "candidate", "times": [0.001] * count, "user": 0.0005, "system": 0.0005},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            return _subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(rg.child_process, "run", side_effect=fake_run):
+            aa = rg._measure_fast_startup_aa(
+                control_binary=ctrl,
+                hyperfine_binary=fake_hf,
+                output_dir=self.root / "aa-out",
+                samples=rg.FAST_STARTUP_AA_SAMPLES,
+            )
+        self.assertEqual(len(qualify.STARTUP_COMMANDS), len(aa))
+        # Each of the 4 startup commands runs 2 rounds of 25 = 50 samples total (NOT 1,000!).
+        self.assertEqual([25, 25] * len(qualify.STARTUP_COMMANDS), seen_runs)
+        for entry in aa.values():
+            self.assertEqual(rg.FAST_STARTUP_AA_SAMPLES, entry["samples"])
+
     def test_planted_slow_candidate_fails_fast_speed_gate_after_retry(self) -> None:
-        # Plant a real slow candidate (+40ms sleep) against a fast control on an
-        # interleaved workload evaluated via qualify.compare_samples + _measure_with_one_retry.
+        # Plant a real slow candidate (+40ms sleep) against a fast control on the
+        # production interleaved speed gate + qualify._measure_with_one_retry.
         fast_bin = self.root / "fast_control.sh"
         slow_bin = self.root / "slow_candidate.sh"
         fast_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
@@ -1226,14 +1432,29 @@ class FastReleaseGuardTests(unittest.TestCase):
         def run_attempt(attempt_logs: pathlib.Path) -> qualify.MeasurementResult:
             nonlocal attempts
             attempts += 1
-            return rg._measure_interleaved_pair(
-                name="planted-startup-slow",
-                control_binary=fast_bin,
-                candidate_binary=slow_bin,
-                rounds=5,
-                warmup=1,
-                runner=lambda b: rg._time_command([b], cwd=self.root, env=None, timeout_s=5.0),
+            arms = [("control", fast_bin), ("candidate", slow_bin)]
+            bucket: dict[str, list[float]] = {"control": [], "candidate": []}
+            for r in range(5):
+                order = arms if r % 2 == 0 else list(reversed(arms))
+                for label, binary in order:
+                    bucket[label].append(rg._time_command([binary], cwd=self.root, env=None, timeout_s=5.0))
+            comp = qualify.compare_samples(
+                bucket["control"],
+                bucket["candidate"],
+                minimum_samples=5,
                 maximum_regression=qualify.MAXIMUM_REGRESSION,
+            )
+            return qualify.MeasurementResult(
+                name="planted-startup-slow",
+                argv=(),
+                requested_samples=5,
+                control_samples=tuple(bucket["control"]),
+                candidate_samples=tuple(bucket["candidate"]),
+                control_failures=0,
+                candidate_failures=0,
+                errors=(),
+                comparison=comp,
+                passed=comp.passed,
             )
 
         res = qualify._measure_with_one_retry(run_attempt, self.root / "planted-slow-logs")
@@ -1277,7 +1498,8 @@ class FastReleaseGuardTests(unittest.TestCase):
             full["fast_release"] = True
             full["evidence"]["profile"]["supplements"] = self._make_supplements()
             full["evidence"]["interactive_workloads"] = self._make_interactive_results(passed=True)
-            full["evidence"]["differential"] = self._make_differential_evidence(passed_count=2, failed=0, mismatches=0)
+            full["evidence"]["differential"] = self._make_differential_evidence()
+            full["evidence"]["aa_noise"] = self._make_aa_noise()
             mpath.write_text(json.dumps(full), encoding="utf-8")
 
         res = rg.check_release(
@@ -1311,11 +1533,12 @@ class FastReleaseGuardTests(unittest.TestCase):
         (train_dir / "candidate").mkdir(parents=True)
         (train_dir / "control" / "bin").mkdir(parents=True)
         binary = make_binary("x86_64-linux", 4096)
+        control_bytes = make_binary("x86_64-linux", 6144)
         cand = train_dir / "candidate" / "fx"
         cand.write_bytes(binary)
         cand.chmod(0o755)
         control_bin = train_dir / "control" / "bin" / "fx"
-        control_bin.write_bytes(binary)
+        control_bin.write_bytes(control_bytes)
         control_bin.chmod(0o755)
         supplements = self._make_supplements()
         for plan in qualify.BENCHMARK_PLANS:
@@ -1346,6 +1569,10 @@ class FastReleaseGuardTests(unittest.TestCase):
         ev.pop("startup", None)
         ev.pop("heavy_workloads", None)
         ev.pop("corpus", None)
+        ev["artifacts"]["control"] = {  # type: ignore[index]
+            "sha256": hashlib.sha256(control_bytes).hexdigest(),
+            "size_bytes": len(control_bytes),
+        }
         ev["profile"]["supplements"] = supplements  # type: ignore[index]
         ev["training_corpus"] = {
             "passed": len(real_corpus.scenarios),
@@ -1389,19 +1616,17 @@ class FastReleaseGuardTests(unittest.TestCase):
             self.assertEqual(len(real_corpus.scenarios), len(corpus_arg.scenarios))
             return fake_diff
 
-        def make_passed_mr(name: str) -> qualify.MeasurementResult:
-            comp = qualify.compare_samples(
-                [0.01, 0.01],
-                [0.01, 0.01],
-                minimum_samples=2,
-                maximum_regression=qualify.MAXIMUM_REGRESSION,
-            )
+        def make_passed_mr(name: str, phase: str) -> qualify.MeasurementResult:
+            min_samples, max_reg = rg._workload_limits(phase, name)
+            ctrl = [0.01] * min_samples
+            cand_s = [0.01] * min_samples
+            comp = qualify.compare_samples(ctrl, cand_s, minimum_samples=min_samples, maximum_regression=max_reg)
             return qualify.MeasurementResult(
                 name=name,
                 argv=(),
-                requested_samples=2,
-                control_samples=(0.01, 0.01),
-                candidate_samples=(0.01, 0.01),
+                requested_samples=min_samples,
+                control_samples=tuple(ctrl),
+                candidate_samples=tuple(cand_s),
                 control_failures=0,
                 candidate_failures=0,
                 errors=(),
@@ -1409,9 +1634,10 @@ class FastReleaseGuardTests(unittest.TestCase):
                 passed=True,
             )
 
-        fake_startup = tuple(make_passed_mr(f"startup-{name}") for name, _ in qualify.STARTUP_COMMANDS)
-        fake_heavy = tuple(make_passed_mr(w.name) for p in qualify.BENCHMARK_PLANS for w in p.workloads)
+        fake_startup = tuple(make_passed_mr(f"startup-{name}", "startup") for name, _ in qualify.STARTUP_COMMANDS)
+        fake_heavy = tuple(make_passed_mr(w.name, "heavy_workloads") for p in qualify.BENCHMARK_PLANS for w in p.workloads)
         fake_interactive = self._make_interactive_results(passed=True)
+        fake_aa = self._make_aa_noise()
 
         out_dir = self.root / "fast-evidence"
         with (
@@ -1420,8 +1646,10 @@ class FastReleaseGuardTests(unittest.TestCase):
             mock.patch.object(rg.check_stable, "check_commands"),
             mock.patch.object(rg.pgso_differential, "run_differential_corpus", side_effect=fake_diff_run),
             mock.patch.object(rg.qualify, "measure_startup", return_value=fake_startup),
+            mock.patch.object(rg, "_measure_fast_startup_aa", return_value=fake_aa["startup"]),
             mock.patch.object(rg.qualify, "measure_heavy_workloads", return_value=fake_heavy),
-            mock.patch.object(rg, "_measure_fast_interactive", return_value=(fake_interactive, {})),
+            mock.patch.object(rg, "_measure_fast_heavy_aa", return_value=fake_aa["heavy_workloads"]),
+            mock.patch.object(rg, "_measure_fast_interactive", return_value=(fake_interactive, fake_aa["interactive"])),
         ):
             res = rg.fast_verify(
                 train_dir=train_dir,
@@ -1445,6 +1673,21 @@ class FastReleaseGuardTests(unittest.TestCase):
         self.assertEqual(len(qualify.STARTUP_COMMANDS), len(staged_manifest["evidence"]["startup"]))
         self.assertEqual(len(fake_heavy), len(staged_manifest["evidence"]["heavy_workloads"]))
         self.assertEqual(len(rg.FAST_INTERACTIVE_WORKLOADS), len(staged_manifest["evidence"]["interactive_workloads"]))
+        self.assertIn("heavy_workloads", staged_manifest["evidence"]["aa_noise"])
+
+        # Replacing control/bin/fx with candidate/fx must fail closed before any measurement.
+        control_bin.write_bytes(binary)
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "control SHA-256.*matches candidate"):
+            rg.fast_verify(
+                train_dir=train_dir,
+                output_dir=self.root / "bad-control-swap",
+                target="x86_64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=rg.DEFAULT_CORPUS,
+                hyperfine=fake_hyperfine,
+            )
+        control_bin.write_bytes(control_bytes)
 
         # Substring/dev --version output must be rejected (exact match required).
         for bad_ver in (f"{VERSION}-abcdef1 (dev)\n", f"fx {VERSION}\n", f"{VERSION}0\n"):

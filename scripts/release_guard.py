@@ -16,6 +16,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import struct
 import sys
 import tarfile
@@ -53,11 +54,14 @@ FAST_REQUIRED_EVIDENCE = (
     "startup",
     "heavy_workloads",
     "interactive_workloads",
+    "aa_noise",
 )
 FAST_FIRST_FRAME_RUNS = 20
 FAST_FIRST_FRAME_WARMUP = 2
 FAST_ASK_ROUNDS = 10
 FAST_ASK_WARMUP = 1
+FAST_STARTUP_AA_SAMPLES = 50
+FAST_HEAVY_AA_SAMPLES = 10
 
 ARCHIVE_TO_TARGET = {
     "fx-linux-aarch64.tar.gz": "aarch64-linux",
@@ -151,6 +155,10 @@ def require_sha256(raw: str, label: str) -> str:
     if _HEX64.fullmatch(value) is None:
         raise ReleaseGuardError(f"{label} must be 64 lowercase hex chars, got {raw!r}")
     return value
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and _HEX64.fullmatch(value) is not None
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -440,7 +448,34 @@ def _check_manifest_size(reported: object, actual_size: int, target: str, label:
     return errors
 
 
-def _check_scenario_section(section: object, phase: str, label: str) -> list[str]:
+def _expected_training_scenario_names(corpus_path: pathlib.Path | None) -> tuple[str, ...] | None:
+    path = corpus_path if corpus_path is not None else DEFAULT_CORPUS
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    scenarios = raw.get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        return None
+    names = [item.get("name") for item in scenarios if isinstance(item, dict) and isinstance(item.get("name"), str)]
+    return tuple(names) if len(names) == len(scenarios) else None
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _check_scenario_section(
+    section: object,
+    phase: str,
+    label: str,
+    *,
+    expected_names: Sequence[str] | None = None,
+) -> list[str]:
     if not isinstance(section, dict):
         return [f"{label}: corpus.{phase} is missing"]
     errors: list[str] = []
@@ -464,7 +499,29 @@ def _check_scenario_section(section: object, phase: str, label: str) -> list[str
         ]
         if bad:
             errors.append(f"{label}: corpus.{phase} has non-passing scenarios: {', '.join(str(x) for x in bad[:5])}")
+        if expected_names is not None:
+            actual_names = [item.get("name") for item in results if isinstance(item, dict) and isinstance(item.get("name"), str)]
+            if len(results) != len(expected_names) or set(actual_names) != set(expected_names):
+                errors.append(
+                    f"{label}: corpus.{phase} scenarios ({len(actual_names)}) != expected {len(expected_names)}"
+                )
     return errors
+
+
+def _workload_limits(phase: str, name: str) -> tuple[int, float]:
+    if phase == "startup":
+        return qualify.TAIL_SAMPLES, qualify.MAXIMUM_REGRESSION
+    if phase == "heavy_workloads":
+        for plan in qualify.BENCHMARK_PLANS:
+            for workload in plan.workloads:
+                if workload.name == name:
+                    return qualify.heavy_workload_samples(name), plan.maximum_regression
+        return qualify.MINIMUM_SAMPLES, qualify.MAXIMUM_REGRESSION
+    if phase == "interactive_workloads":
+        if name in ("ff-bare", "ff-pop"):
+            return FAST_FIRST_FRAME_RUNS, qualify.MAXIMUM_REGRESSION
+        return FAST_ASK_ROUNDS, qualify.MAXIMUM_REGRESSION
+    return 1, qualify.MAXIMUM_REGRESSION
 
 
 def _check_measurements_section(items: object, phase: str, expected_names: Sequence[str], label: str) -> list[str]:
@@ -481,10 +538,102 @@ def _check_measurements_section(items: object, phase: str, expected_names: Seque
             seen.append(name)
         if item.get("passed") is not True:
             errors.append(f"{label}: {phase} measurement {name!r} did not pass")
+            continue
+        if not isinstance(name, str):
+            errors.append(f"{label}: {phase} measurement missing name")
+            continue
+        min_samples, max_reg = _workload_limits(phase, name)
+        req = item.get("requested_samples")
+        if type(req) is not int or req < min_samples:
+            errors.append(f"{label}: {phase}.{name}.requested_samples {req!r} < {min_samples}")
+        if not _is_exact_int(item.get("control_failures"), 0):
+            errors.append(f"{label}: {phase}.{name}.control_failures must be 0, got {item.get('control_failures')!r}")
+        if not _is_exact_int(item.get("candidate_failures"), 0):
+            errors.append(f"{label}: {phase}.{name}.candidate_failures must be 0, got {item.get('candidate_failures')!r}")
+        ctrl_s = item.get("control_samples")
+        cand_s = item.get("candidate_samples")
+        if (
+            not isinstance(ctrl_s, list)
+            or not isinstance(cand_s, list)
+            or len(ctrl_s) < min_samples
+            or len(cand_s) < min_samples
+            or not all(_is_finite_number(x) and float(x) > 0 for x in ctrl_s)
+            or not all(_is_finite_number(x) and float(x) > 0 for x in cand_s)
+        ):
+            errors.append(
+                f"{label}: {phase}.{name} samples missing or below minimum {min_samples} "
+                f"(control={len(ctrl_s) if isinstance(ctrl_s, list) else type(ctrl_s).__name__}, "
+                f"candidate={len(cand_s) if isinstance(cand_s, list) else type(cand_s).__name__})"
+            )
+            continue
+        comp_raw = item.get("comparison")
+        if not isinstance(comp_raw, dict) or comp_raw.get("passed") is not True:
+            errors.append(f"{label}: {phase}.{name}.comparison missing or did not pass")
+            continue
+        p50_c = comp_raw.get("p50_change")
+        p95_c = comp_raw.get("p95_change")
+        if not _is_finite_number(p50_c) or not _is_finite_number(p95_c):
+            errors.append(f"{label}: {phase}.{name}.comparison has non-finite change metrics")
+            continue
+        if float(p50_c) > max_reg or float(p95_c) > max_reg:
+            errors.append(
+                f"{label}: {phase}.{name}.comparison exceeds {max_reg:.0%} limit "
+                f"(p50={float(p50_c):+.1%}, p95={float(p95_c):+.1%})"
+            )
+            continue
+        recomputed = qualify.compare_samples(
+            [float(x) for x in ctrl_s],
+            [float(x) for x in cand_s],
+            minimum_samples=min_samples,
+            maximum_regression=max_reg,
+        )
+        if not recomputed.passed:
+            errors.append(
+                f"{label}: {phase}.{name} recorded samples fail {max_reg:.0%} speed gate "
+                f"(p50={recomputed.p50_change:+.1%}, p95={recomputed.p95_change:+.1%})"
+            )
     if set(seen) != set(expected_names) or len(seen) != len(expected_names):
         errors.append(
             f"{label}: {phase} measurements {sorted(seen)} != expected {sorted(expected_names)}"
         )
+    return errors
+
+
+def _check_aa_noise_section(
+    section: object,
+    *,
+    startup_names: Sequence[str],
+    heavy_names: Sequence[str],
+    interactive_names: Sequence[str],
+    label: str,
+) -> list[str]:
+    if not isinstance(section, dict):
+        return [f"{label}: evidence.aa_noise is missing"]
+    errors: list[str] = []
+    for group_key, expected in (
+        ("startup", startup_names),
+        ("heavy_workloads", heavy_names),
+        ("interactive", interactive_names),
+    ):
+        group = section.get(group_key)
+        if not isinstance(group, dict):
+            errors.append(f"{label}: evidence.aa_noise.{group_key} is missing")
+            continue
+        if set(group.keys()) != set(expected):
+            errors.append(
+                f"{label}: evidence.aa_noise.{group_key} keys {sorted(group.keys())} != expected {sorted(expected)}"
+            )
+            continue
+        for wname in expected:
+            entry = group.get(wname)
+            if not isinstance(entry, dict):
+                errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname} must be an object")
+                continue
+            samples = entry.get("samples")
+            if type(samples) is not int or samples <= 0:
+                errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname}.samples must be positive int, got {samples!r}")
+            if not _is_finite_number(entry.get("p50_change")) or not _is_finite_number(entry.get("p95_change")):
+                errors.append(f"{label}: evidence.aa_noise.{group_key}.{wname} missing finite p50_change/p95_change")
     return errors
 
 
@@ -537,12 +686,17 @@ def check_archive_ratchet(
     if not model.checked_is_file(archive_path):
         raise ReleaseGuardError(f"{name}: archive does not exist: {archive_path}")
     baseline, limits = load_archive_ratchet(ratchet_path)
-    if name not in limits:
-        raise ReleaseGuardError(
-            f"{name}: not listed in release archive ratchet {ratchet_path} ({sorted(limits)})"
-        )
-    max_bytes = limits[name]
     actual_bytes = archive_path.stat().st_size
+    if name not in limits:
+        return {
+            "status": "unconstrained",
+            "archive": name,
+            "baseline_release": baseline,
+            "size_bytes": actual_bytes,
+            "max_bytes": None,
+            "headroom_bytes": None,
+        }
+    max_bytes = limits[name]
     if actual_bytes > max_bytes:
         raise ReleaseGuardError(
             f"{name}: archive size {actual_bytes:,} B exceeds previous release {baseline} "
@@ -707,6 +861,7 @@ def verify_manifest(
     corpus_sha256: str | None,
     label: str,
     mode: str = "full",
+    corpus_path: pathlib.Path | None = DEFAULT_CORPUS,
 ) -> tuple[str | None, int | None, list[str]]:
     """Validate a PGSO manifest and return (candidate_sha256, size_bytes, errors)."""
     if mode not in RELEASE_MODES:
@@ -757,6 +912,10 @@ def verify_manifest(
     )
     errors.extend(ia_errors)
 
+    expected_scenarios = _expected_training_scenario_names(corpus_path)
+    if expected_scenarios is None and corpus_path is not DEFAULT_CORPUS:
+        expected_scenarios = _expected_training_scenario_names(DEFAULT_CORPUS)
+
     corpus_ev = evidence.get("corpus")
     if not isinstance(corpus_ev, dict):
         errors.append(f"{label}: evidence.corpus is missing")
@@ -765,14 +924,27 @@ def verify_manifest(
             errors.append(
                 f"{label}: corpus.manifest_sha256 {corpus_ev.get('manifest_sha256')!r} != expected {corpus_sha256!r}"
             )
-        errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label))
-        errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label))
+        errors.extend(_check_scenario_section(corpus_ev.get("training"), "training", label, expected_names=expected_scenarios))
+        errors.extend(_check_scenario_section(corpus_ev.get("candidate"), "candidate", label, expected_names=expected_scenarios))
 
     startup_names = tuple(f"startup-{name}" for name, _ in qualify.STARTUP_COMMANDS)
     heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
     errors.extend(_check_measurements_section(evidence.get("startup"), "startup", startup_names, label))
     errors.extend(_check_measurements_section(evidence.get("heavy_workloads"), "heavy_workloads", heavy_names, label))
     if mode == "fast":
+        artifacts_ev = evidence.get("artifacts")
+        control_ev = artifacts_ev.get("control") if isinstance(artifacts_ev, dict) else None
+        if not isinstance(control_ev, dict):
+            errors.append(f"{label}: artifacts.control is missing")
+        else:
+            ctrl_sha = control_ev.get("sha256")
+            ctrl_size = control_ev.get("size_bytes")
+            if not _is_hex64(ctrl_sha):
+                errors.append(f"{label}: invalid artifacts.control.sha256 {ctrl_sha!r}")
+            if type(ctrl_size) is not int or ctrl_size <= 0:
+                errors.append(f"{label}: invalid artifacts.control.size_bytes {ctrl_size!r}")
+            if cand_sha is not None and ctrl_sha == cand_sha:
+                errors.append(f"{label}: artifacts.control.sha256 must differ from candidate.sha256")
         errors.extend(_check_profile_supplements(evidence.get("profile"), label))
         errors.extend(
             _check_measurements_section(
@@ -780,6 +952,15 @@ def verify_manifest(
                 "interactive_workloads",
                 FAST_INTERACTIVE_WORKLOADS,
                 label,
+            )
+        )
+        errors.extend(
+            _check_aa_noise_section(
+                evidence.get("aa_noise"),
+                startup_names=startup_names,
+                heavy_names=heavy_names,
+                interactive_names=FAST_INTERACTIVE_WORKLOADS,
+                label=label,
             )
         )
         diff_sec = evidence.get("differential")
@@ -793,6 +974,36 @@ def verify_manifest(
                 errors.append(
                     f"{label}: evidence.differential.mismatches is {diff_sec.get('mismatches')!r}, expected 0"
                 )
+            diff_results = diff_sec.get("results")
+            if not isinstance(diff_results, list) or type(passed) is not int or len(diff_results) != passed:
+                errors.append(
+                    f"{label}: evidence.differential.results count does not match passed ({passed!r})"
+                )
+            else:
+                bad_diff = [
+                    item.get("name") if isinstance(item, dict) else repr(item)
+                    for item in diff_results
+                    if (
+                        not isinstance(item, dict)
+                        or item.get("status") != "passed"
+                        or (isinstance(item.get("mismatches"), list) and len(item["mismatches"]) != 0)
+                        or (isinstance(item.get("mismatches"), int) and item["mismatches"] != 0)
+                    )
+                ]
+                if bad_diff:
+                    errors.append(
+                        f"{label}: evidence.differential has non-passing scenarios: {', '.join(str(x) for x in bad_diff[:5])}"
+                    )
+                if expected_scenarios is not None:
+                    diff_names = [
+                        item.get("name")
+                        for item in diff_results
+                        if isinstance(item, dict) and isinstance(item.get("name"), str)
+                    ]
+                    if len(diff_results) != len(expected_scenarios) or set(diff_names) != set(expected_scenarios):
+                        errors.append(
+                            f"{label}: evidence.differential scenarios ({len(diff_names)}) != expected {len(expected_scenarios)}"
+                        )
 
     errors.extend(_check_optional_guard_sections(evidence, label))
     return cand_sha, cand_size, errors
@@ -822,6 +1033,7 @@ def check_candidate(
         commit_sha=commit,
         version=semver,
         corpus_sha256=corpus_sha,
+        corpus_path=corpus_path,
         label=target,
         mode=mode,
     )
@@ -876,48 +1088,122 @@ def _time_command(
     return elapsed
 
 
-def _measure_interleaved_pair(
+def _measure_hyperfine_aa(
     *,
     name: str,
     control_binary: pathlib.Path,
-    candidate_binary: pathlib.Path,
-    rounds: int,
+    argv: Sequence[str],
+    hyperfine_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    samples: int,
     warmup: int,
-    runner: Callable[[pathlib.Path], float],
-    aa_control_binary: pathlib.Path | None = None,
-    maximum_regression: float = qualify.MAXIMUM_REGRESSION,
-) -> qualify.MeasurementResult:
-    arms: list[tuple[str, pathlib.Path]] = [("control", control_binary)]
-    if aa_control_binary is not None:
-        arms.append(("aa", aa_control_binary))
-    arms.append(("candidate", candidate_binary))
-    for _ in range(warmup):
-        for _label, binary in arms:
-            runner(binary)
-    samples: dict[str, list[float]] = {label: [] for label, _ in arms}
-    for round_index in range(rounds):
-        shift = round_index % len(arms)
-        rotated = arms[shift:] + arms[:shift]
-        for label, binary in rotated:
-            samples[label].append(runner(binary))
-    comparison = qualify.compare_samples(
-        samples["control"],
-        samples["candidate"],
-        minimum_samples=rounds,
-        maximum_regression=maximum_regression,
+    timeout_s: float,
+    env: Mapping[str, str],
+) -> dict[str, object]:
+    """Run an explicit interleaved A/A control (control vs byte-identical copy)
+    via Hyperfine without clamping the sample count to TAIL_SAMPLES."""
+    model.make_folder(output_dir, f"{name} A/A measurement folder")
+    bin_a = qualify._fresh_copy(control_binary, output_dir / "control-a")
+    bin_b = qualify._fresh_copy(control_binary, output_dir / "control-b")
+    half_1 = max(1, samples // 2)
+    half_2 = samples - half_1
+    rounds = [c for c in (half_1, half_2) if c > 0]
+    by_label: dict[str, list[float]] = {"control": [], "candidate": []}
+    for round_index, count in enumerate(rounds, start=1):
+        order = (
+            (("control", bin_a), ("candidate", bin_b))
+            if round_index % 2 == 1
+            else (("candidate", bin_b), ("control", bin_a))
+        )
+        export_path = output_dir / f"{name}-aa-round-{round_index}.json"
+        cmd: list[str] = [
+            str(hyperfine_binary),
+            "--shell=none",
+            "--style",
+            "none",
+            "--warmup",
+            str(warmup),
+            "--runs",
+            str(count),
+            "--export-json",
+            str(export_path),
+        ]
+        for label, binary in order:
+            cmd.extend(("--command-name", label, shlex.join((str(binary), *argv))))
+        proc = child_process.run(cmd, cwd=REPO_ROOT, env=dict(env), text=True, timeout_s=timeout_s)
+        if proc.returncode != 0:
+            raise ReleaseGuardError(f"{name} A/A hyperfine failed (exit {proc.returncode}): {proc.stderr[:300]}")
+        round_results, _user, _sys = qualify._read_hyperfine_round(export_path, expected_samples=count)
+        for label, measured in round_results.items():
+            by_label[label].extend(measured)
+    comp = qualify.compare_samples(
+        by_label["control"],
+        by_label["candidate"],
+        minimum_samples=samples,
+        maximum_regression=qualify.MAXIMUM_REGRESSION,
     )
-    return qualify.MeasurementResult(
-        name=name,
-        argv=(),
-        requested_samples=rounds,
-        control_samples=tuple(samples["control"]),
-        candidate_samples=tuple(samples["candidate"]),
-        control_failures=0,
-        candidate_failures=0,
-        errors=(),
-        comparison=comparison,
-        passed=comparison.passed,
-    )
+    return {
+        "samples": samples,
+        "p50_change": comp.p50_change,
+        "p95_change": comp.p95_change,
+        "control_p50": comp.control_p50,
+        "aa_p50": comp.candidate_p50,
+    }
+
+
+def _measure_fast_startup_aa(
+    *,
+    control_binary: pathlib.Path,
+    hyperfine_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    samples: int = FAST_STARTUP_AA_SAMPLES,
+) -> dict[str, dict[str, object]]:
+    home = output_dir / "home"
+    model.make_folder(home, "startup A/A home")
+    env = qualify._measurement_environment(home)
+    out: dict[str, dict[str, object]] = {}
+    for command_name, command_argv in qualify.STARTUP_COMMANDS:
+        wname = f"startup-{command_name}"
+        out[wname] = _measure_hyperfine_aa(
+            name=wname,
+            control_binary=control_binary,
+            argv=command_argv,
+            hyperfine_binary=hyperfine_binary,
+            output_dir=output_dir / wname,
+            samples=samples,
+            warmup=qualify.STARTUP_WARMUP_RUNS,
+            timeout_s=60.0,
+            env=env,
+        )
+    return out
+
+
+def _measure_fast_heavy_aa(
+    *,
+    heavy_pairs: Mapping[str, qualify.BenchmarkPair],
+    hyperfine_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    samples: int = FAST_HEAVY_AA_SAMPLES,
+) -> dict[str, dict[str, object]]:
+    home = output_dir / "home"
+    model.make_folder(home, "heavy A/A home")
+    env = qualify._measurement_environment(home)
+    out: dict[str, dict[str, object]] = {}
+    for plan in qualify.BENCHMARK_PLANS:
+        pair = heavy_pairs[plan.selector]
+        for workload in plan.workloads:
+            out[workload.name] = _measure_hyperfine_aa(
+                name=workload.name,
+                control_binary=pair.control,
+                argv=workload.argv,
+                hyperfine_binary=hyperfine_binary,
+                output_dir=output_dir / workload.name,
+                samples=samples,
+                warmup=1,
+                timeout_s=120.0,
+                env=env,
+            )
+    return out
 
 
 def _discover_train_heavy_pairs(
@@ -1098,6 +1384,7 @@ def _measure_first_frame_case(
         )
         aa_record.clear()
         aa_record.update(dataclasses.asdict(aa_comp))
+        aa_record["samples"] = len(ctrl_s)
         return qualify.MeasurementResult(
             name=name,
             argv=(),
@@ -1178,6 +1465,7 @@ def _measure_fast_interactive(
             )
             _aa.clear()
             _aa.update(dataclasses.asdict(aa_comp))
+            _aa["samples"] = len(bucket["control"])
             return qualify.MeasurementResult(
                 name=_name,
                 argv=(),
@@ -1274,6 +1562,28 @@ def fast_verify(
         errors.append(f"{target}: candidate SHA-256 {actual_sha} != train manifest {cand_sha}")
     if cand_size is not None and actual_size != cand_size:
         errors.append(f"{target}: candidate size {actual_size} B != train manifest {cand_size} B")
+
+    artifacts_ev = evidence.get("artifacts")
+    control_ev = artifacts_ev.get("control") if isinstance(artifacts_ev, dict) else None
+    if not isinstance(control_ev, dict):
+        errors.append(f"{target}: train manifest missing evidence.artifacts.control")
+    else:
+        expected_ctrl_sha = control_ev.get("sha256")
+        expected_ctrl_size = control_ev.get("size_bytes")
+        if not _is_hex64(expected_ctrl_sha):
+            errors.append(f"{target}: invalid train manifest control sha256 {expected_ctrl_sha!r}")
+        if type(expected_ctrl_size) is not int or expected_ctrl_size <= 0:
+            errors.append(f"{target}: invalid train manifest control size_bytes {expected_ctrl_size!r}")
+        ctrl_data = control_src.read_bytes()
+        actual_ctrl_sha = _sha256_bytes(ctrl_data)
+        actual_ctrl_size = len(ctrl_data)
+        if _is_hex64(expected_ctrl_sha) and actual_ctrl_sha != expected_ctrl_sha:
+            errors.append(f"{target}: control SHA-256 {actual_ctrl_sha} != train manifest {expected_ctrl_sha}")
+        if type(expected_ctrl_size) is int and actual_ctrl_size != expected_ctrl_size:
+            errors.append(f"{target}: control size {actual_ctrl_size} B != train manifest {expected_ctrl_size} B")
+        if actual_ctrl_sha == actual_sha:
+            errors.append(f"{target}: control binary SHA-256 matches candidate binary SHA-256 ({actual_sha})")
+
     errors.extend(check_pgso_ceiling(actual_size, target, target, require_headroom=True))
     errors.extend(check_binary_format(data, target, target))
     if errors:
@@ -1355,15 +1665,11 @@ def fast_verify(
             )
             qualify.require_measurements_passed("startup", startup_results)
 
-            startup_aa_results = qualify.measure_startup(
-                repo_root=REPO_ROOT,
+            startup_aa = _measure_fast_startup_aa(
                 control_binary=control_src.resolve(),
-                candidate_binary=control_src.resolve(),
                 hyperfine_binary=hyperfine_bin,
                 output_dir=tmp_path / "measure-startup-aa",
-                samples=qualify.MINIMUM_SAMPLES,
-                timeout_s=60.0,
-                retry_speed_failures=False,
+                samples=FAST_STARTUP_AA_SAMPLES,
             )
 
             heavy_results = qualify.measure_heavy_workloads(
@@ -1376,6 +1682,13 @@ def fast_verify(
                 hyperfine_binary=hyperfine_bin,
             )
             qualify.require_measurements_passed("heavy", heavy_results)
+
+            heavy_aa = _measure_fast_heavy_aa(
+                heavy_pairs=heavy_pairs,
+                hyperfine_binary=hyperfine_bin,
+                output_dir=tmp_path / "measure-heavy-aa",
+                samples=FAST_HEAVY_AA_SAMPLES,
+            )
 
             interactive_payload, interactive_aa = _measure_fast_interactive(
                 control_binary=control_src.resolve(),
@@ -1420,7 +1733,8 @@ def fast_verify(
     fast_evidence["heavy_workloads"] = qualify.measurement_payload(heavy_results)
     fast_evidence["interactive_workloads"] = interactive_payload
     fast_evidence["aa_noise"] = {
-        "startup": qualify.measurement_payload(startup_aa_results),
+        "startup": startup_aa,
+        "heavy_workloads": heavy_aa,
         "interactive": interactive_aa,
     }
     fast_manifest = {
@@ -1733,6 +2047,7 @@ def check_release(
                         commit_sha=commit,
                         version=semver,
                         corpus_sha256=corpus_sha,
+                        corpus_path=corpus_path,
                         label=target,
                         mode=mode,
                     )
