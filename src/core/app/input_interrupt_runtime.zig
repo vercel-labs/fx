@@ -201,7 +201,10 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (mark_due)
                         line_entry = try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
                     else
-                        try shell_runtime.writeTurnCancellation(app.alloc, &app.shell, &app.metrics, true, question);
+                        line_entry = try shell_runtime.writeTurnCancellationReturningEntryId(app.alloc, &app.shell, &app.metrics, true, question);
+                    if (comptime @hasField(AppAgent, "cancel_line_entry_id")) {
+                        agent.cancel_line_entry_id = line_entry;
+                    }
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
@@ -212,6 +215,9 @@ pub fn InterruptRuntime(comptime App: type) type {
                     .line = line_entry,
                 });
             }
+            if (cancelled_turn != null) if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state")) {
+                _ = app.shell.worker_status_state().clear_route_recovery();
+            };
             if (tool_active) {
                 app.shell.render_requests.request(.footer);
                 return;
@@ -994,4 +1000,107 @@ test "with no saved session, a press that cancelled no turn writes no Cancelled 
     }
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_tool_rows);
+}
+
+test "cancel clears route recovery immediately after reading cancelQuestion without wiping api status" {
+    const types = @import("../shared/types.zig");
+    const worker_status = @import("../output/worker_status.zig");
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const App = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+            session_persistence: struct { v2: ?*const u8 = null } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            tools_running: usize = 0,
+            cancelled_lines: usize = 0,
+            last_question: ?shell_runtime.CancelQuestion = null,
+            status: worker_status.State = .none,
+            render_requests: struct {
+                footer: usize = 0,
+                fn request(self: *@This(), reason: anytype) void {
+                    if (reason == .footer) self.footer += 1;
+                }
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+
+            pub fn worker_status_state(self: *@This()) *worker_status.State {
+                return &self.status;
+            }
+
+            pub fn activeToolActivityCount(self: *const @This()) usize {
+                return self.tools_running;
+            }
+
+            pub fn writeTurnCancellation(self: *@This(), _: std.mem.Allocator, _: anytype, _: bool, question: shell_runtime.CancelQuestion) !void {
+                self.cancelled_lines += 1;
+                self.last_question = question;
+            }
+
+            pub fn presentActiveToolCancellation(_: *@This(), _: std.mem.Allocator) !bool {
+                return true;
+            }
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+
+    // Cancelling a running turn waiting on route recovery with no active tool
+    // reads `.none` from cancelQuestion first, then clears the route recovery
+    // banner immediately.
+    try std.testing.expect(agent.worker.beginDirectProcessing(50));
+    agent.stream.active = true;
+    app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expectEqual(@as(?shell_runtime.CancelQuestion, .none), app.shell.last_question);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
+    try std.testing.expect(!agent.stream.active);
+    try std.testing.expect(app.shell.status == .none);
+    try std.testing.expect(app.shell.render_requests.footer > 0);
+    agent.worker.finishProcessing();
+
+    // API status stays intact across cancel.
+    try std.testing.expect(agent.worker.beginDirectProcessing(51));
+    agent.stream.active = true;
+    app.shell.status.set_api("API error", .danger);
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expect(app.shell.status == .api);
+    agent.worker.finishProcessing();
+
+    // Active tool cancellation also clears a lingering route recovery banner (such as a review retry).
+    try std.testing.expect(agent.worker.beginDirectProcessing(52));
+    agent.stream.active = true;
+    app.shell.tools_running = 1;
+    app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expect(app.shell.status == .none);
+    app.shell.tools_running = 0;
+    agent.worker.finishProcessing();
+
+    // A cancel after the turn already finished leaves route recovery untouched.
+    try std.testing.expect(agent.worker.beginDirectProcessing(53));
+    agent.worker.finishProcessing();
+    agent.stream.active = true;
+    app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
+    try std.testing.expect(app.shell.status == .route_recovery);
 }

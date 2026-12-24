@@ -18,6 +18,7 @@ import {
 } from "./tmux-helpers";
 import { type FakeVercelFaults, type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import { endedLogLines, onlySessionId } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -229,7 +230,7 @@ function toolTexts(gateway: Gateway): string {
 function runSessionId(body: string): string {
   for (const text of toolResultsIn(body)) {
     if (!text.startsWith("{")) continue;
-    const sessionId = (JSON.parse(text) as { session_id?: string }).session_id;
+    const sessionId = parseToolResultJson<{ session_id?: string }>(text).session_id;
     if (sessionId) return sessionId;
   }
   throw new Error("the shell result has no session_id");
@@ -2284,7 +2285,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -2347,7 +2348,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],

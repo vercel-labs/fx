@@ -21,7 +21,7 @@
 #   notice-per-send      every request prints an effort notice        NoEffortNotice
 #   wrong-limit-field    the limit always travels as max_tokens       LimitInConfiguredField
 #   no-cap               a third cut reply in a row gets a note       AtMostTwoNotesInARow
-#   resend-again         a request already at low is lowered again    NeverLowTwiceInARow
+#   resend-lowers        a resend after a cut drops effort to low     ResendKeepsEffort
 #
 # ConfiguredCatalog.tla: the model list, with the server's own list fetched
 # only when the connection's settings ask for it. configured-catalog.cfg is the
@@ -117,7 +117,7 @@ ConfiguredRequest configured-request-mutation-drop-undeclared EffortFitsTheWish
 ConfiguredRequest configured-request-mutation-notice-per-send NoEffortNotice
 ConfiguredRequest configured-request-mutation-wrong-limit-field LimitInConfiguredField
 ConfiguredRequest configured-request-mutation-no-cap AtMostTwoNotesInARow
-ConfiguredRequest configured-request-mutation-resend-again NeverLowTwiceInARow
+ConfiguredRequest configured-request-mutation-resend-lowers ResendKeepsEffort
 
 ConfiguredCatalog configured-catalog -
 ConfiguredCatalog configured-catalog-today FetchOnAsks
