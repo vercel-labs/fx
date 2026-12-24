@@ -14,6 +14,7 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
+const SETTLE_TIMEOUT = 10_000;
 
 type RandomCall = {
   id: string;
@@ -140,13 +141,21 @@ async function finishTurn(session: TmuxSession, reply: string): Promise<void> {
   await session.waitForComposer(TIMEOUT);
 }
 
+function finishedRows(text: string, seed: number): (string | undefined)[] {
+  const token = new RegExp(`K_${seed}_\\d+_\\d+`);
+  return text
+    .split("\n")
+    .filter((line) => /^[●├└] (?:Ran|Exited \d+) /.test(line) && line.includes(`K_${seed}_`))
+    .map((line) => line.match(token)?.[0]);
+}
+
 export function randomSeeds(): number[] {
   const one = process.env.FX_SHELL_HISTORY_SEED;
   if (one) {
     return [Number(one)];
   }
   const many = process.env.FX_SHELL_HISTORY_SEEDS;
-  return many ? many.split(",").map(Number).filter(Number.isFinite) : [4, 7];
+  return many ? many.split(",").map(Number).filter(Number.isFinite) : [40, 58, 85];
 }
 
 export function randomSteps(seed: number): RandomStep[] {
@@ -306,7 +315,7 @@ export async function runRandomSeed(seed: number): Promise<void> {
       if (step.kind === "resize") {
         width = step.width!;
         height = step.height!;
-        await session.resizeWindow(width, height, 0);
+        await session.resizeWindow(width, height);
         let previous = "";
         await session.waitForPane((pane) => {
           const ok = pane === previous
@@ -355,7 +364,7 @@ export async function runRandomSeed(seed: number): Promise<void> {
         const turn = step.turns[0]!;
         width = 40;
         height = 19;
-        await session.resizeWindow(width, height, 0);
+        await session.resizeWindow(width, height);
         let previous = "";
         await session.waitForPane((pane) => {
           const ok = pane === previous
@@ -370,7 +379,7 @@ export async function runRandomSeed(seed: number): Promise<void> {
         await session.waitForPane((text) => /Running \.\/K_/.test(text), TIMEOUT);
         await session.capturePane();
         height = 10;
-        await session.resizeWindow(width, height, 0);
+        await session.resizeWindow(width, height);
         let resized = "";
         const stable = await session.waitForPane((pane) => {
           const ok = pane === resized
@@ -410,18 +419,19 @@ export async function runRandomSeed(seed: number): Promise<void> {
         tailMark = turn.done;
       }
     }
-    const full = await session.captureFullScrollback();
-    const tokenRe = new RegExp(`K_${seed}_\\d+_\\d+`, "g");
-    const rows = full
-      .split("\n")
-      .map((line) => line.trimEnd())
-      .filter(
-        (line) => /^[●├└] (?:Ran|Exited \d+) /.test(line) && line.includes(`K_${seed}_`),
-      );
-    expect(
-      rows.map((line) => line.match(tokenRe)?.[0]),
-      `seed ${seed} live rows`,
-    ).toEqual(expected);
+    // fx draws a light frame at once and the whole transcript after the size
+    // settles, so the rows are read until they are complete, then once more.
+    let full = "";
+    const liveRows = async () => {
+      full = await session!.captureFullScrollback();
+      return finishedRows(full, seed);
+    };
+    const deadline = Date.now() + SETTLE_TIMEOUT;
+    while (!Bun.deepEquals(await liveRows(), expected) && Date.now() < deadline) {
+      await Bun.sleep(50);
+    }
+    await Bun.sleep(250);
+    expect(await liveRows(), `seed ${seed} live rows`).toEqual(expected);
     expect(
       full
         .split("\n")
@@ -446,16 +456,7 @@ export async function runRandomSeed(seed: number): Promise<void> {
     await resumed.waitForComposer(TIMEOUT);
     await resumed.waitForText(tailMark, TIMEOUT);
     const resumedFull = await resumed.captureFullScrollback();
-    const resumedRows = resumedFull
-      .split("\n")
-      .map((line) => line.trimEnd())
-      .filter(
-        (line) => /^[●├└] (?:Ran|Exited \d+) /.test(line) && line.includes(`K_${seed}_`),
-      );
-    expect(
-      resumedRows.map((line) => line.match(tokenRe)?.[0]),
-      `seed ${seed} resumed rows`,
-    ).toEqual(expected);
+    expect(finishedRows(resumedFull, seed), `seed ${seed} resumed rows`).toEqual(expected);
     await resumed.sendText("/quit");
     await resumed.waitForSessionEnd(TIMEOUT);
     expect(resumed.recordedExitStatus(), `seed ${seed} resume exit`).toBe(0);

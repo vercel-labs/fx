@@ -634,9 +634,6 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
-// The fixed seeds leave out seeds such as 40, 58 and 85: after three parallel
-// calls, a second prompt during a held call, and Esc, a larger window loses a
-// finished row from the live scrollback. Ctrl+O and the next turn show it.
 test.skipIf(!tmuxAvailable())(
   "random turns keep finished rows, composer text, and resume across resizes",
   async () => {
