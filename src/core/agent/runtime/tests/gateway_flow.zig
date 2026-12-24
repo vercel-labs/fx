@@ -21448,3 +21448,302 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
         try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
     }
 }
+
+test "interrupted provider search parity across cancel, retry, steering, handoff, step limit, and running command" {
+    const session_adapter = @import("../../../session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    const e1: ToolCall = .{
+        .id = "search_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"alpha\"}",
+        .provider_result = "{\"results\":[\"ALPHA_HIT\"]}",
+        .provenance = .provider_executed,
+    };
+    const e2: ToolCall = .{
+        .id = "search_2",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"beta\"}",
+        .provider_result = "{\"results\":[\"BETA_HIT\"]}",
+        .provenance = .provider_executed,
+    };
+    const sh: ToolCall = .{
+        .id = "shell_1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 10\"}",
+    };
+
+    // 1. Saved session cancel keeps e1 with split prefix and trailing text; unsaved session and failed saveRunningCalls do not.
+    {
+        const FailRunning = struct {
+            fn append(_: *anyopaque, progress: runtime_deps.TurnProgress) anyerror!void {
+                if (progress.running_calls.len > 0) return error.SessionCommitFailed;
+            }
+        };
+        for ([_]struct { saved: bool, fail_running: bool, want_steps: usize, want_assistant: []const u8 }{
+            .{ .saved = true, .fail_running = false, .want_steps = 1, .want_assistant = "After." },
+            .{ .saved = false, .fail_running = false, .want_steps = 0, .want_assistant = "Before.After." },
+            .{ .saved = true, .fail_running = true, .want_steps = 0, .want_assistant = "Before.After." },
+        }) |case| {
+            const completions = [_]FakeCompletion{.{
+                .chunks = &.{"Before."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .chunks_after_tool_starts = &.{"After."},
+                .cancel_during_tool_stream = true,
+            }};
+            var gateway = FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            hooks.enable_session_log = case.saved;
+            var fixture = PromptFixture{};
+            var agent: runtime_agent.Agent = .{};
+            defer agent.deinit(alloc);
+            const cfg = fixture.config();
+            hooks.workspace_root = cfg.workspace_root;
+            var deps = hooks.deps();
+            deps.agent_stream_provider = gateway.provider();
+            if (case.fail_running) deps.append_turn_piece = FailRunning.append;
+            try runtime_orchestrator.processAgentPrompt(
+                &agent,
+                &deps,
+                null,
+                test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, cfg.workspace_root),
+                cfg,
+                fixture.job(),
+            );
+            const turn = hooks.history_turns.items[0].interrupted;
+            try std.testing.expectEqual(case.want_steps, turn.execution.tool_steps.len);
+            if (case.want_steps == 1) {
+                try std.testing.expectEqualStrings("Before.", turn.execution.tool_steps[0].assistant.?);
+                try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+            }
+            try std.testing.expectEqualStrings(case.want_assistant, turn.assistant.?);
+        }
+    }
+
+    // 2. Round-trip saved session (including pre-fix R3.5 log without tool_call) matches live with zero synthesis.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root_dir);
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Intro."},
+            .streamed_tool_starts = &.{e1},
+            .streamed_provider_results = &.{e1},
+            .chunks_after_tool_starts = &.{"Tail."},
+            .cancel_during_tool_stream = true,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const live = hooks.history_turns.items[0];
+
+        var store = try session_adapter.Store.open(alloc, root_dir);
+        defer store.deinit(alloc);
+        var model = "test-model".*;
+        const saved = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        var saved_open = true;
+        defer if (saved_open) saved.close();
+        try saved.appendProgress(live.interrupted.user, .{}, .{ .calls = &.{e1}, .assistant = "Intro." });
+        var prepared = try types.dupeHistoryTurn(alloc, live);
+        defer types.freeHistoryTurn(alloc, prepared);
+        try saved.prepareTurnOf(0, &prepared);
+        try saved.commitTurn(prepared, types.ConversationLanguage.default());
+        const id = try alloc.dupe(u8, saved.id());
+        defer alloc.free(id);
+        saved.close();
+        saved_open = false;
+        const resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = id }, fixture.workspace_root, .ask);
+        defer resumed.close();
+        var restored = try resumed.restore(alloc);
+        defer restored.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), restored.history[0].interrupted.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Intro.", restored.history[0].interrupted.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_1", restored.history[0].interrupted.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqualStrings("Tail.", restored.history[0].interrupted.assistant.?);
+
+        // Pre-fix log (no tool_call committed) still recovers e1 on resume via .recorded_only.
+        const legacy = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        var legacy_open = true;
+        defer if (legacy_open) legacy.close();
+        try legacy.appendProgress(live.interrupted.user, .{}, .{ .calls = &.{e1}, .assistant = "Intro." });
+        var bare = live;
+        bare.interrupted.execution = .{};
+        bare.interrupted.assistant = @constCast("Intro.Tail.");
+        try legacy.commitTurn(bare, types.ConversationLanguage.default());
+        const legacy_id = try alloc.dupe(u8, legacy.id());
+        defer alloc.free(legacy_id);
+        legacy.close();
+        legacy_open = false;
+        const legacy_resumed = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = legacy_id }, fixture.workspace_root, .ask);
+        defer legacy_resumed.close();
+        var legacy_restored = try legacy_resumed.restore(alloc);
+        defer legacy_restored.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), legacy_restored.history[0].interrupted.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Tail.", legacy_restored.history[0].interrupted.assistant.?);
+    }
+
+    // 3. Steering join (.steered) materializes e1 before trailing text and steering;
+    //    subsequent completion keeps e1 once (no duplicate).
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Pre."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .chunks_after_tool_starts = &.{"Post."},
+                .cancel_during_tool_stream = true,
+            },
+            .{ .content = "FINAL_AFTER_STEER", .finish_reason = .stop },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"PIVOT_NOW"};
+        var fixture = PromptFixture{};
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try test_support.expectBodyContainsInOrder(&gateway, 1, &.{ "ALPHA_HIT", "Post.", "PIVOT_NOW" });
+        const turn = hooks.history_turns.items[0].assistant;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Pre.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.steering.len);
+        try std.testing.expectEqualStrings("Post.", turn.execution.steering[0].assistant_prefix.?);
+    }
+
+    // 4. Steered turn followed by a second search and explicit cancel deduplicates e1 and preserves e2's identical prefix.
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Same."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .cancel_during_tool_stream = true,
+            },
+            .{
+                .chunks = &.{"Same."},
+                .streamed_tool_starts = &.{e2},
+                .streamed_provider_results = &.{e2},
+                .cancel_during_tool_stream = true,
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"CONTINUE_WITH_E2"};
+        var fixture = PromptFixture{};
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+        try std.testing.expectEqualStrings("Same.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("search_2", turn.execution.tool_steps[1].tool_calls[0].id);
+        try std.testing.expectEqualStrings("Same.", turn.execution.tool_steps[1].assistant.?);
+        try std.testing.expect(turn.assistant == null);
+    }
+
+    // 5. Step-limit steering (steering_allowed == false) keeps e1 in interrupted history.
+    {
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Done."},
+            .streamed_tool_starts = &.{e1},
+            .streamed_provider_results = &.{e1},
+            .content = "Done.",
+            .cancel_after_chunks = true,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.immediate_steering_messages = &.{"PAST_LIMIT"};
+        var fixture = PromptFixture{};
+        var cfg = fixture.config();
+        cfg.agent_step_limit = 1;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        try runFakePrompt(&gateway, &hooks, cfg, fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+
+    // 6. Retry across continue :attempt preserves e1 when attempt 2 is cancelled.
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Try1."},
+                .streamed_tool_starts = &.{e1},
+                .streamed_provider_results = &.{e1},
+                .stream_error_after_tool_starts = error.ReadFailed,
+            },
+            .{
+                .chunks = &.{"Try2."},
+                .cancel_during_tool_stream = true,
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+
+    // 7. Cancelling while a shell command is running keeps e1 in both [shell, e1] and [e1, shell] orders without duplication.
+    const CancelExec = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        fn run(raw: *anyopaque, _: ToolExecutionRequest) anyerror!ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cancel_flag.store(true, .seq_cst);
+            return .{ .status = .failure, .model_output = "", .cancelled = true };
+        }
+    };
+    for ([_][]const ToolCall{ &.{ sh, e1 }, &.{ e1, sh } }) |ordered_calls| {
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Working."},
+            .streamed_tool_starts = ordered_calls,
+            .streamed_provider_results = &.{e1},
+            .content = "Working.",
+            .tool_calls = ordered_calls,
+            .finish_reason = .tool_calls,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.permission_decisions = &.{.once};
+        var fixture = PromptFixture{};
+        var exec_ctx: CancelExec = .{ .cancel_flag = &fixture.cancel_flag };
+        hooks.execute_delegate = .{ .ctx = &exec_ctx, .run = CancelExec.run };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        const turn = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("search_1", turn.execution.tool_steps[0].tool_calls[0].id);
+    }
+}

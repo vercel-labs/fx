@@ -1,8 +1,11 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const session_codec = @import("../../session/session_codec.zig");
 const session_event = @import("../../session/session_event.zig");
+const execution_memory_helpers = @import("../execution_memory.zig");
 const deps_mod = @import("deps.zig");
 const execution_memory = @import("execution_memory.zig");
 const lifecycle_runtime = @import("lifecycle.zig");
@@ -11,6 +14,40 @@ const worker_runtime = @import("../worker_runtime.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const continuation = @import("../../continuation/continuation.zig");
+
+const track_recorded_searches = !build_options.libfx;
+
+/// Pre-allocated completed provider-executed search awaiting `saveRunningCalls`
+/// confirmation before joining `TurnFinalizationGuard` without failing.
+/// Owned with `TurnFinalizationGuard.lease_allocator` until committed or freed.
+pub const PreparedRecordedSearch = if (track_recorded_searches) struct {
+    call: types.ToolCall,
+    prefix: ?[]u8 = null,
+
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        types.freeToolCall(alloc, self.call);
+        if (self.prefix) |text| alloc.free(text);
+        self.* = undefined;
+    }
+} else void;
+
+const RecordedSearchStore = struct {
+    calls: std.ArrayList(types.ToolCall) = .empty,
+    prefixes: std.ArrayList(session_codec.RunningPrefix) = .empty,
+    emitted_assistants: usize = 0,
+
+    fn deinit(self: *RecordedSearchStore, alloc: Allocator) void {
+        for (self.calls.items) |call| types.freeToolCall(alloc, call);
+        self.calls.deinit(alloc);
+        self.clearPrefixes(alloc);
+        self.prefixes.deinit(alloc);
+    }
+
+    fn clearPrefixes(self: *RecordedSearchStore, alloc: Allocator) void {
+        for (self.prefixes.items) |prefix| alloc.free(prefix.text);
+        self.prefixes.clearRetainingCapacity();
+    }
+};
 
 const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
@@ -107,6 +144,11 @@ pub const TurnFinalizationGuard = struct {
     /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
     /// The step sets it while it runs (`orchestrator.zig` `CallRows`).
     waiting_rows: ?WaitingRows = null,
+    /// Completed provider-executed searches already saved as `tool_running` in
+    /// this turn's session log, matching `Session.running` so cancelled and
+    /// steered live turns agree with `--resume` (`HistoryReadBack.tla`
+    /// `LiveIsReload`). Owned with `lease_allocator`; `void` in `libfx`.
+    recorded_searches: if (track_recorded_searches) RecordedSearchStore else void = if (track_recorded_searches) .{} else {},
 
     pub const WaitingRows = struct {
         ctx: *anyopaque,
@@ -218,7 +260,97 @@ pub const TurnFinalizationGuard = struct {
         self.agent_terminal_leases.deinit(self.lease_allocator);
         for (self.model_calls.items) |record| types.freeModelCallRecordStrings(self.lease_allocator, record);
         self.model_calls.deinit(self.lease_allocator);
+        if (comptime track_recorded_searches) self.recorded_searches.deinit(self.lease_allocator);
         self.* = undefined;
+    }
+
+    pub fn hasRecordedSearches(self: *const TurnFinalizationGuard) bool {
+        if (comptime !track_recorded_searches) return false;
+        return self.recorded_searches.calls.items.len > 0;
+    }
+
+    /// Clones `call` (with `types.savedArguments` depth clamping) and optional
+    /// non-empty `prefix`, reserving capacity so `commitRecordedSearch` cannot
+    /// fail after `saveRunningCalls` succeeds. Returns null when `call`'s
+    /// durable ID is already recorded or in `libfx`.
+    pub fn prepareRecordedSearch(
+        self: *TurnFinalizationGuard,
+        call: types.ToolCall,
+        prefix: ?[]const u8,
+    ) Allocator.Error!?PreparedRecordedSearch {
+        if (comptime !track_recorded_searches) return null;
+        const alloc = self.lease_allocator;
+        var clamped_call = call;
+        const clamped = types.savedArguments(call.arguments_json, call.argument_integrity);
+        clamped_call.arguments_json = clamped.arguments_json;
+        var persisted = try execution_memory_helpers.dupePersistedToolCall(alloc, clamped_call);
+        persisted.argument_integrity = clamped.argument_integrity;
+        errdefer types.freeToolCall(alloc, persisted);
+        for (self.recorded_searches.calls.items) |existing| {
+            if (std.mem.eql(u8, existing.id, persisted.id)) {
+                types.freeToolCall(alloc, persisted);
+                return null;
+            }
+        }
+        const owned_prefix: ?[]u8 = if (prefix) |text|
+            if (text.len > 0) try alloc.dupe(u8, text) else null
+        else
+            null;
+        errdefer if (owned_prefix) |text| alloc.free(text);
+        try self.recorded_searches.calls.ensureUnusedCapacity(alloc, 1);
+        if (owned_prefix != null) try self.recorded_searches.prefixes.ensureUnusedCapacity(alloc, 1);
+        return .{ .call = persisted, .prefix = owned_prefix };
+    }
+
+    /// Commits a `PreparedRecordedSearch` after `saveRunningCalls` succeeded.
+    pub fn commitRecordedSearch(self: *TurnFinalizationGuard, prepared: *PreparedRecordedSearch) void {
+        if (comptime !track_recorded_searches) return;
+        if (prepared.prefix) |text| {
+            self.recorded_searches.prefixes.appendAssumeCapacity(.{
+                .first = self.recorded_searches.calls.items.len,
+                .text = text,
+            });
+        }
+        self.recorded_searches.calls.appendAssumeCapacity(prepared.call);
+        prepared.* = undefined;
+    }
+
+    /// Clears saved assistant prefixes when `execution` advances the emitted
+    /// `.assistant` event count, matching session replay (`session_adapter.zig`).
+    pub fn noteEmittedAssistants(self: *TurnFinalizationGuard, execution: types.ExecutionMemory) void {
+        if (comptime !track_recorded_searches) return;
+        const count = countEmittedAssistants(execution);
+        if (count > self.recorded_searches.emitted_assistants) {
+            self.recorded_searches.clearPrefixes(self.lease_allocator);
+            self.recorded_searches.emitted_assistants = count;
+        }
+    }
+
+    /// Appends unrepresented recorded searches into `execution` using
+    /// `session_codec.appendAnsweredRunning`. `consumed_prefix` borrows from
+    /// this guard until `noteEmittedAssistants` clears it or `deinit` runs.
+    pub fn foldRecordedSearches(
+        self: *const TurnFinalizationGuard,
+        alloc: Allocator,
+        execution: *types.ExecutionMemory,
+        represented: []const []const u8,
+    ) !session_codec.AnsweredRunningResult {
+        if (comptime !track_recorded_searches) return .{};
+        const calls = self.recorded_searches.calls.items;
+        if (calls.len == 0) return .{};
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const entries = try scratch.allocator().alloc(session_codec.AnsweredRunning, calls.len);
+        for (calls, entries) |call, *entry| {
+            entry.* = .{
+                .call = call,
+                .recorded = if (call.provider_result) |output| .{
+                    .output = output,
+                    .failed = execution_memory.classifyProviderExecutedResultStatus(output) == .failure,
+                } else null,
+            };
+        }
+        return session_codec.appendAnsweredRunning(alloc, execution, entries, represented, self.recorded_searches.prefixes.items, true);
     }
 
     pub fn track_agent_terminal_lease(
@@ -385,6 +517,23 @@ pub const TurnFinalizationGuard = struct {
         }
     }
 };
+
+/// Counts `.assistant` events `session_event.appendExecutionConversationEvents`
+/// emits for `execution` without allocating.
+fn countEmittedAssistants(execution: types.ExecutionMemory) usize {
+    var count: usize = 0;
+    for (execution.steering) |steering| {
+        if (steering.assistant_prefix) |text| {
+            if (text.len > 0) count += 1;
+        }
+    }
+    for (execution.tool_steps, 0..) |step, index| {
+        const assistant = step.assistant orelse "";
+        const follows_standalone = index > 0 and execution.tool_steps[index - 1].tool_calls.len == 0;
+        if (assistant.len > 0 or step.provider_replay != null or follows_standalone) count += 1;
+    }
+    return count;
+}
 
 /// A monitor's event reaches the agent as another agent's message in a
 /// monitor's frame, which fx writes itself.

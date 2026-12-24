@@ -865,6 +865,86 @@ pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?Rec
     };
 }
 
+/// A cumulative assistant prefix saved before `entries[first]`.
+pub const RunningPrefix = struct { first: usize, text: []const u8 };
+
+/// One running tool call candidate for `appendAnsweredRunning`. Borrows `call`
+/// and `recorded`.
+pub const AnsweredRunning = struct {
+    call: types.ToolCall,
+    recorded: ?RecordedResult,
+};
+
+/// Outcome of `appendAnsweredRunning`. `consumed_prefix` borrows from
+/// `prefixes` and is empty when `count == 0` or no prefix ran.
+pub const AnsweredRunningResult = struct {
+    count: usize = 0,
+    consumed_prefix: []const u8 = "",
+};
+
+/// Appends answered tool steps for each entry in `entries` not listed in
+/// `represented` (skipping entries without a `recorded` result when
+/// `recorded_only` is true), splitting batches at `prefixes` while advancing
+/// the cumulative prefix even across skipped entries. Replaces
+/// `execution.tool_steps` with a slice owned by `alloc`.
+pub fn appendAnsweredRunning(
+    alloc: Allocator,
+    execution: *types.ExecutionMemory,
+    entries: []const AnsweredRunning,
+    represented: []const []const u8,
+    prefixes: []const RunningPrefix,
+    recorded_only: bool,
+) !AnsweredRunningResult {
+    if (entries.len == 0) return .{};
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const calls = try a.alloc(types.ToolCall, entries.len);
+    const results = try a.alloc(types.PersistedToolResult, entries.len);
+    var batches: std.ArrayList(types.ToolExecutionStep) = .empty;
+    var count: usize = 0;
+    var first: usize = 0;
+    var text: ?[]const u8 = null;
+    var previous: []const u8 = "";
+    var remaining = prefixes;
+    for (entries, 0..) |entry, i| {
+        while (remaining.len > 0 and remaining[0].first == i) {
+            if (count > first) {
+                try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
+                first = count;
+            }
+            // The stream saves its text so far. Only the new bytes belong
+            // between the previous search results and this batch.
+            const prefix = remaining[0].text;
+            text = if (std.mem.startsWith(u8, prefix, previous)) prefix[previous.len..] else prefix;
+            previous = prefix;
+            remaining = remaining[1..];
+        }
+        if (containsCallId(represented, entry.call.id)) continue;
+        if (recorded_only and entry.recorded == null) continue;
+        calls[count] = entry.call;
+        results[count] = answeredResult(entry.call.id, entry.call.name, entry.recorded);
+        count += 1;
+    }
+    if (count == 0) return .{};
+    if (count > first) try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
+    const old = execution.tool_steps;
+    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + batches.items.len);
+    errdefer alloc.free(steps);
+    const owned = try types.dupeToolExecutionSteps(alloc, batches.items);
+    @memcpy(steps[0..old.len], old);
+    @memcpy(steps[old.len..], owned);
+    alloc.free(owned);
+    if (old.len > 0) alloc.free(old);
+    execution.tool_steps = steps;
+    return .{ .count = count, .consumed_prefix = previous };
+}
+
+fn containsCallId(ids: []const []const u8, id: []const u8) bool {
+    for (ids) |candidate| if (std.mem.eql(u8, candidate, id)) return true;
+    return false;
+}
+
 /// Whether `result` answers `call`, an `ask_user_question` call direct or
 /// through `toolbox`, as one a stop left open: `answeredResult` gave it the
 /// answer that it may have partly run. A turn that goes on asks it again
@@ -933,6 +1013,81 @@ test "a question a stop left open is found by the call that ran, and only in the
     try std.testing.expect(try continuationBase(alloc, &asks) != &asks);
     try std.testing.expectEqual(@as(usize, 0), (try continuationBase(alloc, &asks)).tool_steps.len);
     try std.testing.expect(try continuationBase(alloc, &answered_before) == &answered_before);
+}
+
+test "appendAnsweredRunning splits cumulative prefixes, skips represented, and preserves empty vs null deltas" {
+    const alloc = std.testing.allocator;
+    const c1: types.ToolCall = .{ .id = "s1", .name = "exa_search", .arguments_json = "{\"q\":\"1\"}", .provenance = .provider_executed };
+    const c2: types.ToolCall = .{ .id = "s2", .name = "exa_search", .arguments_json = "{\"q\":\"2\"}", .provenance = .provider_executed };
+    const c3: types.ToolCall = .{ .id = "s3", .name = "exa_search", .arguments_json = "{\"q\":\"3\"}", .provenance = .provider_executed };
+    const c4: types.ToolCall = .{ .id = "local", .name = "shell", .arguments_json = "{}" };
+    const entries = [_]AnsweredRunning{
+        .{ .call = c1, .recorded = .{ .failed = false, .output = "r1" } },
+        .{ .call = c2, .recorded = .{ .failed = false, .output = "r2" } },
+        .{ .call = c3, .recorded = .{ .failed = true, .output = "err3" } },
+        .{ .call = c4, .recorded = null },
+    };
+
+    // Cumulative prefixes, duplicate same-string delta (""), and skipped unrecorded in recorded_only mode.
+    {
+        var exec: types.ExecutionMemory = .{};
+        defer types.freeExecutionMemory(alloc, exec);
+        const prefixes = [_]RunningPrefix{
+            .{ .first = 0, .text = "A" },
+            .{ .first = 1, .text = "A" },
+            .{ .first = 2, .text = "AB" },
+        };
+        const res = try appendAnsweredRunning(alloc, &exec, &entries, &.{}, &prefixes, true);
+        try std.testing.expectEqual(@as(usize, 3), res.count);
+        try std.testing.expectEqualStrings("AB", res.consumed_prefix);
+        try std.testing.expectEqual(@as(usize, 3), exec.tool_steps.len);
+        try std.testing.expectEqualStrings("A", exec.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("", exec.tool_steps[1].assistant.?);
+        try std.testing.expectEqualStrings("B", exec.tool_steps[2].assistant.?);
+        try std.testing.expectEqual(types.PersistedToolStatus.failure, exec.tool_steps[2].tool_results[0].status);
+    }
+
+    // Skipped represented entry still advances cumulative `previous` prefix for later entries.
+    {
+        var exec: types.ExecutionMemory = .{};
+        defer types.freeExecutionMemory(alloc, exec);
+        const prefixes = [_]RunningPrefix{
+            .{ .first = 0, .text = "Head" },
+            .{ .first = 2, .text = "HeadTail" },
+        };
+        const res = try appendAnsweredRunning(alloc, &exec, entries[0..3], &.{ "s1", "s2" }, &prefixes, true);
+        try std.testing.expectEqual(@as(usize, 1), res.count);
+        try std.testing.expectEqualStrings("HeadTail", res.consumed_prefix);
+        try std.testing.expectEqual(@as(usize, 1), exec.tool_steps.len);
+        try std.testing.expectEqualStrings("Tail", exec.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("s3", exec.tool_steps[0].tool_calls[0].id);
+    }
+
+    // Non-prefix reset keeps the new text; when no prefix existed, assistant stays null.
+    {
+        var exec: types.ExecutionMemory = .{};
+        defer types.freeExecutionMemory(alloc, exec);
+        const prefixes = [_]RunningPrefix{
+            .{ .first = 1, .text = "First" },
+            .{ .first = 2, .text = "Reset" },
+        };
+        const res = try appendAnsweredRunning(alloc, &exec, entries[0..3], &.{}, &prefixes, true);
+        try std.testing.expectEqual(@as(usize, 3), res.count);
+        try std.testing.expect(exec.tool_steps[0].assistant == null);
+        try std.testing.expectEqualStrings("First", exec.tool_steps[1].assistant.?);
+        try std.testing.expectEqualStrings("Reset", exec.tool_steps[2].assistant.?);
+    }
+
+    // When all entries are represented, nothing is appended and consumed_prefix stays empty.
+    {
+        var exec: types.ExecutionMemory = .{};
+        defer types.freeExecutionMemory(alloc, exec);
+        const prefixes = [_]RunningPrefix{.{ .first = 0, .text = "Head" }};
+        const res = try appendAnsweredRunning(alloc, &exec, entries[0..1], &.{"s1"}, &prefixes, true);
+        try std.testing.expectEqual(@as(usize, 0), res.count);
+        try std.testing.expectEqualStrings("", res.consumed_prefix);
+        try std.testing.expectEqual(@as(usize, 0), exec.tool_steps.len);
+    }
 }
 
 /// The checkpoint that goes on from an interrupted history turn: its user

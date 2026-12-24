@@ -16857,6 +16857,7 @@ describe("interrupted provider search history parity", () => {
   const FIRST_MARKER = "PARITY_FIRST_RESULT_MARKER";
   const PARTIAL_TEXT = "PARITY_PARTIAL_TRAILING_TEXT";
   const INITIAL_PROMPT = "Run the provider search checks.";
+  const STEER_PROMPT = "STEER_FOLLOW_UP_CHECK";
   const LIVE_PROMPT = "LIVE_FOLLOW_UP_CHECK";
   const RESUME_PROMPT = "RESUME_FOLLOW_UP_CHECK";
 
@@ -16864,7 +16865,7 @@ describe("interrupted provider search history parity", () => {
   type HeldStage = { events: Record<string, unknown>[]; readyTexts: string[] };
   type ParityCase =
     | { interrupt: "none"; events: Record<string, unknown>[]; normalReply: string }
-    | { interrupt: "ctrl-c" | "double-esc"; stages: HeldStage[] };
+    | { interrupt: "ctrl-c" | "double-esc" | "steer"; stages: HeldStage[] };
 
   type HeldParityStream = {
     readonly response: Response;
@@ -16995,91 +16996,102 @@ describe("interrupted provider search history parity", () => {
   function hasTurnLogKind(targetHome: string, id: string, kind: string): boolean {
     const path = join(sessionDir(targetHome, id), "log.jsonl");
     if (!existsSync(path)) return false;
-    return logLines(targetHome, id).some((line) => line.kind === kind && line.turn === 1);
+    return logLines(targetHome, id).some((line) => line.kind === kind && Number(line.turn) === 1);
   }
 
-  async function runParityCase(spec: ParityCase): Promise<{ livePrompt: unknown; resumePrompt: unknown }> {
-    const home = createIsolatedTestHome();
-    const resumeHome = createIsolatedTestHome();
-    const fxHome = join(home, ".fx");
-    const resumeFxHome = join(resumeHome, ".fx");
-    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-parity-")));
-    const workspace = join(root, "workspace");
-    const stderrPath = join(root, "stderr.log");
-    mkdirSync(fxHome, { recursive: true });
-    mkdirSync(resumeFxHome, { recursive: true });
-    mkdirSync(workspace, { recursive: true });
-    writeFileSync(join(fxHome, "settings.json"), "{}");
-
+  async function runParityCase(spec: ParityCase): Promise<{ steerPrompt: unknown; livePrompt: unknown; resumePrompt: unknown }> {
+    let home: string | null = null;
+    let resumeHome: string | null = null;
+    let host: ReturnType<typeof startDynamicFakeGateway> | null = null;
     let heldStream: HeldParityStream | null = null;
     const routeErrors: string[] = [];
+    let requestCount = 0;
+    let steerPrompt: unknown = null;
     let livePrompt: unknown = null;
     let resumePrompt: unknown = null;
 
-    const host = startDynamicFakeGateway(
-      (raw) => {
-        try {
-          const parsed = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
-          const latest = contentText(parsed.prompt?.findLast((m) => m.role === "user")?.content);
-          if (latest.includes(INITIAL_PROMPT)) {
-            if (spec.interrupt === "none") return fakeGatewaySse(spec.events);
-            heldStream = openHeldParityStream();
-            return heldStream.response;
-          }
-          if (latest.includes(LIVE_PROMPT)) {
-            livePrompt = parsed.prompt ?? [];
-            return fakeGatewayFinalText("LIVE_PARITY_OK");
-          }
-          if (latest.includes(RESUME_PROMPT)) {
-            resumePrompt = parsed.prompt ?? [];
-            return fakeGatewayFinalText("RESUME_PARITY_OK");
-          }
-          throw new Error(`unexpected gateway prompt: ${latest}`);
-        } catch (error) {
-          routeErrors.push(String(error));
-          return new Response("fixture route error", { status: 422 });
-        }
-      },
-      { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierDecision: "clear" },
-    );
-    gateway = host;
-
-    const envFor = (targetHome: string, targetFxHome: string) => ({
-      HOME: targetHome,
-      FX_HOME: targetFxHome,
-      AI_GATEWAY_API_KEY: "fake-provider-search-parity",
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_AUTO_UPGRADE: "0",
-      FX_SOUND: "0",
-      FX_MODEL: MODEL,
-      FX_PERMISSION_MODE: "full-access",
-      FX_GATEWAY_BASE_URL: host.baseUrl,
-      FX_GATEWAY_CHAT_URL: host.chatUrl,
-      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
-      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
-      FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
-      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
-      NO_COLOR: "1",
-    });
-
-    session = await TmuxSession.create({
-      cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(MODEL)}`,
-      cwd: workspace,
-      width: 140,
-      height: 36,
-      isolated: true,
-      remainOnExit: true,
-      stderrPath,
-      env: envFor(home, fxHome),
-    });
-
     try {
+      home = createIsolatedTestHome();
+      resumeHome = createIsolatedTestHome();
+      const fxHome = join(home, ".fx");
+      const resumeFxHome = join(resumeHome, ".fx");
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-parity-")));
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(resumeFxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}");
+
+      host = startDynamicFakeGateway(
+        (raw) => {
+          try {
+            requestCount += 1;
+            const parsed = JSON.parse(raw) as { prompt?: Array<{ role?: string; content?: unknown }> };
+            const latest = contentText(parsed.prompt?.findLast((m) => m.role === "user")?.content);
+            if (latest.includes(INITIAL_PROMPT)) {
+              if (spec.interrupt === "none") return fakeGatewaySse(spec.events);
+              heldStream?.close();
+              heldStream = openHeldParityStream();
+              return heldStream.response;
+            }
+            if (spec.interrupt === "steer" && latest.includes(STEER_PROMPT)) {
+              steerPrompt = parsed.prompt ?? [];
+              return fakeGatewayFinalText("STEER_PARITY_OK");
+            }
+            if (latest.includes(LIVE_PROMPT)) {
+              livePrompt = parsed.prompt ?? [];
+              return fakeGatewayFinalText("LIVE_PARITY_OK");
+            }
+            if (latest.includes(RESUME_PROMPT)) {
+              resumePrompt = parsed.prompt ?? [];
+              return fakeGatewayFinalText("RESUME_PARITY_OK");
+            }
+            throw new Error(`unexpected gateway prompt: ${latest}`);
+          } catch (error) {
+            routeErrors.push(String(error));
+            return new Response("fixture route error", { status: 422 });
+          }
+        },
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierDecision: "clear" },
+      );
+      gateway = host;
+
+      const envFor = (targetHome: string, targetFxHome: string) => ({
+        HOME: targetHome,
+        FX_HOME: targetFxHome,
+        AI_GATEWAY_API_KEY: "fake-provider-search-parity",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host!.baseUrl,
+        FX_GATEWAY_CHAT_URL: host!.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host!.chatUrl,
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+        FX_TEST_GATEWAY_MODELS_URL: `${host!.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+        NO_COLOR: "1",
+      });
+
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(MODEL)}`,
+        cwd: workspace,
+        width: 140,
+        height: 36,
+        isolated: true,
+        remainOnExit: true,
+        stderrPath,
+        env: envFor(home, fxHome),
+      });
+
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText(INITIAL_PROMPT);
 
       if (spec.interrupt === "none") {
         await session.waitForReplyAndTurnEnd(spec.normalReply, TIMEOUT);
-        await waitForCondition(() => committedRootTurns(home) === 1, "completed turn committed", TIMEOUT);
+        await waitForCondition(() => committedRootTurns(home!) === 1, "completed turn committed", TIMEOUT);
       } else {
         await waitForCondition(() => heldStream?.started === true, "initial provider search stream started", TIMEOUT);
         for (const stage of spec.stages) {
@@ -17091,25 +17103,34 @@ describe("interrupted provider search history parity", () => {
         }
         if (spec.interrupt === "ctrl-c") {
           await session.sendKeys("C-c");
-        } else {
+        } else if (spec.interrupt === "double-esc") {
           await session.sendInterruptEscapePair(TIMEOUT);
+        } else {
+          await session.sendText(STEER_PROMPT);
         }
         await waitForCondition(() => heldStream?.cancelled === true, "interrupted stream aborted", TIMEOUT);
-        await session.waitForPane(
-          (pane) => (pane.includes("Cancelled") || pane.includes("What can fx do differently?")) && hasEmptyComposer(pane),
-          TIMEOUT,
-        );
-        await waitForCondition(() => {
-          const id = singleRootSessionId(home);
-          return id !== null && hasTurnLogKind(home, id, "turn_interrupted");
-        }, "interrupted turn persisted", TIMEOUT);
+        if (spec.interrupt === "steer") {
+          await session.waitForReplyAndTurnEnd("STEER_PARITY_OK", TIMEOUT);
+          await waitForCondition(() => steerPrompt !== null, "steered request captured", TIMEOUT);
+          await waitForCondition(() => committedRootTurns(home!) === 1, "steered turn committed", TIMEOUT);
+        } else {
+          await session.waitForPane(
+            (pane) => (pane.includes("Cancelled") || pane.includes("What can fx do differently?")) && hasEmptyComposer(pane),
+            TIMEOUT,
+          );
+          await waitForCondition(() => {
+            const id = singleRootSessionId(home!);
+            return id !== null && hasTurnLogKind(home!, id, "turn_interrupted");
+          }, "interrupted turn persisted", TIMEOUT);
+        }
       }
 
-      // Snapshot the saved session right after turn 1 settles so --resume reads
-      // the exact same pre-follow-up point as the next live turn.
+      // Snapshot the saved session directory right after turn 1 settles so --resume
+      // reads the exact same pre-follow-up point as the next live turn.
       const sessionId = singleRootSessionId(home);
       expect(sessionId).not.toBeNull();
-      cpSync(join(fxHome, "sessions"), join(resumeFxHome, "sessions"), { recursive: true });
+      mkdirSync(storeRoot(resumeHome), { recursive: true });
+      cpSync(sessionDir(home, sessionId!), sessionDir(resumeHome, sessionId!), { recursive: true });
       copyFileSync(join(fxHome, "settings.json"), join(resumeFxHome, "settings.json"));
 
       await session.waitForStableComposer(TIMEOUT);
@@ -17135,17 +17156,20 @@ describe("interrupted provider search history parity", () => {
       expect(resumed.stdout).toContain("RESUME_PARITY_OK");
       await waitForCondition(() => resumePrompt !== null, "resumed follow-up request captured", TIMEOUT);
       expect(routeErrors).toEqual([]);
-      return { livePrompt, resumePrompt };
+      expect(requestCount).toBe(spec.interrupt === "steer" ? 4 : 3);
+      expect(userMessageIndex(livePrompt, INITIAL_PROMPT)).toBeGreaterThanOrEqual(0);
+      expect(userMessageIndex(resumePrompt, INITIAL_PROMPT)).toBeGreaterThanOrEqual(0);
+      return { steerPrompt, livePrompt, resumePrompt };
     } finally {
       heldStream?.close();
       if (session) {
         await session.kill();
         session = null;
       }
-      host.stop();
+      if (host) host.stop();
       gateway = null;
-      cleanupIsolatedTestHome(home);
-      cleanupIsolatedTestHome(resumeHome);
+      if (home) cleanupIsolatedTestHome(home);
+      if (resumeHome) cleanupIsolatedTestHome(resumeHome);
     }
   }
 
@@ -17168,18 +17192,14 @@ describe("interrupted provider search history parity", () => {
   function expectCompletedSearchParity(livePrompt: unknown, resumePrompt: unknown): void {
     const liveFirst = toolEntriesForCall(livePrompt, FIRST_CALL_ID);
     const resumeFirst = toolEntriesForCall(resumePrompt, FIRST_CALL_ID);
+    expect(liveFirst).toHaveLength(2);
     const payload = (entries: PromptToolEntry[]) => entries.map(({ role, part }) => ({ role, part }));
     expect(payload(liveFirst)).toEqual(payload(resumeFirst));
 
-    const liveHasMarker = JSON.stringify(livePrompt).includes(FIRST_MARKER);
-    const resumeHasMarker = JSON.stringify(resumePrompt).includes(FIRST_MARKER);
-    expect(liveHasMarker).toBe(resumeHasMarker);
-    expect(liveHasMarker).toBe(liveFirst.length > 0);
-
-    if (liveFirst.length > 0) {
-      expectOrderedSearchPair(livePrompt, liveFirst, LIVE_PROMPT);
-      expectOrderedSearchPair(resumePrompt, resumeFirst, RESUME_PROMPT);
-    }
+    expect(JSON.stringify(livePrompt)).toContain(FIRST_MARKER);
+    expect(JSON.stringify(resumePrompt)).toContain(FIRST_MARKER);
+    expectOrderedSearchPair(livePrompt, liveFirst, LIVE_PROMPT);
+    expectOrderedSearchPair(resumePrompt, resumeFirst, RESUME_PROMPT);
   }
 
   function expectCallAbsent(prompt: unknown, callId: string, query: string): void {
@@ -17298,6 +17318,36 @@ describe("interrupted provider search history parity", () => {
           },
         ],
       });
+      expectCompletedSearchParity(livePrompt, resumePrompt);
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "steering during a second provider search after a completed search keeps completed search history identical live and on resume",
+    async () => {
+      const { steerPrompt, livePrompt, resumePrompt } = await runParityCase({
+        interrupt: "steer",
+        stages: [
+          {
+            events: [
+              ...providerSearchStart(FIRST_CALL_ID, FIRST_QUERY),
+              providerSearchResult(FIRST_CALL_ID, FIRST_MARKER),
+            ],
+            readyTexts: ["Searched"],
+          },
+          {
+            events: providerSearchStart(SECOND_CALL_ID, SECOND_QUERY),
+            readyTexts: ["Searching the web", FIRST_QUERY, SECOND_QUERY],
+          },
+        ],
+      });
+      expectCallAbsent(steerPrompt, SECOND_CALL_ID, SECOND_QUERY);
+      const steerFirst = toolEntriesForCall(steerPrompt, FIRST_CALL_ID);
+      expect(steerFirst).toHaveLength(2);
+      expectOrderedSearchPair(steerPrompt, steerFirst, STEER_PROMPT);
+      expectCallAbsent(livePrompt, SECOND_CALL_ID, SECOND_QUERY);
+      expectCallAbsent(resumePrompt, SECOND_CALL_ID, SECOND_QUERY);
       expectCompletedSearchParity(livePrompt, resumePrompt);
     },
     TIMEOUT * 3,

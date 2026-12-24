@@ -818,6 +818,9 @@ fn append_pending_steering_after_assistant(
     const guidance_kind = classifySteeringGuidance(guidance);
     if (guidance_kind == .none) return .none;
 
+    if (boundary_kind == .cancelled) {
+        _ = try materializeRecordedSearches(arena, within_turn_suffix, finalization, "");
+    }
     // A reply with no text and nothing to replay adds no assistant message, as
     // after a cancel (append_immediate_steering_after_cancel). The text is
     // copied: a caller may pass the step's streamed text, which the step frees
@@ -845,6 +848,32 @@ fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: [
     };
 }
 
+/// Appends unrepresented completed provider-executed searches recorded for this
+/// turn before `partial_assistant` and steering guidance, returning the tail of
+/// `partial_assistant` not already placed on a search step (borrows
+/// `partial_assistant`).
+fn materializeRecordedSearches(
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *const TurnFinalizationGuard,
+    partial_assistant: []const u8,
+) ![]const u8 {
+    if (comptime build_options.libfx) return partial_assistant;
+    if (!finalization.hasRecordedSearches()) return partial_assistant;
+    var represented: std.ArrayList([]const u8) = .empty;
+    for (within_turn_suffix.items) |msg| {
+        if (msg.role == .tool) if (msg.tool_call_id) |id| try represented.append(arena, id);
+    }
+    var added: types.ExecutionMemory = .{};
+    const folded = try finalization.foldRecordedSearches(arena, &added, represented.items);
+    if (folded.count == 0) return partial_assistant;
+    try session_runtime.appendExecutionMemoryChatMessages(arena, within_turn_suffix, added);
+    if (folded.consumed_prefix.len > 0 and std.mem.startsWith(u8, partial_assistant, folded.consumed_prefix)) {
+        return partial_assistant[folded.consumed_prefix.len..];
+    }
+    return partial_assistant;
+}
+
 fn append_immediate_steering_after_cancel(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -859,10 +888,11 @@ fn append_immediate_steering_after_cancel(
         .none, .handoff, .interrupt => return false,
     };
 
-    if (assistant_text.len > 0) {
+    const remaining_assistant = try materializeRecordedSearches(arena, within_turn_suffix, finalization, assistant_text);
+    if (remaining_assistant.len > 0) {
         try within_turn_suffix.append(arena, .{
             .role = .assistant,
-            .content = try arena.dupe(u8, assistant_text),
+            .content = try arena.dupe(u8, remaining_assistant),
         });
     }
     try append_steering_guidance(arena, within_turn_suffix, guidance);
@@ -1056,6 +1086,7 @@ const StepCancel = struct {
     /// text in this attempt or one cut off before it, and no answer the
     /// turn keeps for a stop.
     fn answeredNothing(self: *const StepCancel, stream_ctx: *const runtime_assistant_stream.StreamChunkContext) bool {
+        if (comptime !build_options.libfx) if (self.finalization.hasRecordedSearches()) return false;
         const wrote = stream_ctx.raw_text.items.len > 0 or stream_ctx.interruption_source_or("").len > 0 or self.stop_state.retained_candidate != null;
         return nothingAnsweredYet(self.step, self.within_turn_suffix.items, wrote, stream_ctx.saw_tool_start);
     }
@@ -1188,8 +1219,9 @@ const StepCancel = struct {
         try stream_ctx.resolveHeldResponseLanguageOnCancel();
         try runtime_assistant_stream.flushAssistantStream(stream_ctx);
         const partial_assistant = stream_ctx.interruption_source_or("");
-        if (partial_assistant.len > 0) {
-            try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, partial_assistant) });
+        const remaining_assistant = try materializeRecordedSearches(self.arena, self.within_turn_suffix, self.finalization, partial_assistant);
+        if (remaining_assistant.len > 0) {
+            try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, remaining_assistant) });
             try endReply(self.deps);
         }
         try append_steering_guidance(self.arena, self.within_turn_suffix, guidance);
@@ -7070,7 +7102,10 @@ fn appendTurnPiece(
     try append(deps.ctx, piece);
     // Every piece carries the prompt.
     finalization.prompt_unsaved = false;
-    if (deps.session_log_turns) finalization.turn_saved = true;
+    if (deps.session_log_turns) {
+        finalization.turn_saved = true;
+        if (comptime !build_options.libfx) finalization.noteEmittedAssistants(piece.saved_execution orelse piece.execution);
+    }
 }
 
 /// Every line the turn wrote reaches the disk before the next thing fx
@@ -9624,12 +9659,23 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     };
     // A crash can precede the reply's finish. The running record is only
     // a fallback: the finished step supersedes it by call ID (D28).
-    if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
+    if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) record: {
         var saved = call;
         saved.provider_result = prepared.model_output;
         const text = stream.raw_text.items;
         const prefix = if (text.len > ctx.saved_search_text_len) text else null;
+        var prepared_search: if (build_options.libfx) void else ?runtime_finalization.PreparedRecordedSearch = if (comptime !build_options.libfx)
+            ctx.finalization.prepareRecordedSearch(saved, prefix) catch |err| {
+                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+                break :record;
+            }
+        else {};
+        defer if (comptime !build_options.libfx) if (prepared_search) |*entry| entry.deinit(ctx.finalization.lease_allocator);
         if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
+            if (comptime !build_options.libfx) if (prepared_search) |*entry| {
+                ctx.finalization.commitRecordedSearch(entry);
+                prepared_search = null;
+            };
             ctx.saved_search_text_len = text.len;
         } else |err| {
             debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
