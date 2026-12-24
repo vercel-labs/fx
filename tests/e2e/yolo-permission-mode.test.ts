@@ -401,10 +401,10 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
 
       await session.waitForText("auto ·", TIMEOUT);
       await session.sendText("/mcp");
-      await session.waitForPane((pane) => catalogMenuShown(pane, "mcp servers"), TIMEOUT);
+      await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
       await session.sendKeys("BTab");
       await session.sendKeys("Escape");
-      const closed = await session.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers"), TIMEOUT);
+      const closed = await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), TIMEOUT);
       expect(closed).toContain("auto ·");
       expect(closed).not.toContain("full access ·");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).permission_mode).toBe("auto");

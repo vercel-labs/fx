@@ -967,7 +967,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         await session.waitForComposer(10_000);
         expect(loaded()).toBe(false);
         await session.sendText("/mcp");
-        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         // Still being read when the menu shows.
         expect(loaded()).toBe(false);
         // Once they're read, the menu goes on working.

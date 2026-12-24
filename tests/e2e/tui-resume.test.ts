@@ -1072,7 +1072,7 @@ async function waitForSessionPicker(session: TmuxSession): Promise<string> {
   return session.waitForPane(
     (pane) => {
       const plain = stripAnsi(pane);
-      return menuShown(plain, "sessions") &&
+      return menuShown(plain, "Sessions") &&
         (plain.includes("[current workspace]") || plain.includes("[all workspaces]"));
     },
     TIMEOUT,
@@ -1084,7 +1084,7 @@ async function waitForSessionPickerClosed(session: TmuxSession): Promise<string>
     (pane) => {
       const plain = stripAnsi(pane);
       return hasEmptyComposer(plain) &&
-        !menuShown(plain, "sessions");
+        !menuShown(plain, "Sessions");
     },
     TIMEOUT,
   );
@@ -1112,7 +1112,7 @@ function visibleSessionPickerEntries(escapes: string): SessionPickerEntry[] {
     const trimmedTitle = title.trimStart();
     if (
       trimmedTitle.length === 0 ||
-      trimmedTitle.startsWith("sessions ") ||
+      trimmedTitle.startsWith("Sessions ") ||
       trimmedTitle.startsWith("Tab ")
     ) {
       continue;
@@ -3891,7 +3891,7 @@ test.skipIf(!tmuxAvailable())(
       );
       const refused = stripAnsi(await active.capturePane());
       expect(refused).toContain(draft);
-      expect(menuShown(refused, "sessions")).toBe(false);
+      expect(menuShown(refused, "Sessions")).toBe(false);
       expect(gateway.requests).toHaveLength(1);
 
       await active.sendKeys("C-u");
@@ -3901,7 +3901,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendHexBytes(["1b", "5b", "31", "31", "34", "3b", "39", "75"]);
       await active.waitForPane(
-        (pane) => menuShown(stripAnsi(pane), "sessions"),
+        (pane) => menuShown(stripAnsi(pane), "Sessions"),
         TIMEOUT,
       );
       await active.sendKeys("Escape");
@@ -3964,7 +3964,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendHexBytes(["1b", "5b", "31", "31", "34", "3b", "39", "75"]);
       await active.waitForText("submit or clear the draft before switching sessions", TIMEOUT);
-      expect(menuShown(await active.capturePane(), "sessions")).toBe(false);
+      expect(menuShown(await active.capturePane(), "Sessions")).toBe(false);
 
       // Down brings the draft back.
       await active.sendKeys("Down");
@@ -6637,7 +6637,7 @@ test.skipIf(!tmuxAvailable())(
       const picker = stripAnsi(
         await active.waitForPane(
           (pane) =>
-            menuShown(pane, "sessions", 0) && pane.includes("No sessions found."),
+            menuShown(pane, "Sessions", 0) && pane.includes("No sessions found."),
           TIMEOUT,
         ),
       );
@@ -6763,7 +6763,7 @@ async function resumeFromPicker(
     height: 32,
   });
   await active.waitForPane(
-    (pane) => menuShown(pane, "sessions", 1) && pane.includes("enter resume"),
+    (pane) => menuShown(pane, "Sessions", 1) && pane.includes("enter resume"),
     TIMEOUT,
   );
   await active.sendKeys("Enter");
@@ -7020,7 +7020,7 @@ test.skipIf(!tmuxAvailable())(
       });
       const picker = await active.waitForPane(
         (pane) =>
-          menuShown(pane, "sessions", 1) &&
+          menuShown(pane, "Sessions", 1) &&
           pane.includes("Save a turn for resume.") &&
           pane.includes("enter resume"),
         TIMEOUT,
@@ -10005,7 +10005,7 @@ test.skipIf(!tmuxAvailable())(
         await active!.sendLiteralText("NOMODEL_TARGET");
         await active!.waitForPane((pane) => {
           const plain = stripAnsi(pane);
-          return menuShown(plain, "sessions", 1) && plain.includes("NOMODEL_TARGET_SESSION");
+          return menuShown(plain, "Sessions", 1) && plain.includes("NOMODEL_TARGET_SESSION");
         }, TIMEOUT);
         await active!.sendKeys("Enter");
       };
@@ -10131,7 +10131,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("NOMODEL_INSTANCE");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 1) && plain.includes("NOMODEL_INSTANCE_SESSION");
+        return menuShown(plain, "Sessions", 1) && plain.includes("NOMODEL_INSTANCE_SESSION");
       }, TIMEOUT);
       await active.sendKeys("Enter");
       await waitForSessionPickerClosed(active);
@@ -10215,7 +10215,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("NOMODEL_FAST");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 1) && plain.includes("NOMODEL_FAST_SESSION");
+        return menuShown(plain, "Sessions", 1) && plain.includes("NOMODEL_FAST_SESSION");
       }, TIMEOUT);
       await active.sendKeys("Enter");
       await waitForSessionPickerClosed(active);
@@ -10284,7 +10284,7 @@ for (const saved of ["(no model selected)", "remote-model"] as const) {
         await active.sendLiteralText("PROVIDER_PAIR");
         await active.waitForPane((pane) => {
           const plain = stripAnsi(pane);
-          return menuShown(plain, "sessions", 1) && plain.includes("PROVIDER_PAIR_SESSION");
+          return menuShown(plain, "Sessions", 1) && plain.includes("PROVIDER_PAIR_SESSION");
         }, TIMEOUT);
         await active.sendKeys("Enter");
         await waitForSessionPickerClosed(active);
@@ -13056,7 +13056,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("PICKER_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary with the release wrapper while the picker stays open.
       await waitForCondition(
@@ -13071,12 +13071,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
         TIMEOUT,
         300,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker restores the draft to the composer, which keeps holding the restart.
       await active.sendKeys("Escape");
@@ -13155,7 +13155,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null, TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary while the picker stays open.
       await waitForCondition(
@@ -13170,12 +13170,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null,
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null,
         TIMEOUT,
         1_500,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
       await active.sendKeys("Escape");
@@ -14341,7 +14341,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/resume");
       await waitForSessionPicker(active);
       const currentPicker = stripAnsi(await active.capturePane());
-      expect(menuShown(currentPicker, "sessions", 1)).toBe(true);
+      expect(menuShown(currentPicker, "Sessions", 1)).toBe(true);
       expect(currentPicker).toContain("[current workspace]");
       expect(currentPicker).toContain("𝒇x");
       expect(currentPicker).toContain("Save the workspace A transcript.");
@@ -14350,7 +14350,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Tab");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 2) &&
+        return menuShown(plain, "Sessions", 2) &&
           plain.includes("[all workspaces]") &&
           plain.includes("Save the workspace B transcript.");
       }, TIMEOUT);
@@ -14362,7 +14362,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("workspace B");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 1) &&
+        return menuShown(plain, "Sessions", 1) &&
           plain.includes("Save the workspace B transcript.") &&
           !plain.includes("Save the workspace A transcript.");
       }, TIMEOUT);
@@ -14451,7 +14451,7 @@ test.skipIf(!tmuxAvailable())(
         height: 24,
       });
       const widePane = stripAnsi(await waitForSessionPicker(active));
-      expect(menuShown(widePane, "sessions", 2)).toBe(true);
+      expect(menuShown(widePane, "Sessions", 2)).toBe(true);
       const lines = widePane.split("\n");
       const urlRow = lines.find((line) => line.includes("https://x.com/i/oauth2/authorize"));
       const shortRow = lines.find((line) => line.includes("Short session"));
@@ -14584,7 +14584,7 @@ test.skipIf(!tmuxAvailable())(
       expect(reversedEntries.find((entry) => entry.selected)!.row).toBe(firstVisibleRow + visibleCount - 2);
 
       const atReversedSelection = (await active.capturePane()).split("\n");
-      const headerRow = atReversedSelection.findIndex((line) => menuShown(line, "sessions"));
+      const headerRow = atReversedSelection.findIndex((line) => menuShown(line, "Sessions"));
       const loadMoreRow = atReversedSelection.findIndex((line) => line.includes("↓ Load more"));
       const hintRow = atReversedSelection.findIndex((line) => line.includes("tab scope"));
       expect(headerRow).toBeGreaterThanOrEqual(0);
@@ -14597,10 +14597,10 @@ test.skipIf(!tmuxAvailable())(
       }
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions") && !plain.includes("Load more");
+        return menuShown(plain, "Sessions") && !plain.includes("Load more");
       }, TIMEOUT);
       const afterFurtherScroll = (await active.capturePane()).split("\n");
-      expect(afterFurtherScroll.findIndex((line) => menuShown(line, "sessions"))).toBe(headerRow);
+      expect(afterFurtherScroll.findIndex((line) => menuShown(line, "Sessions"))).toBe(headerRow);
       expect(afterFurtherScroll.findIndex((line) => line.includes("↓ Load more"))).toBe(-1);
       expect(afterFurtherScroll.findIndex((line) => line.includes("tab scope"))).toBe(hintRow);
       expect(visibleSessionPickerEntries(await active.capturePaneEscapes())[0]!.row).toBe(firstEntryRow);
@@ -14681,7 +14681,7 @@ test.skipIf(!tmuxAvailable())(
       await waitForSessionPicker(active);
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions") &&
+        return menuShown(plain, "Sessions") &&
           plain.includes(`Save ${savedMarkers[10]!}.`) &&
           plain.includes("Load more");
       }, TIMEOUT);
@@ -14689,7 +14689,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("NO_SAVED_SESSION_MATCHES");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 0) &&
+        return menuShown(plain, "Sessions", 0) &&
           plain.includes("No sessions found.") &&
           !plain.includes("Load more");
       }, TIMEOUT);
@@ -14698,14 +14698,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText(savedMarkers[0]!);
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions", 1) &&
+        return menuShown(plain, "Sessions", 1) &&
           plain.includes(`Save ${savedMarkers[0]!}.`) &&
           !plain.includes("Load more");
       }, TIMEOUT);
       await active.sendKeys("C-u");
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions") &&
+        return menuShown(plain, "Sessions") &&
           plain.includes(`Save ${savedMarkers[10]!}.`) &&
           plain.includes("Load more");
       }, TIMEOUT);
@@ -14714,7 +14714,7 @@ test.skipIf(!tmuxAvailable())(
       }
       await active.waitForPane((pane) => {
         const plain = stripAnsi(pane);
-        return menuShown(plain, "sessions") &&
+        return menuShown(plain, "Sessions") &&
           plain.includes(`Save ${savedMarkers[0]}.`) &&
           !plain.includes("Load more");
       }, TIMEOUT);
@@ -14722,7 +14722,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane(
         (pane) => {
           const plain = stripAnsi(pane);
-          return menuShown(plain, "sessions", 1) &&
+          return menuShown(plain, "Sessions", 1) &&
             plain.includes(`Save ${savedMarkers[0]!}.`);
         },
         TIMEOUT,
@@ -14749,7 +14749,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane(
         (pane) => {
           const plain = stripAnsi(pane);
-          return menuShown(plain, "sessions", 1) &&
+          return menuShown(plain, "Sessions", 1) &&
             plain.includes(`Save ${savedMarkers[10]!}.`);
         },
         TIMEOUT,
@@ -15652,7 +15652,7 @@ test.skipIf(!tmuxAvailable())(
         const stderrPath = join(root, `${flag}.stderr`);
         active = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${flag}`, cwd: workspace, env, stderrPath, remainOnExit: true });
         if (flag === "-r") {
-          await active.waitForPane((pane) => menuShown(pane, "sessions", 1), TIMEOUT);
+          await active.waitForPane((pane) => menuShown(pane, "Sessions", 1), TIMEOUT);
           await active.sendKeys("Enter");
         }
         await active.waitForText("PUBLICATION_SAVED_HISTORY", TIMEOUT);
@@ -16010,7 +16010,7 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     await active.sendText("/resume");
     await active.waitForText("enter resume", TIMEOUT);
     await active.sendLiteralText("Remember conversation B.");
-    await active.waitForPane((pane) => menuShown(pane, "sessions", 1), TIMEOUT);
+    await active.waitForPane((pane) => menuShown(pane, "Sessions", 1), TIMEOUT);
     await active.sendKeys("Enter");
     await active.waitForStableComposer(TIMEOUT);
     await close(active); active = null;
@@ -21045,9 +21045,9 @@ test.skipIf(!tmuxAvailable())(
       // The session saved at low resumes at low, with no second check.
       await active.sendKeys("C-u");
       await active.sendText("/resume");
-      await active.waitForPane((pane) => menuShown(pane, "sessions") && /\[(current|all) workspaces?\]/.test(pane), TIMEOUT);
+      await active.waitForPane((pane) => menuShown(pane, "Sessions") && /\[(current|all) workspaces?\]/.test(pane), TIMEOUT);
       await active.sendLiteralText("SEED_LOW");
-      await active.waitForPane((pane) => menuShown(pane, "sessions", 1), TIMEOUT);
+      await active.waitForPane((pane) => menuShown(pane, "Sessions", 1), TIMEOUT);
       await active.sendKeys("Enter");
       await active.waitForText("session resumed", TIMEOUT);
       await active.waitForComposer(TIMEOUT);

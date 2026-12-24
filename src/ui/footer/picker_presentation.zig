@@ -1450,7 +1450,7 @@ pub const SlashMenuFrame = struct {
 
     pub fn spec(self: *const SlashMenuFrame, layout: SlashMenuLayout) menu_frame.Spec {
         return .{
-            .header = .{ .title = if (layout.command_count == layout.result_count) "commands" else "results" },
+            .header = .{ .title = if (layout.command_count == layout.result_count) "Commands" else "Results" },
             .ctx = self,
             .item_count = layout.result_count,
             .column_count = if (self.include_metadata) 3 else 2,
@@ -1726,7 +1726,7 @@ test "slash menu shows a plain title and counts hidden commands below" {
 
     var title = try testSlashMenuRow(&source, layout, 0, 80);
     defer title.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, title.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Commands") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "7") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "type to filter") == null);
 
@@ -1805,7 +1805,7 @@ test "slash menu keeps matching skill source labels" {
     const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = true };
     var title = try testSlashMenuRow(&source, layout, 0, 80);
     defer title.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, title.items, "results") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Results") != null);
 
     var row = try testSlashMenuRow(&source, layout, 2, 64);
     defer row.deinit(std.testing.allocator);

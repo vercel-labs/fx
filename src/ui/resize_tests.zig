@@ -1101,7 +1101,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, "compact menu transcript remains visible");
-        try expectGridContains(&h, "status line");
+        try expectGridContains(&h, "Status line");
         try expectGridContains(&h, "Workspace");
 
         ctx.statusline_menu = .{};
@@ -1115,7 +1115,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "usage");
+        try expectGridContains(&h, "Usage");
         try expectGridContains(&h, "  model ");
         try std.testing.expectEqual(
             @as(usize, 10),
@@ -1132,7 +1132,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "workspace");
+        try expectGridContains(&h, "Workspace");
         try expectGridContains(&h, "Additional directories");
         try std.testing.expectEqual(
             @as(usize, 0),
@@ -10487,7 +10487,7 @@ test "slash main page renders title categories selection and a more row" {
     try h.flush();
 
     try expectGridNotContains(&h, "Commands ");
-    try expectGridContains(&h, "commands");
+    try expectGridContains(&h, "Commands");
     try expectGridNotContains(&h, "type to filter");
     try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
@@ -10530,7 +10530,7 @@ test "slash main page keeps categories and ellipsizes descriptions when narrow" 
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "commands");
+    try expectGridContains(&h, "Commands");
     try expectGridContains(&h, "/model");
     try expectGridContains(&h, "…");
     try expectGridContains(&h, "Model");
@@ -20378,7 +20378,7 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "agents");
+        try expectGridContains(&h, "Agents");
     }
 
     // Start roomy at 80x24 with the empty search open, then resize into 60x11 and 20x5.
@@ -20388,12 +20388,12 @@ test "agents menu empty search renders cleanly in 5 to 11 row terminals and afte
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridContains(&h, "agents");
+    try expectGridContains(&h, "Agents");
 
     try resizeLiveThenSettled(&h, &approval, ctx, 60, 11);
-    try expectGridContains(&h, "agents");
+    try expectGridContains(&h, "Agents");
     try resizeLiveThenSettled(&h, &approval, ctx, 20, 5);
-    try expectGridContains(&h, "agents");
+    try expectGridContains(&h, "Agents");
 }
 
 const FullTranscriptCloseAfterResizeCase = struct {

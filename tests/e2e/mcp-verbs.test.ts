@@ -710,7 +710,7 @@ describe("fx mcp", () => {
         });
         await tui.waitForComposer(15_000);
         await tui.sendText("/mcp");
-        await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+        await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
         // Opening /mcp starts the server; its row reads ready once the status after the refusal is in.
         const pane = await tui.waitForPane((text) => text.includes(`its tools couldn't load: ${one.words}`) && text.includes(`ready · ${one.state}`), 20_000);
@@ -1707,13 +1707,13 @@ describe("/mcp in the shell", () => {
     await tui.waitForComposer(15_000);
 
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 3, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.waitForText(/proj +waiting for approval +project/, 5_000);
     await tui.waitForText(/↑↓ move {2,3}enter open {2,3}esc close/, 5_000);
 
     // Typing filters; Enter connects the server and lists its tools.
     await tui.sendLiteral("fix");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Echo text through the modern MCP fixture", 15_000);
     await tui.waitForText("  Remove        /mcp remove --global fixture", 5_000);
@@ -1729,13 +1729,13 @@ describe("/mcp in the shell", () => {
     await tui.waitForText(/↑↓ move {2,3}esc back/, 5_000);
     // Esc goes back, then closes and clears the filter.
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers") && !pane.includes("fix"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("fix"), 5_000);
 
     // Ctrl+C closes the menu from a server's screen, without arming the exit.
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 3, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 10_000);
     // ← goes back to the list like Esc, and → opens the server like Enter.
@@ -1744,12 +1744,12 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Right");
     await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 10_000);
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
 
     // A choice that changes something asks first; anything but Enter is no.
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 3, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     // proj needs attention, so the list opens on it, first.
     await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
@@ -1777,7 +1777,7 @@ describe("/mcp in the shell", () => {
 
     // Remove asks which file it edits; Esc keeps the server, Enter removes it.
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 3, 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 5_000);
     // Approved, proj works and sorts between fixture and web.
     await tui.sendKeys("Down Enter");
     await tui.waitForText("  Remove        /mcp remove --global web", 5_000);
@@ -1794,7 +1794,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("Remove web from ~/.fx/mcp.json?", 5_000);
     await tui.sendKeys("Enter");
     // Its screen goes with it, back to the list, which no longer shows it.
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 2, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
@@ -1813,7 +1813,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForComposer(15_000);
 
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     // The row shows the command the menu runs.
     await tui.waitForText("  Remove        /mcp remove --global dup", 10_000);
@@ -1864,7 +1864,7 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 2, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
     // proj needs attention and comes first: Approve, Reject, Remove.
     for (const [down, asked] of [["Down", /Reject proj\? fx won.t start… {3}yes {2}no/], ["Down Down", /Remove proj from \.mcp\.json\? {3}yes {2}no/]] as const) {
       await tui.sendKeys("Enter");
@@ -1883,7 +1883,7 @@ describe("/mcp in the shell", () => {
       await tui.sendKeys("Escape");
       await tui.waitForText(/↑↓ move {2,3}enter run {2,3}esc back/, 5_000);
       await tui.sendKeys("Escape");
-      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 2, 5_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 5_000);
     }
     expect(JSON.parse(readFileSync(root.projectPath, "utf8")).mcpServers.proj).toBeDefined();
     expect(await tui.captureFullScrollback()).not.toContain("Rejected proj");
@@ -1930,7 +1930,7 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     // Remove is the server's only choice, and its tools are held.
     await tui.waitForText("  Remove        /mcp remove --global slow", 10_000);
@@ -2184,7 +2184,7 @@ describe("/mcp in the shell", () => {
 
       await session.waitForComposer(15_000);
       await session.sendText("/mcp");
-      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
       await session.sendKeys("Enter");
       await session.waitForText("tool_00", 15_000);
       // From Remove down to tool_02: the full panel still shows Remove.
@@ -2234,7 +2234,7 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     // The name column is as wide as the widest name, so the two exports stay apart.
     await tui.waitForText("  export_quarterly_report_pdf  The export_quarterly_report_pdf tool of the listed-tools fixture", 15_000);
@@ -2285,7 +2285,7 @@ describe("/mcp in the shell", () => {
       const blinks = (text: string) => markerBlinks(tui!, text);
 
       await tui.sendText("/mcp");
-      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
       await tui.waitForText(/^ {2}slow +• connecting/m, 10_000);
       await blinks("connecting");
 
@@ -2362,7 +2362,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
-      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
       await tui.waitForText(/^ {2}gated +• connecting/m, 10_000);
       await markerBlinks(tui, "connecting");
 
@@ -2440,7 +2440,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
-      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
       await tui.waitForText(/^ {2}refuser +ready · tool list refused/m, 15_000);
 
       // Its screen asks for the list again; the server holds the answer.

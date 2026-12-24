@@ -325,7 +325,7 @@ pub fn composeModelMenuRow(
     const projection = prepared.projection;
     const layout = prepared.layout;
     if (layout.show_header and row_index == 0) {
-        return composeProviderHeader(alloc, "models", prepared.tabs, projection.provider_index, width);
+        return composeProviderHeader(alloc, "Models", prepared.tabs, projection.provider_index, width);
     }
     if (projection.load_state != .ready or layout.match_count == 0) {
         if (layout.state_row == row_index) return composeStateRow(alloc, projection, width);
@@ -787,7 +787,7 @@ test "model menu renders provider tabs and compact model facts" {
 
     var header = try composeModelMenuRow(alloc, &prepared, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "models") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Models") != null);
     for ([_][]const u8{ "all", "anthropic", "openai" }) |tab| try std.testing.expect(std.mem.find(u8, header.items, tab) != null);
 
     var title = try composeModelMenuRow(alloc, &prepared, 2);
@@ -954,7 +954,7 @@ test "model menu caps inline browse at twenty and prioritizes tiny selection" {
     var tiny = try composeModelMenuRow(alloc, &tiny_prepared, 0);
     defer tiny.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tiny.items, "selected-model") != null);
-    try std.testing.expect(std.mem.find(u8, tiny.items, "models") == null);
+    try std.testing.expect(std.mem.find(u8, tiny.items, "Models") == null);
 }
 
 test "model menu places catalog note after an item gap and preserves the heading gap" {

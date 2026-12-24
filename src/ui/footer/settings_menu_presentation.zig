@@ -278,12 +278,12 @@ fn browseBodyRowAt(projection: SettingsMenuProjection, layout: Layout, target: u
 
 fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16) !std.ArrayList(u8) {
     // While the model list is open, Tab changes its provider tab.
-    if (projection.models.active) return model_menu_presentation.composeHeader(alloc, "settings · models", projection.models, width);
+    if (projection.models.active) return model_menu_presentation.composeHeader(alloc, "Settings · models", projection.models, width);
     const categories = comptime std.enums.values(settings_catalog.Category);
     var tabs: [categories.len][]const u8 = undefined;
     for (categories, &tabs) |category, *tab| tab.* = category.label();
     return menu_header.compose(alloc, .{
-        .title = "settings",
+        .title = "Settings",
         .tabs = &tabs,
         .active_tab = std.mem.findScalar(settings_catalog.Category, categories, projection.category).?,
     }, width);
@@ -423,7 +423,7 @@ test "the settings header names the model list's provider tab while the list is 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "settings · models") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Settings · models") != null);
 }
 
 test "settings menu renders each setting on one row at wide and narrow widths" {
@@ -438,7 +438,7 @@ test "settings menu renders each setting on one row at wide and narrow widths" {
     const wide_prepared = prepareSettingsMenu(projection, 100, wide_rows);
     var header = try composeSettingsMenuRow(alloc, &wide_prepared, 0);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "settings") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Settings") != null);
 
     var item = try composeSettingsMenuRow(alloc, &wide_prepared, 2);
     defer item.deinit(alloc);
@@ -649,7 +649,7 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "settings") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Settings") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "interface") != null);
     text.clearRetainingCapacity();

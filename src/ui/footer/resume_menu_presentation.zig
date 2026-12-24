@@ -325,7 +325,7 @@ fn composeHeaderRow(alloc: Allocator, projection: SessionMenuProjection, width: 
         .all_workspaces => "all workspaces",
     };
     return menu_header.compose(alloc, .{
-        .title = "sessions",
+        .title = "Sessions",
         .tabs = &tabs,
         .active_tab = std.mem.findScalar(session_catalog.Scope, scopes, projection.scope).?,
     }, width);
@@ -646,7 +646,7 @@ test "resume menu renders each session on one line with a right metadata cluster
 
     var header = try composeSessionMenuRow(alloc, projection, 0, 120, 4);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "sessions") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Sessions") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "current workspace") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "all workspaces") != null);
 
@@ -1047,7 +1047,7 @@ test "resume menu renders a navigable load more action" {
     const row_count = menuRowCount(projection, 80, row_budget);
     var header = try composeSessionMenuRow(alloc, projection, 0, 80, row_budget);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "sessions") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Sessions") != null);
 
     var action = try composeSessionMenuRow(alloc, projection, row_count - 1, 80, row_budget);
     defer action.deinit(alloc);

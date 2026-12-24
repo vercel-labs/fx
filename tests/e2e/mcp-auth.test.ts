@@ -3910,7 +3910,7 @@ describe("MCP login", () => {
     await tui.waitForText("fixture needs login · /mcp", 15_000);
     expect(await tui.captureFullScrollback()).not.toContain("needs login: /mcp login fixture");
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     // Opening it shows the login as the next step.
     await tui.sendKeys("Enter");
     await tui.waitForText("its tools show here once you log in.", 15_000);
@@ -3918,14 +3918,14 @@ describe("MCP login", () => {
 
     // /trace reports the MCP servers, and the one that waits for a login.
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     const waiting = await captureTrace();
     expect(waiting.problems("mcp_server").find((problem) => problem.name === "fixture")?.issue).toBe("needs_login");
     expect(waiting.one("runtime_context").mcp_servers).toBe(1);
     expect(waiting.one("mcp_server")).toMatchObject({ name: "fixture", transport: "http", tools: 0, signed_in: false, needs_login: true });
 
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     await tui.sendKeys("Enter");
@@ -3963,7 +3963,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     // No browser opens, so the sign-in waits, and the screen says what for in
@@ -3994,7 +3994,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     await tui.sendKeys("Enter");
@@ -4032,7 +4032,7 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     await tui.sendKeys("Enter");
@@ -4688,7 +4688,7 @@ describe("MCP login", () => {
     // no sign-out of a login that's gone.
     await tui.waitForComposer(5_000);
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("  Log in        /mcp login fixture", 15_000);
     const screen = await tui.capturePane();
@@ -5001,11 +5001,11 @@ describe("MCP login", () => {
       // `/mcp` then names the drop, not the step-up.
       await session.waitForComposer(5_000);
       await session.sendText("/mcp");
-      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 1, 10_000);
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
       await session.waitForText(/ fixture +needs login · renewal refused/, 10_000);
       expect(await session.capturePane()).not.toContain("more access needed");
       await session.sendKeys("C-c");
-      await session.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers"), 5_000);
+      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       await session.waitForComposer(5_000);
     }, callScript(2), 200);
     expect(toolCalls()).toBe(callsBefore);
@@ -5197,7 +5197,7 @@ describe("MCP login", () => {
     // `/mcp` lists the server that needs the login first, and selects it: Enter opens its screen,
     // whose first choice, Log in, Enter runs.
     await tui.sendText("/mcp");
-    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "mcp servers") === 2, 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
     const list = await tui.capturePane();
     expect(list.indexOf("  Needs attention")).toBeGreaterThan(-1);
     expect(list.indexOf("  Needs attention")).toBeLessThan(list.search(/ fixture +needs login · renewal refused/));
@@ -5211,7 +5211,7 @@ describe("MCP login", () => {
     expect(existsSync(root.openLog)).toBe(true);
     await tui.sendKeys("Escape");
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => !catalogMenuShown(pane, "mcp servers") && !pane.includes("needs login · renewal refused · /mcp"), 10_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("needs login · renewal refused · /mcp"), 10_000);
   }, 120_000);
 
   // Another fx's refresh is refused and it drops the login both hold. The shell then finds the

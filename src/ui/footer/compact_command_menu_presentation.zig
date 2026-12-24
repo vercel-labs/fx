@@ -86,7 +86,7 @@ fn composeSettingsRow(
         );
     }
     if (row_index == 0) {
-        return composeStyledRow(alloc, "status line", width, menu_header.title_style);
+        return composeStyledRow(alloc, "Status line", width, menu_header.title_style);
     }
     const first_choice_row: u16 = if (visible_rows == 2) 1 else settings_row_offset;
     if (row_index < first_choice_row) return empty;
@@ -127,7 +127,7 @@ fn composeWorkspaceRow(
     if (visible_rows < workspace_pinned_rows + 1) {
         const header_rows: u16 = @intFromBool(visible_rows > 1);
         if (header_rows == 1 and row_index == 0) {
-            return composeStyledRow(alloc, "workspace", width, menu_header.title_style);
+            return composeStyledRow(alloc, "Workspace", width, menu_header.title_style);
         }
         if (row_index < header_rows) return empty;
         return composeWorkspaceChoiceRow(
@@ -139,7 +139,7 @@ fn composeWorkspaceRow(
         );
     }
     return switch (row_index) {
-        0 => composeStyledRow(alloc, "workspace", width, menu_header.title_style),
+        0 => composeStyledRow(alloc, "Workspace", width, menu_header.title_style),
         1 => empty,
         2 => blk: {
             var safe_path = try text_utils.encodeTerminalSafe(
@@ -473,7 +473,7 @@ test "compact status line menu renders toggled items without choose copy" {
 
     var header = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, rows, 80);
     defer header.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, header.items, "status line") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Status line") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Choose") == null);
 
     var workspace = try composeCompactCommandMenuRow(std.testing.allocator, projection, 4, rows, 80);
@@ -506,7 +506,7 @@ test "compact status line menu anchors options and prioritizes the selected tiny
     var tiny = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 1, 80);
     defer tiny.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, tiny.items, "Workspace") != null);
-    try std.testing.expect(std.mem.find(u8, tiny.items, "status line") == null);
+    try std.testing.expect(std.mem.find(u8, tiny.items, "Status line") == null);
 
     var medium = try composeCompactCommandMenuRow(std.testing.allocator, projection, 2, 5, 80);
     defer medium.deinit(std.testing.allocator);
@@ -574,8 +574,8 @@ test "workspace menu anchors metadata and prioritizes the selected tiny action" 
 
     var header = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 9, 80);
     defer header.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, header.items, "workspace") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "workspace:") == null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Workspace") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Workspace:") == null);
 
     var tiny = try composeCompactCommandMenuRow(std.testing.allocator, projection, 0, 1, 100);
     defer tiny.deinit(std.testing.allocator);

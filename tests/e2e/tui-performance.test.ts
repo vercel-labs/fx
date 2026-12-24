@@ -49,14 +49,14 @@ const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
 const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
 // The open skills list's header. The slash menu for a typed `/skills` lists
 // the same skill names, so a name alone does not show the list is open.
-const SKILLS_LIST_MARKER = "skills [all]";
+const SKILLS_LIST_MARKER = "Skills [all]";
 const CONTROL_U = 0x15;
 
 const LOCAL_MENU_ACTIONS = [
-  { name: "helpOpen", command: "/help", marker: "commands [all]" },
-  { name: "settingsOpen", command: "/settings", marker: "settings [all]" },
+  { name: "helpOpen", command: "/help", marker: "Commands [all]" },
+  { name: "settingsOpen", command: "/settings", marker: "Settings [all]" },
   { name: "modelOpen", command: "/model", marker: "models" },
-  { name: "resumeOpen", command: "/resume", marker: "sessions " },
+  { name: "resumeOpen", command: "/resume", marker: "Sessions " },
   { name: "mcpOpen", command: "/mcp", marker: "no MCP servers." },
   { name: "usageOpen", command: "/usage", marker: "usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "status line" },
@@ -489,7 +489,7 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText("↓ 284 more", TIMEOUT);
-      await closeSurface(session, "skills [all]");
+      await closeSurface(session, "Skills [all]");
 
       const newest = writeGenerationSkill(fixture.generationSkillPath, 999);
       sendOverlappingSkillCommands(session, newest);
@@ -582,7 +582,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/skills");
       await active.waitForText("↓ 284 more", TIMEOUT);
-      await closeSurface(active, "skills [all]");
+      await closeSurface(active, "Skills [all]");
 
       writeFileSync(
         join(candidate, "SKILL.md"),
@@ -645,16 +645,16 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       active.sendLiteralImmediate("$global");
       await active.waitForText("global-skill", TIMEOUT);
-      await closeSurface(active, "skills [all]");
+      await closeSurface(active, "Skills [all]");
 
       sendOverlappingSkillCommands(active, "global-skill");
       await active.waitForText("global-skill", 5_000);
-      await closeSurface(active, "skills   <");
+      await closeSurface(active, "Skills   <");
       // `/skills show` scrolls to its skill; from the top, the more row
       // counts the whole catalog: 5 shown and 285 below.
       await active.sendText("/skills");
       await active.waitForText("↓ 285 more", 5_000);
-      await closeSurface(active, "skills   <");
+      await closeSurface(active, "Skills   <");
 
       await active.sendText("Submit after canonical home refresh.");
       await active.waitForText("SYMLINKED_HOME_PROMPT_OK", TIMEOUT);
@@ -929,7 +929,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           () => session!.waitForText("↓ 139 more", TIMEOUT),
           SKILLS_QUERY_TAPE_MARKER,
         );
-        await closeSurface(session, "skills [all]");
+        await closeSurface(session, "Skills [all]");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.dollarOpen, dollarOpen);
           appendMeasured(samples.dollarQuery, dollarQuery);

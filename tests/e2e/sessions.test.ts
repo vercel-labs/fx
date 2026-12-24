@@ -3369,7 +3369,7 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
     const wide = inlineMenu(await app.session.capturePaneGrid());
-    expect(wide.rows[0]).toBe("fork  Select a prompt to fork before");
+    expect(wide.rows[0]).toBe("Fork  Select a prompt to fork before");
     expect(wide.rows[1]).toBe("");
     expect(wide.rows).toContain("  1  Fork layout one.");
     expect(wide.rows.some((row) => row.startsWith("  2  Fork layout two is a long prompt"))).toBe(true);
@@ -3403,7 +3403,7 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
     const narrow = inlineMenu(await app.session.capturePaneGrid());
-    expect(narrow.rows[0]).toBe("fork");
+    expect(narrow.rows[0]).toBe("Fork");
     expect(narrow.hint).toBe("↑↓ move   enter fork   esc close");
     await app.session.sendKeys("Escape");
     await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
@@ -3429,20 +3429,20 @@ test.skipIf(!tmuxAvailable())(forkCueTest, async () => {
     await app.session.waitForPane((pane) => pane.includes("Copy target not found"), TIMEOUT);
     await app.session.sendText("/fork");
     // The note can hold the key row, so wait for the menu's own header.
-    await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).rows[0]?.startsWith("fork  Select") ?? false, TIMEOUT);
+    await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).rows[0]?.startsWith("Fork  Select") ?? false, TIMEOUT);
     // The first Ctrl+C keeps /fork open and arms the exit.
     await app.session.sendKeys("C-c");
     const armed = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("press c"), TIMEOUT);
     // At 40 columns the note has no room beside the cue, so it waits.
-    expect(inlineMenu(armed.split("\n")).rows[0]).toStartWith("fork  Select");
+    expect(inlineMenu(armed.split("\n")).rows[0]).toStartWith("Fork  Select");
     expect(inlineMenu(armed.split("\n")).hint.trimEnd()).toBe("press ctrl+c again to exit");
     // At 46 columns it fits beside the whole cue.
     await app.session.resizeWindow(46, 24);
     const wide = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("Copy target"), TIMEOUT);
-    expect(inlineMenu(wide.split("\n")).rows[0]).toStartWith("fork  Select");
+    expect(inlineMenu(wide.split("\n")).rows[0]).toStartWith("Fork  Select");
     expect(inlineMenu(wide.split("\n")).hint).toStartWith("press ctrl+c again to exit");
     await app.session.sendKeys("Escape");
-    await app.session.waitForPane((pane) => !pane.includes("fork  Select"), TIMEOUT);
+    await app.session.waitForPane((pane) => !pane.includes("Fork  Select"), TIMEOUT);
     await quitApp(app);
   } finally {
     gateway.stop();
@@ -4085,7 +4085,7 @@ async function forkMenuSelected(session: TmuxSession) {
   const composer = plain.findLastIndex(isComposerLine);
   for (let index = composer + 1; index < lines.length; index += 1) {
     const trimmed = plain[index]!.trim();
-    if (!lines[index]!.includes("\x1b[1m") || /^fork(\s|$)/.test(trimmed)) continue;
+    if (!lines[index]!.includes("\x1b[1m") || /^Fork(\s|$)/.test(trimmed)) continue;
     return trimmed.replace(/^\d+\s+/, "");
   }
   return "";
@@ -10642,7 +10642,7 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
           return "exited" as const;
         })();
         const composerOrBusy = (pane: string) =>
-          pane.includes(GRID_BUSY_ROW) || (hasEmptyComposer(pane) && !/^sessions +\S/m.test(pane));
+          pane.includes(GRID_BUSY_ROW) || (hasEmptyComposer(pane) && !/^Sessions +\S/m.test(pane));
         let started: "composer" | "restored" | "busy" | "neither" | "exited" = await Promise.race([
           acceptRestoredPrior
             ? session.waitForPane((pane) => paneShowsRestoredPrior(pane) || pane.includes(GRID_BUSY_ROW), TIMEOUT).then(

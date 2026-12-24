@@ -380,7 +380,7 @@ function installLargeCatalog(
 }
 
 function menuCount(text: string): number {
-  return catalogMenuItemCount(stripAnsi(text).split("\n"), "sessions") ?? 0;
+  return catalogMenuItemCount(stripAnsi(text).split("\n"), "Sessions") ?? 0;
 }
 
 async function waitForMenu(

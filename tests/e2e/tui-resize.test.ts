@@ -766,7 +766,7 @@ async function waitForSkillsMenuGrid(
   while (Date.now() < deadline) {
     last = await s.capturePaneGrid();
     const text = last.join("\n");
-    if (catalogMenuItemCount(last, "skills") === count && findInlineSkillsPicker(last) !== null) {
+    if (catalogMenuItemCount(last, "Skills") === count && findInlineSkillsPicker(last) !== null) {
       return last;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -782,9 +782,9 @@ function expectSkillsMenuGrid(
   names: string[],
 ): void {
   const text = grid.join("\n");
-  expect(catalogMenuItemCount(grid, "skills")).toBe(count);
+  expect(catalogMenuItemCount(grid, "Skills")).toBe(count);
   // The title shows only the active source; Tab moves through the rest.
-  expect(menuShown(text, "skills")).toBe(true);
+  expect(menuShown(text, "Skills")).toBe(true);
   expect(text).toMatch(/fx +Global/);
   expect(names.some((name) => text.includes(name))).toBe(true);
   expect(text).not.toContain("Visible skills (");
@@ -1191,7 +1191,7 @@ function findFooter(grid: string[]): FooterBlock | null {
 function findInlineSkillsPicker(
   grid: string[],
 ): { input: number; topDivider: number; header: number; bottomDivider: number; hint: number } | null {
-  const header = grid.findIndex((line) => /^skills\s/.test(line));
+  const header = grid.findIndex((line) => /^Skills\s/.test(line));
   if (header <= 1 || !isDividerRow(grid[header - 1]!)) return null;
   const input = header - 2;
   if (!isInputRow(grid[input]!)) return null;
@@ -1292,7 +1292,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     expect(historyLimit).toBeGreaterThanOrEqual(MINIMUM_RESIZE_HISTORY_LINES);
     await s.waitForComposer(10_000);
 
-    const menuHeading = "skills [all]";
+    const menuHeading = "Skills [all]";
     await s.sendText("/skills list");
     const beforeShrinkGrid = await waitForSkillsMenuGrid(
       s,
@@ -3923,7 +3923,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("/help", 10_000);
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
-      expect(shrinkStage).toMatch(/^commands\s*$/m);
+      expect(shrinkStage).toMatch(/^Commands\s*$/m);
       expect(shrinkStage).toContain(`↓ ${HELP_COMMAND_COUNT - 3} more`);
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
@@ -4079,7 +4079,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       editedInput: "x",
       async openSurface(active) {
         await active.sendText("/statusline");
-        await active.waitForText("status line", TIMEOUT);
+        await active.waitForText("Status line", TIMEOUT);
         await active.sendKeys("Right");
         await active.waitForText("off  on", TIMEOUT);
         await active.sendKeys("Down");
@@ -4131,7 +4131,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       editedInput: "x",
       async openSurface(active) {
         await active.sendText("/workspace");
-        await active.waitForText("workspace", TIMEOUT);
+        await active.waitForText("Workspace", TIMEOUT);
         await active.resizeWindow(60, 12, 500);
       },
     },
@@ -4219,7 +4219,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
       session = fixture.active;
       await session.sendText("/workspace");
-      await session.waitForText("workspace", TIMEOUT);
+      await session.waitForText("Workspace", TIMEOUT);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) =>

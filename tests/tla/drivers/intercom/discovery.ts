@@ -334,9 +334,9 @@ class Code {
     const shell = this.shell(proc);
     await shell.session.sendKeys("C-u");
     await shell.session.sendText("/resume");
-    await shell.session.waitForPane((pane: string) => pane.includes("sessions "), SETTLE_TIMEOUT_MS);
+    await shell.session.waitForPane((pane: string) => pane.includes("Sessions "), SETTLE_TIMEOUT_MS);
     await shell.session.sendLiteralText(this.titles.get(id)!);
-    await shell.session.waitForPane((pane: string) => catalogMenuItemCount(pane.split("\n"), "sessions") === 1, SETTLE_TIMEOUT_MS);
+    await shell.session.waitForPane((pane: string) => catalogMenuItemCount(pane.split("\n"), "Sessions") === 1, SETTLE_TIMEOUT_MS);
     await shell.session.sendKeys("Enter");
     if (!(await waitForCondition(() => shell.current() === id, SETTLE_TIMEOUT_MS))) this.problems.push(`/resume did not open ${id}`);
     await shell.session.waitForStableComposer(SETTLE_TIMEOUT_MS);

@@ -1774,7 +1774,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, "commands [all]", donePath);
+      const help = await waitForPaneOrDone(session, "Commands [all]", donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -16004,7 +16004,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
         await run.tmuxSession.sendLiteral("model-gamma");
         await run.tmuxSession.waitForPane((pane) => {
-          const menuAt = pane.lastIndexOf("models");
+          const menuAt = pane.lastIndexOf("Models");
           if (menuAt === -1) return false;
           const menu = pane.slice(menuAt);
           return (lastComposerLine(pane)?.includes("model-gamma") ?? false) && menu.includes(GAMMA) && !menu.includes(BETA);

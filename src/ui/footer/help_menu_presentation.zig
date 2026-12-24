@@ -149,7 +149,7 @@ const tab_labels = labels: {
 
 fn composeHeaderRow(alloc: Allocator, projection: HelpMenuProjection, width: u16) !std.ArrayList(u8) {
     return menu_header.compose(alloc, .{
-        .title = "commands",
+        .title = "Commands",
         .tabs = &tab_labels,
         .active_tab = if (projection.category) |category| @as(usize, @backingInt(category)) + 1 else 0,
     }, width);
@@ -228,7 +228,7 @@ test "help menu places descriptions after the widest matching command" {
 
     var header = try composeHelpMenuRow(alloc, projection, 0, 160, rows);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "Commands") != null);
 
     var selected = try composeHelpMenuRow(alloc, projection, 2, 160, rows);
     defer selected.deinit(alloc);
@@ -326,7 +326,7 @@ test "help menu renders category tabs and flat commands through the VT" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Commands") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "[all]") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "general") != null);
     text.clearRetainingCapacity();

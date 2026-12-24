@@ -94,7 +94,7 @@ fn listSpec(p: *const Projection, cell_ctx: *const ListCellCtx) menu_frame.Spec 
     const empty_message = if (has_filter) "No matching monitors." else "No monitors are running.";
     const cap: u16 = if (cell_ctx.rows.len == 0) 1 else @intCast(@min(cell_ctx.rows.len, menu.max_list_rows));
     return .{
-        .header = .{ .title = "monitors" },
+        .header = .{ .title = "Monitors" },
         .ctx = cell_ctx,
         .item_count = cell_ctx.rows.len,
         .column_count = 4,
@@ -512,7 +512,7 @@ noinline fn fillHeaderRows(alloc: Allocator, out: []Row, made: *u16, header: u16
 noinline fn fillUnavailableRows(alloc: Allocator, out: []Row, made: *u16, width: u16) Allocator.Error!void {
     while (made.* < out.len) : (made.* += 1) {
         out[made.*] = switch (made.*) {
-            0 => try menu_header.compose(alloc, .{ .title = "monitor" }, width),
+            0 => try menu_header.compose(alloc, .{ .title = "Monitor" }, width),
             2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
             else => .empty,
         };
@@ -957,7 +957,7 @@ test "monitor controls: presentation renders paused controls with no permission 
         .state = .{ .active = true, .screen = .list, .rows = @constCast(&rows_data) },
     }, 100, 14);
     defer alloc.free(list_vt);
-    try std.testing.expect(std.mem.find(u8, list_vt, "monitors") != null);
+    try std.testing.expect(std.mem.find(u8, list_vt, "Monitors") != null);
     try std.testing.expect(std.mem.find(u8, list_vt, "Recent") == null);
     try std.testing.expect(std.mem.find(u8, list_vt, "tab") == null);
 
@@ -1051,7 +1051,7 @@ test "monitor details: VT grid renders live list, detail, warnings, and pinned s
         defer grid.deinit();
         const title = try gridRowText(alloc, grid, 1);
         defer alloc.free(title);
-        try std.testing.expectEqualStrings("monitors", title);
+        try std.testing.expectEqualStrings("Monitors", title);
         const r1 = try gridRowText(alloc, grid, 3);
         defer alloc.free(r1);
         const r2 = try gridRowText(alloc, grid, 4);

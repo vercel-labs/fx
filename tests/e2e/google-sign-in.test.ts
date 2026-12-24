@@ -1494,7 +1494,7 @@ test("fx usage and /usage on the Google plan read the monthly allowance and mode
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/usage");
     const pane = await session.waitForText("5.1% used, 94.9% left this month", TIMEOUT);
-    expect(pane).toContain("usage: Google AI Ultra plan");
+    expect(pane).toContain("Usage: Google AI Ultra plan");
     expect(pane).toContain("Share of usage by model");
     expect(pane).toContain("gemini-4-neon");
     expect(pane).toContain("70%");

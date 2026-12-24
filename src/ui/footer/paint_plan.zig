@@ -2399,7 +2399,8 @@ test "approval footer composition hides cursor while rendering command prompt" {
         if (std.mem.find(u8, row.text.items, "3. No") != null) {
             choice_three_row = row.row;
         }
-        if (std.mem.find(u8, row.text.items, "1–3 choose") != null) {
+        if (std.mem.find(u8, row.text.items, "1–3") != null) {
+            try expectFrameRowContains(&frame, row.row, shell.layout.cols, "1–3 choose");
             controls_row = row.row;
             controls_count += 1;
             try std.testing.expect(std.mem.find(u8, row.text.items, "gpt-5.1") == null);

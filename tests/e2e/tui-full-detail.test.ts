@@ -579,7 +579,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
-      await session.waitForText(/^skills\s/m, TIMEOUT);
+      await session.waitForText(/^Skills\s/m, TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);

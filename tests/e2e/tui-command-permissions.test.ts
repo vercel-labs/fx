@@ -5614,7 +5614,7 @@ async function showAgent(session: TmuxSession, agent: string) {
   await selectAgent(session, agent);
   await session.sendKeys("Enter");
   // The list's header is gone once Enter kept the highlighted agent.
-  await session.waitForPane((pane) => !menuShown(pane, "agents"), 10_000);
+  await session.waitForPane((pane) => !menuShown(pane, "Agents"), 10_000);
 }
 
 // Opens the agent list and highlights `agent`'s row: the list's search box
@@ -5624,7 +5624,7 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
   await session.sendLiteral(agent);
-  await session.waitForPane((pane) => menuShown(pane, "agents", 1), 15_000);
+  await session.waitForPane((pane) => menuShown(pane, "Agents", 1), 15_000);
 }
 
 // Main's row for its message to subagent `name` once the message is sent:

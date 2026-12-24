@@ -4447,7 +4447,7 @@ tmuxTest(
     const tokenPolls = () => oauth!.requests.filter((request) => request.grantType === "urn:ietf:params:oauth:grant-type:device_code").length;
     const pollsBefore = tokenPolls();
     await session.sendText("/resume");
-    await session.waitForPane((pane) => menuShown(pane, "sessions") && pane.includes("[current workspace]"), TIMEOUT);
+    await session.waitForPane((pane) => menuShown(pane, "Sessions") && pane.includes("[current workspace]"), TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForPane((pane) => pane.includes("Sign-in expired · waiting") && pane.includes("TEST-CODE"), TIMEOUT);
     await session.waitForPane(() => tokenPolls() > pollsBefore, TIMEOUT);
@@ -5279,13 +5279,13 @@ for (const [provider, previousProvider] of [
           await session.waitForComposer(TIMEOUT);
           if (resumeMode === "picker") {
             await session.sendText("/resume");
-            await session.waitForPane((pane) => menuShown(pane, "sessions") && /\bturns?\b/.test(pane), TIMEOUT);
+            await session.waitForPane((pane) => menuShown(pane, "Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
             await session.sendKeys("Enter");
             await session.waitForText("» session resumed:", TIMEOUT);
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
-            (pane) => /^models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
+            (pane) => /^Models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
             10_000,
           );
           if (provider !== "gateway") expect(catalog).not.toContain(FAKE_GATEWAY_MODEL);
@@ -5478,7 +5478,7 @@ tmuxTest(
     await session.sendText("/model");
     const codexCatalog = await session.waitForPane(
       (pane) =>
-        /^models\s/m.test(pane) &&
+        /^Models\s/m.test(pane) &&
         pane.includes("gpt-5.6-sol") &&
         pane.includes("gpt-5.4-mini") &&
         !pane
@@ -5487,7 +5487,7 @@ tmuxTest(
           .some((line) => line.includes("openai/gpt-5.6-sol")),
       TIMEOUT,
     );
-    expect(menuShown(codexCatalog, "models")).toBe(true);
+    expect(menuShown(codexCatalog, "Models")).toBe(true);
     for (const vendor of ["Anthropic", "OpenAI", "xAI", "Z.AI", "Others"]) {
       expect(codexCatalog).not.toContain(vendor);
     }
@@ -5736,7 +5736,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^Models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
@@ -8903,7 +8903,7 @@ tmuxTest("/status preserves a missing selected login through explicit key recove
   writeFileSync(settingsPath, "{broken");
   const recovered = await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
   expect(recovered.labels).not.toContain("Auth help");
-  expect(menuShown(recovered.labels, "settings")).toBe(false);
+  expect(menuShown(recovered.labels, "Settings")).toBe(false);
   expect(readFileSync(settingsPath, "utf8")).toBe("{broken");
   expect(gateway.requests).toHaveLength(1);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -12136,10 +12136,10 @@ tmuxTest(
       await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
-        (pane) => /^models\s/m.test(pane) && pane.includes("grok-4.20"),
+        (pane) => /^Models\s/m.test(pane) && pane.includes("grok-4.20"),
         TIMEOUT,
       );
-      expect(menuShown(grokCatalog, "models")).toBe(true);
+      expect(menuShown(grokCatalog, "Models")).toBe(true);
       for (const vendor of ["Anthropic", "OpenAI", "xAI", "Z.AI", "Others"]) {
         expect(grokCatalog).not.toContain(vendor);
       }
@@ -15112,7 +15112,7 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane(
-      (pane) => !/^models\s/m.test(pane) && !pane.includes("esc close"),
+      (pane) => !/^Models\s/m.test(pane) && !pane.includes("esc close"),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -17459,7 +17459,7 @@ async function showGatewayInstanceBesideCodexFirst() {
   await session.waitForComposer(TIMEOUT);
   const creditsBeforeShow = credits;
   await session.sendText("/resume");
-  await session.waitForPane((pane) => menuShown(pane, "sessions") && /\bturns?\b/.test(pane), TIMEOUT);
+  await session.waitForPane((pane) => menuShown(pane, "Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
   await session.sendKeys("Enter");
   await session.waitForText("» session resumed:", TIMEOUT);
   await waitForTrace(tracePath, "check answered");
@@ -18693,7 +18693,7 @@ async function showInstanceBesideFirst(
   await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
   await session.waitForComposer(TIMEOUT);
   await session.sendText("/resume");
-  await session.waitForPane((pane) => menuShown(pane, "sessions") && /\bturns?\b/.test(pane), TIMEOUT);
+  await session.waitForPane((pane) => menuShown(pane, "Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
   await session.sendKeys("Enter");
   await session.waitForText("» session resumed:", TIMEOUT);
   await session.waitForComposer(TIMEOUT);

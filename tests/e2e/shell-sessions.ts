@@ -329,9 +329,9 @@ export class Shell {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
       await this.session.sendText("/resume");
-      await this.session.waitForPane((pane) => menuShown(pane, "sessions") && /\[(current|all) workspaces?\]/.test(pane), TIMEOUT);
+      await this.session.waitForPane((pane) => menuShown(pane, "Sessions") && /\[(current|all) workspaces?\]/.test(pane), TIMEOUT);
       await this.session.sendLiteralText(title);
-      await this.session.waitForPane((pane) => menuShown(pane, "sessions", 1), TIMEOUT);
+      await this.session.waitForPane((pane) => menuShown(pane, "Sessions", 1), TIMEOUT);
       await this.session.sendKeys("Enter");
       await this.session.waitForText("session resumed", TIMEOUT);
     }, "Open");

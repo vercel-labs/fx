@@ -787,7 +787,7 @@ describe("@ file picker", () => {
 
       // The picker leaves out the open chat, so the earlier one is its only row.
       await active.sendText("/resume");
-      await active.waitForPane((pane) => menuShown(pane, "sessions", 1) && pane.includes("make alpha now please"), TIMEOUT);
+      await active.waitForPane((pane) => menuShown(pane, "Sessions", 1) && pane.includes("make alpha now please"), TIMEOUT);
       await active.sendKeys("Enter");
       await active.waitForText("ALPHA_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);

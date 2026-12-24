@@ -103,7 +103,7 @@ pub fn composeEffortMenuRow(
 }
 
 fn composeHeaderRow(alloc: Allocator, projection: Projection, width: u16) !std.ArrayList(u8) {
-    return menu_header.compose(alloc, .{ .title = "effort", .detail = projection.model }, width);
+    return menu_header.compose(alloc, .{ .title = "Effort", .detail = projection.model }, width);
 }
 
 fn labelColumnWidth(projection: Projection) usize {

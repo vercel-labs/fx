@@ -274,7 +274,7 @@ fn questionText(buf: *[64]u8, count: usize) []const u8 {
 }
 
 fn composeHeaderRow(alloc: Allocator, detail: []const u8, width: u16) !std.ArrayList(u8) {
-    const title = "fork";
+    const title = "Fork";
     // A sentence cut in its middle says nothing, so it shows whole or not at all.
     const fits = title.len + 2 + detail.len <= width;
     return menu_header.compose(alloc, .{ .title = title, .detail = if (fits) detail else "" }, width);
@@ -483,7 +483,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
     // Width 20: indent 2, gutter 3 ("1  "), right margin 1 -> 14 text cols.
     try std.testing.expectEqual(@as(u16, 11), menuRowCount(projection, 20, max_inline_rows));
     const expected = [_][]const u8{
-        "fork",
+        "Fork",
         "",
         "  1  one two three",
         "     four five six",
@@ -513,7 +513,7 @@ test "fork menu lists prompts oldest first and opens on the row below the newest
     // window past the end.
     var projection: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = std.math.maxInt(usize) };
     const full = [_][]const u8{
-        "fork  Select a prompt to fork before",
+        "Fork  Select a prompt to fork before",
         "",
         "  1  first",
         "",
@@ -564,7 +564,7 @@ test "fork menu asks once about the subagents under the chosen prompt" {
     try std.testing.expectEqual(@as(u16, 5), menuRowCount(projection, 40, max_inline_rows));
     const header = try testRow(projection, 0, 40, max_inline_rows);
     defer std.testing.allocator.free(header.text);
-    try std.testing.expectEqualStrings("fork", header.text);
+    try std.testing.expectEqualStrings("Fork", header.text);
     const prompt = try testRow(projection, 2, 40, max_inline_rows);
     defer std.testing.allocator.free(prompt.text);
     try std.testing.expectEqualStrings("  first", prompt.text);
@@ -651,7 +651,7 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     defer wide.deinit();
     try std.testing.expectEqual(@as(u16, 10), menuRowCount(projection, 80, max_inline_rows));
     const expected_wide = [_][]const u8{
-        "fork  Select a prompt to fork before",
+        "Fork  Select a prompt to fork before",
         "",
         "  1  Fix login bug",
         "",
@@ -673,13 +673,13 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     defer narrow.deinit();
     const narrow_header = try gridRow(narrow, alloc, 0);
     defer alloc.free(narrow_header);
-    try std.testing.expectEqualStrings("fork", narrow_header);
+    try std.testing.expectEqualStrings("Fork", narrow_header);
 
     // Tiny vertical budget drops gap at 2 rows and header at 1 row.
     try std.testing.expectEqual(@as(u16, 2), menuRowCount(projection, 80, 2));
     const two_row_header = try testRow(projection, 0, 80, 2);
     defer alloc.free(two_row_header.text);
-    try std.testing.expectEqualStrings("fork  Select a prompt to fork before", two_row_header.text);
+    try std.testing.expectEqualStrings("Fork  Select a prompt to fork before", two_row_header.text);
     const two_row_item = try testRow(projection, 1, 80, 2);
     defer alloc.free(two_row_item.text);
     try std.testing.expectEqualStrings("  3  Update readme", two_row_item.text);
@@ -703,7 +703,7 @@ test "fork menu skips blank lines and labels empty prompts" {
     defer grid.deinit();
     try std.testing.expectEqual(@as(u16, 8), menuRowCount(projection, 40, max_inline_rows));
     const expected = [_][]const u8{
-        "fork  Select a prompt to fork before",
+        "Fork  Select a prompt to fork before",
         "",
         "  1  Line one",
         "     Line four after blanks",
@@ -833,7 +833,7 @@ test "fork subagent question separates prompt, keeps prompt start when tight, an
     defer wide.deinit();
     try std.testing.expectEqual(@as(u16, 6), menuRowCount(projection, 80, max_inline_rows));
     const expected_wide = [_][]const u8{
-        "fork",
+        "Fork",
         "",
         "  Second prompt with some extra words to see how it renders above the subagent",
         "  question",

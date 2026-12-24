@@ -574,7 +574,7 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
         const account = headingSourceText(&account_buf, p);
         const account_width = display_width.visibleWidth(account);
 
-        const title = "usage";
+        const title = "Usage";
 
         var chosen_compact = false;
         var left_width: usize = 0;
@@ -617,12 +617,12 @@ fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
 
     var left_buf: [320]u8 = undefined;
     const left = headingLeft(&left_buf, p);
-    const prefix_width: usize = "usage: ".len;
+    const prefix_width: usize = "Usage: ".len;
     const min_left: usize = 12;
     const show_status = status_width > 0 and prefix_width + min_left + 2 + status_width <= limit;
     const left_room = if (show_status) limit - prefix_width - 2 - status_width else limit -| prefix_width;
 
-    try appendStyled(alloc, &row, menu_header.title_style, "usage:");
+    try appendStyled(alloc, &row, menu_header.title_style, "Usage:");
     try row.append(alloc, ' ');
     const left_start = row.items.len;
     if (p.detail) {
@@ -2245,9 +2245,9 @@ test "the df view lines its numbers up under the headers at every width" {
         defer screen.deinit();
         // Catalog header on the left, the freshness in the right corner.
         if (width >= 40) {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage  today  7d [month]"));
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage  today  7d [month]"));
         } else {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage [month]"));
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage [month]"));
         }
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqual(@as(usize, width), display_width.visibleWidth(screen.row(0)));
@@ -2490,21 +2490,21 @@ test "states without numbers say so in one line" {
     defer unavailable.deinit();
     var screen = try draw(.{ .active = true, .snapshot = &unavailable }, 80, 40);
     defer screen.deinit();
-    try testing.expectEqualStrings("usage: not signed in to AI Gateway", screen.row(0));
+    try testing.expectEqualStrings("Usage: not signed in to AI Gateway", screen.row(0));
     try testing.expectEqualStrings("  (use /login, or set AI_GATEWAY_API_KEY)", screen.row(2));
 
     var other = try testSnapshot(.{ .unavailable = .unsupported_provider }, false, &.{});
     defer other.deinit();
     var other_screen = try draw(.{ .active = true, .snapshot = &other }, 80, 40);
     defer other_screen.deinit();
-    try testing.expectEqualStrings("usage: this provider's usage isn't shown yet", other_screen.row(0));
+    try testing.expectEqualStrings("Usage: this provider's usage isn't shown yet", other_screen.row(0));
     try testing.expectEqualStrings("  (use /provider and pick AI Gateway to see AI Gateway usage)", other_screen.row(2));
 
     var google_key = try testSnapshot(.{ .unavailable = .google_api_key }, false, &.{});
     defer google_key.deinit();
     var google_key_screen = try draw(.{ .active = true, .snapshot = &google_key }, 80, 40);
     defer google_key_screen.deinit();
-    try testing.expectEqualStrings("usage: Gemini API key has no plan allowance", google_key_screen.row(0));
+    try testing.expectEqualStrings("Usage: Gemini API key has no plan allowance", google_key_screen.row(0));
     try testing.expectEqualStrings("  (use /provider google plan to see plan usage)", google_key_screen.row(2));
 
     var fetching = try testSnapshot(.fetching, false, &.{});
@@ -2515,7 +2515,7 @@ test "states without numbers say so in one line" {
     }
     var first = try draw(.{ .active = true, .snapshot = &fetching }, 80, 40);
     defer first.deinit();
-    try testing.expect(std.mem.startsWith(u8, first.row(0), "usage: acme-design-tools-platform (fx login)  "));
+    try testing.expect(std.mem.startsWith(u8, first.row(0), "Usage: acme-design-tools-platform (fx login)  "));
     try testing.expect(std.mem.endsWith(u8, first.row(0), "fetching…"));
     try testing.expectEqual(@as(usize, 80), display_width.visibleWidth(first.row(0)));
 
@@ -2647,7 +2647,7 @@ test "a Codex plan without activity or limit windows shows only the plan" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 4), screen.count);
-        try testing.expectEqualStrings("usage: codex (ChatGPT)", screen.row(0)[0.."usage: codex (ChatGPT)".len]);
+        try testing.expectEqualStrings("Usage: codex (ChatGPT)", screen.row(0)[0.."Usage: codex (ChatGPT)".len]);
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqualStrings("plan          credits   spend limit", screen.row(2));
         try testing.expectEqualStrings("business    unlimited   not reached", screen.row(3));
@@ -2770,9 +2770,9 @@ test "the Codex view lines up under its headers at every width" {
         try testing.expectEqual(@as(usize, 30), screen.count);
         // The catalog header shows the period tabs; narrow drops inactive tabs before status.
         if (width >= 40) {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage  today  7d [month]"));
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage  today  7d [month]"));
         } else {
-            try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage [month]"));
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage [month]"));
         }
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqualStrings("period        tokens", screen.row(2));
@@ -2965,7 +2965,7 @@ test "a Grok plan shows its period's use, products, credits and pay-as-you-go" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 11), screen.count);
-        try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage"));
+        try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage"));
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
 
         // The limit: the week, floored as Grok reports it, and its reset.
@@ -3090,7 +3090,7 @@ test "a Google plan shows monthly balance and per-model shares across wide and n
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 7), screen.count);
-        try testing.expect(std.mem.startsWith(u8, screen.row(0), if (width >= 48) "usage: Google AI Ultra plan" else "usage: Google AI"));
+        try testing.expect(std.mem.startsWith(u8, screen.row(0), if (width >= 48) "Usage: Google AI Ultra plan" else "Usage: Google AI"));
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expect(std.mem.find(u8, screen.row(2), "5.1% used, 94.9% left this month") != null);
         if (width >= 56) {
@@ -3156,7 +3156,7 @@ test "Codex states name ChatGPT, not AI Gateway" {
     defer expired.deinit();
     var expired_screen = try draw(.{ .active = true, .snapshot = &expired }, 80, 40);
     defer expired_screen.deinit();
-    try testing.expectEqualStrings("usage: the sign-in needs a refresh", expired_screen.row(0));
+    try testing.expectEqualStrings("Usage: the sign-in needs a refresh", expired_screen.row(0));
     try testing.expectEqualStrings("  (send a message to renew it, then reopen /usage)", expired_screen.row(2));
 }
 
@@ -3184,7 +3184,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var at_80 = try draw(p, 80, 40);
     defer at_80.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
+        "Usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
         at_80.row(0),
     );
     try testing.expectEqualStrings("period        spent  requests  tokens", at_80.row(2));
@@ -3196,7 +3196,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var at_50 = try draw(p, 50, 40);
     defer at_50.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]            updated 2m ago",
+        "Usage  today  7d [month]            updated 2m ago",
         at_50.row(0),
     );
     try testing.expectEqualStrings("  model                            spent  requests", at_50.row(7));
@@ -3208,7 +3208,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var span_buf: [128]u8 = undefined;
     var heading_raw = try composeRow(alloc, p, 0, 40, 80);
     defer heading_raw.deinit(alloc);
-    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}usage", .{menu_header.title_style})) != null);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}Usage", .{menu_header.title_style})) != null);
     try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s} today", .{ui_render.dim_style})) != null);
     try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}month", .{ui_render.selected_completion_style})) != null);
 
@@ -3226,7 +3226,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var filtered_80 = try draw(filtered_proj, 80, 40);
     defer filtered_80.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
+        "Usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
         filtered_80.row(0),
     );
     try testing.expectEqualStrings("period        spent  requests  tokens", filtered_80.row(2));
@@ -3240,7 +3240,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var filtered_50 = try draw(filtered_proj, 50, 40);
     defer filtered_50.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]            updated 2m ago",
+        "Usage  today  7d [month]            updated 2m ago",
         filtered_50.row(0),
     );
     try testing.expectEqualStrings("  model                            spent  requests", filtered_50.row(7));
@@ -3253,7 +3253,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     var empty_match = try draw(.{ .active = true, .query = "zzz", .snapshot = &snapshot }, 80, 40);
     defer empty_match.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
+        "Usage  today  7d [month]  acme-design-tools-platform (fx login) · updated 2m ago",
         empty_match.row(0),
     );
     try testing.expectEqualStrings("  No matching models", empty_match.row(8));
@@ -3278,7 +3278,7 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     defer codex_snap.deinit();
     var codex_filtered = try draw(.{ .active = true, .query = "luna", .snapshot = &codex_snap }, 80, 40);
     defer codex_filtered.deinit();
-    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "usage  today  7d [month]"));
+    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "Usage  today  7d [month]"));
     try testing.expect(std.mem.startsWith(u8, codex_filtered.row(9), "gpt-5.6-luna"));
     var codex_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &codex_snap }, 80, 40);
     defer codex_empty.deinit();
@@ -3288,11 +3288,11 @@ test "the usage dashboard matches the catalog header, period tabs, selection sty
     defer grok_snap.deinit();
     var grok_filtered = try draw(.{ .active = true, .query = "build", .snapshot = &grok_snap }, 80, 40);
     defer grok_filtered.deinit();
-    try testing.expect(std.mem.startsWith(u8, grok_filtered.row(0), "usage "));
+    try testing.expect(std.mem.startsWith(u8, grok_filtered.row(0), "Usage "));
     try testing.expect(grok_filtered.find("grok build") != null and grok_filtered.find("chat") == null);
     var grok_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &grok_snap }, 80, 40);
     defer grok_empty.deinit();
-    try testing.expect(std.mem.startsWith(u8, grok_empty.row(0), "usage "));
+    try testing.expect(std.mem.startsWith(u8, grok_empty.row(0), "Usage "));
     try testing.expect(grok_empty.find("  No matching products") != null);
 }
 
@@ -3314,7 +3314,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var gw_80 = try draw(gw_proj, 80, 40);
     defer gw_80.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]         API key (AI_GATEWAY_API_KEY) · updated just now",
+        "Usage  today  7d [month]         API key (AI_GATEWAY_API_KEY) · updated just now",
         gw_80.row(0),
     );
     var gw_80_raw = try composeRow(alloc, gw_proj, 0, 40, 80);
@@ -3324,20 +3324,20 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
 
     var gw_65 = try draw(gw_proj, 65, 40);
     defer gw_65.deinit();
-    try testing.expect(std.mem.startsWith(u8, gw_65.row(0), "usage  today  7d [month]"));
+    try testing.expect(std.mem.startsWith(u8, gw_65.row(0), "Usage  today  7d [month]"));
     try testing.expect(std.mem.endsWith(u8, gw_65.row(0), " · updated just now"));
     try testing.expect(std.mem.find(u8, gw_65.row(0), "…") != null);
 
     var gw_50 = try draw(gw_proj, 50, 40);
     defer gw_50.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]          updated just now",
+        "Usage  today  7d [month]          updated just now",
         gw_50.row(0),
     );
 
     var gw_30 = try draw(gw_proj, 30, 40);
     defer gw_30.deinit();
-    try testing.expectEqualStrings("usage [month]", gw_30.row(0));
+    try testing.expectEqualStrings("Usage [month]", gw_30.row(0));
 
     // 2. Codex ("codex (ChatGPT), samdoe")
     var cx = try codexSnapshot(.ready, test_business);
@@ -3348,7 +3348,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var cx_80 = try draw(cx_proj, 80, 40);
     defer cx_80.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]              codex (ChatGPT), samdoe · updated just now",
+        "Usage  today  7d [month]              codex (ChatGPT), samdoe · updated just now",
         cx_80.row(0),
     );
     var cx_80_raw = try composeRow(alloc, cx_proj, 0, 40, 80);
@@ -3358,13 +3358,13 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var cx_50 = try draw(cx_proj, 50, 40);
     defer cx_50.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]          updated just now",
+        "Usage  today  7d [month]          updated just now",
         cx_50.row(0),
     );
 
     var cx_30 = try draw(cx_proj, 30, 40);
     defer cx_30.deinit();
-    try testing.expectEqualStrings("usage [month]", cx_30.row(0));
+    try testing.expectEqualStrings("Usage [month]", cx_30.row(0));
 
     // 3. Grok ("grok (xAI)")
     var gk = try grokSnapshot(.ready, test_grok);
@@ -3375,20 +3375,20 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var gk_80 = try draw(gk_proj, 80, 40);
     defer gk_80.deinit();
     try testing.expectEqualStrings(
-        "usage                                              grok (xAI) · updated just now",
+        "Usage                                              grok (xAI) · updated just now",
         gk_80.row(0),
     );
 
     var gk_50 = try draw(gk_proj, 50, 40);
     defer gk_50.deinit();
     try testing.expectEqualStrings(
-        "usage                grok (xAI) · updated just now",
+        "Usage                grok (xAI) · updated just now",
         gk_50.row(0),
     );
 
     var gk_30 = try draw(gk_proj, 30, 40);
     defer gk_30.deinit();
-    try testing.expectEqualStrings("usage         updated just now", gk_30.row(0));
+    try testing.expectEqualStrings("Usage         updated just now", gk_30.row(0));
 
     // Long Codex profile name cuts at the end so the start stays readable and freshness stays whole.
     var long_codex_usage = test_business;
@@ -3401,7 +3401,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var long_cx_80 = try draw(.{ .active = true, .snapshot = &long_cx }, 80, 40);
     defer long_cx_80.deinit();
     try testing.expectEqualStrings(
-        "usage  today  7d [month]  codex (ChatGPT), Alexandria Quinte… · updated just now",
+        "Usage  today  7d [month]  codex (ChatGPT), Alexandria Quinte… · updated just now",
         long_cx_80.row(0),
     );
 
@@ -3413,7 +3413,7 @@ test "header shows account before freshness at 80 cols, ellipsizes or drops it b
     var plan_only_50 = try draw(.{ .active = true, .snapshot = &plan_only }, 50, 40);
     defer plan_only_50.deinit();
     try testing.expectEqualStrings(
-        "usage: codex (ChatGPT), Alexand…  updated just now",
+        "Usage: codex (ChatGPT), Alexand…  updated just now",
         plan_only_50.row(0),
     );
 }

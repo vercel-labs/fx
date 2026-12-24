@@ -127,9 +127,9 @@ async function scenario(name, { compacts }) {
       // The window comes from the catalog, so it must be loaded before the
       // usage that fills it.
       runtime.write("/model\r");
-      await waitFor(() => grid().includes("128K context") && /^models\s/m.test(grid()), "model capabilities loaded");
+      await waitFor(() => grid().includes("128K context") && /^Models\s/m.test(grid()), "model capabilities loaded");
       runtime.write("\x1b");
-      await waitFor(() => !/^models\s/m.test(grid()), "model catalog closed");
+      await waitFor(() => !/^Models\s/m.test(grid()), "model catalog closed");
     }
     runtime.write("TURN_ONE_PROMPT\r");
     await waitFor(() => turnOneDone, "turn one's last request");

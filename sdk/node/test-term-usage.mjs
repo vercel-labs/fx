@@ -78,7 +78,7 @@ function assertReportRequest(request) {
   assert.equal(request.headers.get("authorization"), `Bearer ${apiKey}`);
 }
 
-const activePeriod = (t) => t.grid().match(/^usage [^\n]*\[(today|7d|month)\]/m)?.[1];
+const activePeriod = (t) => t.grid().match(/^Usage [^\n]*\[(today|7d|month)\]/m)?.[1];
 
 // The numbers reach the screen, and Ctrl+R reads them again.
 {
@@ -106,7 +106,7 @@ const activePeriod = (t) => t.grid().match(/^usage [^\n]*\[(today|7d|month)\]/m)
     assertReportRequest(t.reports.at(-1));
 
     t.runtime.write("\x1b");
-    await t.waitFor(() => !/^usage /m.test(t.grid()), "/usage to close");
+    await t.waitFor(() => !/^Usage /m.test(t.grid()), "/usage to close");
     t.runtime.write("/exit\r");
     assert.equal(await t.runtime.exited, 0);
     assert.equal(t.stderr(), "");
@@ -136,7 +136,7 @@ const activePeriod = (t) => t.grid().match(/^usage [^\n]*\[(today|7d|month)\]/m)
     assert.equal(waiting.signal?.aborted, false);
 
     t.runtime.write("\x03");
-    await t.waitFor(() => waiting.signal?.aborted && !/^usage /m.test(t.grid()), "Ctrl+C to close /usage and abort the waiting read");
+    await t.waitFor(() => waiting.signal?.aborted && !/^Usage /m.test(t.grid()), "Ctrl+C to close /usage and abort the waiting read");
     t.runtime.write("/exit\r");
     assert.equal(await t.runtime.exited, 0);
     assert.equal(t.stderr(), "");

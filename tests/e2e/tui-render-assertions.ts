@@ -94,7 +94,7 @@ export function menuShown(pane: string, title: string, count?: number): boolean 
 
 /** Whether `/help` shows. The slash menu has the same title, but no tabs after it. */
 export function helpMenuShown(pane: string): boolean {
-  return /^commands +\S/m.test(Bun.stripANSI(pane));
+  return /^Commands +\S/m.test(Bun.stripANSI(pane));
 }
 
 function isFooterHintRow(line: string): boolean {

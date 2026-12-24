@@ -929,9 +929,9 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
       // Title requests carry the marker too, but no tools.
       const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
       // Every instance runs monitors, and the default placement puts monitor behind toolbox on each.
-      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("Monitor");
       expect(requestFor("MONITOR_FIRST")).toContain("- monitor:");
-      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("Monitor");
       expect(requestFor("MONITOR_SECOND")).toContain("- monitor:");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
     },
@@ -1140,8 +1140,8 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
             restartedPid = await pidWrittenTo(marker, { stale: previous });
             expect(processAlive(restartedPid)).toBe(true);
             await session.sendText("/monitor");
-            const pane = await session.waitForPane(p => menuShown(p, "monitors", 1) && p.includes("second-job"), 15_000);
-            const rows = pane.slice(pane.lastIndexOf("\nmonitors\n"));
+            const pane = await session.waitForPane(p => menuShown(p, "Monitors", 1) && p.includes("second-job"), 15_000);
+            const rows = pane.slice(pane.lastIndexOf("\nMonitors\n"));
             expect(rows).toContain("mon-1");
             expect(rows).toContain("second-job");
             expect(rows).not.toContain("first-job");
@@ -1278,8 +1278,8 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
             expect(processAlive(pid)).toBe(true);
             restarted.push(pid);
             await session.sendText("/monitor");
-            const pane = await session.waitForPane(p => menuShown(p, "monitors", 1) && p.includes(`crash-${number}`), 15_000);
-            const rows = pane.slice(pane.lastIndexOf("\nmonitors\n"));
+            const pane = await session.waitForPane(p => menuShown(p, "Monitors", 1) && p.includes(`crash-${number}`), 15_000);
+            const rows = pane.slice(pane.lastIndexOf("\nMonitors\n"));
             expect(rows).toContain("mon-1");
             expect(rows).toContain(`crash-${number}`);
             expect(rows).not.toContain(`crash-${3 - number}`);
@@ -1344,7 +1344,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
       hold!.check(1);
       const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
       expect(subReq).toBeDefined();
-      expect(toolNames(subReq!)).not.toContain("monitor");
+      expect(toolNames(subReq!)).not.toContain("Monitor");
       expect(subReq!).not.toContain("- monitor:");
     },
     120_000,
@@ -3466,9 +3466,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
 
         // The startup picker (`-r`): picking B brings back the whole group.
         await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
-          await session.waitForPane((pane) => menuShown(pane, "sessions", 3), 30_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions", 3), 30_000);
           await session.sendLiteralText("HOST_B");
-          await session.waitForPane((pane) => menuShown(pane, "sessions", 1), 15_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions", 1), 15_000);
           await session.sendKeys("Enter");
           const first = await session.waitForPane((pane) => pane.includes("fx 1/3") && pane.includes("HOST_ANSWER_B"), 30_000);
           expect(shownAnswers(first)).toEqual(["HOST_ANSWER_B"]);
@@ -3481,9 +3481,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // else.
         await withHost(answerByLetter, { reuse: { home, workspace } }, async ({ session }) => {
           await session.sendText("/resume");
-          await session.waitForPane((pane) => menuShown(pane, "sessions"), 15_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions"), 15_000);
           await session.sendLiteralText("HOST_C");
-          await session.waitForPane((pane) => menuShown(pane, "sessions", 1), 15_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions", 1), 15_000);
           await session.sendKeys("Enter");
           const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
           expect(pane).not.toMatch(/fx \d+\/\d+/);
@@ -3520,7 +3520,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       try {
         await saveGroup(home, workspace);
         await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
-          await session.waitForPane((pane) => menuShown(pane, "sessions", 3), 30_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions", 3), 30_000);
           // With the store unusable, the Esc leaves a conversation that
           // saves no session.
           renameSync(sessions, aside);
@@ -3530,9 +3530,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           rmSync(sessions);
           renameSync(aside, sessions);
           await session.sendText("/resume");
-          await session.waitForPane((pane) => menuShown(pane, "sessions"), 15_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions"), 15_000);
           await session.sendLiteralText("HOST_C");
-          await session.waitForPane((pane) => menuShown(pane, "sessions", 1), 15_000);
+          await session.waitForPane((pane) => menuShown(pane, "Sessions", 1), 15_000);
           await session.sendKeys("Enter");
           const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
           expect(pane).not.toMatch(/fx \d+\/\d+/);
@@ -4932,7 +4932,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => instanceRow(3).test(pane), 15_000);
         expect(list).not.toContain("Step limit");
-        expect(menuShown(list, "agents", 3)).toBe(true);
+        expect(menuShown(list, "Agents", 3)).toBe(true);
         expect(list).toMatch(instanceRow(1));
         expect(list).toMatch(/^ {2}fx 2 {2,}new session {2,}idle {2,}\S+\s*$/m);
         expect(list).toMatch(/^ {2}fx 3 {2,}new session {2,}idle {2,}\S+\s*$/m);
@@ -5110,7 +5110,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("C-x");
         await waitForSelected(session, "fx 1");
         await session.sendLiteral("f 3");
-        await session.waitForPane((pane) => menuShown(pane, "agents", 0) && composerContains(pane, "f 3"), 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 0) && composerContains(pane, "f 3"), 10_000);
 
         // Left twice puts the cursor after the f, and an x there makes "fx 3",
         // whose one match the list shows at once. The cursor stays after the
@@ -5118,7 +5118,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("Left");
         await session.sendKeys("Left");
         await session.sendLiteral("x");
-        await session.waitForPane((pane) => menuShown(pane, "agents", 1) && composerContains(pane, "fx 3") && shownAnswers(pane).length === 0, 10_000);
+        await session.waitForPane((pane) => menuShown(pane, "Agents", 1) && composerContains(pane, "fx 3") && shownAnswers(pane).length === 0, 10_000);
         await session.sendLiteral("Z");
         const typed = await session.waitForPane((pane) => composerContains(pane, "fxZ 3") || composerContains(pane, "fx 3Z"), 10_000);
         expect(composerContains(typed, "fxZ 3")).toBe(true);
@@ -5332,7 +5332,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("helper \u00b7 "), 15_000);
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => subagentRow("helper").test(pane) && pane.includes(LIST_HINT), 15_000);
-        expect(menuShown(list, "agents", 3)).toBe(true);
+        expect(menuShown(list, "Agents", 3)).toBe(true);
         // The helper's branch ends at it: fx 1 has no other subagent.
         expect(list).toMatch(/^ {2}\u2514 helper {2,}/m);
         expect(agentRows(await session.capturePaneEscapes())).toEqual([

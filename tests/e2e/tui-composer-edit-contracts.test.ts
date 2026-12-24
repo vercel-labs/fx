@@ -642,14 +642,14 @@ tmuxTest(
 
     await active.sendText("/model");
     await active.waitForPane(
-      (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && pane.includes("esc close"),
+      (pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null && pane.includes("esc close"),
       TIMEOUT,
     );
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
     await waitForTraceOrExit(active, MENU_BORROW_TRACE);
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
-    expect(catalogMenuItemCount(pane.split("\n"), "models")).not.toBeNull();
+    expect(catalogMenuItemCount(pane.split("\n"), "Models")).not.toBeNull();
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
     expectCleanRuntime(active);
   },
@@ -1013,7 +1013,7 @@ tmuxTest(
     const payload = "PASTED_BEHIND_STATUSLINE";
 
     await active.sendText("/statusline");
-    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ move"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ move"), TIMEOUT);
     await pasteExact(active, payload);
     // The note shows for five seconds; the composer check below says more
     // when it never comes.
@@ -1048,7 +1048,7 @@ tmuxTest(
     const payload = "STALLED_BEHIND_STATUSLINE";
 
     await active.sendText("/statusline");
-    await active.waitForPane((pane) => pane.includes("status line") && pane.includes("↑↓ move"), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ move"), TIMEOUT);
     await active.sendHexBytes([...PASTE_START, ...textHex(payload)]);
     await waitForTraceOrExit(active, `compact menu paste dropped bytes=${payload.length} reason=stalled`);
     const noticePane = await active.waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), TIMEOUT);
@@ -1136,7 +1136,7 @@ for (const clipboard of [
       const active = await startFx(true);
       await active.sendText("/model");
       await active.waitForPane(
-        (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && pane.includes("esc close"),
+        (pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null && pane.includes("esc close"),
         TIMEOUT,
       );
       clipboard.fill();
@@ -1144,7 +1144,7 @@ for (const clipboard of [
       await active.sendHexBytes(["16"]);
       const pane = await active.waitForText(SEARCH_NO_TEXT_NOTICE, 10_000);
       expect(pane).not.toContain("no image or text found on clipboard");
-      expect(catalogMenuItemCount(pane.split("\n"), "models")).toBe(1);
+      expect(catalogMenuItemCount(pane.split("\n"), "Models")).toBe(1);
       expect(hasEmptyComposer(pane)).toBe(true);
       expectCleanRuntime(active);
     },

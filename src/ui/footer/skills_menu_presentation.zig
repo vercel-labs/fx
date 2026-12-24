@@ -109,7 +109,7 @@ fn header(projection: SkillsMenuProjection, tabs: *[skill_runtime.skill_menu_sou
         len += 1;
     }
     return .{
-        .title = "skills",
+        .title = "Skills",
         .tabs = tabs[0..len],
         .active_tab = active,
     };
@@ -194,7 +194,7 @@ test "skills menu shows its title, every source with skills, and single-line row
 
     var title = try composeSkillsMenuRow(alloc, prepared, 0, 120);
     defer title.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, title.items, "skills") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Skills") != null);
     for ([_][]const u8{ "all", "fx", "agents" }) |tab| try std.testing.expect(std.mem.find(u8, title.items, tab) != null);
 
     var gap = try composeSkillsMenuRow(alloc, prepared, 1, 120);
@@ -245,7 +245,7 @@ test "inline skills menu reserves a more row and prioritizes selection when tiny
     var tiny_row = try composeSkillsMenuRow(alloc, tiny, 0, 20);
     defer tiny_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tiny_row.items, "seven") != null);
-    try std.testing.expect(std.mem.find(u8, tiny_row.items, "skills") == null);
+    try std.testing.expect(std.mem.find(u8, tiny_row.items, "Skills") == null);
 }
 
 test "prepared skills menu borrows one indexed query without allocating" {

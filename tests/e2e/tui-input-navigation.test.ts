@@ -1498,10 +1498,10 @@ tmuxTest(
     // with an empty query, so it lists its entries, and the image waits
     // outside it until the menu closes.
     const menus: { command: string; open: (pane: string) => boolean }[] = [
-      { command: "/settings", open: (pane) => menuShown(pane, "settings") },
-      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "mcp servers") },
-      { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
-      { command: "/resume", open: (pane) => menuShown(pane, "sessions") },
+      { command: "/settings", open: (pane) => menuShown(pane, "Settings") },
+      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
+      { command: "/skills", open: (pane) => /^Skills\s/m.test(pane) && pane.includes("draft-review") },
+      { command: "/resume", open: (pane) => menuShown(pane, "Sessions") },
     ];
     for (const menu of menus) {
       await typeLiteral(active, menu.command);

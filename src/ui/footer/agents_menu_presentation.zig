@@ -251,11 +251,11 @@ fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: 
         }
     }
     const title = if (!monitor_supported or monitor_count == 0)
-        "agents"
+        "Agents"
     else if (agent_count == 0)
-        "monitors"
+        "Monitors"
     else
-        "agents · monitors";
+        "Agents · monitors";
     return menu_header.compose(alloc, .{ .title = title }, width);
 }
 
@@ -442,7 +442,7 @@ const test_team = [_]AgentsMenuRow{
 test "the agent list counts the agents, then shows each one's name, title, state, model, and a profile other than main in columns" {
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 1 };
     try expectRows(projection, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the login bug   working         opus 4-7 high",
         "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
@@ -461,7 +461,7 @@ test "a working subagent's row keeps its title, and shows its turn's time with i
         .{ .name = "worker", .subagent = true, .title = "Run the auth tests", .state = "working 4m12s", .state_tone = .active, .model = "openai/gpt-5.4-mini" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the login bug   working        opus 4-7 high",
         "  \u{2514} worker  Run the auth tests  working 4m12s  gpt-5.4-mini",
@@ -472,19 +472,19 @@ test "a search counts what it matched, and keeps the list open when nothing does
     const matched: AgentsMenuProjection = .{ .rows = test_team[1..2], .search = "TEST" };
     const heading = try testRow(matched, 0, 80, max_inline_rows);
     defer std.testing.allocator.free(heading.text);
-    try std.testing.expectEqualStrings("agents", heading.text);
+    try std.testing.expectEqualStrings("Agents", heading.text);
     try std.testing.expectEqual(@as(u16, 3), menuRowCount(matched, max_inline_rows));
     try std.testing.expectEqualStrings("↑↓ preview     enter switch     esc clear", hintVariants(matched)[0]);
 
-    try expectRows(.{ .search = "nobody" }, 80, max_inline_rows, &.{ "agents", "" });
+    try expectRows(.{ .search = "nobody" }, 80, max_inline_rows, &.{ "Agents", "" });
     try std.testing.expect(!(AgentsMenuProjection{}).active());
 }
 
 test "agents menu empty search keeps the zero count row in a one-row budget" {
     const empty_search: AgentsMenuProjection = .{ .search = "nobody" };
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(empty_search, 0));
-    try expectRows(empty_search, 80, 1, &.{"agents"});
-    try expectRows(empty_search, 80, 2, &.{ "agents", "" });
+    try expectRows(empty_search, 80, 1, &.{"Agents"});
+    try expectRows(empty_search, 80, 2, &.{ "Agents", "" });
     try std.testing.expectEqual(@as(usize, 0), windowStart(empty_search, 1));
 }
 
@@ -564,7 +564,7 @@ test "the agent list puts each fx's subagents under it on a branch that ends at 
         .{ .name = "fx 3", .title = "", .state = "idle" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  fx 1        Plan the parser work    idle",
         "  ├ reviewer  Review the parser       working",
@@ -585,7 +585,7 @@ test "a subagent's own subagents hang off its branch, which goes on past them to
         .{ .name = "scout", .subagent = true, .nested = true, .title = "Map the store", .state = "idle" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main         Fix the login bug   working",
         "  ├ lead       Plan the fix        idle",
@@ -602,7 +602,7 @@ test "the state column is as wide as the widest state shown, so the model follow
         .{ .name = "scout", .subagent = true, .title = "List the open items", .state = "idle", .model = "anthropic/claude-opus-4-7" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main     Fix the login bug    idle  opus 4-7 high",
         "  └ scout  List the open items  idle  opus 4-7",
@@ -619,7 +619,7 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
     const projection: AgentsMenuProjection = .{ .rows = &rows };
     // The column is as wide as the widest state shown, "stopped".
     try expectRows(projection, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main       Fix the login bug   working",
         "  ├ builder  Build the parser    failed   opus 4-7",
@@ -628,7 +628,7 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
     });
     // Narrower, the model goes first, and the state always fits.
     try expectRows(projection, 48, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main       Fix the login bug   working",
         "  ├ builder  Build the parser    failed",
@@ -636,7 +636,7 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
         "  └ docs     new session         idle",
     });
     try expectRows(projection, 40, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main       Fix the login bug  working",
         "  ├ builder  Build the parser   failed",
@@ -656,7 +656,7 @@ test "a stopped row that shows what its subagent is for keeps the state column, 
     const projection: AgentsMenuProjection = .{ .rows = &rows };
     for ([_]u16{ 80, 48 }) |width| {
         try expectRows(projection, width, max_inline_rows, &.{
-            "agents",
+            "Agents",
             "",
             "  main     Fix the login bug         idle",
             "  ├ scout  日本語日本語日本語日本語  stopped",
@@ -666,14 +666,14 @@ test "a stopped row that shows what its subagent is for keeps the state column, 
     // Narrower, the title cell takes what is left: a cut keeps whole wide
     // characters, and the state column stays under one column on every row.
     try expectRows(projection, 40, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main     Fix the login bug    idle",
         "  ├ scout  日本語日本語日本語…  stopped",
         "  └ docs   Write the docs.      idle",
     });
     try expectRows(projection, 34, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main     Fix the logi…  idle",
         "  ├ scout  日本語日本語…  stopped",
@@ -684,21 +684,21 @@ test "a stopped row that shows what its subagent is for keeps the state column, 
 test "a narrow agent list leaves out the profile, then the model, and cuts a long title" {
     const projection: AgentsMenuProjection = .{ .rows = &test_team };
     try expectRows(projection, 64, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the login bug   working         opus 4-7 high",
         "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini",
         "  └ docs    new session         idle",
     });
     try expectRows(projection, 48, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the login bug   working",
         "  ├ tester  Run the auth tests  needs approval",
         "  └ docs    new session         idle",
     });
     try expectRows(projection, 40, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the lo…  working",
         "  ├ tester  Run the au…  needs approval",
@@ -722,7 +722,7 @@ test "a subagent with no title shows what it is for in the title's place, and a 
         .{ .name = "scout", .subagent = true, .title = "", .purpose = "", .state = "idle" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main       new session            idle",
         "  ├ auditor  You audit the parser.  working",
@@ -741,7 +741,7 @@ test "a purpose is drawn as a title is: control bytes, bidi overrides, and wide 
     // The state column starts under the same column on every row, so the wide
     // characters count as the columns they take.
     try expectRows(.{ .rows = &wide }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main     Fix the login bug                     idle",
         "  ├ scout  Audit \\x1b[2J\\u{202e}日本語 \u{1F642} logic  working",
@@ -768,7 +768,7 @@ test "the agent list's columns count emoji sequences and flattened whitespace as
         .{ .name = "docs", .subagent = true, .title = "Fix\t\tthe\nbug", .state = "working", .state_tone = .active },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main    Ship it \u{2764}\u{fe0f}   idle",
         "  └ docs  Fix the bug  working",
@@ -813,7 +813,7 @@ test "the agent list scrolls to keep the selected agent in view, and a branch th
     projection.selected = 5;
     projection.window_start = windowStart(projection, 5);
     try expectRows(projection, 80, 5, &.{
-        "agents",
+        "Agents",
         "",
         "  ├ d   t  idle",
         "  ├ e   t  idle",
@@ -886,14 +886,14 @@ test "agent colors keep the agent list's columns at every width" {
     defer shared_theme.activate(shared_theme.fx_dark);
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 1 };
     try expectRows(projection, 80, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the login bug   working         opus 4-7 high",
         "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
         "  └ docs    new session         idle",
     });
     try expectRows(projection, 40, max_inline_rows, &.{
-        "agents",
+        "Agents",
         "",
         "  main      Fix the lo…  working",
         "  ├ tester  Run the au…  needs approval",
@@ -932,7 +932,7 @@ test "monitor switcher: presentation renders combined heading, aligned monitor r
         .selected_monitor = true,
     };
     try expectRows(projection, 90, max_inline_rows, &.{
-        "agents · monitors",
+        "Agents · monitors",
         "",
         "  main      Fix auth    idle        opus 4-7",
         "  └ helper  Check logs  working 4s  gpt-5.4-mini",
@@ -942,7 +942,7 @@ test "monitor switcher: presentation renders combined heading, aligned monitor r
 
     // Narrow 40-column width drops the summary column and stays strictly within 40 cells.
     try expectRows(projection, 40, max_inline_rows, &.{
-        "agents · monitors",
+        "Agents · monitors",
         "",
         "  main      Fix auth    idle",
         "  └ helper  Check logs  working 4s",
@@ -958,7 +958,7 @@ test "monitor switcher: presentation renders combined heading, aligned monitor r
         .search = "ci",
     };
     try expectRows(only_mon, 80, max_inline_rows, &.{
-        "monitors",
+        "Monitors",
         "",
         "  mon-1  fx CI  schedule  every 5m · 4/100",
     });
@@ -991,7 +991,7 @@ test "the agent list expands capped columns into leftover width while keeping a 
     };
     for ([_]u16{ 118, 140 }) |width| {
         try expectRows(.{ .rows = &team }, width, max_inline_rows, &.{
-            "agents",
+            "Agents",
             "",
             "  main                        Fix the login bug       idle              model-alpha-beta-0123 high",
             "  └ worker-integration-audit  Audit the parser rules  working 1h12m34s  model-alpha-beta-0123 high  security-reviewer",
@@ -1003,7 +1003,7 @@ test "the agent list expands capped columns into leftover width while keeping a 
         .{ .kind = .monitor, .name = "mon-1", .title = "CI check", .state = "watch", .state_tone = .active, .monitor_summary = "every 5m · until done · 4/100" },
     };
     try expectRows(.{ .rows = &with_monitor }, 80, max_inline_rows, &.{
-        "agents · monitors",
+        "Agents · monitors",
         "",
         "  main   Fix auth  idle   model-alpha-beta-0123 high",
         "  mon-1  CI check  watch  every 5m · until done · 4/100",

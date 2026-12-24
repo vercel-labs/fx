@@ -353,7 +353,7 @@ test.skipIf(!tmuxAvailable())(
 
     // The menu's Approve runs the same verb, after its own question.
     await session.sendText("/mcp");
-    await session.waitForPane((pane) => catalogMenuShown(pane, "mcp servers"), TIMEOUT);
+    await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
     await session.sendKeys("Enter");
@@ -1072,7 +1072,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("A hook refused this setting change: no rex names", TIMEOUT);
     expect(rexSessionRenameOff(fixture)).toBe(false);
     const hookInput = JSON.parse(readFileSync(input, "utf8")) as { source?: string; key?: string; new_value?: string };
-    expect(hookInput.source).toBe("settings");
+    expect(hookInput.source).toBe("Settings");
     expect(hookInput.key).toBe("rex_session_rename");
     expect(hookInput.new_value).toBe("off");
   },
