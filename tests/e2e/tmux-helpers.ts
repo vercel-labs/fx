@@ -1824,6 +1824,13 @@ export class TmuxSession {
     }
   }
 
+  /**
+   * The pane's history and then its screen, as plain text. While fx holds the
+   * alternate screen, as Ctrl+O and the file review do, the screen is the
+   * alternate one but the history is still the main screen's, so the text is
+   * neither screen alone. Check Ctrl+O's rows with `capturePane()`, a page at
+   * a time, and wait for Ctrl+O to close before a check of the main screen.
+   */
   async captureFullScrollback(): Promise<string> {
     try {
       return execFileSync(
@@ -1843,7 +1850,9 @@ export class TmuxSession {
   /**
    * Complete pane history including the ANSI sequences emitted by fx.
    * Keep this separate from the viewport capture so transcript-order tests
-   * inspect all committed output rather than only the visible rows.
+   * inspect all committed output rather than only the visible rows. In the
+   * alternate screen it joins the same two screens as
+   * `captureFullScrollback()`.
    */
   async captureFullScrollbackEscapes(): Promise<string> {
     try {
