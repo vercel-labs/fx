@@ -21448,3 +21448,180 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
         try std.testing.expectEqual(@as(usize, 1), saved.removed_turn_count);
     }
 }
+
+test "provider compaction fit check discards block when active prompt or JSON escaping exceeds usable" {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+
+    // Active prompt pushes a medium OpenAI block past usable_tokens when kept turns are empty.
+    {
+        const model = "openai/gpt-6.3-astra";
+        const pad = try alloc.alloc(u8, 64_000);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+        var step = [_]types.ToolExecutionStep{.{ .assistant = pad }};
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("u1") }, .assistant = @constCast("a1"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u2") }, .assistant = @constCast("a2") } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u3") }, .assistant = @constCast("a3") } },
+        };
+        const prompt_prefix = "ACTIVE_PROMPT ";
+        const active_prompt = try alloc.alloc(u8, prompt_prefix.len + 40_000);
+        defer alloc.free(active_prompt);
+        @memcpy(active_prompt[0..prompt_prefix.len], prompt_prefix);
+        @memset(active_prompt[prompt_prefix.len..], 'x');
+        const encrypted = try alloc.alloc(u8, 72_000);
+        defer alloc.free(encrypted);
+        @memset(encrypted, 'A');
+        const block_json = try std.mem.concat(alloc, u8, &.{
+            "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"ACTIVE_BLOCK_",
+            encrypted,
+            "\"}}}]",
+        });
+        defer alloc.free(block_json);
+        const completions = [_]FakeCompletion{
+            .{ .content = "Compacted.", .provider_state_json = block_json, .generation_id = "gen_block" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Done" },
+            .{ .content = "Done" },
+        };
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        job.prompt = active_prompt;
+        job.history = &history;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        const saved = try savedCompaction(&hooks);
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+        try std.testing.expect(saved.kept_without_reasoning);
+        try std.testing.expect(gateway.request_bodies.items.len >= 3);
+        try expectBodyContains(&gateway, 0, "\"compactionTrigger\":true");
+        try expectBodyNotContains(&gateway, gateway.request_bodies.items.len - 1, "ACTIVE_BLOCK_");
+    }
+
+    // JSON escaping expands an Anthropic block past usable_tokens while raw bytes fit.
+    for ([_]struct { marker: []const u8, ch: u8 }{
+        .{ .marker = "NL_BLOAT_", .ch = '\n' },
+        .{ .marker = "QT_BLOAT_", .ch = '"' },
+    }) |case| {
+        const model = "anthropic/claude-fable-5.2";
+        const pad = try alloc.alloc(u8, 64_000);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+        var step = [_]types.ToolExecutionStep{.{ .assistant = pad }};
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("u1") }, .assistant = @constCast("a1"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u2") }, .assistant = @constCast("a2"), .execution = .{ .tool_steps = &step } } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u3") }, .assistant = @constCast("a3") } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("u4") }, .assistant = @constCast("a4") } },
+        };
+        const block_text = try alloc.alloc(u8, case.marker.len + 60_000);
+        defer alloc.free(block_text);
+        @memcpy(block_text[0..case.marker.len], case.marker);
+        @memset(block_text[case.marker.len..], case.ch);
+        try std.testing.expect(token_estimate.textTokens(block_text) < 20_000);
+        const parts_json = try std.fmt.allocPrint(alloc, "[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+        defer alloc.free(parts_json);
+        const completions = [_]FakeCompletion{
+            .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Turn 1\nIn between: none\n" },
+            .{ .content = "Done" },
+            .{ .content = "Done" },
+        };
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000 } }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        gateway.allow_compaction_reply_tail = true;
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        job.history = &history;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+        const saved = try savedCompaction(&hooks);
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+        try std.testing.expect(saved.kept_without_reasoning);
+        try std.testing.expect(gateway.request_bodies.items.len >= 3);
+        try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+        try expectBodyNotContains(&gateway, gateway.request_bodies.items.len - 1, case.marker);
+    }
+}
+
+test "provider compaction fit check discards escaped block shorter in raw bytes than plain fallback" {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-fable-5.2";
+    const user_plain = try alloc.alloc(u8, 36_000);
+    defer alloc.free(user_plain);
+    @memset(user_plain, 'w');
+    const reply_plain = try alloc.alloc(u8, 36_000);
+    defer alloc.free(reply_plain);
+    @memset(reply_plain, 'r');
+    const active_prompt = try alloc.alloc(u8, 280_000);
+    defer alloc.free(active_prompt);
+    @memset(active_prompt, 'p');
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = user_plain }, .assistant = reply_plain } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent1") }, .assistant = @constCast("ans1") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent2") }, .assistant = @constCast("ans2") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent3") }, .assistant = @constCast("ans3") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent4") }, .assistant = @constCast("ans4") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent5") }, .assistant = @constCast("ans5") } },
+    };
+    const marker = "DIFF_BLOAT_";
+    const block_text = try alloc.alloc(u8, marker.len + 60_000);
+    defer alloc.free(block_text);
+    @memcpy(block_text[0..marker.len], marker);
+    @memset(block_text[marker.len..], '\n');
+    const parts_json = try std.fmt.allocPrint(alloc, "[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{block_text.len});
+    defer alloc.free(parts_json);
+    const completions = [_]FakeCompletion{
+        .{ .content = block_text, .provider_state_json = parts_json, .finish_reason = .other },
+        .{ .content = "Done" },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 100_000, .max_output_tokens = 4_000 } }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.prompt = active_prompt;
+    job.history = &history;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    const saved = try savedCompaction(&hooks);
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) == null);
+    try std.testing.expect(saved.kept_without_reasoning);
+    const rendered = (try compactor.modelText(arena_state.allocator(), saved.summary, null)).?;
+    try std.testing.expect(rendered.len >= 65_000);
+    try std.testing.expect(block_text.len + parts_json.len < rendered.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+    try expectBodyNotContains(&gateway, 1, marker);
+}
