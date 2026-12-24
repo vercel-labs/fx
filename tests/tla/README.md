@@ -236,7 +236,7 @@ tests/tla/sdk/check.sh                                  # the SDK specs; writes 
 tests/tla/sdk/check-ui-order.sh                         # UiStreamOrder: its configs and their verdicts
 bun tests/tla/drivers/sdk/ui-order.ts                   # local() with slow chunk writes, checked by TLC
 bun tests/tla/drivers/sdk/id-retention.ts               # IdRetention: the fold's ids along the graph; --self-check plants bugs
-bun tests/tla/drivers/drive.mjs send --walks 40         # one durable-session graph; see scripts/sdk-model-check.sh for the rest; --lease-lag MS and --release-lag MS land lease or release writes MS ms late
+bun tests/tla/drivers/drive.mjs send --walks 40         # one durable-session graph; see scripts/sdk-model-check.sh for the rest; --lease-lag MS, --release-lag MS, and --record-lag MS (runs-ahead graphs) land lease, release, or non-intent record writes MS ms late
 bun tests/tla/drivers/drive-agents.mjs --walks 60       # agent routing
 bun tests/tla/drivers/drive-tenants.mjs --walks 60      # tenants in one process
 bun tests/tla/drivers/drive-steer.mjs ideal --walks 20  # steering; --stream-lag MS shows each stream line MS ms late

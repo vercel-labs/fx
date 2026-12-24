@@ -89,8 +89,10 @@ const leaseLagMs = Number(option("lease-lag", 0));
 if (!Number.isFinite(leaseLagMs) || leaseLagMs < 0) throw new Error("--lease-lag is a number of milliseconds");
 const releaseLagMs = Number(option("release-lag", 0));
 if (!Number.isFinite(releaseLagMs) || releaseLagMs < 0) throw new Error("--release-lag is a number of milliseconds");
-const recordLagMs = Number(option("record-lag", 0));
+const rawRecordLag = option("record-lag", "0");
+const recordLagMs = rawRecordLag.trim() === "" ? Number.NaN : Number(rawRecordLag);
 if (!Number.isFinite(recordLagMs) || recordLagMs < 0) throw new Error("--record-lag is a number of milliseconds");
+if (recordLagMs > 0 && !runsAhead) throw new Error("--record-lag applies only to runs-ahead graphs (lookup, cutoff, handoff)");
 // Vercel's World is a round trip away: settle, wait for streams, and give up
 // on a step later.
 const remote = durabilityKind === "vercel";
@@ -103,8 +105,9 @@ const stepTimeoutMs = remote ? 30_000 : 5000;
 const wakeTimeoutMs = 3 * stepTimeoutMs;
 // A deadline hand-off tears down one native runtime, writes its release,
 // redelivers the message, claims the session again, and opens a fresh runtime,
-// which can exceed stepTimeoutMs on a loaded runner.
-const deadlineTimeoutMs = 3 * stepTimeoutMs;
+// which can exceed stepTimeoutMs on a loaded runner (and can wait on up to two
+// lagged non-intent records when --record-lag is set).
+const deadlineTimeoutMs = 3 * stepTimeoutMs + 2 * recordLagMs;
 const queued = durabilityKind === "queue";
 const hooks = args.includes("--hooks") || process.env.LIBFX_TEST_HOOKS === "1";
 const verbose = args.includes("--verbose");
@@ -406,15 +409,23 @@ async function harness() {
         // For a runs-ahead tool, the model expects `ahead`, which holds only
         // once the tool's intent write reaches `holdWrites` (after any earlier
         // `earlyStart` progress write settles).
-        await until(
+        const timeoutMs = runsAhead ? deadlineTimeoutMs : stepTimeoutMs;
+        const settled = await until(
           () => (calls.some((entry) => entry.w === w) && (!runsAhead || held[w].some((entry) => entry.k === "record"))) || stopped(),
-          runsAhead ? deadlineTimeoutMs : stepTimeoutMs,
+          timeoutMs,
+        );
+        assert.ok(
+          settled,
+          runsAhead
+            ? `${w} did not start ${tool} with a held intent after Model1 within ${timeoutMs} ms`
+            : `${w} did not start ${tool} after Model1 within ${timeoutMs} ms`,
         );
       } else {
-        await until(
+        const settled = await until(
           async () => stopped() || (await streamLines()).some((line) => line.type === "turn_end" && line.epoch === claimed[w].epoch),
           deadlineTimeoutMs,
         );
+        assert.ok(settled, `${w} did not end its turn after Model2 within ${deadlineTimeoutMs} ms`);
       }
     } else if (name === "Intent") {
       // The intent of w's call that ran ahead lands. Where w still heads the
