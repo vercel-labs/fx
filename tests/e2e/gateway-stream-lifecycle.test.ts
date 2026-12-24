@@ -15445,6 +15445,234 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(recovered.cutCallRan).toBe(false);
   }, 120_000);
 
+  const lengthCutWithUsage = (kind: "empty" | "text" | "tool", outputTokens: number) => () => fakeGatewaySse([
+    ...(kind === "text"
+      ? [
+        { type: "text-start", id: "cut_text" },
+        { type: "text-delta", id: "cut_text", delta: "First part before cut" },
+        { type: "text-end", id: "cut_text" },
+      ]
+      : kind === "tool"
+        ? [
+          { type: "reasoning-start", id: "spent_reasoning" },
+          { type: "reasoning-delta", id: "spent_reasoning", delta: "thinking until the limit runs out" },
+          { type: "reasoning-end", id: "spent_reasoning" },
+          { type: "tool-input-start", id: "cut_call", toolName: "shell" },
+          {
+            type: "tool-call",
+            toolCallId: "cut_call",
+            toolName: "shell",
+            input: { request: { action: "run", command: `printf ran > ${CUT_CALL_SENTINEL}` } },
+          },
+        ]
+        : [
+          { type: "reasoning-start", id: "spent_reasoning" },
+          { type: "reasoning-delta", id: "spent_reasoning", delta: "thinking until the provider stops" },
+          { type: "reasoning-end", id: "spent_reasoning" },
+        ]),
+    {
+      type: "finish",
+      finishReason: { unified: "length", raw: "length" },
+      usage: { inputTokens: { total: 3 }, outputTokens: { total: outputTokens } },
+    },
+  ]);
+
+  function parseOutputLimitCutEvents(trace: string) {
+    return trace
+      .split("\n")
+      .filter((line) => line.includes("event=output_limit_cut"))
+      .map((line) => ({
+        line,
+        raisedTo: line.match(/\braised_to=(\S+)/)?.[1],
+        effort: line.match(/\beffort=(\S+)/)?.[1],
+      }));
+  }
+
+  async function askWithCatalogAndReplies(
+    label: string,
+    replies: Array<() => Response>,
+    options: {
+      modelId?: string;
+      models: NonNullable<Parameters<typeof startDynamicFakeGateway>[1]>["models"];
+      args?: string[];
+    },
+  ) {
+    const modelId = options.modelId ?? MODEL;
+    let root: FixtureRoot | undefined;
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    try {
+      root = createFixtureRoot(label);
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+      let index = 0;
+      gateway = startDynamicFakeGateway(
+        () => (replies[index++] ?? (() => new Response("unexpected request", { status: 500 })))(),
+        { models: options.models },
+      );
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", ...(options.args ?? []), "Answer briefly."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_MODEL: modelId,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_SOUND: "0",
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          },
+          timeoutMs: 30_000,
+        },
+      );
+      return {
+        result,
+        json: parseAskJson(result.stdout),
+        bodies: gateway.requests.map((request) =>
+          JSON.parse(request.body) as { maxOutputTokens?: number; reasoning?: string; prompt: PromptMessage[] }
+        ),
+        trace: readFileSync(tracePath, "utf8"),
+        cutCallRan: existsSync(join(root.workspace, CUT_CALL_SENTINEL)),
+      };
+    } finally {
+      gateway?.stop();
+      if (root) rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("length cut never lowers retry maxOutputTokens or raised_to below observed output when catalog is unread or omits max_tokens", async () => {
+    const observedOutput = 90_000;
+    const unreadCatalog = () => new Response("catalog unavailable", { status: 503 });
+    const cases: Array<{
+      label: string;
+      kind: "empty" | "text" | "tool";
+      models: NonNullable<Parameters<typeof startDynamicFakeGateway>[1]>["models"];
+      allowOmit: boolean;
+    }> = [
+      { label: "unread-text-90k", kind: "text", models: unreadCatalog, allowOmit: true },
+      { label: "unread-empty-90k", kind: "empty", models: unreadCatalog, allowOmit: true },
+      { label: "unread-tool-90k", kind: "tool", models: unreadCatalog, allowOmit: true },
+      {
+        label: "catalog-omit-max-cw-1m-90k",
+        kind: "text",
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000 }],
+        allowOmit: true,
+      },
+    ];
+
+    const failures: string[] = [];
+    for (const entry of cases) {
+      const { result, bodies, trace, cutCallRan } = await askWithCatalogAndReplies(
+        `b8-${entry.label}`,
+        [lengthCutWithUsage(entry.kind, observedOutput), () => fakeGatewayFinalText(" finished.")],
+        { models: entry.models },
+      );
+      expect(result.code, `${entry.label}: ${result.stderr}`).toBe(0);
+      expect(bodies, entry.label).toHaveLength(2);
+      expect(bodies[0]!.maxOutputTokens, `${entry.label}: req 1 maxOutputTokens`).toBeUndefined();
+      expect(cutCallRan, entry.label).toBe(false);
+
+      const retryMax = bodies[1]!.maxOutputTokens;
+      if (retryMax === undefined) {
+        if (!entry.allowOmit) {
+          failures.push(`${entry.label}: req 2 omitted maxOutputTokens (expected >= ${observedOutput})`);
+        }
+      } else if (retryMax < observedOutput) {
+        failures.push(`${entry.label}: req 2 maxOutputTokens=${retryMax} < ${observedOutput}`);
+      }
+
+      const cutEvents = parseOutputLimitCutEvents(trace);
+      expect(cutEvents, entry.label).toHaveLength(1);
+      const raisedTo = cutEvents[0]!.raisedTo;
+      if (raisedTo !== undefined && raisedTo !== "null") {
+        const raisedNum = Number(raisedTo);
+        if (!Number.isInteger(raisedNum) || raisedNum < observedOutput) {
+          failures.push(`${entry.label}: output_limit_cut raised_to=${raisedTo} < ${observedOutput}`);
+        }
+      }
+
+      const noticeMatch = `${result.stdout}\n${result.stderr}`.match(/The next requests allow (\d+) output tokens/);
+      if (noticeMatch && Number(noticeMatch[1]) < observedOutput) {
+        failures.push(`${entry.label}: notice reported allow ${noticeMatch[1]} < ${observedOutput}`);
+      }
+    }
+    expect(failures).toEqual([]);
+  }, 60_000);
+
+  test("length cut with small observed output still raises unset maxOutputTokens to the fallback and logs matching supported effort", async () => {
+    const unreadCatalog = () => new Response("catalog unavailable", { status: 503 });
+
+    const unreadText = await askWithCatalogAndReplies(
+      "b8-ctrl-unread-text-1k",
+      [lengthCutWithUsage("text", 1_000), () => fakeGatewayFinalText(" finished.")],
+      { models: unreadCatalog },
+    );
+    expect(unreadText.result.code).toBe(0);
+    expect(unreadText.bodies).toHaveLength(2);
+    expect(unreadText.bodies[0]!.maxOutputTokens).toBeUndefined();
+    expect(unreadText.bodies[1]!.maxOutputTokens).toBe(32_000);
+    expect(unreadText.bodies[1]!.reasoning).toBeUndefined();
+    expect(`${unreadText.result.stdout}\n${unreadText.result.stderr}`).toContain("The next requests allow 32000 output tokens.");
+    const unreadTextCuts = parseOutputLimitCutEvents(unreadText.trace);
+    expect(unreadTextCuts).toHaveLength(1);
+    expect(unreadTextCuts[0]!.raisedTo).toBe("32000");
+    expect(unreadTextCuts[0]!.effort).toBe("auto");
+
+    const unreadEmpty = await askWithCatalogAndReplies(
+      "b8-ctrl-unread-empty-1k",
+      [lengthCutWithUsage("empty", 1_000), () => fakeGatewayFinalText("finished.")],
+      { models: unreadCatalog },
+    );
+    expect(unreadEmpty.result.code).toBe(0);
+    expect(unreadEmpty.bodies).toHaveLength(2);
+    expect(unreadEmpty.bodies[0]!.maxOutputTokens).toBeUndefined();
+    expect(unreadEmpty.bodies[1]!.maxOutputTokens).toBe(32_000);
+    const unreadEmptyCuts = parseOutputLimitCutEvents(unreadEmpty.trace);
+    expect(unreadEmptyCuts).toHaveLength(1);
+    expect(unreadEmptyCuts[0]!.raisedTo).toBe("32000");
+    expect(unreadEmptyCuts[0]!.effort).toBe("auto");
+
+    const wideWindow = await askWithCatalogAndReplies(
+      "b8-ctrl-cw-1m-1k",
+      [lengthCutWithUsage("text", 1_000), () => fakeGatewayFinalText(" finished.")],
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000 }] },
+    );
+    expect(wideWindow.result.code).toBe(0);
+    expect(wideWindow.bodies).toHaveLength(2);
+    expect(wideWindow.bodies[0]!.maxOutputTokens).toBeUndefined();
+    expect(wideWindow.bodies[1]!.maxOutputTokens).toBe(65_536);
+    const wideWindowCuts = parseOutputLimitCutEvents(wideWindow.trace);
+    expect(wideWindowCuts).toHaveLength(1);
+    expect(wideWindowCuts[0]!.raisedTo).toBe("65536");
+
+    const supportedHigh = await askWithCatalogAndReplies(
+      "b9-ctrl-gpt5-high",
+      [cutToolCallReply, () => fakeGatewayFinalText("finished.")],
+      {
+        modelId: "openai/gpt-5",
+        args: ["--effort", "high"],
+        models: [{
+          id: "openai/gpt-5",
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          context_window: 200_000,
+          max_tokens: 8_000,
+          reasoning_options: [{ type: "effort", values: ["minimal", "low", "medium", "high"] }],
+        }],
+      },
+    );
+    expect(supportedHigh.result.code).toBe(0);
+    expect(supportedHigh.bodies).toHaveLength(2);
+    expect(supportedHigh.bodies[0]!.maxOutputTokens).toBe(8_000);
+    expect(supportedHigh.bodies[1]!.maxOutputTokens).toBe(8_000);
+    expect(supportedHigh.bodies[0]!.reasoning).toBe("high");
+    expect(supportedHigh.bodies[1]!.reasoning).toBe("high");
+    const highCuts = parseOutputLimitCutEvents(supportedHigh.trace);
+    expect(highCuts).toHaveLength(1);
+    expect(highCuts[0]!.raisedTo).toBe("null");
+    expect(highCuts[0]!.effort).toBe("high");
+  }, 60_000);
+
   // The AI SDK folds the Gemini stop reasons it does not list, such as
   // UNEXPECTED_TOOL_CALL, into `other`. This reply has no text and no tool call;
   // a null raw sends a finish reason without the provider's own reason.
