@@ -934,7 +934,7 @@ pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
         if (bright != is_key) {
             bright = is_key;
             try row.appendSlice(alloc, ui_render.reset_style);
-            if (!bright) try row.appendSlice(alloc, ui_render.dim_style);
+            try row.appendSlice(alloc, if (bright) ui_render.shortcut_key_style else ui_render.dim_style);
         }
         try row_text.appendClipped(alloc, &row, word, left);
         const cells = display_width.visibleWidth(word);
@@ -1133,7 +1133,7 @@ pub fn composeSlashMenuHintRow(alloc: Allocator, width: u16) !std.ArrayList(u8) 
     return composeVariantHintRow(alloc, width, false, &use_hint_variants);
 }
 
-test "shared menu hint draws regular-weight keys in the title color and leaves actions dim" {
+test "shared menu hint draws regular-weight keys in the shortcut color and leaves actions dim" {
     const alloc = std.testing.allocator;
     const vt = @import("../../core/terminal/engine.zig");
     for ([_]u16{ 40, 56, 100 }) |width| {
@@ -1143,12 +1143,13 @@ test "shared menu hint draws regular-weight keys in the title color and leaves a
         defer skills.deinit(alloc);
         var resume_hint = try composeResumeMenuHintRow(alloc, width, false);
         defer resume_hint.deinit(alloc);
-        try grid.feed(@import("menu_header.zig").title_style ++ "s" ++ ui_render.reset_style);
+        try grid.feed(ui_render.shortcut_key_style);
+        try grid.feed("s" ++ ui_render.reset_style);
         try grid.feed("\x1b[2;1H");
         try grid.feed(skills.items);
         try grid.feed("\x1b[3;1H");
         try grid.feed(resume_hint.items);
-        const title = grid.cellAt(1, 1).?.style;
+        const shortcut = grid.cellAt(1, 1).?.style;
         for ([_]u16{ 2, 3 }) |line| {
             var text: std.ArrayList(u8) = .empty;
             defer text.deinit(alloc);
@@ -1158,11 +1159,11 @@ test "shared menu hint draws regular-weight keys in the title color and leaves a
             const key = grid.cellAt(line, col).?;
             const action = grid.cellAt(line, col + 4).?;
             try std.testing.expectEqual(@as(u21, 't'), key.codepoint);
-            try std.testing.expect(key.style.fg.eql(title.fg));
+            try std.testing.expect(key.style.fg.eql(shortcut.fg));
             try std.testing.expect(!key.style.flags.bold);
             try std.testing.expectEqual(@as(u21, 's'), action.codepoint);
             try std.testing.expect(!action.style.flags.bold);
-            try std.testing.expect(!action.style.fg.eql(title.fg));
+            try std.testing.expect(!action.style.fg.eql(shortcut.fg));
         }
     }
 }

@@ -31,6 +31,7 @@ pub var subtitle_style: []const u8 = shared_theme.fx_dark.subtitle_style;
 pub var system_notice_label_style: []const u8 = shared_theme.fx_dark.system_notice_label_style;
 pub var system_notice_text_style: []const u8 = shared_theme.fx_dark.system_notice_text_style;
 pub var dim_style: []const u8 = shared_theme.fx_dark.dim_style;
+pub var shortcut_key_style: []const u8 = shared_theme.fx_dark.shortcut_key_style;
 pub var warning_style: []const u8 = shared_theme.fx_dark.warning_style;
 pub var green_style: []const u8 = shared_theme.fx_dark.green_style;
 pub var red_style: []const u8 = shared_theme.fx_dark.red_style;
@@ -128,6 +129,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     system_notice_label_style = theme.system_notice_label_style;
     system_notice_text_style = theme.system_notice_text_style;
     dim_style = theme.dim_style;
+    shortcut_key_style = theme.shortcut_key_style;
     warning_style = theme.warning_style;
     green_style = theme.green_style;
     red_style = theme.red_style;
