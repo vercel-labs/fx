@@ -419,6 +419,11 @@ pub fn classifyHttpFailure(
             .retry_after_seconds = parsed_retry_after,
             .resend_waits_ms = resendWaitsForServerError(route, status),
         },
+        .context_overflow => .{
+            .kind = .invalid_request,
+            .message = try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message),
+            .retry_after_seconds = parsed_retry_after,
+        },
         .request_too_large => .{
             .kind = .request_too_large,
             .message = try alloc.dupe(u8, "Gemini request is too large."),
@@ -428,7 +433,7 @@ pub fn classifyHttpFailure(
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
             const message = if (kind == .invalid_request and
                 stream_provider.isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast(body) }))
-                try alloc.dupe(u8, "Gemini request exceeds the context window.")
+                try alloc.dupe(u8, gemini_interactions_protocol.context_overflow_message)
             else if (kind == .invalid_request and !other.blocked and google_gemini_models.isNonChat(model))
                 try alloc.print("Google refused the request (HTTP {d}): {s} is not made for chat with tools. Choose a chat model.", .{ other.status, model })
             else
@@ -1697,6 +1702,12 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .body = "{\"error\":{\"message\":\"Invalid argument.\"}}",
             .kind = .invalid_request,
             .needle = "HTTP 400",
+        },
+        .{
+            .status = .bad_request,
+            .body = "{\"error\":{\"code\":\"invalid_request\",\"message\":\"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).\"}}",
+            .kind = .invalid_request,
+            .needle = "exceeds the context window",
         },
         .{
             .status = .bad_request,

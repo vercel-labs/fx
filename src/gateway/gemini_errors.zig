@@ -21,6 +21,8 @@ pub const Classification = union(enum) {
     unauthenticated,
     server_error,
     request_too_large,
+    /// The conversation is longer than the model's context window.
+    context_overflow,
     /// `blocked`: a policy or safety block.
     other: struct { status: u16, image: ImageRefusal, blocked: bool },
 };
@@ -80,6 +82,9 @@ const oauth_client_phrase = "oauth client is not authorized";
 const plan_setup_phrase = "serviceusage.services.use";
 const api_key_invalid_phrase = "API key not valid";
 const too_large_phrases = [_][]const u8{"payload size exceeds"};
+/// "The input token count (1200000) exceeds the maximum number of tokens
+/// allowed (1048576)."
+const context_overflow_phrase = "exceeds the maximum number of tokens";
 
 /// The codes of a policy or safety block
 /// (aistudio.google.com/docs/api-errors, "Generation blocked codes", and
@@ -194,8 +199,14 @@ fn classifyBadRequest(err: ErrorObject, message: []const u8) Classification {
     if (containsAny(message, &location_phrases)) return .unsupported_location;
     if (containsAny(message, &stateless_phrases)) return .stateless_required;
     if (containsAny(message, &unsupported_feature_phrases)) return .{ .model_unavailable = .{ .model = null } };
+    if (namesContextOverflow(message)) return .context_overflow;
     if (containsAny(message, &too_large_phrases)) return .request_too_large;
     return .{ .other = .{ .status = status_bad_request, .image = imageRefusal(codeText(err), message), .blocked = isBlock(codeText(err), message) } };
+}
+
+/// Whether Google's own wording says the conversation is too long.
+pub fn namesContextOverflow(message: []const u8) bool {
+    return containsIgnoreCase(message, context_overflow_phrase);
 }
 
 fn codeText(err: ErrorObject) ?[]const u8 {
@@ -1007,7 +1018,12 @@ test "a refusal names an image, another cause, or neither" {
         errdefer std.debug.print("failed case: {s}\n", .{case.body});
         try std.testing.expectEqual(case.image, classify(case.status, case.body, null).other.image);
     }
-    // A request over the size limit has its own handling.
+    // A conversation that is too long has its own handling, image or not.
+    for ([_][]const u8{
+        "{\"error\":{\"code\":\"invalid_request\",\"message\":\"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).\"}}",
+        "{\"error\":{\"code\":400,\"message\":\"The input token count exceeds the maximum number of tokens allowed 1048576, images included.\"}}",
+    }) |body| try std.testing.expect(classify(status_bad_request, body, null) == .context_overflow);
+    // So does a request over the size limit.
     const too_large = classify(status_bad_request, "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 20971520 bytes.\"}}", null);
     try std.testing.expect(too_large == .request_too_large);
 }
