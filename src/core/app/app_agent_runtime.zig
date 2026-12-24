@@ -2514,6 +2514,7 @@ pub fn Runtime(comptime App: type) type {
                 .agent_step_limit = app.agent_step_limit,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
+                .recovery_retry_budget_ms = null,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .recovery_end_flag = &agent.worker.recovery_end_requested,
                 .recovery_model_pick_flag = &agent.worker.recovery_model_picked,

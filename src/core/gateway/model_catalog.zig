@@ -678,7 +678,7 @@ const featured_picker_families = [_]FeaturedPickerFamily{
 /// The Gemini models fx leads with, in the order model lists show them:
 /// `google/<id>` on AI Gateway, and these ids on the Google route after its
 /// default model (`google_gemini_models.default_model`).
-pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
+pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen" };
 
 const gateway_google_prefix = "google/";
 
@@ -1202,13 +1202,14 @@ test "catalog fallback classification stays bounded across repeated cycles" {
     }
 }
 
-test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, before newer Google models" {
+test "picker curation shows Google's Neon, Carbon, Helium, Hydrogen in that order, before newer Google models" {
     const candidates = [_]ModelCatalogEntry{
         .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 1_788_307_200, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 1_791_849_600, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-helium"), .model_type = @constCast("language"), .released = 1_797_552_000, .has_tool_use = true },
         // A test name for a Google model newer than the lineup.
         .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
     };
@@ -1219,6 +1220,7 @@ test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, befor
     const expected = [_][]const u8{
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
+        "google/gemini-helium",
         "google/gemini-4-hydrogen",
         "google/gemini-3.8-flash",
         "google/gemini-4-argon",
@@ -1343,7 +1345,7 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("mistral/mistral-large-4", entries[5].id);
 }
 
-test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever their release dates" {
+test "catalog order leads Google's models with Neon, Carbon, Helium, Hydrogen whatever their release dates" {
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
@@ -1353,6 +1355,7 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-helium"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
         .{ .id = @constCast("google/gemma-4-31b-it"), .model_type = @constCast("language"), .released = 600, .has_tool_use = true },
     };
 
@@ -1364,6 +1367,7 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
         "openai/gpt-5",
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
+        "google/gemini-helium",
         "google/gemini-4-hydrogen",
         "google/gemini-2.5-pro",
         "xai/grok-4.7",

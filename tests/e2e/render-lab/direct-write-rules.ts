@@ -120,7 +120,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/subagent/managed_owner.zig", "waitRanOut", /debug_print/, "tests", "test diagnostics: a test wait names the state that no signal reported"),
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport|heldRunFailed|reportReleaseBroken|holdForTest|waitRanOut|waitUntilQuiet|countHookWait|expectAnswerHas|print|runAccountCell)", /debug_print/, "tests", "test diagnostics"),
   rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|checkRefs|expectMetaObjectKeys|printTableFailure|tableValues|requireField|requireStringField|checkBacktickedNames)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/ui/transcript/tool_group_projection.zig", "(?:expectNoRawMcpEscapesForTest|expectShortWithinBudget)", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/transcript/tool_group_projection.zig", "(?:expectNoRawMcpEscapesForTest|expectShortWithinBudget|checkSubagentStoryRows)", /debug_print/, "tests", "test diagnostics"),
   rule("src/fuzz_seed.zig", "(?:expectSavedSlices|expectSavedSlicesWithin|expectEqualEscaped|expectSeedsReadWhole)", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front, or one past its buffer, or a seed with bytes left unread, or prints both sides of a mismatch escaped"),
   rule("src/core/session_manager/testing_corpus.zig", "expectSavedSlicesWithin", /debug_print/, "tests", "test diagnostics: names the session manager's saved fuzz input that has no length in front, or one past its buffer"),
   rule("src/core/config/config_runtime.zig", "expectSettingForTest", /debug_print/, "tests", "test diagnostics"),

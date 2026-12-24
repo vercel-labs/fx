@@ -491,6 +491,146 @@ pub fn encodeTerminalSafeInline(
     return encodeTerminalSafe(alloc, flattened.items, max_encoded_bytes);
 }
 
+/// Like `encodeTerminalSafe`, except raw `\n`, `\r`, and `\t` stay literal so
+/// multi-line tool output remains readable while NUL, other C0 controls, ESC,
+/// DEL, C1 controls, non-printing/BIDI code points, and invalid UTF-8 still
+/// become the exact escapes `terminalSafeToken` writes (R4.6, R6.5).
+/// Caller owns `EncodedText.bytes`.
+pub fn encodeTerminalSafePreservingWhitespace(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    max_encoded_bytes: usize,
+) error{OutOfMemory}!EncodedText {
+    const marker = "...";
+    const marker_len = @min(marker.len, max_encoded_bytes);
+    const content_limit = max_encoded_bytes - marker_len;
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(alloc);
+
+    var marker_boundary: usize = 0;
+    var truncated = false;
+    var index: usize = 0;
+    while (index < raw.len) {
+        var token_buf: [12]u8 = undefined;
+        const token: TerminalSafeToken = switch (raw[index]) {
+            '\n', '\r', '\t' => .{ .source_len = 1, .bytes = raw[index .. index + 1] },
+            else => terminalSafeToken(raw, index, &token_buf),
+        };
+        const next_len = std.math.add(usize, bytes.items.len, token.bytes.len) catch {
+            truncated = true;
+            break;
+        };
+        if (next_len > max_encoded_bytes) {
+            truncated = true;
+            break;
+        }
+        try bytes.appendSlice(alloc, token.bytes);
+        index += token.source_len;
+        if (next_len <= content_limit) marker_boundary = next_len;
+    }
+    if (truncated) {
+        bytes.items.len = marker_boundary;
+        try bytes.appendSlice(alloc, marker[0..marker_len]);
+    }
+    return .{
+        .bytes = try bytes.toOwnedSlice(alloc),
+        .truncated = truncated,
+    };
+}
+
+test "encodeTerminalSafePreservingWhitespace preserves CR LF TAB while matching encodeTerminalSafe on controls and invalid UTF-8" {
+    const alloc = std.testing.allocator;
+    const raw = "line1\n\tcol\r\n\x00\x01\x1b[31m\x7f\xc2\x9b\u{061c}\u{202e}\u{feff}\u{e0041}\u{e0100}\xff\xc3caf\xc3\xa9";
+    var encoded = try encodeTerminalSafePreservingWhitespace(alloc, raw, std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expect(!encoded.truncated);
+    try std.testing.expectEqualStrings(
+        "line1\n\tcol\r\n\\x00\\x01\\x1b[31m\\x7f\\u{009b}\\u{061c}\\u{202e}\\u{feff}\\u{e0041}\\u{e0100}\\xff\\xc3caf\xc3\xa9",
+        encoded.bytes,
+    );
+
+    const no_ws = "\x00\x07\x1b]0;title\x07\x7f\xc2\x85\u{200b}\u{202e}\u{2066}\xff\xfeok";
+    var a = try encodeTerminalSafePreservingWhitespace(alloc, no_ws, std.math.maxInt(usize));
+    defer a.deinit(alloc);
+    var b = try encodeTerminalSafe(alloc, no_ws, std.math.maxInt(usize));
+    defer b.deinit(alloc);
+    try std.testing.expectEqualStrings(b.bytes, a.bytes);
+
+    var tight = try encodeTerminalSafePreservingWhitespace(alloc, "a\n\x1bb", 6);
+    defer tight.deinit(alloc);
+    try std.testing.expectEqualStrings("a\n...", tight.bytes);
+    try std.testing.expect(tight.truncated);
+
+    var exact = try encodeTerminalSafePreservingWhitespace(alloc, "a\n\x1b", 6);
+    defer exact.deinit(alloc);
+    try std.testing.expectEqualStrings("a\n\\x1b", exact.bytes);
+    try std.testing.expect(!exact.truncated);
+}
+
+const terminal_safe_whitespace_fuzz_bytes = 600;
+
+test "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzEncodeTerminalSafeWhitespace, .{
+        .corpus = &(fuzz_seed.slicesThen(.{
+            "",
+            "a\nb\tc\r\n\x00\x1b\xff",
+            "\xc2\x9b\u{202e}\u{e0041}\u{e0100}",
+        }, &.{
+            &.{.{ .int = 0 }},
+            &.{.{ .int = 5 }},
+            &.{.{ .int = terminal_safe_whitespace_fuzz_bytes * 2 }},
+        }) ++ @import("fuzz_corpus").encode_terminal_safe_whitespace.*),
+    });
+}
+
+test "every saved input of the encode_terminal_safe_whitespace fuzz target is a valid slice followed by a read bound" {
+    const fuzz_seed = @import("fuzz_seed");
+    const saved = @import("fuzz_corpus").encode_terminal_safe_whitespace;
+    try fuzz_seed.expectSavedSlicesWithin(saved, terminal_safe_whitespace_fuzz_bytes);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEncodeTerminalSafeWhitespace, saved);
+}
+
+fn fuzzEncodeTerminalSafeWhitespace(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [terminal_safe_whitespace_fuzz_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const raw = input_buffer[0..len];
+    const max_bytes: usize = @intCast(smith.valueRangeAtMost(u16, 0, terminal_safe_whitespace_fuzz_bytes * 2));
+
+    var encoded = try encodeTerminalSafePreservingWhitespace(std.testing.allocator, raw, max_bytes);
+    defer encoded.deinit(std.testing.allocator);
+
+    try std.testing.expect(encoded.bytes.len <= max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(encoded.bytes));
+    var index: usize = 0;
+    while (index < encoded.bytes.len) {
+        switch (encoded.bytes[index]) {
+            '\n', '\r', '\t' => {
+                index += 1;
+                continue;
+            },
+            else => {},
+        }
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(encoded.bytes, index, &token_buf);
+        try std.testing.expectEqual(token.source_len, token.bytes.len);
+        try std.testing.expect(std.mem.eql(u8, encoded.bytes[index .. index + token.source_len], token.bytes));
+        index += token.source_len;
+    }
+
+    if (std.mem.findAny(u8, raw, "\n\r\t") == null) {
+        var baseline = try encodeTerminalSafe(std.testing.allocator, raw, max_bytes);
+        defer baseline.deinit(std.testing.allocator);
+        try std.testing.expectEqual(baseline.truncated, encoded.truncated);
+        try std.testing.expectEqualStrings(baseline.bytes, encoded.bytes);
+    }
+
+    var twice = try encodeTerminalSafePreservingWhitespace(std.testing.allocator, encoded.bytes, max_bytes);
+    defer twice.deinit(std.testing.allocator);
+    try std.testing.expect(!twice.truncated);
+    try std.testing.expectEqualStrings(encoded.bytes, twice.bytes);
+}
+
 /// `raw` as a `{f}` format argument, written with the visible escapes
 /// `encodeTerminalSafe` uses, without allocating or shortening it. Messages
 /// use it to quote a word from the command line, the environment, or a file,
@@ -6292,7 +6432,7 @@ test "maskSecrets masks a whole key of every shape that more token bytes follow"
     const arena = arena_state.allocator();
     const keys = [_][]const u8{
         "vck_" ++ repeat("Fk0", 18) ++ "ab",
-        "vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG",
+        "vca_" ++ repeat("Fk0_Fk1-", 7),
         "AIzaSyD-fake0fake1fake2fake3fake4fake56",
         "ya29.a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
         "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
@@ -6332,7 +6472,7 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
         // A Vercel token is its start and 56 letters and digits; some
         // scanners also let its body hold `_` and `-`.
         .{ .input = "key vck_" ++ repeat("Ab3", 18) ++ "Xy ok", .masked = "key [redacted] ok" },
-        .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
+        .{ .input = "key vca_" ++ repeat("Fk0_Fk1-", 7) ++ " ok", .masked = "key [redacted] ok" },
         // A Google API key is `AIza` and 35 bytes.
         .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
         // A shorter run with a capital or a digit is part of a key, as a

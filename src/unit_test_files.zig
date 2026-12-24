@@ -64,10 +64,10 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
-    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
     _ = @import("core/agent/runtime/model_call_record.zig");
     _ = @import("core/agent/runtime/observation.zig");
@@ -75,6 +75,7 @@ test {
     _ = @import("core/agent/runtime/output_limit.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/prompt_context.zig");
+    _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/request_recovery.zig");
     _ = @import("core/agent/runtime/resend_strategy.zig");
