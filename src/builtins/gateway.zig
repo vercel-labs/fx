@@ -616,7 +616,7 @@ test "agent requests carry delivered rules in the tool result for every family, 
     }
 }
 
-test "agent requests to Qwen send the instructions as one system message" {
+test "agent requests to Qwen and Google models send the instructions as one system message" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -628,6 +628,7 @@ test "agent requests to Qwen send the instructions as one system message" {
     const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
     for ([_]struct { model: []const u8, systems: usize }{
         .{ .model = "alibaba/qwen3.8-max", .systems = 1 },
+        .{ .model = "google/gemini-4-neon", .systems = 1 },
         .{ .model = "zai/glm-5.3", .systems = 2 },
     }) |case| {
         const body = try buildAgentRequest(arena, .{
@@ -638,6 +639,7 @@ test "agent requests to Qwen send the instructions as one system message" {
             .provider_options = resolveGatewayProviderOptions(case.model, .auto, false),
         });
         try std.testing.expectEqual(case.systems, std.mem.count(u8, body, "{\"role\":\"system\""));
+        try std.testing.expectEqual(case.systems == 1, std.mem.find(u8, body, "stable base\\n\\nturn context") != null);
     }
 }
 

@@ -7211,6 +7211,103 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 
+  test(
+    "a user-started turn on a subagent screen skips the quiet relay and logs quiet_note_dropped",
+    async () => {
+      const command = "sh -c 'printf QUIET-USER-READY; exec sleep 60'";
+      const quietLimitMs = 400;
+      const toolResultFor = (body: string, callId: string): Record<string, unknown> | null => {
+        const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+        for (const message of parsed.prompt ?? []) {
+          if (!Array.isArray(message.content)) continue;
+          for (const part of message.content as Array<Record<string, unknown>>) {
+            if (part.type !== "tool-result" || part.toolCallId !== callId) continue;
+            const output = part.output as { value?: string } | string | undefined;
+            const raw = typeof output === "string" ? output : (output?.value ?? "");
+            return parseToolResultJson<Record<string, unknown>>(raw);
+          }
+        }
+        return null;
+      };
+      let childRunQuietMs = -1;
+      let childRunNotice = "";
+      let sawQuietRelay = false;
+      let sawUserReport = false;
+      let trace = "";
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          if (body.includes('"child_stop"')) return text("child_done", "QUIET_USER_CHILD_DONE");
+          if (body.includes('"child_run"')) {
+            const result = toolResultFor(body, "child_run");
+            childRunQuietMs = typeof result?.quiet_ms === "number" ? result.quiet_ms : -1;
+            childRunNotice = typeof result?.quiet_notice === "string" ? result.quiet_notice : "";
+            const sessionId = typeof result?.session_id === "string" ? result.session_id : "";
+            return toolCall("child_stop", "shell", { request: { action: "stop", session_id: sessionId } });
+          }
+          if (latestUserText(body).includes("QUIET_USER_START_CMD")) {
+            return fakeGatewaySse([
+              {
+                type: "tool-call",
+                toolCallId: "child_run",
+                toolName: "shell",
+                input: { request: { action: "run", command, profile: "clean", yield_time_ms: 1_200 } },
+              },
+              // Pair with a trailing run so the 10 s solo-run yield floor keeps the 1.2 s wait.
+              {
+                type: "tool-call",
+                toolCallId: "child_trail",
+                toolName: "shell",
+                input: { request: { action: "run", command: "true", profile: "clean" } },
+              },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          return text("child_init", "QUIET_USER_INIT_DONE");
+        }
+        const relays = userTexts(body).filter((entry) =>
+          entry.includes("Subagent message (untrusted agent output") && entry.includes("no output for")
+        );
+        if (relays.length > 0) sawQuietRelay = true;
+        if (body.includes("QUIET_USER_CHILD_DONE")) {
+          sawUserReport = body.includes('\\"started_by\\":\\"user\\"') || body.includes('"started_by":"user"');
+          return text("main_done", "QUIET_USER_MAIN_DONE");
+        }
+        if (relays.length > 0) return text("main_relay", "QUIET_USER_MAIN_SAW_RELAY");
+        if (body.includes("QUIET_USER_INIT_DONE")) return text("main_init", "QUIET_USER_MAIN_INIT");
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "worker", message: "QUIET_USER_INIT", report: "every_turn" },
+          });
+        }
+        return text("main_wait", "QUIET_USER_MAIN_WAIT");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("QUIET_USER_MAIN_INIT") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await showAgent(session, "worker");
+        await session.waitForPane((pane) => pane.includes("QUIET_USER_INIT_DONE"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("QUIET_USER_START_CMD please");
+        await session.waitForText("QUIET_USER_CHILD_DONE", 30_000);
+        await showAgent(session, "main");
+        await session.waitForText("QUIET_USER_MAIN_DONE", 30_000);
+        trace = traceText();
+      }, () => {}, false, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_SHELL_QUIET_NOTICE_MS: String(quietLimitMs),
+        FX_TRACE_SCOPES: "input,mailbox,shell",
+      });
+      const quietTrace = trace.split("\n").filter((line) => /quiet/.test(line)).join("\n");
+      expect(childRunQuietMs, quietTrace).toBeGreaterThanOrEqual(quietLimitMs);
+      expect(childRunNotice, quietTrace).toContain("still working or has hung");
+      expect(sawUserReport, quietTrace).toBe(true);
+      expect(sawQuietRelay, quietTrace).toBe(false);
+      expect(trace, quietTrace).toContain("event=quiet_crossing");
+      expect(trace, quietTrace).not.toContain("event=quiet_note_posted");
+      expect(trace, quietTrace).toContain("event=quiet_note_dropped");
+    },
+    TIMEOUT,
+  );
+
   for (const prompt of ["approval", "out_of_credits"] as const) {
     test(
       `a report for main starts its next turn while a subagent's ${prompt} stays open`,
