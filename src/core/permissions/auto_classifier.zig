@@ -150,6 +150,7 @@ const CommandAction = struct {
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     monitor_until: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
 };
 
 const FileMutationAction = struct {
@@ -1968,6 +1969,7 @@ const copied_field_labels = [_][]const u8{
     "shell",
     "every",
     "stop_conditions",
+    "git_config_warning",
 };
 const prior_result_label_prefix = "prior_tool_result[";
 const review_row_label_prefix = "review[";
@@ -2428,6 +2430,9 @@ fn serializeEvidence(
                 .{ command.background, @tagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
+            if (command.git_config_warning) |warning| {
+                try writeBoundedField(&out.writer, alloc, "git_config_warning", warning, max_action_field_bytes, &action_complete);
+            }
             if (command.monitor_kind != .none) {
                 try out.writer.print("monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
                 if (command.monitor_every) |every| {

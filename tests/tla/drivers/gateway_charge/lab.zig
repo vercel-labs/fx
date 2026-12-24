@@ -121,7 +121,7 @@ const Lab = struct {
         defer text.deinit(std.heap.page_allocator);
         var reader = std.Io.Reader.fixed(try self.stream(index, second));
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const completion = try client.consumeGatewaySseStream(self.a(), &reader, &text, Sink.chunk, null, null, null, null, &cancel_flag, null, .{}, null, null);
+        const completion = try client.consumeGatewaySseStream(self.a(), &reader, &text, Sink.chunk, null, null, null, null, null, &cancel_flag, null, .{}, null, null, .{});
         self.requests[index].completion = completion;
         self.requests[index].reply_whole = std.mem.eql(u8, text.items, reply_text) and
             std.mem.eql(u8, completion.content orelse "", reply_text);

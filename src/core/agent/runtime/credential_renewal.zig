@@ -65,11 +65,28 @@ pub fn loadBeforeRequest(
     mode: CredentialRefreshMode,
     trace_ctx: TraceContext,
     no_active_google_account: *bool,
+    old_fx_login_changed: *bool,
 ) Allocator.Error!?RefreshedGatewayCredential {
     var detail: ?[]const u8 = null;
     const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail);
     no_active_google_account.* = detail != null and detail.?.ptr == credentials.no_active_google_account_message.ptr;
+    old_fx_login_changed.* = detail != null and detail.?.ptr == credentials.older_fx_changed_login_message.ptr;
     return loaded;
+}
+
+/// Checks an unlearned old login refused with `error.OldFxLoginChanged`
+/// against `turn_token` during a model pick (`AgentRuntimeDeps.prove_changed_fx_login`).
+pub fn proveChangedFxLogin(
+    deps: *const AgentRuntimeDeps,
+    alloc: Allocator,
+    turn_token: []const u8,
+    trace_ctx: TraceContext,
+) ?runtime_deps.ChangedFxLoginProof {
+    const prove = deps.prove_changed_fx_login orelse return null;
+    return prove(deps.ctx, alloc, turn_token) catch |err| {
+        debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={s}", .{@errorName(err)});
+        return .unproven;
+    };
 }
 
 /// What a model pick may do with `new_token` in place of `turn_token`
