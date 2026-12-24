@@ -21,6 +21,7 @@ const runtime_deps = @import("deps.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
+const imitated_turn = @import("imitated_turn.zig");
 const response_language = @import("response_language.zig");
 
 const Allocator = std.mem.Allocator;
@@ -208,6 +209,8 @@ pub const StreamChunkContext = struct {
     file_links: assistant_presentation.FileTargets = .{},
     markdown: assistant_presentation.MarkdownProcessor = .{},
     raw_text: std.ArrayList(u8) = .empty,
+    /// Ends the reply where the model starts to write the next message itself.
+    own_reply: imitated_turn.Filter = .{},
     /// Every streamed byte counts as progress for the stall detector: text,
     /// reasoning, and tool-input chunks alike. A turn composing one large
     /// tool call must not read as zero progress.
@@ -322,6 +325,7 @@ pub const StreamChunkContext = struct {
     }
 
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
+        self.own_reply = .{};
         if (self.response_language_staging()) {
             self.drop_staged_response_language_candidate();
         }
@@ -469,6 +473,7 @@ pub const StreamChunkContext = struct {
 
 pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    if (chunk.len == 0) return stream_ctx.own_reply.partEnded();
     stream_ctx.markModelOutput();
     stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .generating);
@@ -477,11 +482,31 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
             debug_trace.logf("agent", "token progress publication failed source=content err={s}", .{@errorName(err)});
         };
     }
-    streamAssistantChunk(stream_ctx, chunk) catch {};
+    stream_ctx.own_reply.push(chunk, OwnTextSink{ .stream_ctx = stream_ctx });
     if (stream_ctx.flush_assistant_stream_per_content_chunk) {
         flushAssistantStream(stream_ctx) catch {};
     }
 }
+
+/// Streams the text still held as a possible imitated message: the reply
+/// ended, so the text is the model's own.
+pub fn finishStreamContent(stream_ctx: *StreamChunkContext) void {
+    stream_ctx.own_reply.finish(OwnTextSink{ .stream_ctx = stream_ctx });
+}
+
+/// Shows the line the text left open before a tool call's row.
+pub fn onStreamToolEvent(stream_ctx: *StreamChunkContext) void {
+    stream_ctx.own_reply.toolStarted(OwnTextSink{ .stream_ctx = stream_ctx });
+}
+
+const OwnTextSink = struct {
+    stream_ctx: *StreamChunkContext,
+
+    pub fn write(self: OwnTextSink, text: []const u8) void {
+        // A chunk that cannot be shown is dropped; the finished reply still has it.
+        streamAssistantChunk(self.stream_ctx, text) catch {};
+    }
+};
 
 pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
