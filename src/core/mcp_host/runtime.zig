@@ -312,9 +312,10 @@ pub const Logout = struct {
 const KnownTools = union(enum) {
     /// fx holds no list for the server.
     none,
-    /// The server needs a login, so the list fx holds may be one a login it
-    /// no longer has could see.
-    needs_login,
+    /// The list fx holds may name tools only a login the server no longer
+    /// has could see: it needs a login, or the login that read the list
+    /// ended since (`Runtime.Flags.ended_login_list`).
+    ended_login,
     /// The names in the list fx holds, but none fx leaves out of the catalog
     /// (`dropped_tools.read`).
     names: []const []const u8,
@@ -800,6 +801,11 @@ pub const Runtime = struct {
         /// on disk, or the one the server held when its login ended, whose names went with that login
         /// (`forgetToolNames`). A login changes no list, so `setLoginFlags` keeps it.
         names_settled: ?u64 = null,
+        /// The `fingerprint` of the list fx held when the login that read it ended: a logout here or in another
+        /// fx, or a refusal. That list may name tools the next login, maybe of another account, can't see, so the
+        /// toolbox menu leaves it out (`holdsEndedLoginList`). A list that differs, or the one a new login's check
+        /// reads, came since.
+        ended_login_list: ?u64 = null,
         /// What the attempts since fx loaded the server's config did. A reload keeps it only for a server whose
         /// config did not change, so an added or changed server starts over.
         attempts: Attempts = .{},
@@ -1789,9 +1795,10 @@ pub const Runtime = struct {
                 if (r.resolved.servers[i].held != null) return r.finish(req, .{ .known = .none });
                 // A sign-out or a lost login keeps the list it read, as the
                 // status keeps its count but says `needs login` instead.
-                if (r.flags[i].needs_login) return r.finish(req, .{ .known = .needs_login });
+                if (r.flags[i].needs_login) return r.finish(req, .{ .known = .ended_login });
                 const status = r.statusOf(i) orelse return r.finish(req, .{ .known = .none });
                 if (!status.tools_known) return r.finish(req, .{ .known = .none });
+                if (r.holdsEndedLoginList(i)) return r.finish(req, .{ .known = .ended_login });
                 r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
             },
             .need => |name| {
@@ -2008,6 +2015,7 @@ pub const Runtime = struct {
                     r.signInEnded(.{ .sign_in_failed = .{ .server = s.name, .reason = "signed out before the server answered" } }, .{ .host = .signed_out });
                 }
                 r.setLoginFlags(i, .{});
+                r.markEndedLoginList(i);
                 // A program that exits next would lose a revocation still on
                 // its way, so the logout ends when it's answered. Until then,
                 // whether it worked isn't known.
@@ -2413,7 +2421,11 @@ pub const Runtime = struct {
                 // The request that checks a new login: what the server says to
                 // the new tokens ends the sign-in. A refusal comes as `auth_required`.
                 if (r.confirmingLogin(i)) {
-                    if (t.ok) try r.concludeSignIn(i, .accepted) else if (!t.needs_auth) try r.checkFailed(i);
+                    if (t.ok) {
+                        // The list the new login's check read is its own.
+                        r.flags[i].ended_login_list = null;
+                        try r.concludeSignIn(i, .accepted);
+                    } else if (!t.needs_auth) try r.checkFailed(i);
                 }
             },
             .failed => |why| if (r.confirmingLogin(i)) switch (why) {
@@ -2459,7 +2471,10 @@ pub const Runtime = struct {
                 r.flags[i].needs_login = true;
                 // Only a step-up keeps the login working for what it had;
                 // otherwise the saved one, if any, doesn't sign anything in.
-                if (!required.step_up) r.flags[i].signed_in = false;
+                if (!required.step_up) {
+                    r.flags[i].signed_in = false;
+                    r.markEndedLoginList(i);
+                }
                 // A login that dropped takes the names of its tools with it, as a logout does.
                 if (!required.step_up and seen.kind.dropped()) r.forgetToolNames(i);
                 // A 401 to a request that carried no login says nothing new: the reason this process
@@ -3632,19 +3647,28 @@ pub const Runtime = struct {
     }
 
     /// The names of the tools `copyTools` would copy, without their
-    /// definitions, into `alloc`. `copyTools` traces the ones left out.
+    /// definitions. `alloc` owns the slice and each name. `copyTools` traces
+    /// the ones left out.
     fn copyToolNames(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]const []const u8 {
         const list = r.toolListOf(name) catch return &.{};
         var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |tool_name| alloc.free(tool_name);
+            out.deinit(alloc);
+        }
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
         for (0..list.len()) |k| {
             const tool = list.get(k);
             _ = scratch.reset(.retain_capacity);
             if (try dropped_tools.read(scratch.allocator(), tool.raw) == .left_out) continue;
-            try out.append(alloc, try alloc.dupe(u8, tool.name));
+            const tool_name = try alloc.dupe(u8, tool.name);
+            out.append(alloc, tool_name) catch |err| {
+                alloc.free(tool_name);
+                return err;
+            };
         }
-        return out.items;
+        return out.toOwnedSlice(alloc);
     }
 
     /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
@@ -3774,6 +3798,7 @@ pub const Runtime = struct {
         r.forgetToolNames(i);
         const was_working = !r.flags[i].login.kind.dropped();
         r.setLoginFlags(i, flagsAfterLoginGone(record));
+        r.markEndedLoginList(i);
         if (record) |gone| r.sayDropReason(i, gone.reason());
         const now = r.flags[i].login.view();
         if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
@@ -3781,12 +3806,32 @@ pub const Runtime = struct {
 
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
     /// connect attempts since fx loaded its config did, so `attempts` stays: one that keeps failing keeps its
-    /// note. Nor does it change the list the server holds, so `names_settled` stays.
+    /// note. Nor does it change the list the server holds, so `names_settled` and `ended_login_list` stay.
     fn setLoginFlags(r: *Runtime, i: usize, fresh: Flags) void {
         var flags = fresh;
         flags.attempts = r.flags[i].attempts;
         flags.names_settled = r.flags[i].names_settled;
+        flags.ended_login_list = r.flags[i].ended_login_list;
         r.flags[i] = flags;
+    }
+
+    /// The login that read the list server `i` holds ended: fx keeps the list, as the status keeps its count, and
+    /// marks it (`Flags.ended_login_list`).
+    fn markEndedLoginList(r: *Runtime, i: usize) void {
+        const status = r.statusOf(i) orelse return;
+        if (!status.tools_known) return;
+        const list = r.toolListOf(r.resolved.servers[i].name) catch return;
+        r.flags[i].ended_login_list = list.fingerprint();
+    }
+
+    /// Whether the list server `i` holds is the one a login that has since ended read (`Flags.ended_login_list`).
+    /// A list that differs came since, and the mark goes.
+    fn holdsEndedLoginList(r: *Runtime, i: usize) bool {
+        const ended = r.flags[i].ended_login_list orelse return false;
+        const list = r.toolListOf(r.resolved.servers[i].name) catch return true;
+        if (list.fingerprint() == ended) return true;
+        r.flags[i].ended_login_list = null;
+        return false;
     }
 
     /// Server `i` signed in with the tokens the engine holds: its flags say so first, and then the
@@ -5736,7 +5781,71 @@ test "knownTools names no tools of a server that needs a login, whatever list an
     // (`Runtime.signOutAfterLoginGone`); the owner reads it at the next request.
     r.flags[0].needs_login = true;
     try testing.expect((try r.statuses(a))[0].tools_known);
-    try testing.expect(try r.knownTools(a, "fake") == .needs_login);
+    try testing.expect(try r.knownTools(a, "fake") == .ended_login);
+}
+
+test "a list whose login ended names no tools, until a list that differs comes" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = (try r.tools(a, "fake", null)).tools;
+    try ownerFlushed(&r, a);
+    // What `logout` does to the list once the owner is idle: it stays, and is marked.
+    r.markEndedLoginList(0);
+    try testing.expect(r.flags[0].ended_login_list != null);
+    try testing.expect(try r.knownTools(a, "fake") == .ended_login);
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    // A sign-in or a sign-out keeps the mark: neither changes the list.
+    r.setLoginFlags(0, .{ .signed_in = true });
+    try testing.expect(try r.knownTools(a, "fake") == .ended_login);
+
+    // A list that differs came since: it is named again, and the mark goes.
+    r.flags[0].ended_login_list.? +%= 1;
+    try testing.expectEqualStrings("echo", (try r.knownTools(a, "fake")).names[0]);
+    try testing.expect(r.flags[0].ended_login_list == null);
+}
+
+/// Returns once the owner finished the requests before this one and the flushes after them, which keep tool names
+/// on disk (`keepToolNames`).
+fn ownerFlushed(r: *Runtime, a: Allocator) !void {
+    _ = try r.knownTools(a, "nobody");
+}
+
+test "the tool names knownTools copies are owned by an allocator that is no arena, and a copy that runs out of memory leaks none" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    _ = (try r.tools(arena.allocator(), "fake", null)).tools;
+
+    // The owner is idle once the list came, so the test reads it as the owner would.
+    const names = try r.copyToolNames(testing.allocator, "fake");
+    defer freeToolNames(testing.allocator, names);
+    try testing.expectEqual(@as(usize, 1), names.len);
+    try testing.expectEqualStrings("echo", names[0]);
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, copyAndFreeToolNames, .{&r});
+}
+
+fn copyAndFreeToolNames(alloc: Allocator, r: *Runtime) !void {
+    freeToolNames(alloc, try r.copyToolNames(alloc, "fake"));
+}
+
+fn freeToolNames(alloc: Allocator, names: []const []const u8) void {
+    for (names) |name| alloc.free(name);
+    alloc.free(names);
 }
 
 test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {

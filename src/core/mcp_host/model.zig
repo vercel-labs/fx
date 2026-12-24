@@ -609,13 +609,15 @@ pub const Catalog = struct {
     }
 
     /// The tool names the toolbox menu shows for each of `servers`: the tools
-    /// of a list the catalog or the runtime already holds, else the names kept
-    /// from the server's last list (`saved_tool_names.zig`), but none a rule
-    /// hides, as toolbox search hides it. It only reads: it never starts a
-    /// server, waits on one, or changes the lists the catalog keeps for
-    /// calls. A server with no list held or kept, or one that needs a login,
-    /// is left out, so the menu names it alone, as it names every server when
-    /// the lists can't be read. The result lives in `arena`.
+    /// of the list the runtime holds, read from the catalog's copy while it
+    /// is current, else the names kept from the server's last list
+    /// (`saved_tool_names.zig`), but none a rule hides, as toolbox search
+    /// hides it. It only reads: it never starts a server, waits on one, or
+    /// changes the lists the catalog keeps for calls. A server with no list
+    /// held or kept, or one whose list a login it no longer has read
+    /// (`KnownTools.ended_login`), is left out, so the menu names it alone,
+    /// as it names every server when the lists can't be read. The result
+    /// lives in `arena`.
     pub fn menuTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) []const toolbox.ServerTools {
         return c.heldTools(arena, servers, permission_rules) catch |err| {
             debug_trace.logf("toolbox", "MCP tool names left out of the menu err={s}", .{@errorName(err)});
@@ -636,10 +638,11 @@ pub const Catalog = struct {
     fn heldTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) ![]const toolbox.ServerTools {
         var out: collections.List(toolbox.ServerTools) = .empty;
         for (servers) |name| {
-            const tools = (try c.catalogToolNames(arena, name, permission_rules)) orelse switch (try c.runtime.knownTools(arena, name)) {
+            // The runtime says first whether its list may be shown: the catalog's copy is of the same list.
+            const tools = switch (try c.runtime.knownTools(arena, name)) {
                 // What it listed before may be more than a new login can see.
-                .needs_login => continue,
-                .names => |names| try c.namesRulesKeep(arena, name, names, permission_rules),
+                .ended_login => continue,
+                .names => |names| (try c.catalogToolNames(arena, name, permission_rules)) orelse try c.namesRulesKeep(arena, name, names, permission_rules),
                 .none => (try c.savedToolNames(arena, name, permission_rules)) orelse continue,
             };
             if (tools.len == 0) continue;
@@ -649,13 +652,14 @@ pub const Catalog = struct {
     }
 
     /// The names in server `name`'s catalog list, when the catalog has loaded
-    /// one; null otherwise.
+    /// one its server hasn't changed since (`upToDate`); null otherwise.
     fn catalogToolNames(c: *Catalog, arena: Allocator, name: []const u8, permission_rules: types.PermissionRuleSet) !?[]const []const u8 {
+        const epoch = c.runtime.toolsEpoch(name);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         const i = c.indexLocked(name) orelse return null;
         const l = c.lists[i];
-        if (l.state != .loaded) return null;
+        if (l.state != .loaded or l.epoch != epoch) return null;
         var names: collections.List([]const u8) = .empty;
         for (l.tools) |*tool| {
             if (try tool_search.rulesHide(arena, permission_rules, name, tool)) continue;
@@ -1745,6 +1749,87 @@ test "the menu names no tools of a server that needs a login, neither the runtim
     // (`Runtime.signOutAfterLoginGone`); the owner reads the flag at the next request.
     r.flags[0].needs_login = true;
     try testing.expectEqual(@as(usize, 0), c.menuTools(a, &.{"fake"}, .{}).len);
+}
+
+test "the menu names none of a list the catalog loaded once its server needs a login" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    // A search loads fake's list into the catalog, as an open or a run does.
+    const query = try lexical_relevance.prepare("echo");
+    _ = try c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake" }, .{}, .{}, .unrestricted, null);
+    try testing.expect((try c.snapshotToolNames(a)).len != 0);
+    try testing.expectEqual(@as(usize, 1), c.menuTools(a, &.{"fake"}, .{}).len);
+    // The login that read the list is gone (`Runtime.onServer` `auth_required`); the catalog's list stays loaded.
+    r.flags[0].needs_login = true;
+    try testing.expectEqual(@as(usize, 0), c.menuTools(a, &.{"fake"}, .{}).len);
+}
+
+/// A 2025 server in sh whose first tool list names `before`. A call says the tools changed before it answers, and every
+/// later list names `after`.
+const changing_server_script =
+    \\#!/bin/sh
+    \\n=0
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/list"'*)
+    \\      n=$((n + 1))
+    \\      if [ "$n" = 1 ]; then tool=before; else tool=after; fi
+    \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","description":"A tool","inputSchema":{"type":"object"}}]}}\n' "$id" "$tool" ;;
+    \\    *'"method":"tools/call"'*)
+    \\      printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
+    \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\n' "$id" ;;
+    \\  esac
+    \\done
+    \\
+;
+
+test "the menu names the tools of the list a server changed to, not the older list the catalog loaded" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "server", .data = changing_server_script, .flags = .{ .permissions = .executable_file } });
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    const query = try lexical_relevance.prepare("before");
+    _ = try c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake" }, .{}, .{}, .unrestricted, null);
+    const loaded = try c.snapshotToolNames(a);
+    try testing.expectEqual(@as(usize, 1), loaded.len);
+    try testing.expectEqualStrings("mcp_fake_before", loaded[0]);
+    // The server says its tools changed before the call's answer, so the change is read once the call ends.
+    const epoch = r.toolsEpoch("fake");
+    _ = try r.call(a, "fake", "before", "{}", null, null);
+    try testing.expect(r.toolsEpoch("fake") != epoch);
+    // The runtime lists again and holds the new list; the catalog's stays as it loaded it.
+    const listed = (try r.tools(a, "fake", null)).tools;
+    try testing.expectEqualStrings("after", listed[0].name);
+    const shown = c.menuTools(a, &.{"fake"}, .{});
+    try testing.expectEqual(@as(usize, 1), shown.len);
+    try testing.expectEqual(@as(usize, 1), shown[0].tools.len);
+    try testing.expectEqualStrings("after", shown[0].tools[0]);
 }
 
 test "the next launch's menu names the tools a server listed before, and starts no server for them" {
