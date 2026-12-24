@@ -18811,14 +18811,19 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
         for ([_][]const u8{ "git commit -m hi", "git status" }) |command| {
             const before = fake.calls;
             const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-            const outcome = try requestPermissionOutcome(input, arena, .{ .id = "refusal", .name = "shell", .arguments_json = args }, .auto, &.{});
-            if (expected_block) {
+            const call: ToolCall = .{ .id = "refusal", .name = "shell", .arguments_json = args };
+            const outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+            const must_hold = expected_block or std.mem.eql(u8, command, "git status");
+            if (must_hold) {
                 try std.testing.expectEqualStrings(unsafe_git_hold_output, outcome.tool_failure orelse return error.TestExpectedHold);
                 try std.testing.expectEqual(before, fake.calls);
             } else {
                 try std.testing.expect(outcome.tool_failure == null);
                 try std.testing.expectEqual(before + 1, fake.calls);
             }
+            const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+            try std.testing.expect(asked.tool_failure == null);
+            try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
         }
     }
 }

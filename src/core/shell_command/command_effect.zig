@@ -1511,7 +1511,7 @@ fn planGit(
         return .{ .approval_required = .command_owned_input };
     const ready = switch (try git.get(alloc)) {
         .ready => |ready| ready,
-        .refused => |reason| return .{ .approval_required = if (isRepoUnsafeRefusal(reason)) .unsafe_git else .command_owned_input },
+        .refused => return .{ .approval_required = .unsafe_git },
     };
     return switch (subcommand) {
         .status => planGitStatus(alloc, ready, words[2..]),
@@ -3608,7 +3608,7 @@ test "harden auto git routing: isRepoUnsafeRefusal classifies every safe_git.Ref
         const source: GitSource = .{ .fixed = .{ .refused = reason } };
         var status_adm = try planWithGit(alloc, "git status", "/ws", false, .linux, source, &checked);
         defer status_adm.deinit(alloc);
-        try std.testing.expectEqual(if (expected_unsafe) ApprovalReason.unsafe_git else ApprovalReason.command_owned_input, status_adm.approval_required);
+        try std.testing.expectEqual(ApprovalReason.unsafe_git, status_adm.approval_required);
         try std.testing.expectEqual(!expected_unsafe, checked);
 
         var commit_adm = try planWithGit(alloc, "git commit -m hi", "/ws", false, .linux, source, &checked);
