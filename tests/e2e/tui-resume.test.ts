@@ -1900,22 +1900,38 @@ test.skipIf(!tmuxAvailable())(
 async function expectAltExitToPreserveNormalViewport(tapePath: string, after = -1): Promise<void> {
   const enterAlternate = Buffer.from("\x1b[?1049h");
   const leaveAlternate = Buffer.from("\x1b[?1049l");
+  const synchronizedBegin = Buffer.from("\x1b[?2026h");
   const synchronizedEnd = Buffer.from("\x1b[?2026l");
+  // The first frame after the leave: the update the leave sits in, or else
+  // the first one that begins after it. Its end must come before the next
+  // update begins, so a frame that never ends takes no later frame's end
+  // (FXC-4429). `end` is -1 until the frame ends; `cut` says that another
+  // update began first.
+  const firstFrame = (bytes: Buffer, leave: number) => {
+    const afterLeave = leave + leaveAlternate.length;
+    const inside = bytes.lastIndexOf(synchronizedBegin, leave) > bytes.lastIndexOf(synchronizedEnd, leave);
+    const start = inside ? afterLeave : bytes.indexOf(synchronizedBegin, afterLeave);
+    if (start < 0) return { end: -1, cut: false };
+    const from = inside ? start : start + synchronizedBegin.length;
+    const end = bytes.indexOf(synchronizedEnd, from);
+    const next = bytes.indexOf(synchronizedBegin, from);
+    if (next >= 0 && (end < 0 || next < end)) return { end: -1, cut: true };
+    return { end, cut: false };
+  };
   // fx's writes, joined, without the tape's frame headers between them, so a
   // marker that two writes split reads whole.
   const tape = await writtenBytesHolding(tapePath, "leave of the alternate screen and the frame after it", (bytes) => {
     const leave = bytes.lastIndexOf(leaveAlternate);
-    return leave > Math.max(after, bytes.lastIndexOf(enterAlternate)) &&
-      bytes.indexOf(synchronizedEnd, leave + leaveAlternate.length) >= 0;
+    if (leave <= Math.max(after, bytes.lastIndexOf(enterAlternate))) return false;
+    const frame = firstFrame(bytes, leave);
+    return frame.end >= 0 || frame.cut;
   }, TIMEOUT);
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
+  const frame = firstFrame(tape, leaveOffset);
+  expect({ firstFrameEnds: frame.end >= 0 }).toEqual({ firstFrameEnds: true });
 
-  const bytesAfterExit = tape.subarray(leaveOffset + leaveAlternate.length);
-  const firstFrameEnd = bytesAfterExit.indexOf(synchronizedEnd);
-  const firstNormalFrame = firstFrameEnd >= 0
-    ? bytesAfterExit.subarray(0, firstFrameEnd + synchronizedEnd.length)
-    : bytesAfterExit;
+  const firstNormalFrame = tape.subarray(leaveOffset + leaveAlternate.length, frame.end + synchronizedEnd.length);
   expect(firstNormalFrame.includes(Buffer.from("\x1b[1;1H\x1b[2K"))).toBe(false);
 }
 
@@ -1933,6 +1949,20 @@ test("the normal viewport check after the alternate screen reads markers that tw
     const clearsFirstRow = join(dir, "clears-first-row.fxtape");
     writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
     await expect(expectAltExitToPreserveNormalViewport(clearsFirstRow)).rejects.toThrow();
+    // A first frame that never ends before the next one begins takes no later
+    // frame's end (FXC-4429), whether the leave opens it or sits inside it.
+    for (const [name, payload] of [
+      ["unclosed-after-leave", "\x1b[?1049l\x1b[?2026h\x1b[?25lfirst\x1b[?2026h\x1b[?25lsecond\x1b[?2026l"],
+      ["unclosed-around-leave", "\x1b[?2026h\x1b[?25l\x1b[?1049lfirst\x1b[?2026h\x1b[?25lsecond\x1b[?2026l"],
+    ]) {
+      const tapePath = join(dir, `${name}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload }]));
+      await expect(expectAltExitToPreserveNormalViewport(tapePath)).rejects.toThrow();
+    }
+    // The leave inside an update that ends before the next one is a closed frame.
+    const aroundLeave = join(dir, "closed-around-leave.fxtape");
+    writeFileSync(aroundLeave, tapeBytes([{ kind: 1, payload: "\x1b[?2026h\x1b[?25l\x1b[?1049lrows\x1b[?2026l\x1b[?2026h\x1b[1;1H\x1b[2Kmore\x1b[?2026l" }]));
+    await expectAltExitToPreserveNormalViewport(aroundLeave);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
