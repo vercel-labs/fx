@@ -26,6 +26,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.pipeline import (
     LLVM_FUNCTION_NAME,
+    TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
     find_llvm_function_at,
     parse_llvm_function_name,
 )
@@ -1031,6 +1032,7 @@ def _dump_profile_text(
             str(toolchain.llvm_profdata),
             "merge",
             "-text",
+            TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
             str(profile),
             "-o",
             str(destination),
@@ -1308,6 +1310,7 @@ def create_mapped_benchmark_profile(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 str(output_text),
                 "-o",
                 str(temporary),
@@ -1347,6 +1350,7 @@ def merge_profile_supplement(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 str(production_profile),
                 str(supplement_text),
                 "-o",

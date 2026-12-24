@@ -11,6 +11,7 @@ from unittest import mock
 
 from scripts.pgso import profile_supplement
 from scripts.pgso.model import PgsoError
+from scripts.pgso.pipeline import TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG
 from scripts.pgso.profile_supplement import (
     PROFILE_SUMMARY_CUTOFF_COLD,
     SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER,
@@ -576,6 +577,28 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 f"merged production profile is missing: {temporary}",
             )
         self.assertEqual("production", production.read_text(encoding="utf-8"))
+
+    def test_merge_profile_supplement_preserves_temporal_reservoir_size(self) -> None:
+        production = self.root / "production.profdata"
+        supplement = self.root / "supplement.txt"
+        production.write_text("production", encoding="utf-8")
+        supplement.write_text("supplement", encoding="utf-8")
+        seen_argvs: list[tuple[str, ...]] = []
+
+        def fake_run(argv, **_kwargs):
+            seen_argvs.append(tuple(str(a) for a in argv))
+            out = pathlib.Path(argv[argv.index("-o") + 1])
+            out.write_bytes(b"merged")
+
+        with mock.patch.object(profile_supplement, "run_checked", side_effect=fake_run):
+            profile_supplement.merge_profile_supplement(
+                self.toolchain,
+                production_profile=production,
+                supplement_text=supplement,
+                log_path=self.root / "merge.json",
+            )
+        self.assertEqual(1, len(seen_argvs))
+        self.assertIn(TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, seen_argvs[0])
 
     # The `finally` removals must not raise a raw PermissionError in place
     # of the error in flight, such as the mapped profile that cannot be

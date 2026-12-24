@@ -130,6 +130,13 @@ GENERATION_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>",
 )
 
+# Keep up to 1000 temporal profile traces when merging (LLVM's default is 100)
+# so larger training corpora do not discard most startup-order traces.
+TEMPORAL_PROFILE_TRACE_RESERVOIR_SIZE = 1000
+TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG = (
+    f"--temporal-profile-trace-reservoir-size={TEMPORAL_PROFILE_TRACE_RESERVOIR_SIZE}"
+)
+
 # Apply the profile to the whole program before outlining, so the outliner
 # sees the accepted whole-program optimization and profile metadata.
 USE_FLAGS = (
@@ -1467,6 +1474,7 @@ def _merge_profiles(
             (
                 str(toolchain.llvm_profdata),
                 "merge",
+                TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG,
                 "-o",
                 str(temporary),
                 *(str(path) for path in inputs),
@@ -1712,7 +1720,7 @@ def exempt_cold_startup_functions(
     exempt = (startup & cold) - benchmark_functions
 
     text_profile = paths.logs / "production.proftext"
-    profdata("merge", "--text", str(paths.merged_profile), "-o", str(text_profile),
+    profdata("merge", "--text", TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, str(paths.merged_profile), "-o", str(text_profile),
              log_name="production-to-text.json")
     filtered, removed = remove_profile_records(read_text(text_profile, "production text profile"), exempt)
     if removed != exempt:
