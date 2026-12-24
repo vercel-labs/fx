@@ -6317,8 +6317,16 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           expect(await pty.waitForQuietOutput(200, TIMEOUT)).toBe(true);
           expect(gateway.requests).toHaveLength(1);
 
-          // Normal keys still work on the question prompt: Enter selects choice 1 ("Inspect repo state").
+          // Fragmented DA1/DECRPM replies held across 200 ms gaps on a focused
+          // decision surface could have absorbed a user key before completing,
+          // so bare Enter is blocked until explicit trusted arrow navigation.
           pty.write("\r");
+          await waitForTraceLine(tracePath, "question_answer_blocked reason=dropped_input_before_enter", "blocked Enter after fragmented DA1");
+          expect(gateway.requests).toHaveLength(1);
+          expect(pty.output()).toContain("Input ignored while settling. Press an arrow key to continue.");
+
+          // Trusted arrow navigation clears the guard so Enter selects choice 1 ("Inspect repo state").
+          pty.write("\x1b[B\x1b[A\r");
           expect(
             await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
           ).toBe(true);
@@ -7012,6 +7020,231 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       } finally {
         await pty.dispose();
         issuerServer.stop(true);
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "stalled expected OSC 11 reply on rendered approval latches dropped-input guard so Deny plus Enter never approves",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "osc11-deny-enter-trace.log");
+      const gateway = startFakeGateway([
+        outerCommandCall(),
+        outerText("osc11 deny enter handled"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty-osc11-deny");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        // Answer launch CPR and DA1, leaving the launch OSC 11 query unanswered.
+        expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+        pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+        // Open a rendered command approval and clear its decision/CPR fence.
+        pty.write("Run the generic approval fixture.\r");
+        expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+        pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+        await waitForInputTrace(tracePath, "decision_fence_cleared");
+
+        // Stall an expected OSC 11 reply across the rendered approval, then press '3' (Deny) + Enter.
+        pty.write("\x1b]11;rgb:1234");
+        await waitForInputTrace(tracePath, "latched decision_dropped_input_guard source=theme_monitor_osc11");
+        pty.write("3\r");
+        await waitForInputTrace(tracePath, "reason=dropped_input_before_enter");
+
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+        expect(pty.output()).toContain("Input ignored while settling. Press an arrow key to continue.");
+
+        // Finish OSC 11 with ST, then use explicit trusted arrows + Enter to deny cleanly.
+        pty.write("\x1b\\");
+        pty.write("\x1b[B\x1b[B\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes("osc11 deny enter handled"), TIMEOUT),
+        ).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+        pty.write("\x03/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "expired OSC 11 post-cap tail transfers to fail-closed orphan discard so late RGB digits cannot approve",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "osc11-tail-expiry-trace.log");
+      const gateway = startFakeGateway([
+        outerCommandCall(),
+        outerText("osc11 tail expiry handled"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty-osc11-tail");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+        pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+        pty.write("Run the generic approval fixture.\r");
+        expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+        pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+        await waitForInputTrace(tracePath, "decision_fence_cleared");
+
+        // Stall an expected OSC 11 reply across both the 15 s cap and the 10 s post-cap tail window.
+        pty.write("\x1b]11;rgb:1234");
+        await waitForInputTrace(tracePath, "theme osc11 candidate dropped bytes=", 25_000);
+        await waitForInputTrace(tracePath, "theme osc11 tail discard expired reason=tail_window_timeout", 20_000);
+
+        // A late RGB digit '2' (Always) after tail expiry must stay absorbed in orphan discard, never approve.
+        pty.write("2");
+        expect(
+          await pty.waitForOutput(
+            (out) =>
+              out.includes("Ignoring terminal data. Press an arrow key to continue.") ||
+              out.includes("Input ignored while settling. Press an arrow key to continue."),
+            TIMEOUT,
+          ),
+        ).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+        // Finish with ST, then use trusted arrows + Enter to deny cleanly.
+        pty.write("\x1b\\");
+        pty.write("\x1b[B\x1b[B\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes("osc11 tail expiry handled"), TIMEOUT),
+        ).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+        pty.write("\x03/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "runtime OSC 11 and DA1 split across prompt submit and approval open leaks nothing and allows first-try approval",
+    async () => {
+      const fullReply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+      for (const chunkSize of [4, 3]) {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, `runtime-split-k${chunkSize}.log`);
+        const gateway = startFakeGateway([
+          outerCommandCall(),
+          outerText(`runtime split k${chunkSize} handled`),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, `pty-runtime-split-k${chunkSize}`);
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 120,
+          rows: 36,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway),
+          }),
+        });
+        try {
+          expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+          pty.write("\x1b[1;1R\x1b[1;2R\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c");
+          expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+          // Trigger a runtime ?997 light notification and answer its pre-query fence.
+          pty.write("\x1b[?997;2n");
+          await waitForInputTrace(tracePath, "theme_query_requested kind=response_fence");
+          pty.write("\x1b[?62;22c");
+          await waitForInputTrace(tracePath, "theme_query_requested kind=background");
+
+          // Send Chunk 1 (`\x1b]11` or `\x1b]1`), then submit the prompt during the split.
+          pty.write(fullReply.slice(0, chunkSize));
+          pty.write("Run the generic approval fixture.\r");
+          expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+
+          // Deliver the remaining OSC 11 + DA1 chunks plus the approval's own fence.
+          for (let pos = chunkSize; pos < fullReply.length; pos += chunkSize) {
+            pty.write(fullReply.slice(pos, pos + chunkSize));
+          }
+          pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+          await waitForInputTrace(tracePath, "decision_fence_cleared");
+          await waitForInputTrace(tracePath, "theme_update_settled light=true");
+
+          // No reply fragments leaked into the user prompt and no false cancel;
+          // because the OSC 11 + DA1 reply spanned read boundaries while the
+          // approval was open, trusted arrow navigation clears the guard and
+          // explicit choice '1' + Enter approves cleanly.
+          expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+          expect(pty.output()).not.toContain("11Run the generic");
+          expect(pty.output()).not.toContain("1Run the generic");
+
+          pty.write("\x1b[B\x1b[A");
+          await waitForInputTrace(tracePath, "theme_update_settled light=true");
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+          pty.write("1\r");
+          expect(
+            await pty.waitForOutput((out) => out.includes(`runtime split k${chunkSize} handled`), TIMEOUT),
+          ).toBe(true);
+          expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(true);
+
+          pty.write("\x03/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
       }
     },
     90_000,
