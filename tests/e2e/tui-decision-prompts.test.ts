@@ -4493,9 +4493,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const pane = await waitForPaneState(
         ctx.session,
         "question freeform narrow hint",
-        (value) => value.includes("shift+↑↓ options"),
+        (value) => value.includes("enter choose"),
       );
-      expect(pane).toContain("↑↓ cursor · shift+↑↓ options · enter answer · esc cancel");
+      expect(pane).toContain("↑↓ move   enter choose   esc cancel");
       expect(pane).not.toContain("tab questions");
       expect(ctx.gateway.requests).toHaveLength(1);
 

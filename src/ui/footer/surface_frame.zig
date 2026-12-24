@@ -2346,7 +2346,7 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         .{ .picker = team_picker, .cover = .wait_card, .shows = model_line, .hides = team_hint },
         .{ .picker = team_picker, .cover = .question, .shows = "enter answer", .hides = team_hint },
         .{ .picker = team_picker, .cover = .approval, .shows = "esc", .hides = team_hint },
-        .{ .picker = team_picker, .cover = .fork_question, .shows = "enter yes", .hides = team_hint },
+        .{ .picker = team_picker, .cover = .fork_question, .shows = "enter/y yes", .hides = team_hint },
         // A running turn keeps its credential, so the picker waits unseen
         // (`composer_menu.SignInPicker`).
         .{ .picker = team_picker, .cover = .turn, .shows = model_line, .hides = team_hint },
