@@ -1027,6 +1027,7 @@ type ShellResult = {
   backend?: string;
   persistence?: string;
   output_delta: string;
+  output_truncated?: boolean;
   output_terminal_safe?: true;
   full_output_handle?: string;
   exit_code?: number;
@@ -9111,6 +9112,568 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       }
     } finally {
       firstGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("running shell output without full_output_handle omits the handle hint and quiet stop clears output_truncated", async () => {
+    const payload = Array.from(
+      { length: 1000 },
+      (_, i) => `LINE${String(i).padStart(4, "0")}_${"A".repeat(70)}\n`,
+    ).join("");
+    expect(Buffer.byteLength(payload)).toBeGreaterThan(65_536);
+
+    const issues: string[] = [];
+    for (const mode of ["saved", "no-save"] as const) {
+      const root = createFixtureRoot(`shell-running-hint-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const payloadPath = join(root.workspace, "big.txt");
+      const gatePath = join(root.workspace, "gate");
+      writeFileSync(payloadPath, payload);
+      const madeFifo = spawnSync("mkfifo", [gatePath]);
+      expect(madeFifo.status, madeFifo.stderr?.toString() ?? "").toBe(0);
+
+      let sessionId = "";
+      const { gateway, failures } = scriptedGateway([
+        () =>
+          fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "run_big",
+              toolName: "shell",
+              input: {
+                request: {
+                  action: "run",
+                  command: `cat ${shellQuote(payloadPath)}; read _ < ${shellQuote(gatePath)}`,
+                  profile: "clean",
+                  yield_time_ms: 1_200,
+                },
+              },
+            },
+            // Pair with a trailing shell run so the 10 s solo-run yield floor does not apply.
+            {
+              type: "tool-call",
+              toolCallId: "run_trailing",
+              toolName: "shell",
+              input: { request: { action: "run", command: "true", profile: "clean" } },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+        (body) => {
+          const running = shellResult(body, "run_big");
+          expect(running.state).toBe("running");
+          expect(running.session_id).toBeString();
+          expect(running.full_output_handle).toBeUndefined();
+          expect(running.output_truncated).toBe(true);
+          expect(running.output_delta).toContain("LINE0000_");
+          expect(running.output_delta).toContain("LINE0999_");
+          expect(running.output_delta).toContain("bytes omitted");
+          if (running.output_delta.includes("use full_output_handle")) {
+            issues.push(`${mode}: running result without full_output_handle still says "use full_output_handle"`);
+          }
+          sessionId = running.session_id!;
+          return shellStop("stop_big", sessionId);
+        },
+        (body) => {
+          const stopped = shellResult(body, "stop_big");
+          expect(stopped.state).toBe("stopped");
+          expect(stopped.output_delta).toBe("");
+          expect(stopped.full_output_handle).toBeString();
+          if (stopped.output_truncated === true) {
+            issues.push(`${mode}: quiet stop with empty output_delta kept output_truncated=true`);
+          }
+          return fakeGatewayFinalText("RUNNING_HINT_AND_STOP_DONE");
+        },
+      ]);
+
+      try {
+        const args = [
+          "ask",
+          "--json",
+          "--yolo",
+          ...(mode === "no-save" ? ["--no-save"] : []),
+          "Run the large live command, then stop it.",
+        ];
+        const result = await runFx(args, {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        });
+        expect(failures).toEqual([]);
+        expect(result.code, result.stderr).toBe(0);
+        expect(parseAskJson(result.stdout).output).toContain("RUNNING_HINT_AND_STOP_DONE");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(issues).toEqual([]);
+  }, 45_000);
+
+  test("shell truncation marker reports exact omitted byte count and yield_time_ms documents the 10 s solo run floor", async () => {
+    const cases: Array<{ id: string; payload: Buffer }> = [
+      {
+        id: "singleline",
+        payload: Buffer.from(`HEAD_${"a".repeat(79_990)}_TAIL`),
+      },
+      {
+        id: "multiline",
+        payload: Buffer.from(
+          Array.from(
+            { length: 1000 },
+            (_, i) => `L${String(i).padStart(4, "0")}_${"x".repeat(73)}\n`,
+          ).join(""),
+        ),
+      },
+      {
+        id: "utf8",
+        payload: Buffer.from("h\u00e9llo\n".repeat(12_000), "utf8"),
+      },
+    ];
+    for (const entry of cases) {
+      expect(entry.payload.length).toBeGreaterThan(65_536);
+    }
+
+    const root = createFixtureRoot("shell-truncation-offsets-doc");
+    const tracePath = join(root.root, "trace.log");
+    for (const entry of cases) {
+      writeFileSync(join(root.workspace, `${entry.id}.bin`), entry.payload);
+    }
+
+    const issues: string[] = [];
+    const { gateway, failures } = scriptedGateway([
+      (body) => {
+        const shellTool = toolByName(parseGatewayRequest(body), "shell");
+        const schema = shellTool?.inputSchema as
+          | { properties?: { yield_time_ms?: { description?: unknown } } }
+          | undefined;
+        const desc = typeof schema?.properties?.yield_time_ms?.description === "string"
+          ? schema.properties.yield_time_ms.description
+          : "";
+        if (!desc) {
+          issues.push("yield_time_ms description is missing from shell tool schema");
+        } else {
+          if (!/\b10(?:,?000(?:\s*ms)?|\s*s(?:ec(?:ond)?s?)?)\b/i.test(desc)) {
+            issues.push(`yield_time_ms description omits 10 s / 10000 ms floor: ${desc}`);
+          }
+          if (!/\b(?:solo|single|alone|floor|min(?:imum)?|at least)\b/i.test(desc)) {
+            issues.push(`yield_time_ms description omits solo floor/minimum qualifier: ${desc}`);
+          }
+        }
+        return fakeGatewaySse([
+          ...cases.map((entry) => ({
+            type: "tool-call" as const,
+            toolCallId: `trunc_${entry.id}`,
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(join(root.workspace, `${entry.id}.bin`))}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          })),
+          { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      },
+      (body) => {
+        for (const entry of cases) {
+          const res = shellResult(body, `trunc_${entry.id}`);
+          expect(res.state).toBe("completed");
+          expect(res.exit_code).toBe(0);
+          expect(res.output_truncated).toBe(true);
+          expect(res.full_output_handle).toBeString();
+          expect(res.output_terminal_safe).toBeUndefined();
+
+          const match = res.output_delta.match(/\n([^\n]*bytes omitted[^\n]*)\n/);
+          if (!match || match.index === undefined) {
+            issues.push(`${entry.id}: missing newline-delimited "bytes omitted" marker`);
+            continue;
+          }
+          const markerLine = match[1]!;
+          expect(markerLine).toContain("use full_output_handle");
+
+          const head = res.output_delta.slice(0, match.index);
+          const tail = res.output_delta.slice(match.index + match[0].length);
+          const headBytes = Buffer.byteLength(head, "utf8");
+          const tailBytes = Buffer.byteLength(tail, "utf8");
+          expect(entry.payload.subarray(0, headBytes).equals(Buffer.from(head, "utf8"))).toBe(true);
+          expect(
+            entry.payload.subarray(entry.payload.length - tailBytes).equals(Buffer.from(tail, "utf8")),
+          ).toBe(true);
+
+          const expectedOmitted = entry.payload.length - headBytes - tailBytes;
+          expect(expectedOmitted).toBeGreaterThan(0);
+          const countMatch = markerLine.match(/\b(\d[\d,]*)\s+bytes omitted\b/);
+          if (!countMatch) {
+            issues.push(`${entry.id}: marker missing omitted byte count (expected ${expectedOmitted}): ${markerLine}`);
+          } else {
+            const reported = Number(countMatch[1]!.replaceAll(",", ""));
+            if (reported !== expectedOmitted) {
+              issues.push(
+                `${entry.id}: marker reported ${reported} bytes omitted, expected ${expectedOmitted}: ${markerLine}`,
+              );
+            }
+          }
+        }
+        return fakeGatewayFinalText("TRUNCATION_OFFSETS_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Inspect shell truncation markers."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("TRUNCATION_OFFSETS_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+
+    expect(issues).toEqual([]);
+  }, 30_000);
+
+  test("shell output_terminal_safe preserves newlines, tabs, and truncation marker newlines while escaping NUL, invalid UTF-8, and ESC", async () => {
+    const root = createFixtureRoot("shell-terminal-safe-whitespace");
+    const tracePath = join(root.root, "trace.log");
+    const gatePath = join(root.workspace, "gate");
+    const madeFifo = spawnSync("mkfifo", [gatePath]);
+    expect(madeFifo.status, madeFifo.stderr?.toString() ?? "").toBe(0);
+
+    const middleLines = (prefix: string, fill: string) =>
+      Buffer.from(
+        Array.from({ length: 1000 }, (_, i) => `${prefix}${String(i).padStart(4, "0")}_${fill.repeat(73)}\n`).join(""),
+      );
+
+    const files = {
+      runningNul: Buffer.concat([
+        Buffer.from("RH1\nRH2\t\x00AFTER\n"),
+        Buffer.alloc(80_000, "q"),
+        Buffer.from("\nRT1\nRT2\n"),
+      ]),
+      nul: Buffer.concat([
+        Buffer.from("HEAD1\nHEAD2\tTAB\x00AFTER_NUL\n"),
+        middleLines("M", "m"),
+        Buffer.from("TAIL1\nTAIL2\n"),
+      ]),
+      invalidUtf8: Buffer.concat([
+        Buffer.from("H1\nH2\t"),
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from("AFTER\n"),
+        middleLines("U", "u"),
+        Buffer.from("T1\nT2\n"),
+      ]),
+      mixedEsc: Buffer.concat([
+        Buffer.from("H1\nH2\t\x1b[31mRED\x1b[0m\x00AFTER\n"),
+        Buffer.alloc(80_000, "m"),
+        Buffer.from("\nT1\t\x1b[32mGRN\x1b[0m"),
+        Buffer.from([0xff]),
+        Buffer.from("TAIL\n"),
+      ]),
+    };
+    for (const [name, buf] of Object.entries(files)) {
+      expect(buf.length).toBeGreaterThan(65_536);
+      writeFileSync(join(root.workspace, `${name}.bin`), buf);
+    }
+
+    const issues: string[] = [];
+    const checkNoEscapedWhitespace = (label: string, text: string) => {
+      if (/\\x0a/i.test(text)) issues.push(`${label}: contains escaped \\x0a newline`);
+      if (/\\x09/i.test(text)) issues.push(`${label}: contains escaped \\x09 tab`);
+      if (text.includes("\\n")) issues.push(`${label}: contains literal \\\\n escape`);
+      if (text.includes("\\t")) issues.push(`${label}: contains literal \\\\t escape`);
+    };
+
+    const { gateway, failures } = scriptedGateway([
+      () =>
+        fakeGatewaySse([
+          // Place the running command first so the trailing calls bypass the 10 s solo-run yield floor.
+          {
+            type: "tool-call",
+            toolCallId: "safe_running",
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(join(root.workspace, "runningNul.bin"))}; read _ < ${shellQuote(gatePath)}`,
+                profile: "clean",
+                yield_time_ms: 1_000,
+              },
+            },
+          },
+          ...(["nul", "invalidUtf8", "mixedEsc"] as const).map((name) => ({
+            type: "tool-call" as const,
+            toolCallId: `safe_${name}`,
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(join(root.workspace, `${name}.bin`))}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      (body) => {
+        const running = shellResult(body, "safe_running");
+        expect(running.state).toBe("running");
+        expect(running.session_id).toBeString();
+        expect(running.output_terminal_safe).toBe(true);
+        expect(running.output_truncated).toBe(true);
+        expect(running.output_delta).not.toContain("\x00");
+        checkNoEscapedWhitespace("runningNul", running.output_delta);
+        if (!/^RH1\nRH2\t\\x00AFTER\n/i.test(running.output_delta)) {
+          issues.push(`runningNul: head prefix mismatch: ${JSON.stringify(running.output_delta.slice(0, 40))}`);
+        }
+        if (!/\nRT1\nRT2\n$/.test(running.output_delta)) {
+          issues.push(`runningNul: tail suffix mismatch: ${JSON.stringify(running.output_delta.slice(-30))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*\n/.test(running.output_delta)) {
+          issues.push("runningNul: truncation marker is not bounded by raw newlines");
+        }
+
+        const nul = shellResult(body, "safe_nul");
+        expect(nul.state).toBe("completed");
+        expect(nul.output_terminal_safe).toBe(true);
+        expect(nul.output_truncated).toBe(true);
+        expect(nul.full_output_handle).toBeString();
+        expect(nul.output_delta).not.toContain("\x00");
+        checkNoEscapedWhitespace("nul", nul.output_delta);
+        if (!/^HEAD1\nHEAD2\tTAB\\x00AFTER_NUL\n/i.test(nul.output_delta)) {
+          issues.push(`nul: head prefix mismatch: ${JSON.stringify(nul.output_delta.slice(0, 45))}`);
+        }
+        if (!/\nTAIL1\nTAIL2\n$/.test(nul.output_delta)) {
+          issues.push(`nul: tail suffix mismatch: ${JSON.stringify(nul.output_delta.slice(-30))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(nul.output_delta)) {
+          issues.push("nul: truncation marker is not bounded by raw newlines");
+        }
+
+        const invalid = shellResult(body, "safe_invalidUtf8");
+        expect(invalid.state).toBe("completed");
+        expect(invalid.output_terminal_safe).toBe(true);
+        expect(invalid.output_truncated).toBe(true);
+        expect(invalid.full_output_handle).toBeString();
+        expect(invalid.output_delta).not.toContain("\ufffd");
+        checkNoEscapedWhitespace("invalidUtf8", invalid.output_delta);
+        if (!/^H1\nH2\t\\xff\\xfeAFTER\n/i.test(invalid.output_delta)) {
+          issues.push(`invalidUtf8: head prefix mismatch: ${JSON.stringify(invalid.output_delta.slice(0, 40))}`);
+        }
+        if (!/\nT1\nT2\n$/.test(invalid.output_delta)) {
+          issues.push(`invalidUtf8: tail suffix mismatch: ${JSON.stringify(invalid.output_delta.slice(-30))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(invalid.output_delta)) {
+          issues.push("invalidUtf8: truncation marker is not bounded by raw newlines");
+        }
+
+        const mixed = shellResult(body, "safe_mixedEsc");
+        expect(mixed.state).toBe("completed");
+        expect(mixed.output_terminal_safe).toBe(true);
+        expect(mixed.output_truncated).toBe(true);
+        expect(mixed.full_output_handle).toBeString();
+        expect(mixed.output_delta).not.toContain("\x1b");
+        expect(mixed.output_delta).not.toContain("\x00");
+        expect(mixed.output_delta).not.toContain("\ufffd");
+        checkNoEscapedWhitespace("mixedEsc", mixed.output_delta);
+        if (!/^H1\nH2\t\\x1b\[31mRED\\x1b\[0m\\x00AFTER\n/i.test(mixed.output_delta)) {
+          issues.push(`mixedEsc: head prefix mismatch: ${JSON.stringify(mixed.output_delta.slice(0, 50))}`);
+        }
+        if (!/\nT1\t\\x1b\[32mGRN\\x1b\[0m\\xffTAIL\n$/i.test(mixed.output_delta)) {
+          issues.push(`mixedEsc: tail suffix mismatch: ${JSON.stringify(mixed.output_delta.slice(-45))}`);
+        }
+        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(mixed.output_delta)) {
+          issues.push("mixedEsc: truncation marker is not bounded by raw newlines");
+        }
+
+        return shellStop("safe_running_stop", running.session_id!);
+      },
+      (body) => {
+        expect(shellResult(body, "safe_running_stop").state).toBe("stopped");
+        return fakeGatewayFinalText("TERMINAL_SAFE_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Inspect terminal-safe shell output."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("TERMINAL_SAFE_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+
+    expect(issues).toEqual([]);
+  }, 30_000);
+
+  test("finished shell output over 64 KiB keeps full_output_handle, output_truncated, and truncation marker hints", async () => {
+    const root = createFixtureRoot("shell-finished-truncated-ctrl");
+    const tracePath = join(root.root, "trace.log");
+    const payload = Array.from(
+      { length: 1000 },
+      (_, i) => `CTRL${String(i).padStart(4, "0")}_${"p".repeat(70)}\n`,
+    ).join("");
+    expect(Buffer.byteLength(payload)).toBeGreaterThan(65_536);
+    const payloadPath = join(root.workspace, "ctrl-big.txt");
+    writeFileSync(payloadPath, payload);
+
+    const { gateway, failures } = scriptedGateway([
+      () =>
+        fakeShellRun("ctrl_big_run", `cat ${shellQuote(payloadPath)}`, {
+          profile: "clean",
+          yield_time_ms: 10_000,
+        }),
+      (body) => {
+        const res = shellResult(body, "ctrl_big_run");
+        expect(res.state).toBe("completed");
+        expect(res.exit_code).toBe(0);
+        expect(res.output_truncated).toBe(true);
+        expect(res.output_terminal_safe).toBeUndefined();
+        expect(res.full_output_handle).toBeString();
+        expect(res.output_delta).toContain("CTRL0000_");
+        expect(res.output_delta).toContain("CTRL0999_");
+        expect(res.output_delta).toContain("bytes omitted");
+        expect(res.output_delta).toContain("use full_output_handle");
+        return fakeGatewayToolCall("ctrl_big_read", "read_tool_result", {
+          handle: res.full_output_handle!,
+          query: "CTRL0500_",
+        });
+      },
+      (body) => {
+        expect(toolResultOutput(body, "ctrl_big_read")).toContain("CTRL0500_");
+        return fakeGatewayFinalText("FINISHED_TRUNCATED_CTRL_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Run finished large shell output control."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("FINISHED_TRUNCATED_CTRL_DONE");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("shell output_terminal_safe keeps ESC, NUL, and invalid UTF-8 bytes escaped", async () => {
+    const root = createFixtureRoot("shell-terminal-safe-ctrl");
+    const tracePath = join(root.root, "trace.log");
+    const small = Buffer.concat([
+      Buffer.from("ESC=\x1b[31mRED\x1b[0m NUL=\x00 BAD="),
+      Buffer.from([0xff]),
+      Buffer.from(" END"),
+    ]);
+    const large = Buffer.concat([
+      Buffer.from("ESC=\x1b[31mRED\x1b[0m NUL=\x00 "),
+      Buffer.alloc(80_000, "z"),
+      Buffer.from(" BAD="),
+      Buffer.from([0xff]),
+      Buffer.from(" END"),
+    ]);
+    expect(large.length).toBeGreaterThan(65_536);
+    const smallPath = join(root.workspace, "small.bin");
+    const largePath = join(root.workspace, "large.bin");
+    writeFileSync(smallPath, small);
+    writeFileSync(largePath, large);
+
+    const { gateway, failures } = scriptedGateway([
+      () =>
+        fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "ctrl_safe_small",
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(smallPath)}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "ctrl_safe_large",
+            toolName: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `cat ${shellQuote(largePath)}`,
+                profile: "clean",
+                yield_time_ms: 10_000,
+              },
+            },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      (body) => {
+        for (const [id, expectTruncated] of [
+          ["ctrl_safe_small", false],
+          ["ctrl_safe_large", true],
+        ] as const) {
+          const res = shellResult(body, id);
+          expect(res.state).toBe("completed");
+          expect(res.exit_code).toBe(0);
+          expect(res.output_terminal_safe).toBe(true);
+          expect(res.full_output_handle).toBeString();
+          expect(res.output_delta).not.toContain("\x1b");
+          expect(res.output_delta).not.toContain("\x00");
+          expect(res.output_delta).not.toContain("\ufffd");
+          expect(res.output_delta).toMatch(/^ESC=\\x1b\[31mRED\\x1b\[0m NUL=\\x00 /i);
+          expect(res.output_delta).toMatch(/ BAD=\\xff END$/i);
+          if (expectTruncated) {
+            expect(res.output_truncated).toBe(true);
+            expect(res.output_delta).toContain("bytes omitted");
+            expect(res.output_delta).toContain("use full_output_handle");
+          } else {
+            expect(res.output_truncated).toBeUndefined();
+          }
+        }
+        return fakeGatewayFinalText("TERMINAL_SAFE_CTRL_DONE");
+      },
+    ]);
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--yolo", "Run terminal-safe escaping control."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(failures).toEqual([]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain("TERMINAL_SAFE_CTRL_DONE");
+    } finally {
+      gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 30_000);
