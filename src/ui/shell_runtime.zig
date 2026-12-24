@@ -908,7 +908,7 @@ pub fn collectResizeFacts(
     resize_interlock: *ResizeApprovalInterlock,
     footer_rows: u16,
     debounce_ms: i64,
-    cursor_probe_allowed: bool,
+    probe_policy: resize_runtime.ResizeProbePolicy,
 ) !void {
     return resize_runtime.collectResizeFacts(
         terminal,
@@ -918,7 +918,7 @@ pub fn collectResizeFacts(
         resize_interlock,
         footer_rows,
         debounce_ms,
-        cursor_probe_allowed,
+        probe_policy,
     );
 }
 
