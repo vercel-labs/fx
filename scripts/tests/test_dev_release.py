@@ -33,9 +33,11 @@ PICK_STEP = "Pick the commit to build"
 DECIDE_STEP = "Decide whether the dev channel moves"
 DOC_STEP = "      - name: Doc\n        run: |\n"
 SELECTED_SHA = "${{ needs.select.outputs.sha }}"
-HEAD_OR_GREEN = "needs.gate.result == 'success' && github.sha || needs.select.outputs.sha"
+HEAD_GATE_PASSED = "needs.gate.result == 'success' && needs.gate.outputs.sha == github.sha"
+HEAD_OR_GREEN = f"{HEAD_GATE_PASSED} && github.sha || needs.select.outputs.sha"
 HEAD = "a" * 40
 GREEN = "b" * 40
+SUPERSEDING = "c" * 40
 RUNS_PATH = "repos/vercel-labs/fx/actions/workflows/dev.yml/runs?event=schedule&per_page=30"
 THIS_RUN = "900"
 BUILD_SHA = "1111111111111111111111111111111111111111"
@@ -276,6 +278,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
     def test_the_gate_waits_for_pr_yml_ci_on_main(self) -> None:
         gate = self.jobs["gate"]
         self.assertIn("Wait for pr.yml CI gate on main", gate)
+        self.assertTrue(has_line(job_key(gate, "outputs"), "sha: ${{ steps.wait.outputs.sha }}"))
         self.assertIn("repos/{repo}/actions/workflows/pr.yml/runs", gate)
         self.assertIn("repos/{repo}/check-suites/{check_suite_id}/check-runs", gate)
         self.assertNotIn("/actions/runs/{run_id}/jobs", gate)
@@ -298,8 +301,10 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIn("!cancelled()", condition)
         self.assertIn("needs.plan.outputs.needed == 'true'", condition)
         self.assertIn("needs.gate.result != 'success'", condition)
+        self.assertIn("needs.gate.outputs.sha != github.sha", condition)
         self.assertNotIn("always()", condition)
         self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
+        self.assertTrue(has_line(select, "GATE_SHA: ${{ needs.gate.outputs.sha }}"))
         self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
         self.assertIn("from scripts import green_main", select)
         self.assertIn("repos/{repo}/check-suites/{check_suite_id}/check-runs", select)
@@ -349,12 +354,23 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIn('git show "${RELEASE_SHA}:src/version.zig"', point)
         self.assertIn('git rev-list --count --first-parent "$RELEASE_SHA"', point)
 
-    def walk(self, *, event: str = "schedule", gate: str, build: str = "success", pick: tuple[str, str] = ("", ""), green: str = "success") -> dict[str, object]:
+    def walk(
+        self,
+        *,
+        event: str = "schedule",
+        gate: str,
+        gate_sha: str | None = None,
+        build: str = "success",
+        pick: tuple[str, str] = ("", ""),
+        green: str = "success",
+    ) -> dict[str, object]:
         """Decides each job's `if` in order, as GitHub would, for one run:
         the gate's and builds' results, and select's outputs when it runs."""
+        resolved_gate_sha = (HEAD if gate == "success" else "") if gate_sha is None else gate_sha
         context: dict[str, str] = {
             "github.event_name": event, "github.ref": "refs/heads/main", "github.sha": HEAD,
             "needs.plan.outputs.needed": "true",
+            "needs.gate.outputs.sha": resolved_gate_sha,
         }
         ran: list[str] = []
 
@@ -375,8 +391,10 @@ class DevReleaseScheduleTests(unittest.TestCase):
         decide("publish", "success")
         publish = self.jobs["publish"]
         download = re.search(r"(?m)^          pattern: (.*)$", publish).group(1)
+        name_expr = job_name(publish).removeprefix("publish ")
         return {
             "ran": ran,
+            "name": f"publish {evaluate(name_expr, context)}",
             "sha": evaluate(re.search(r"(?m)^      RELEASE_SHA: (.*)$", publish).group(1), context),
             "pattern": evaluate(download.split("}}")[0] + "}}", context) + download.split("}}")[1],
         }
@@ -385,7 +403,25 @@ class DevReleaseScheduleTests(unittest.TestCase):
         walked = self.walk(gate="success")
         self.assertEqual(walked["ran"], ["gate", "build", "build-web", "publish"])
         self.assertEqual(walked["sha"], HEAD)
+        self.assertEqual(walked["name"], f"publish {HEAD}")
         self.assertEqual(walked["pattern"], "dev-head-*")
+
+    def test_a_gate_passing_on_a_superseding_commit_builds_and_publishes_it_not_head(self) -> None:
+        walked = self.walk(gate="success", gate_sha=SUPERSEDING, pick=("true", SUPERSEDING))
+        self.assertEqual(walked["ran"], ["gate", "build", "build-web", "select", "build-green", "build-green-web", "publish"])
+        self.assertEqual(walked["sha"], SUPERSEDING)
+        self.assertEqual(walked["name"], f"publish {SUPERSEDING}")
+        self.assertEqual(walked["pattern"], "dev-green-*")
+
+    def test_a_gate_passing_on_a_superseding_commit_publishes_even_if_heads_build_failed(self) -> None:
+        walked = self.walk(gate="success", gate_sha=SUPERSEDING, build="failure", pick=("true", SUPERSEDING))
+        self.assertIn("publish", walked["ran"])
+        self.assertEqual(walked["sha"], SUPERSEDING)
+        self.assertEqual(walked["pattern"], "dev-green-*")
+
+    def test_a_gate_passing_on_a_superseding_commit_skips_when_already_published(self) -> None:
+        walked = self.walk(gate="success", gate_sha=SUPERSEDING, pick=("false", ""))
+        self.assertEqual(walked["ran"], ["gate", "build", "build-web", "select"])
 
     def test_a_failed_gate_publishes_the_green_build(self) -> None:
         for gate in ("failure", "cancelled"):
@@ -399,8 +435,11 @@ class DevReleaseScheduleTests(unittest.TestCase):
         cases = {
             "no green commit": dict(gate="failure", pick=("false", "")),
             "the green build failed": dict(gate="failure", pick=("true", GREEN), green="failure"),
+            "superseding build failed": dict(gate="success", gate_sha=SUPERSEDING, pick=("true", SUPERSEDING), green="failure"),
+            "gate passed without sha": dict(gate="success", gate_sha="", pick=("false", "")),
             "head's build failed": dict(gate="success", build="failure"),
             "a manual dispatch": dict(event="workflow_dispatch", gate="success"),
+            "a manual dispatch on a superseding commit": dict(event="workflow_dispatch", gate="success", gate_sha=SUPERSEDING, pick=("true", SUPERSEDING)),
             "a manual dispatch after a failed gate": dict(event="workflow_dispatch", gate="failure", pick=("true", GREEN)),
         }
         for name, case in cases.items():
@@ -474,7 +513,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
             self.assertFalse(name.startswith("dev-"), f"pr.yml artifact {name} would reach the dev publish")
         download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
-        self.assertTrue(has_line(download.group(1), "pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*"))
+        self.assertTrue(has_line(download.group(1), f"pattern: ${{{{ {HEAD_GATE_PASSED} && 'dev-head' || 'dev-green' }}}}-*"))
         self.assertTrue(has_line(download.group(1), "merge-multiple: true"))
 
     def test_the_fx_web_deploy_is_its_own_job_after_a_publish_that_moved_the_channel(self) -> None:
@@ -524,8 +563,14 @@ def evaluate(expression: str, context: dict[str, str]) -> object:
 
 class EvaluateTests(unittest.TestCase):
     def test_reads_the_forms_the_jobs_use(self) -> None:
-        context = {"needs.gate.result": "success", "github.sha": HEAD, "needs.select.outputs.sha": GREEN}
+        context = {
+            "needs.gate.result": "success",
+            "needs.gate.outputs.sha": HEAD,
+            "github.sha": HEAD,
+            "needs.select.outputs.sha": GREEN,
+        }
         self.assertEqual(evaluate(f"${{{{ {HEAD_OR_GREEN} }}}}", context), HEAD)
+        self.assertEqual(evaluate(HEAD_OR_GREEN, {**context, "needs.gate.outputs.sha": SUPERSEDING}), GREEN)
         self.assertEqual(evaluate(HEAD_OR_GREEN, {**context, "needs.gate.result": "failure"}), GREEN)
         self.assertTrue(evaluate("${{ !cancelled() && needs.gate.result != 'success' || github.sha == 'x' }}", {"needs.gate.result": "failure"}))
         self.assertFalse(evaluate("needs.plan.outputs.needed == 'true'", {}))
