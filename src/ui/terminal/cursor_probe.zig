@@ -29,6 +29,11 @@ pub const response_idle_timeout_ms: i64 = 100;
 /// so they wait 400 ms of silence to keep external-clear detection alive across
 /// 120-300 ms SSH links and split CPR reads without leaking fragments.
 pub const native_clear_idle_timeout_ms: i64 = 400;
+/// Late-discard window used ONLY after a partial CSI introducer or col-1 half
+/// was already observed before timeout, so slow links with 1000–2000 ms chunk
+/// gaps still discard the late CPR tail cleanly without affecting silent
+/// terminals (`RULES.md` R1.8, R3.8).
+const late_csi_discard_timeout_ms: i64 = 2_500;
 
 pub const ForwardBytes = struct {
     storage: [max_forward_bytes]u8 = undefined,
@@ -89,7 +94,28 @@ pub const Parser = struct {
     /// whether any native-clear or resize cursor probe ran since the last
     /// completed fence (`RULES.md` R4.1).
     probes_started: u64 = 0,
-    abandoned_csi_tail: bool = false,
+    abandoned_tail: [max_candidate_bytes]u8 = undefined,
+    abandoned_tail_len: u8 = 0,
+    abandoned_tail_prefix_len: u8 = 0,
+    abandoned_tail_held_across_gap: bool = false,
+    abandoned_col1_row: ?u16 = null,
+    late_activity_now_ms: i64 = 0,
+    late_extensions_remaining: u8 = 0,
+    /// Set whenever a CPR (or abandoned CPR tail) completes or mismatches across
+    /// a read delivery boundary so focused decision surfaces latch their sticky
+    /// dropped-input guard (`RULES.md` R4.1).
+    completed_across_gap: bool = false,
+    /// Set when `abandoned_tail` consumes a grammar-verified CPR completion whose
+    /// ambiguous paste-start prefix had already been handed to
+    /// `terminal_action_decoder`, so the decoder can clear that stale prefix.
+    consumed_deferred_prefix: bool = false,
+    /// Updated by the host before `feed` so focused decision/auth surfaces never
+    /// pass interleaved bytes around an unfinished probe candidate (`RULES.md` R4.1).
+    decision_surface_active: bool = false,
+    /// True for interactive runtime probes (`beginOrQueueWithTimeout`) so
+    /// user typing interleaved mid-split-CPR passes through cleanly without
+    /// altering launch-cursor verbatim buffering (`begin`).
+    preserve_interleaved_typing: bool = false,
     /// Remaining continuation bytes expected for an in-progress multi-byte
     /// UTF-8 character so UTF-8 bytes in `0x80..0x9F` (such as `0x9B` in
     /// `国` `E5 9B BD` or `ě` `C4 9B`) pass straight through instead of being
@@ -100,6 +126,7 @@ pub const Parser = struct {
     candidate_held_across_gap: bool = false,
     pending_response: [max_response_bytes]u8 = undefined,
     pending_response_len: u8 = 0,
+    pending_held_across_gap: bool = false,
     pending_position: ?Position = null,
     deferred: [max_deferred_bytes]u8 = undefined,
     deferred_start: u8 = 0,
@@ -114,7 +141,8 @@ pub const Parser = struct {
         self.idle_timeout_ms = response_idle_timeout_ms;
         self.waiting_count = 1;
         self.discarding_count = 0;
-        self.abandoned_csi_tail = false;
+        self.clearAbandonedState();
+        self.preserve_interleaved_typing = false;
         self.probes_started +|= 1;
         self.candidate_len = 0;
         self.pending_response_len = 0;
@@ -142,11 +170,13 @@ pub const Parser = struct {
         if (self.mode == .idle) {
             try self.begin(protocol, addMillis(now_ms, idle_timeout_ms));
             self.idle_timeout_ms = idle_timeout_ms;
+            self.preserve_interleaved_typing = protocol == .ansi_tagged;
             return;
         }
         if (!self.canBeginOrQueue(protocol)) return error.CursorProbeBusy;
         self.waiting_count += 1;
         self.probes_started +|= 1;
+        if (protocol == .ansi_tagged) self.preserve_interleaved_typing = true;
     }
 
     pub fn cancel(self: *Parser) void {
@@ -156,7 +186,7 @@ pub const Parser = struct {
         self.idle_timeout_ms = response_idle_timeout_ms;
         self.waiting_count = 0;
         self.discarding_count = 0;
-        self.abandoned_csi_tail = false;
+        self.clearAbandonedState();
     }
 
     /// Moves any held candidate bytes into the deferred queue without leaving
@@ -177,6 +207,12 @@ pub const Parser = struct {
         return self.mode != .idle;
     }
 
+    /// Whether this parser is actively waiting for or discarding a late private
+    /// DECXCPR (`CSI ? row ; col R`) reply (`RULES.md` R4.1).
+    pub fn expectsPrivateResponse(self: *const Parser) bool {
+        return self.protocol == .private and (self.mode == .waiting or self.mode == .discarding_late);
+    }
+
     pub fn hasPendingInput(self: *const Parser) bool {
         return self.candidate_len > 0 or
             self.pending_response_len > 0 or
@@ -188,6 +224,25 @@ pub const Parser = struct {
         if (self.candidate_len > 0) {
             self.candidate_held_across_gap = true;
         }
+        if (self.abandoned_tail_len > 0) {
+            self.abandoned_tail_held_across_gap = true;
+        }
+    }
+
+    pub fn setDecisionSurfaceActive(self: *Parser, active: bool) void {
+        self.decision_surface_active = active;
+    }
+
+    pub fn takeCompletedAcrossGap(self: *Parser) bool {
+        const hit = self.completed_across_gap;
+        self.completed_across_gap = false;
+        return hit;
+    }
+
+    pub fn takeConsumedDeferredPrefix(self: *Parser) bool {
+        const hit = self.consumed_deferred_prefix;
+        self.consumed_deferred_prefix = false;
+        return hit;
     }
 
     pub fn noteInputActivity(self: *Parser, now_ms: i64) void {
@@ -204,8 +259,10 @@ pub const Parser = struct {
                 }
             },
             .discarding_late => {
+                self.late_activity_now_ms = now_ms;
                 if (self.candidate_len > 1 or self.pending_response_len > 0) {
-                    self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+                    const next = addMillis(now_ms, self.idle_timeout_ms);
+                    if (next > self.deadline_ms) self.deadline_ms = next;
                 }
             },
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => {},
@@ -260,17 +317,22 @@ pub const Parser = struct {
         return switch (self.mode) {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => unreachable,
             .waiting => blk: {
-                self.abandoned_csi_tail = self.candidate_len > 0 or self.pending_response_len > 0;
+                self.captureAbandonedState(now_ms);
                 self.deferProbeBytes();
                 self.discarding_count = self.waiting_count;
                 self.waiting_count = 0;
                 self.mode = .discarding_late;
-                self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+                const late_window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
+                    late_csi_discard_timeout_ms
+                else
+                    self.idle_timeout_ms;
+                self.deadline_ms = addMillis(now_ms, late_window_ms);
                 break :blk .probe_timed_out;
             },
             .discarding_late => blk: {
+                self.deferAbandonedTailBytes();
                 self.deferProbeBytes();
-                self.abandoned_csi_tail = false;
+                self.clearAbandonedState();
                 self.discarding_count = 0;
                 self.mode = .idle;
                 self.deadline_ms = 0;
@@ -282,12 +344,16 @@ pub const Parser = struct {
 
     pub fn expire(self: *Parser, now_ms: i64) bool {
         if (self.mode != .waiting) return false;
-        self.abandoned_csi_tail = self.candidate_len > 0 or self.pending_response_len > 0;
+        self.captureAbandonedState(now_ms);
         self.deferProbeBytes();
         self.discarding_count = self.waiting_count;
         self.waiting_count = 0;
         self.mode = .discarding_late;
-        self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+        const late_window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
+            late_csi_discard_timeout_ms
+        else
+            self.idle_timeout_ms;
+        self.deadline_ms = addMillis(now_ms, late_window_ms);
         return true;
     }
 
@@ -296,11 +362,132 @@ pub const Parser = struct {
     /// safely instead of leaking bytes into user input (`RULES.md` R2.1).
     pub fn refreshLateWindow(self: *Parser, now_ms: i64) void {
         if (self.mode != .discarding_late) return;
-        self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+        const window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
+            late_csi_discard_timeout_ms
+        else
+            self.idle_timeout_ms;
+        self.deadline_ms = addMillis(now_ms, window_ms);
     }
 
-    fn isCprTailByte(byte: u8) bool {
-        return byte == '[' or byte == '?' or byte == ';' or byte == 'R' or (byte >= '0' and byte <= '9');
+    fn clearAbandonedState(self: *Parser) void {
+        self.abandoned_tail_len = 0;
+        self.abandoned_tail_prefix_len = 0;
+        self.abandoned_tail_held_across_gap = false;
+        self.abandoned_col1_row = null;
+        self.late_activity_now_ms = 0;
+        self.late_extensions_remaining = 0;
+    }
+
+    /// Whether `bytes` is a prefix of the bracketed-paste start marker
+    /// `ESC [ 200 ~` (`ESC [`, `ESC [ 2`, `ESC [ 20`, or `ESC [ 200`).
+    /// Ambiguous paste-start prefixes must be handed to `terminal_action_decoder`
+    /// at probe timeout so `holdsPasteStartMarkerDigits` and `LateMarker`
+    /// preserve paste framing across arbitrary gaps (`RULES.md` R1.8, R3.8, R4.1).
+    fn isPasteStartMarkerPrefix(bytes: []const u8) bool {
+        const marker = "\x1b[200~";
+        return bytes.len >= 2 and bytes.len < marker.len and std.mem.startsWith(u8, marker, bytes);
+    }
+
+    fn captureAbandonedState(self: *Parser, now_ms: i64) void {
+        self.clearAbandonedState();
+        self.late_activity_now_ms = now_ms;
+        self.late_extensions_remaining = 8;
+        const cand = self.candidate[0..self.candidate_len];
+        if (candidateHasCsiIntroducer(cand)) {
+            @memcpy(self.abandoned_tail[0..self.candidate_len], cand);
+            self.abandoned_tail_len = self.candidate_len;
+            self.abandoned_tail_prefix_len = self.candidate_len;
+            // Any prefix retained across the 400 ms probe timeout was by
+            // definition held across a timing gap (`RULES.md` R4.1).
+            self.abandoned_tail_held_across_gap = true;
+            // Ambiguous paste-start prefixes (`ESC[`, `ESC[2`, `ESC[20`,
+            // `ESC[200`) ALWAYS defer to `terminal_action_decoder` so its
+            // `LateMarker` framing owner stays intact (`RULES.md` R4.1),
+            // while `abandoned_tail` keeps a read-only grammar shadow to consume
+            // slow CPR tails (`k=2..5`, up to 2000 ms gaps). Non-paste CPR
+            // prefixes stay solely in `abandoned_tail` until verified or
+            // deferred at late-window expiry (`RULES.md` R1.8, R3.8).
+            if (self.protocol == .ansi_tagged and !isPasteStartMarkerPrefix(cand)) {
+                self.abandoned_tail_prefix_len = 0;
+                self.candidate_len = 0;
+                self.candidate_held_across_gap = false;
+            }
+        }
+        if (self.pending_position) |pending| {
+            self.abandoned_col1_row = pending.row;
+            if (self.pending_held_across_gap) self.abandoned_tail_held_across_gap = true;
+            if (self.protocol == .ansi_tagged) {
+                self.pending_response_len = 0;
+                self.pending_position = null;
+                self.pending_held_across_gap = false;
+            }
+        }
+    }
+
+    /// Hands any un-deferred abandoned prefix bytes to `deferred` when the late
+    /// window expires without ever seeing a grammar-verified CPR completion, so
+    /// non-CPR sequences are never silently discarded (`RULES.md` R3.8).
+    fn deferAbandonedTailBytes(self: *Parser) void {
+        if (self.abandoned_tail_len <= self.abandoned_tail_prefix_len) return;
+        if (self.deferred_start != self.deferred_len or self.pending_response_len > 0 or self.candidate_len > 0) return;
+        const extra = self.abandoned_tail[self.abandoned_tail_prefix_len..self.abandoned_tail_len];
+        @memcpy(self.deferred[0..extra.len], extra);
+        self.deferred_start = 0;
+        self.deferred_len = @intCast(extra.len);
+        self.abandoned_tail_len = 0;
+        self.abandoned_tail_prefix_len = 0;
+        self.abandoned_tail_held_across_gap = false;
+    }
+
+    fn extendLateWindowForObservedCpr(self: *Parser) void {
+        if (self.mode != .discarding_late or self.late_extensions_remaining == 0) return;
+        const base = @max(self.late_activity_now_ms, self.deadline_ms - self.idle_timeout_ms);
+        const extended = addMillis(base, late_csi_discard_timeout_ms);
+        if (extended > self.deadline_ms) {
+            self.deadline_ms = extended;
+            self.late_extensions_remaining -= 1;
+        }
+    }
+
+    fn candidateHasCsiIntroducer(bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        if (bytes[0] == 0x9b) return true;
+        return bytes.len >= 2 and bytes[0] == 0x1b and bytes[1] == '[';
+    }
+
+    fn isInterleavedUserByteInCsi(candidate: []const u8, byte: u8) bool {
+        if (!candidateHasCsiIntroducer(candidate)) return false;
+        const param_start: usize = if (candidate[0] == 0x9b) 1 else 2;
+        const params = candidate[param_start..];
+        const semi_opt = std.mem.findScalar(u8, params, ';');
+        // Once `;` has been seen, only a tagged col-1 or col-2 prefix (`;`, `;1`,
+        // `;2`) can still be our CPR reply; other columns like `\x1b[3;9` must
+        // fall through to normal invalidation so non-CPR sequences stay verbatim.
+        if (semi_opt) |semi| {
+            if (!isTaggedColumnPrefix(params[semi + 1 ..])) {
+                return false;
+            }
+        }
+        if (byte < 0x20 or byte == 0x7f or byte == 0x9b) return false;
+        if (byte == '?') return false;
+        if (byte == ';') {
+            // `;` can continue CPR only after row digits and before any prior `;`.
+            if (semi_opt != null or params.len == 0) return true;
+            return false;
+        }
+        if (byte == 'R') {
+            // `R` can finish CPR only after `;1` or `;2`.
+            if (semi_opt) |semi| {
+                const col_part = params[semi + 1 ..];
+                if (std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2")) return false;
+            }
+            return true;
+        }
+        if (byte >= '0' and byte <= '9') return false;
+        if (byte >= 'A' and byte <= 'Z') return false;
+        if (byte == '~' or byte == '<' or byte == '>' or byte == '=' or byte == ':' or byte == '$' or byte == '!') return false;
+        if (byte == 'u' and candidate.len > param_start) return false;
+        return true;
     }
 
     fn utf8ExpectedContinuations(byte: u8) u8 {
@@ -312,23 +499,122 @@ pub const Parser = struct {
         };
     }
 
+    fn forwardUserByteTrackingUtf8(self: *Parser, byte: u8) FeedResult {
+        if (self.utf8_continuations_remaining > 0 and byte >= 0x80 and byte <= 0xBF) {
+            self.utf8_continuations_remaining -= 1;
+        } else {
+            self.utf8_continuations_remaining = utf8ExpectedContinuations(byte);
+        }
+        return forwardByte(byte);
+    }
+
+    fn feedAbandonedTail(self: *Parser, byte: u8) ?FeedResult {
+        if (!self.decision_surface_active and self.preserve_interleaved_typing and isInterleavedUserByteInCsi(self.abandoned_tail[0..self.abandoned_tail_len], byte)) {
+            return self.forwardUserByteTrackingUtf8(byte);
+        }
+        if (byte == 0x1b or byte == 0x9b) {
+            // A fresh escape/CSI introducer starts a new candidate (e.g. col-2
+            // after an unanswered partial col-1). Release any newly buffered tail
+            // bytes untrusted and let the normal parser classify `byte`.
+            const extra_start = self.abandoned_tail_prefix_len;
+            const extra_len = self.abandoned_tail_len - extra_start;
+            const across_gap = self.abandoned_tail_held_across_gap;
+            if (across_gap) self.completed_across_gap = true;
+            self.abandoned_tail_len = 0;
+            self.abandoned_tail_prefix_len = 0;
+            self.abandoned_tail_held_across_gap = false;
+            if (extra_len == 0) return null;
+            var forwarded = ForwardBytes{};
+            @memcpy(forwarded.storage[0..extra_len], self.abandoned_tail[extra_start..][0..extra_len]);
+            forwarded.len = extra_len;
+            forwarded.held_prefix_len = extra_len;
+            forwarded.held_across_gap = across_gap;
+            forwarded.gap_prefix_len = if (across_gap) extra_len else 0;
+            self.candidate[0] = byte;
+            self.candidate_len = 1;
+            return .{ .forward = forwarded };
+        }
+        if (self.abandoned_tail_len < self.abandoned_tail.len) {
+            self.abandoned_tail[self.abandoned_tail_len] = byte;
+            self.abandoned_tail_len += 1;
+            const status = switch (self.protocol) {
+                .private => classifyPrivateCandidate(self.abandoned_tail[0..self.abandoned_tail_len]),
+                .ansi_tagged => classifyAnsiCandidate(self.abandoned_tail[0..self.abandoned_tail_len]),
+            };
+            switch (status) {
+                .prefix => {
+                    if (self.abandoned_tail_held_across_gap) self.completed_across_gap = true;
+                    self.extendLateWindowForObservedCpr();
+                    return .pending;
+                },
+                .complete => |position| {
+                    const had_deferred_prefix = self.abandoned_tail_prefix_len > 0;
+                    const across_gap = self.abandoned_tail_held_across_gap;
+                    self.abandoned_tail_len = 0;
+                    self.abandoned_tail_prefix_len = 0;
+                    self.abandoned_tail_held_across_gap = false;
+                    if (position.col == first_tag_column) {
+                        if (had_deferred_prefix) self.consumed_deferred_prefix = true;
+                        if (across_gap) self.completed_across_gap = true;
+                        self.abandoned_col1_row = position.row;
+                        self.extendLateWindowForObservedCpr();
+                        return .pending;
+                    }
+                    if (position.col == confirmation_tag_column) {
+                        if (had_deferred_prefix) self.consumed_deferred_prefix = true;
+                        if (across_gap) self.completed_across_gap = true;
+                        self.abandoned_col1_row = null;
+                        return self.complete(position);
+                    }
+                    if (across_gap) self.completed_across_gap = true;
+                    return .pending;
+                },
+                .invalid => {},
+            }
+        }
+        // Byte disproved the abandoned CPR tail: release only the newly seen
+        // bytes (never re-emit the already-deferred prefix). Preserve read-gap
+        // evidence via `completed_across_gap` before clearing so decision
+        // surfaces latch their sticky guard even when the replay decodes to
+        // `.ignore` without `discarded.all` (`RULES.md` R4.1). Keep fresh
+        // Ctrl+C (`0x03`) trusted (matching `main`'s immediate Deny/cancel)
+        // and keep deferred paste-start completions (`~`) trusted so
+        // `terminal_action_decoder` opens bracketed paste cleanly.
+        const extra_start = self.abandoned_tail_prefix_len;
+        const extra_len = self.abandoned_tail_len - extra_start;
+        const had_deferred_prefix = self.abandoned_tail_prefix_len > 0;
+        const across_gap = self.abandoned_tail_held_across_gap;
+        const is_deferred_paste_start = had_deferred_prefix and byte == '~';
+        if (across_gap and !is_deferred_paste_start) self.completed_across_gap = true;
+        self.abandoned_tail_len = 0;
+        self.abandoned_tail_prefix_len = 0;
+        self.abandoned_tail_held_across_gap = false;
+        var forwarded = ForwardBytes{};
+        @memcpy(forwarded.storage[0..extra_len], self.abandoned_tail[extra_start..][0..extra_len]);
+        forwarded.len = extra_len;
+        forwarded.held_prefix_len = if (is_deferred_paste_start)
+            0
+        else if (byte == 0x03)
+            extra_len - 1
+        else
+            extra_len;
+        forwarded.held_across_gap = across_gap and !is_deferred_paste_start;
+        forwarded.gap_prefix_len = if (forwarded.held_across_gap and extra_len > 1) extra_len - 1 else 0;
+        return .{ .forward = forwarded };
+    }
+
     pub fn feed(self: *Parser, byte: u8) FeedResult {
         if (!self.interceptsInput()) {
-            if (self.utf8_continuations_remaining > 0 and byte >= 0x80 and byte <= 0xBF) {
-                self.utf8_continuations_remaining -= 1;
-            } else {
-                self.utf8_continuations_remaining = utf8ExpectedContinuations(byte);
-            }
+            return self.forwardUserByteTrackingUtf8(byte);
+        }
+        // Multi-byte UTF-8 continuations always pass straight through without
+        // colliding with 8-bit C1 CSI (`0x9B`) or an in-progress CPR candidate.
+        if (self.utf8_continuations_remaining > 0 and byte >= 0x80 and byte <= 0xBF) {
+            self.utf8_continuations_remaining -= 1;
             return forwardByte(byte);
         }
         if (self.candidate_len == 0 and self.pending_response_len == 0) {
-            if (self.utf8_continuations_remaining > 0) {
-                if (byte >= 0x80 and byte <= 0xBF) {
-                    self.utf8_continuations_remaining -= 1;
-                    return forwardByte(byte);
-                }
-                self.utf8_continuations_remaining = 0;
-            }
+            if (self.utf8_continuations_remaining > 0) self.utf8_continuations_remaining = 0;
             const expected_cont = utf8ExpectedContinuations(byte);
             if (expected_cont > 0) {
                 self.utf8_continuations_remaining = expected_cont;
@@ -336,24 +622,28 @@ pub const Parser = struct {
             }
         }
         if (self.mode == .discarding_late and
-            self.abandoned_csi_tail and
+            self.abandoned_tail_len > 0 and
             self.candidate_len == 0 and
             self.pending_response_len == 0)
         {
-            if (isCprTailByte(byte)) {
-                if (byte == 'R') self.abandoned_csi_tail = false;
-                var forwarded = ForwardBytes{};
-                forwarded.storage[0] = byte;
-                forwarded.len = 1;
-                forwarded.held_prefix_len = 1;
-                return .{ .forward = forwarded };
-            }
-            if (byte != 0x1b) self.abandoned_csi_tail = false;
+            if (self.feedAbandonedTail(byte)) |result| return result;
         }
-        return switch (self.protocol) {
+        if (!self.decision_surface_active and self.preserve_interleaved_typing and (self.mode == .waiting or self.mode == .discarding_late)) {
+            if (self.candidate_len > 0 and isInterleavedUserByteInCsi(self.candidate[0..self.candidate_len], byte)) {
+                return self.forwardUserByteTrackingUtf8(byte);
+            }
+            if (self.candidate_len == 0 and self.pending_position != null and byte >= 0x20 and byte != 0x7f and byte != 0x9b) {
+                return self.forwardUserByteTrackingUtf8(byte);
+            }
+        }
+        const result = switch (self.protocol) {
             .private => self.feedPrivate(byte),
             .ansi_tagged => self.feedAnsiTagged(byte),
         };
+        if (self.mode == .discarding_late and result == .pending and candidateHasCsiIntroducer(self.candidate[0..self.candidate_len])) {
+            self.extendLateWindowForObservedCpr();
+        }
+        return result;
     }
 
     pub fn takeDeferredByte(self: *Parser) ?u8 {
@@ -379,11 +669,15 @@ pub const Parser = struct {
         if (self.candidate_len == self.candidate.len) {
             return self.forwardOverflow(byte);
         }
+        const absorbed_after_gap = self.candidate_len > 0 and self.candidate_held_across_gap;
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
 
         return switch (classifyPrivateCandidate(self.candidate[0..self.candidate_len])) {
-            .prefix => .pending,
+            .prefix => blk: {
+                if (absorbed_after_gap) self.completed_across_gap = true;
+                break :blk .pending;
+            },
             .complete => |position| self.handlePosition(position),
             .invalid => self.forwardInvalidCandidate(.private),
         };
@@ -393,11 +687,15 @@ pub const Parser = struct {
         if (self.candidate_len == self.candidate.len) {
             return self.forwardOverflow(byte);
         }
+        const absorbed_after_gap = self.candidate_len > 0 and self.candidate_held_across_gap;
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
 
         return switch (classifyAnsiCandidate(self.candidate[0..self.candidate_len])) {
-            .prefix => .pending,
+            .prefix => blk: {
+                if (absorbed_after_gap) self.completed_across_gap = true;
+                break :blk .pending;
+            },
             .complete => |position| self.handlePosition(position),
             .invalid => self.forwardInvalidCandidate(.ansi_tagged),
         };
@@ -406,11 +704,16 @@ pub const Parser = struct {
     fn handlePosition(self: *Parser, position: Position) FeedResult {
         const pending = self.pending_position;
         if (pending) |first| {
+            const across_gap = self.candidate_held_across_gap or self.pending_held_across_gap;
             if (position.row == first.row and position.col == confirmation_tag_column) {
+                if (across_gap) self.completed_across_gap = true;
                 self.candidate_len = 0;
+                self.candidate_held_across_gap = false;
+                self.pending_held_across_gap = false;
                 return self.complete(first);
             }
 
+            if (across_gap) self.completed_across_gap = true;
             var forwarded = ForwardBytes{};
             @memcpy(
                 forwarded.storage[0..self.pending_response_len],
@@ -419,6 +722,7 @@ pub const Parser = struct {
             forwarded.len = self.pending_response_len;
             self.pending_response_len = 0;
             self.pending_position = null;
+            self.pending_held_across_gap = false;
 
             if (position.col == first_tag_column) {
                 self.storePendingPosition(position);
@@ -429,17 +733,35 @@ pub const Parser = struct {
                 );
                 forwarded.len += self.candidate_len;
                 self.candidate_len = 0;
+                self.candidate_held_across_gap = false;
             }
             forwarded.held_prefix_len = forwarded.len;
+            if (across_gap) {
+                forwarded.held_across_gap = true;
+                forwarded.gap_prefix_len = forwarded.len;
+            }
             return .{ .forward = forwarded };
         }
 
         if (position.col != first_tag_column) {
+            if (self.mode == .discarding_late and position.col == confirmation_tag_column) {
+                if (self.abandoned_col1_row) |abandoned_row| {
+                    if (position.row == abandoned_row) {
+                        if (self.candidate_held_across_gap) self.completed_across_gap = true;
+                        self.abandoned_col1_row = null;
+                        self.candidate_len = 0;
+                        self.candidate_held_across_gap = false;
+                        return self.complete(.{ .row = abandoned_row, .col = first_tag_column });
+                    }
+                }
+            }
             // A complete CPR whose column did not match the expected col-1 tag
             // (for example, an orphaned col-2 report after a >400 ms gap on an
             // 8-bit C1 `0x9B` or 7-bit `ESC [` terminal) is terminal reply
             // output, never a user keystroke: release every byte untrusted
             // (`RULES.md` R4.1).
+            const across_gap = self.candidate_held_across_gap;
+            if (across_gap) self.completed_across_gap = true;
             var forwarded = ForwardBytes{};
             @memcpy(
                 forwarded.storage[0..self.candidate_len],
@@ -447,7 +769,12 @@ pub const Parser = struct {
             );
             forwarded.len = self.candidate_len;
             forwarded.held_prefix_len = forwarded.len;
+            if (across_gap) {
+                forwarded.held_across_gap = true;
+                forwarded.gap_prefix_len = forwarded.len;
+            }
             self.candidate_len = 0;
+            self.candidate_held_across_gap = false;
             return .{ .forward = forwarded };
         }
         self.storePendingPosition(position);
@@ -462,7 +789,10 @@ pub const Parser = struct {
         );
         self.pending_response_len = self.candidate_len;
         self.pending_position = position;
+        self.pending_held_across_gap = self.candidate_held_across_gap;
+        if (self.candidate_held_across_gap) self.completed_across_gap = true;
         self.candidate_len = 0;
+        self.candidate_held_across_gap = false;
     }
 
     fn complete(self: *Parser, position: Position) FeedResult {
@@ -490,6 +820,8 @@ pub const Parser = struct {
         const bytes = self.candidate[0..self.candidate_len];
         const suffix_start = prefixSuffixStart(bytes, protocol);
         const forward_len = suffix_start orelse bytes.len;
+        const across_gap = self.candidate_held_across_gap or self.pending_held_across_gap;
+        if (across_gap) self.completed_across_gap = true;
 
         var forwarded = ForwardBytes{};
         const prior_pending_len = self.pending_response_len;
@@ -501,6 +833,7 @@ pub const Parser = struct {
             forwarded.len = self.pending_response_len;
             self.pending_response_len = 0;
             self.pending_position = null;
+            self.pending_held_across_gap = false;
         }
         @memcpy(
             forwarded.storage[forwarded.len..][0..forward_len],
@@ -665,6 +998,33 @@ fn csiParameterStart(bytes: []const u8) ?usize {
         0x9b => 1,
         else => std.math.maxInt(usize),
     };
+}
+
+/// Whether `bytes` is a complete, tagged private DECXCPR reply (`col` 1 or 2)
+/// emitted in response to `CSI ? 6 n` (`RULES.md` R1.8, R4.1).
+pub fn isTaggedPrivateResponse(bytes: []const u8) bool {
+    return switch (classifyPrivateCandidate(bytes)) {
+        .complete => |position| position.col == first_tag_column or
+            position.col == confirmation_tag_column,
+        .prefix, .invalid => false,
+    };
+}
+
+fn isTaggedColumnPrefix(col_part: []const u8) bool {
+    return col_part.len == 0 or std.mem.eql(u8, col_part, "1") or std.mem.eql(u8, col_part, "2");
+}
+
+/// Whether `bytes` is an incomplete prefix of a tagged private DECXCPR reply
+/// (`ESC [ ? <digits> [; [1|2]]`), restricting post-`;` digits to tag columns 1
+/// and 2 (`RULES.md` R1.8, R4.1).
+pub fn isTaggedPrivateResponsePrefix(bytes: []const u8) bool {
+    if (bytes.len < 3 or bytes[0] != 0x1b or bytes[1] != '[' or bytes[2] != '?') return false;
+    if (classifyPrivateCandidate(bytes) != .prefix) return false;
+    const params = bytes[3..];
+    if (std.mem.findScalar(u8, params, ';')) |semi| {
+        return isTaggedColumnPrefix(params[semi + 1 ..]);
+    }
+    return true;
 }
 
 fn classifyPrivateCandidate(bytes: []const u8) CandidateStatus {
@@ -1187,55 +1547,337 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
     };
     try std.testing.expectEqualStrings("\x1b[B", arrow_fwd.slice());
     try std.testing.expectEqual(@as(u8, 0), arrow_fwd.held_prefix_len);
-    // Pending col-1 CPR followed by a UTF-8 lead byte (`\xc4\x9b` = `ě`) must
-    // preserve exact wire order (`\x1b[3;1R` before `\xc4`, then `\x9b` passes
-    // through as a UTF-8 continuation rather than C1 CSI).
+    // Pending col-1 CPR followed by an interleaved UTF-8 character (`\xc4\x9b` = `ě`)
+    // passes both UTF-8 bytes through untouched (never misreading `0x9B` as C1 CSI)
+    // while keeping col-1 ready to pair with col-2 (`\x1b[3;2R`).
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_700, native_clear_idle_timeout_ms);
     for ("\x1b[3;1R") |b| try std.testing.expect(probe.feed(b) == .pending);
     const utf8_lead_fwd = switch (probe.feed(0xc4)) {
         .forward => |fwd| fwd,
         else => return error.TestUnexpectedFeedResult,
     };
-    try std.testing.expectEqualStrings("\x1b[3;1R\xc4", utf8_lead_fwd.slice());
-    try std.testing.expectEqual(@as(u8, 6), utf8_lead_fwd.held_prefix_len);
+    try std.testing.expectEqualStrings("\xc4", utf8_lead_fwd.slice());
+    try std.testing.expectEqual(@as(u8, 0), utf8_lead_fwd.held_prefix_len);
     const utf8_cont_fwd = switch (probe.feed(0x9b)) {
         .forward => |fwd| fwd,
         else => return error.TestUnexpectedFeedResult,
     };
     try std.testing.expectEqualStrings("\x9b", utf8_cont_fwd.slice());
     try std.testing.expectEqual(@as(u8, 0), utf8_cont_fwd.held_prefix_len);
+    var pos3: ?Position = null;
+    for ("\x1b[3;2R") |b| {
+        switch (probe.feed(b)) {
+            .pending => {},
+            .position => |p| pos3 = p,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expectEqual(Position{ .row = 3, .col = 1 }, pos3.?);
     probe = .{};
 
-    // 3. An unanswered probe with a held fragment releases it in original order
-    //    at 400 ms and marks any late orphaned CPR tail bytes with replay provenance.
+    // 3. An unanswered probe with a held ANSI CSI fragment keeps it solely in
+    //    `abandoned_tail` at 400 ms (never leaking a dangling half-CSI into
+    //    `terminal_action_decoder`) and consumes the grammar-verified orphaned
+    //    CPR tail (`1R`) plus late col-2 without leaking bytes (`RULES.md` R1.8).
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
     for ("\x1b[14;") |byte| try std.testing.expect(probe.feed(byte) == .pending);
     probe.noteInputActivity(3_010);
     try std.testing.expectEqual(PollResult.none, probe.poll(3_409));
     try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(3_410));
-    var released: [5]u8 = undefined;
-    for (&released) |*slot| {
-        slot.* = probe.takeDeferredByte().?;
-        try std.testing.expect(probe.consumeDeferredInputDispatch());
-    }
-    try std.testing.expectEqualStrings("\x1b[14;", &released);
+    try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
     for ("1R") |tail_byte| {
-        const tail_fwd = switch (probe.feed(tail_byte)) {
-            .forward => |fwd| fwd,
-            else => return error.TestUnexpectedFeedResult,
-        };
-        try std.testing.expectEqual(@as(u8, 1), tail_fwd.len);
-        try std.testing.expectEqual(@as(u8, 1), tail_fwd.held_prefix_len);
+        try std.testing.expectEqual(FeedResult.pending, probe.feed(tail_byte));
     }
+    var saw_late_col2 = false;
+    for ("\x1b[14;2R") |b| {
+        switch (probe.feed(b)) {
+            .pending => {},
+            .late_response => saw_late_col2 = true,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expect(saw_late_col2);
+    try std.testing.expect(!probe.interceptsInput());
 
     // 4. Ordinary typing and lone Esc during `.discarding_late` never extend
     //    the late-reply deadline, so a second Esc after the window expires is
     //    not intercepted on a silent terminal.
-    probe.noteInputActivity(3_600);
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 4_000, native_clear_idle_timeout_ms);
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(4_400));
+    probe.noteInputActivity(4_600);
     _ = probe.feed(0x15);
-    probe.noteInputActivity(3_750);
+    probe.noteInputActivity(4_750);
     _ = probe.feed('/');
-    try std.testing.expectEqual(PollResult.none, probe.poll(3_809));
-    try std.testing.expectEqual(PollResult.late_window_expired, probe.poll(3_810));
+    try std.testing.expectEqual(PollResult.none, probe.poll(4_799));
+    try std.testing.expectEqual(PollResult.late_window_expired, probe.poll(4_800));
     try std.testing.expect(!probe.interceptsInput());
+}
+
+test "split CPR: interleaved typing during byte-split CPR (k=2..5) preserves all typed keys and consumes CPR" {
+    const alloc = std.testing.allocator;
+    const reply = "\x1b[3;1R\x1b[3;2R";
+    const typed = "ello world";
+
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var probe = Parser{};
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+
+        var forwarded: std.ArrayList(u8) = .empty;
+        defer forwarded.deinit(alloc);
+        var pos: ?Position = null;
+
+        var reply_idx: usize = 0;
+        var typed_idx: usize = 0;
+        while (reply_idx < reply.len or typed_idx < typed.len) {
+            if (reply_idx < reply.len) {
+                const end = @min(reply_idx + chunk_size, reply.len);
+                for (reply[reply_idx..end]) |b| {
+                    pos = try appendForwarded(probe.feed(b), &forwarded) orelse pos;
+                }
+                reply_idx = end;
+            }
+            // Interleave 2 user keystrokes between every split CPR chunk.
+            var k: usize = 0;
+            while (k < 2 and typed_idx < typed.len) : ({
+                k += 1;
+                typed_idx += 1;
+            }) {
+                pos = try appendForwarded(probe.feed(typed[typed_idx]), &forwarded) orelse pos;
+            }
+        }
+
+        try std.testing.expectEqual(@as(?Position, .{ .row = 3, .col = 1 }), pos);
+        try std.testing.expect(!probe.interceptsInput());
+        try std.testing.expectEqualStrings(typed, forwarded.items);
+    }
+}
+
+test "split CPR: slow chunked CPR across 400 ms timeout discards entire reply with zero leaked bytes" {
+    const alloc = std.testing.allocator;
+    var probe = Parser{};
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+
+    var forwarded: std.ArrayList(u8) = .empty;
+    defer forwarded.deinit(alloc);
+
+    // Chunk 1 at t=1000: `\x1b[3`
+    probe.noteInputActivity(1_000);
+    for ("\x1b[3") |b| _ = try appendForwarded(probe.feed(b), &forwarded);
+    try std.testing.expectEqual(@as(usize, 0), forwarded.items.len);
+
+    // Timeout at t=1400 (450 ms stall before chunk 2).
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(1_400));
+    while (probe.takeDeferredByte()) |_| {
+        _ = probe.consumeDeferredInputDispatch();
+    }
+
+    // Chunk 2 at t=1450: `;1R` — must be discarded, never leaked into composer.
+    try std.testing.expectEqual(PollResult.none, probe.poll(1_450));
+    probe.noteInputActivity(1_450);
+    for (";1R") |b| _ = try appendForwarded(probe.feed(b), &forwarded);
+    try std.testing.expectEqualStrings("", forwarded.items);
+
+    // Chunk 3 at t=1900 (450 ms later): `\x1b[3` (call noteInputActivity per byte, matching main.zig)
+    try std.testing.expectEqual(PollResult.none, probe.poll(1_900));
+    for ("\x1b[3") |b| {
+        probe.noteInputActivity(1_900);
+        _ = try appendForwarded(probe.feed(b), &forwarded);
+    }
+    try std.testing.expectEqualStrings("", forwarded.items);
+
+    // Chunk 4 at t=2350 (450 ms later): `;2R` — finishes discarding the late pair.
+    try std.testing.expectEqual(PollResult.none, probe.poll(2_350));
+    var saw_late = false;
+    for (";2R") |b| {
+        probe.noteInputActivity(2_350);
+        switch (probe.feed(b)) {
+            .pending => {},
+            .late_response => saw_late = true,
+            .forward => |batch| try forwarded.appendSlice(alloc, batch.slice()),
+            .position => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expect(saw_late);
+    try std.testing.expect(!probe.interceptsInput());
+    try std.testing.expectEqualStrings("", forwarded.items);
+}
+
+test "split CPR: very slow chunked CPR with 2000 ms gaps (k=2..5) discards entire reply with zero leaked bytes" {
+    const alloc = std.testing.allocator;
+    const reply = "\x1b[3;1R\x1b[3;2R";
+
+    for ([_]usize{ 2, 3, 4, 5 }) |chunk_size| {
+        var probe = Parser{};
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+
+        var forwarded: std.ArrayList(u8) = .empty;
+        defer forwarded.deinit(alloc);
+
+        var now_ms: i64 = 1_000;
+        var timed_out = false;
+        var saw_late = false;
+        var idx: usize = 0;
+        while (idx < reply.len) {
+            const end = @min(idx + chunk_size, reply.len);
+            for (reply[idx..end]) |b| {
+                probe.noteInputActivity(now_ms);
+                switch (probe.feed(b)) {
+                    .pending => {},
+                    .late_response => saw_late = true,
+                    .forward => |batch| try forwarded.appendSlice(alloc, batch.slice()),
+                    .position => return error.TestUnexpectedFeedResult,
+                }
+            }
+            idx = end;
+            if (idx < reply.len) {
+                if (!timed_out) {
+                    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(now_ms + 400));
+                    timed_out = true;
+                    while (probe.takeDeferredByte()) |_| {
+                        _ = probe.consumeDeferredInputDispatch();
+                    }
+                }
+                now_ms += 2_000;
+                try std.testing.expectEqual(PollResult.none, probe.poll(now_ms));
+            }
+        }
+        try std.testing.expect(saw_late);
+        try std.testing.expect(!probe.interceptsInput());
+        try std.testing.expectEqualStrings("", forwarded.items);
+    }
+}
+
+test "split CPR: real CSI keys (arrows, paste start, Kitty u) still forward whole during active probe" {
+    const alloc = std.testing.allocator;
+    const sequences = [_][]const u8{
+        "\x1b[A",
+        "\x1b[B",
+        "\x1b[1;5D",
+        "\x1b[200~",
+        "\x1b[13u",
+        "\x1b[<64;10;5M",
+    };
+
+    for (sequences) |seq| {
+        var probe = Parser{};
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+        var forwarded: std.ArrayList(u8) = .empty;
+        defer forwarded.deinit(alloc);
+        for (seq) |b| {
+            _ = try appendForwarded(probe.feed(b), &forwarded);
+        }
+        try std.testing.expectEqualStrings(seq, forwarded.items);
+    }
+}
+
+test "abandoned tail invalidation propagates held_across_gap and keeps fresh Ctrl+C trusted" {
+    // 1. Non-paste CSI prefix held across a read gap, timed out into
+    //    `abandoned_tail`, then invalidated by a non-reply final byte (`'c'` / `'n'`).
+    for ([_]u8{ 'c', 'n' }) |reject_byte| {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(1_000 + native_clear_idle_timeout_ms));
+        try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
+
+        const res = probe.feed(reject_byte);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+        try std.testing.expect(res.forward.held_across_gap);
+        try std.testing.expectEqual(@as(u8, 4), res.forward.len);
+        try std.testing.expectEqual(@as(u8, 4), res.forward.held_prefix_len);
+    }
+
+    // 2. Same non-paste CSI prefix invalidated by fresh Ctrl+C (`0x03`):
+    //    `completed_across_gap` is still latched, while `0x03` itself stays
+    //    trusted (`held_prefix_len == len - 1`) so Ctrl+C cancels like main.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(2_000 + native_clear_idle_timeout_ms));
+
+        const res = probe.feed(0x03);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+        try std.testing.expect(res.forward.held_across_gap);
+        try std.testing.expectEqualStrings("\x1b[3\x03", res.forward.slice());
+        try std.testing.expectEqual(@as(u8, 3), res.forward.held_prefix_len);
+    }
+
+    // 3. Same non-paste CSI prefix interrupted by fresh `0x1b` still latches
+    //    `completed_across_gap` and clears `abandoned_tail_held_across_gap`.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(3_000 + native_clear_idle_timeout_ms));
+
+        const res = probe.feed(0x1b);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+        try std.testing.expect(!probe.abandoned_tail_held_across_gap);
+        try std.testing.expect(res.forward.held_across_gap);
+        try std.testing.expectEqualStrings("\x1b[3", res.forward.slice());
+    }
+
+    // 4. Deferred paste-start prefix (`ESC[200`) completed by `'~'` does NOT
+    //    falsely latch `completed_across_gap` and keeps `'~'` trusted.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 4_000, native_clear_idle_timeout_ms);
+        for ("\x1b[200") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(4_000 + native_clear_idle_timeout_ms));
+        while (probe.takeDeferredByte()) |_| _ = probe.consumeDeferredInputDispatch();
+
+        const res = probe.feed('~');
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(!probe.takeCompletedAcrossGap());
+        try std.testing.expectEqualStrings("~", res.forward.slice());
+        try std.testing.expectEqual(@as(u8, 0), res.forward.held_prefix_len);
+    }
+}
+
+test "decxcpr private response helpers gate on waiting mode and tag columns" {
+    var probe = Parser{};
+    try std.testing.expect(!probe.expectsPrivateResponse());
+
+    try probe.begin(.ansi_tagged, 100);
+    try std.testing.expect(!probe.expectsPrivateResponse());
+    probe.cancel();
+
+    try probe.begin(.private, 100);
+    try std.testing.expect(probe.expectsPrivateResponse());
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(100));
+    try std.testing.expect(probe.expectsPrivateResponse());
+    probe.cancel();
+    try std.testing.expect(!probe.expectsPrivateResponse());
+
+    try std.testing.expect(isTaggedPrivateResponse("\x1b[?3;1R"));
+    try std.testing.expect(isTaggedPrivateResponse("\x1b[?55;2R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;0R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;3R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;21R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;1;1R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[3;1R"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?997;1n"));
+    try std.testing.expect(!isTaggedPrivateResponse("\x1b[?3;1"));
+
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3;"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3;1"));
+    try std.testing.expect(isTaggedPrivateResponsePrefix("\x1b[?3;2"));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b["));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;3"));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;12"));
+    try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;1R"));
 }

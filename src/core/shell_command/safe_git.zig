@@ -200,6 +200,12 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
         error.OutOfMemory => return error.OutOfMemory,
         error.RepoConfigUnavailable => return refuse(.repo_config_unavailable, cwd),
     };
+    // WebAssembly/freestanding targets cannot spawn a local git binary, so
+    // skip the subprocess probe graph at compile time (`fx-term.wasm` stays
+    // under its size ceiling and returns the same `.git_missing` refusal).
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) {
+        return refuse(.git_missing, cwd);
+    }
     const executable = trustedExecutable() orelse return refuse(.git_missing, cwd);
     switch (try versionCheck(arena, executable, checks)) {
         .supported => {},

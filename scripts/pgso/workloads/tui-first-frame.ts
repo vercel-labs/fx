@@ -120,13 +120,22 @@ try:
         ready, _, _ = select.select([master], [], [], 0.02)
         if ready:
             try:
-                os.read(master, 65536)
+                data = os.read(master, 65536)
             except OSError:
                 break
+            if not data:
+                break
     if proc.poll() is None:
-        first_frame.kill_process_group(proc)
-        proc.wait()
-        raise SystemExit("fx did not exit after Ctrl+D")
+        # On Linux, os.read(master) raises EIO as soon as the slave PTY closes
+        # during exit_files() / teardown, before waitpid(WNOHANG) can reap the
+        # exiting process (or while an instrumented binary flushes .profraw).
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            first_frame.kill_process_group(proc)
+            proc.wait()
+            raise SystemExit("fx did not exit after Ctrl+D")
     if proc.returncode != 0:
         raise SystemExit(f"fx exited with code {proc.returncode}")
 finally:

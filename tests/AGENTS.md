@@ -15,6 +15,7 @@ Pick the lowest layer that proves the behavior, and extend the closest existing 
 | CLI, ACP, or TUI behavior of the built binary | A root `tests/e2e/*.test.ts` file; terminal flows use `tui-*.test.ts` |
 | fx against the official MCP client conformance suite | `tests/e2e/conformance/`, an isolated npm project |
 | Evidence tooling for terminal rendering bugs | `tests/e2e/render-lab/` |
+| Black-box network chaos scenario sandbox (Wi-Fi/LTE/Starlink/live proxy) | `tests/e2e/net-sandbox/` |
 | A rendering, terminal, ACP, or session bug that came back, replayed through the built fx across chunk boundaries | A case in `tests/e2e/real-path-corpus/`, which its README describes |
 | Task quality or tool choice with real models | `tests/evals/` |
 | Saved inputs for a fuzz test | `tests/fuzz/corpus/<target>/`, with the target listed in `tests/fuzz/targets.json` |

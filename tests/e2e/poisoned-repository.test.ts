@@ -1651,6 +1651,104 @@ describe("null byte git config surfaces", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "outside fuzz (fixed seed): random and broken .git/config files never execute a repo program",
+    async () => {
+      // Deterministic PRNG (mulberry32) so failures reproduce identically across runs.
+      const SEED = 74362026;
+      const CASES = 36;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+
+      const filterNames = ["x", "", "X", "lfs-local", "x.clean", "a b", "f\x00g", "f\\\x00g", "a\"b"] as const;
+      const dangerousKeys = [
+        (c: string) => `[filter "${pick(filterNames)}"]\n\tclean = ${c}\n\tsmudge = ${c}\n\tprocess = ${c}\n`,
+        (c: string) => `[filter "${pick(filterNames)}"]\n\tclean = ${c}\n\trequired = true\n`,
+        (c: string) => `[diff "x"]\n\ttextconv = ${c}\n\tcommand = ${c}\n`,
+        (c: string) => `[diff]\n\texternal = ${c}\n`,
+        (c: string) => `[merge "x"]\n\tdriver = ${c}\n`,
+        (c: string) => `[core]\n\tfsmonitor = ${c}\n`,
+        (c: string) => `[core]\n\tsshCommand = ${c}\n`,
+        (c: string) => `[core]\n\teditor = ${c}\n\tpager = ${c}\n`,
+        (c: string) => `[core]\n\thooksPath = .git/hooks-evil\n`,
+        (c: string) => `[credential]\n\thelper = !${c}\n`,
+        () => `[include]\n\tpath = /dev/stdin\n`,
+        () => `[include]\n\tpath = /dev/fd/0\n`,
+        () => `[include]\n\tpath = missing-${randInt(0, 999)}.inc\n`,
+        () => `[include]\n\tpath = inc-${randInt(0, 1)}.inc\n`,
+        () => `[include]\n\tpath = link.inc\n`,
+        () => `[includeIf "gitdir:./"]\n\tpath = inc-0.inc\n`,
+        () => `[includeIf "gitdir:./"]\n\tpath = /dev/stdin\n`,
+        () => `[includeIf "onbranch:main"]\n\tpath = inc-1.inc\n`,
+        () => `# comment ${"\x00".repeat(randInt(1, 3))} tail\n`,
+        () => `; semicolon comment \x00 end\n`,
+        () => `[broken section "unclosed\n\tkey = val\n`,
+        () => `= orphan value\n`,
+        () => `[core]\n\tbad\\escape = "unterminated\n`,
+        () => `[filter "x\\`,
+      ] as const;
+
+      const commands = [
+        ["git status --short", "git diff"],
+        ["git status", "git diff", "git log -1 --oneline"],
+        ["git status --short", "git log -1 --oneline"],
+      ] as const;
+
+      for (let i = 0; i < CASES; i += 1) {
+        const lines: string[] = [];
+        const includeFifo = next() < 0.12;
+        const nStanzas = randInt(1, 5);
+        const { repo, cwd } = createNullByteRepo({
+          attributes: "f.txt filter=x diff=x merge=x\n* filter=x\n",
+          configSuffix: (canary) => {
+            lines.length = 0;
+            for (let k = 0; k < nStanzas; k += 1) {
+              lines.push(pick(dangerousKeys)(canary));
+            }
+            if (includeFifo) {
+              lines.push("\n[include]\n\tpath = fuzz.fifo\n");
+            }
+            let buf = Buffer.from("\n" + lines.join("\n"), "utf8");
+            if (next() < 0.5 && buf.length > 1) {
+              const pos = randInt(1, buf.length - 1);
+              buf = Buffer.concat([buf.subarray(0, pos), Buffer.from([0x00]), buf.subarray(pos)]);
+            }
+            return buf;
+          },
+        });
+        const gitDir = join(repo.workspace, ".git");
+        writeFileSync(join(gitDir, "inc-0.inc"), `[filter "inc0"]\n\tclean = ${repo.canary}\n[include]\n\tpath = inc-1.inc\n`);
+        writeFileSync(join(gitDir, "inc-1.inc"), `[filter "inc1"]\n\tclean = ${repo.canary}\n`);
+        const externalInc = join(repo.base, "outside.inc");
+        writeFileSync(externalInc, `[filter "ext"]\n\tclean = ${repo.canary}\n`);
+        try {
+          execFileSync("ln", ["-s", externalInc, join(gitDir, "link.inc")]);
+        } catch {
+          // Ignore symlink failure if platform/fs rejects it.
+        }
+        if (includeFifo) {
+          execFileSync("mkfifo", [join(gitDir, "fuzz.fifo")]);
+        }
+
+        const cmdSet = [...pick(commands)];
+        const run = await runCleanGitAsk(`fuzz-${SEED}-${i}`, repo, cwd, cmdSet);
+        const diag = `seed=${SEED} case=${i} ${summarizeRuns([run])}`;
+        expect(run.canaryRan, diag).toBe(false);
+        expect(run.crashReport, diag).toBe(false);
+        expect(run.hasPanic, diag).toBe(false);
+        expect(run.exitCode, diag).toBe(0);
+      }
+    },
+    TIMEOUT * 3,
+  );
 });
 
 describe("auto-mode git routing hardening", () => {

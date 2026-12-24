@@ -7,6 +7,7 @@
         "src/acp/input_watch.zig",
         "src/builtins/hooks/herdr.zig",
         "src/builtins/tools.zig",
+        "src/ci_test_runner.zig",
         "src/core/agent/runtime/closer.zig",
         "src/core/app/app_commands.zig",
         "src/core/app/app_control_runtime.zig",
@@ -292,6 +293,7 @@
         "src/core/agent/runtime/journal.zig",
         "src/core/agent/runtime/orchestrator.zig",
         "src/core/agent/runtime/parallel_execution.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig",
         "src/core/agent/runtime/response_language.zig",
         "src/core/agent/runtime/vision_contracts.zig",
         "src/core/agent/worker_runtime.zig",
@@ -360,6 +362,7 @@
         "src/core/permissions/control_file_targets.zig",
         "src/core/profiles/profiles.zig",
         "src/core/profiles/started_with.zig",
+        "src/core/recovery/recovery.zig",
         "src/core/regex/regex_fuzz.zig",
         "src/core/rex_rename/answers.zig",
         "src/core/rex_rule/plan.zig",
@@ -2549,6 +2552,20 @@
         "zig-test": "recent_file"
       },
       "why": "Fuzz target recent_file covering src/core/session_manager/recent.zig."
+    },
+    "fuzz:recovery_retry_budget": {
+      "covers": [
+        "src/core/recovery/recovery.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/recovery_retry_budget/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "recovery_retry_budget"
+      },
+      "why": "Fuzz target recovery_retry_budget covering src/core/recovery/recovery.zig."
     },
     "fuzz:regex_compile": {
       "covers": [

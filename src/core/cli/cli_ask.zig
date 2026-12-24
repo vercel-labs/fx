@@ -402,6 +402,7 @@ fn runAskChild(
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .hooks_trust_required = true,
+        .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
     }, turn, message, admission, cancel);
 }
 
@@ -1068,6 +1069,7 @@ const AskContext = struct {
     /// kind or attempt changes, not on every one-second refresh.
     last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
+    recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
     fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
@@ -2583,6 +2585,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         options.deps.stderr_is_tty(options.deps.stderr_ctx),
     );
     ctx.command_timeout_ms = options.command_timeout_ms;
+    ctx.recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS"));
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
     ctx.seed_provider = startup.seed_provider;
@@ -3027,7 +3030,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
         .cancel_flag = ctx.cancelFlag(),
-        .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
+        .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
@@ -13999,6 +14002,7 @@ test "CLI final output joins completed turns and preserves prior answer on failu
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
+        .recovery_retry_budget_ms = null,
     };
     const follow_job: worker_runtime.QueuedPrompt = .{
         .turn_id = 5,
@@ -14219,6 +14223,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
         };
 
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
@@ -16671,4 +16676,53 @@ test "restart notice: piped raw stdout collapses 3+ trailing newlines and whites
 
         try std.testing.expectEqualStrings("A001\n\n\n\n   indented\n\n\n", stdout_capture.bytes.items);
     }
+}
+
+test "AskContext defaults recovery_retry_budget_ms and runAskChild forwards it" {
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const Stub = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+            return subagent_authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+            const calls: *usize = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (!request.delivery.beginDelivery()) return error.Cancelled;
+            calls.* += 1;
+            return .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 1 } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var calls: usize = 0;
+    var cfg = testConfig();
+    cfg.provider_set.gateway.agent_stream = .{ .context = &calls, .stream_fn = Stub.stream };
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), parent.home);
+    defer ctx.deinit();
+    try std.testing.expectEqual(@as(u64, 300_000), ctx.recovery_retry_budget_ms);
+    ctx.recovery_retry_budget_ms = 100;
+    ctx.credential_source = .host_managed;
+    const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Stub.resolve }, .{});
+    defer subagent_host.deinit();
+    ctx.subagent_host = subagent_host;
+    defer ctx.subagent_host = null;
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "ask-budget-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try subagent_execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try subagent_domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "model", .effort = .auto, .permission_mode = .yolo, .provider = .gateway });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    const message: subagent_domain.QueuedMessage = .{ .id = @constCast("m"), .source_id = @constCast("parent"), .content = @constCast("hi"), .created_at_ms = 0 };
+    try std.testing.expectError(error.ProviderFailed, runAskChild(&ctx, &turn, message, admission, &cancel));
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expect(turn.failure_diagnostic != null);
+    try std.testing.expect(!ctx.retry_budget_exhausted);
+    try std.testing.expect(!ctx.failed);
 }

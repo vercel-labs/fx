@@ -7250,6 +7250,8 @@ fn consumeSseStreamTracedWithEarly(
                 scope.provider_failure_detail.text = null;
             }
             try captureProviderFailureDetail(wiping_alloc, &scope.provider_failure_detail, root);
+        } else if (std.mem.eql(u8, event_type, "text-start")) {
+            on_content_chunk(callback_ctx, "");
         } else if (std.mem.eql(u8, event_type, "text-delta")) {
             if (root.object.get("delta")) |delta_val| {
                 if (delta_val == .string and delta_val.string.len > 0) {
