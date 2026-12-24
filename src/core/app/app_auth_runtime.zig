@@ -4677,7 +4677,7 @@ const ProviderSwitchFakeApp = struct {
     }
 };
 
-test "review 3: a provider switch marks a subagent's model as chosen by the person" {
+test "a provider switch marks a subagent's model as chosen by the person" {
     const alloc = std.testing.allocator;
     var app = ProviderSwitchFakeApp.init(alloc);
     defer app.deinit();

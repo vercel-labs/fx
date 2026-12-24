@@ -21487,13 +21487,13 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
   }
 }, 90_000);
 
-// Deliver outside tests (ask): a message to an existing subagent with settings.
-const DELIVER_MAIN_MODEL = MODEL;
-const DELIVER_MODEL_A = "anthropic/claude-opus-4.6";
-const DELIVER_MODEL_B = "google/gemini-4-neon";
-const DELIVER_MODEL_C = "deepseek/deepseek-v4.1-flash";
+// Messages to an existing subagent with settings (ask).
+const SETTINGS_MAIN_MODEL = MODEL;
+const SETTINGS_MODEL_A = "anthropic/claude-opus-4.6";
+const SETTINGS_MODEL_B = "google/gemini-4-neon";
+const SETTINGS_MODEL_C = "deepseek/deepseek-v4.1-flash";
 
-function deliverCatalogModel(id: string, options: { efforts?: string[]; fast?: boolean } = {}) {
+function settingsCatalogModel(id: string, options: { efforts?: string[]; fast?: boolean } = {}) {
   return {
     id,
     type: "language",
@@ -21512,11 +21512,11 @@ function deliverCatalogModel(id: string, options: { efforts?: string[]; fast?: b
   };
 }
 
-type DeliverChildNote = { body: string; final: boolean };
+type SettingsChildNote = { body: string; final: boolean };
 
 /** Groups the subagent's requests into turns, in order, using the answers the
  * test's gateway gave: a request after a final answer starts a new turn. */
-function deliverChildTurns(notes: DeliverChildNote[], requests: Array<{ body: string; headers: Headers }>) {
+function childTurns(notes: SettingsChildNote[], requests: Array<{ body: string; headers: Headers }>) {
   const childRequests = requests.filter((request) => request.body.includes("You are the subagent"));
   const turns: Array<Array<{ model: string; effort: string | undefined; speed: string | undefined; latest: string; body: string }>> = [];
   for (const [index, note] of notes.entries()) {
@@ -21536,7 +21536,7 @@ function deliverChildTurns(notes: DeliverChildNote[], requests: Array<{ body: st
 }
 
 /** Whether advice says the subagent takes the main agent's model, ignoring negated advice. */
-function deliverAdviceTakesMainModel(text: string): boolean {
+function adviceTakesMainModel(text: string): boolean {
   const patterns = [/inherit/gi, /parent['’]s model/gi, /main agent['’]s model/gi, /main['’]s model/gi, /your model/gi];
   for (const pattern of patterns) {
     for (const match of text.matchAll(pattern)) {
@@ -21548,7 +21548,7 @@ function deliverAdviceTakesMainModel(text: string): boolean {
   return false;
 }
 
-function deliverWriteProfile(workspace: string, name: string, tools: string[]) {
+function writeProfile(workspace: string, name: string, tools: string[]) {
   const dir = join(workspace, ".fx", "agents", name);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "profile.json"), JSON.stringify({ description: `A ${name} helper for the settings test`, tools }));
@@ -21591,18 +21591,18 @@ test("subagent settings: a message to an idle subagent changes its effort, its m
     if (report) {
       const output = String(report.output);
       if (output === "DELIVER_CHILD_ONE") return send("deliver_m2", "DELIVER_TASK_TWO", { effort: "high" });
-      if (output === "DELIVER_CHILD_TWO") return send("deliver_m3", "DELIVER_TASK_THREE", { model: DELIVER_MODEL_B });
-      if (output === "DELIVER_CHILD_THREE") return send("deliver_m4", "DELIVER_TASK_FOUR", { model: DELIVER_MODEL_C, effort: "low" });
+      if (output === "DELIVER_CHILD_TWO") return send("deliver_m3", "DELIVER_TASK_THREE", { model: SETTINGS_MODEL_B });
+      if (output === "DELIVER_CHILD_THREE") return send("deliver_m4", "DELIVER_TASK_FOUR", { model: SETTINGS_MODEL_C, effort: "low" });
       if (output === "DELIVER_CHILD_FOUR") return send("deliver_m5", "DELIVER_TASK_FIVE");
       return fakeGatewayFinalText("DELIVER_ALL_DONE");
     }
-    return send("deliver_m1", "DELIVER_TASK_ONE", { model: DELIVER_MAIN_MODEL, effort: "low" });
+    return send("deliver_m1", "DELIVER_TASK_ONE", { model: SETTINGS_MAIN_MODEL, effort: "low" });
   }, {
     classifierDecision: "clear",
     models: [
-      deliverCatalogModel(DELIVER_MAIN_MODEL, { efforts: ["low", "high"], fast: true }),
-      deliverCatalogModel(DELIVER_MODEL_B),
-      deliverCatalogModel(DELIVER_MODEL_C),
+      settingsCatalogModel(SETTINGS_MAIN_MODEL, { efforts: ["low", "high"], fast: true }),
+      settingsCatalogModel(SETTINGS_MODEL_B),
+      settingsCatalogModel(SETTINGS_MODEL_C),
     ],
   });
   try {
@@ -21618,11 +21618,11 @@ test("subagent settings: a message to an idle subagent changes its effort, its m
     expect(results.deliver_m4, results.deliver_m4).toContain('"ok":true');
     expect(results.deliver_m5, results.deliver_m5).toContain('"ok":true');
     for (const [task, extra] of [
-      ["DELIVER_TASK_ONE", { model: DELIVER_MAIN_MODEL, effort: "low" }],
-      ["DELIVER_TASK_TWO", { model: DELIVER_MAIN_MODEL, effort: "high" }],
-      ["DELIVER_TASK_THREE", { model: DELIVER_MODEL_B, effort: "high" }],
-      ["DELIVER_TASK_FOUR", { model: DELIVER_MODEL_C, effort: "low" }],
-      ["DELIVER_TASK_FIVE", { model: DELIVER_MODEL_C, effort: "low" }],
+      ["DELIVER_TASK_ONE", { model: SETTINGS_MAIN_MODEL, effort: "low" }],
+      ["DELIVER_TASK_TWO", { model: SETTINGS_MAIN_MODEL, effort: "high" }],
+      ["DELIVER_TASK_THREE", { model: SETTINGS_MODEL_B, effort: "high" }],
+      ["DELIVER_TASK_FOUR", { model: SETTINGS_MODEL_C, effort: "low" }],
+      ["DELIVER_TASK_FIVE", { model: SETTINGS_MODEL_C, effort: "low" }],
     ] as const) {
       const requests = gateway.requests
         .filter((request) => request.body.includes("You are the subagent") && latestUserText(request.body).includes(task))
@@ -21653,7 +21653,7 @@ test("subagent settings: a message to an idle subagent changes its effort, its m
 test("subagent settings: a message to a working subagent arrives at once, its running turn keeps the old settings, and the next turn uses the new ones", async () => {
   const root = createFixtureRoot("subagent-settings-working");
   const results: Record<string, string> = {};
-  const notes: DeliverChildNote[] = [];
+  const notes: SettingsChildNote[] = [];
   let releaseAfterM2: () => void = () => {};
   const afterM2 = new Promise<void>((resolve) => { releaseAfterM2 = resolve; });
   let childSecondAtGateway: () => void = () => {};
@@ -21705,12 +21705,12 @@ test("subagent settings: a message to a working subagent arrives at once, its ru
       if (output === "DELIVER_RUN_CHILD_TWO") return fakeGatewayFinalText("DELIVER_RUN_DONE");
       return fakeGatewayFinalText("DELIVER_RUN_REPORT_SEEN");
     }
-    return send("deliver_run_m1", "DELIVER_RUN_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" });
+    return send("deliver_run_m1", "DELIVER_RUN_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" });
   }, {
     classifierDecision: "clear",
     models: [
-      deliverCatalogModel(DELIVER_MAIN_MODEL),
-      deliverCatalogModel(DELIVER_MODEL_A),
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A),
     ],
   });
   try {
@@ -21723,11 +21723,11 @@ test("subagent settings: a message to a working subagent arrives at once, its ru
     // The reason first: the message to the working subagent must be accepted.
     expect(results.deliver_run_m2, results.deliver_run_m2).toContain('"ok":true');
     expect(results.deliver_run_m3, results.deliver_run_m3).toContain('"ok":true');
-    const turns = deliverChildTurns(notes, gateway.requests);
+    const turns = childTurns(notes, gateway.requests);
     expect(turns.length, "the subagent's turns").toBe(2);
     // The running turn keeps the old settings, including the request that carries the message.
     for (const request of turns[0]!) {
-      expect(request.model, "running turn model").toBe(DELIVER_MODEL_A);
+      expect(request.model, "running turn model").toBe(SETTINGS_MODEL_A);
       expect(request.effort, "running turn effort").toBe("low");
     }
     expect(turns[0]!.some((request) => request.latest.includes("DELIVER_RUN_TASK_TWO")), "the running turn carried the message").toBe(true);
@@ -21735,7 +21735,7 @@ test("subagent settings: a message to a working subagent arrives at once, its ru
     // After the report, a message with no settings starts a turn at the new effort.
     expect(turns[1]![0]!.latest, "the later turn's task").toContain("DELIVER_RUN_TASK_THREE");
     for (const request of turns[1]!) {
-      expect(request.model, "later turn model").toBe(DELIVER_MODEL_A);
+      expect(request.model, "later turn model").toBe(SETTINGS_MODEL_A);
       expect(request.effort, "later turn effort").toBe("high");
     }
   } finally {
@@ -21749,7 +21749,7 @@ test("subagent settings: a message to a working subagent arrives at once, its ru
 test("subagent settings: the reply to a message that names a model and effort names them, says if they start now or with the next turn, and names the effort that is used", async () => {
   const root = createFixtureRoot("subagent-settings-reply");
   const results: Record<string, string> = {};
-  const notes: DeliverChildNote[] = [];
+  const notes: SettingsChildNote[] = [];
   let releaseAfterM3: () => void = () => {};
   const afterM3 = new Promise<void>((resolve) => { releaseAfterM3 = resolve; });
   let childTurnTwoAtGateway: () => void = () => {};
@@ -21788,7 +21788,7 @@ test("subagent settings: the reply to a message that names a model and effort na
         if (id === "deliver_reply_m2") {
           if (!JSON.parse(results[id]!).ok) return fakeGatewayFinalText("DELIVER_REPLY_SENT_TWO");
           await childTurnTwo;
-          return send("deliver_reply_m3", "DELIVER_REPLY_TASK_THREE", { model: DELIVER_MODEL_C, effort: "low" });
+          return send("deliver_reply_m3", "DELIVER_REPLY_TASK_THREE", { model: SETTINGS_MODEL_C, effort: "low" });
         }
         return fakeGatewayFinalText("DELIVER_REPLY_SENT_ONE");
       }
@@ -21796,19 +21796,19 @@ test("subagent settings: the reply to a message that names a model and effort na
     const report = latestReport(body);
     if (report) {
       const output = String(report.output);
-      if (output === "DELIVER_REPLY_CHILD_ONE") return send("deliver_reply_m2", "DELIVER_REPLY_TASK_TWO", { model: DELIVER_MODEL_B, effort: "xhigh" });
+      if (output === "DELIVER_REPLY_CHILD_ONE") return send("deliver_reply_m2", "DELIVER_REPLY_TASK_TWO", { model: SETTINGS_MODEL_B, effort: "xhigh" });
       if (output === "DELIVER_REPLY_CHILD_TWO") return send("deliver_reply_m4", "DELIVER_REPLY_TASK_FOUR");
       if (output === "DELIVER_REPLY_CHILD_FOUR") return fakeGatewayFinalText("DELIVER_REPLY_DONE");
       return fakeGatewayFinalText("DELIVER_REPLY_REPORT_SEEN");
     }
-    return send("deliver_reply_m1", "DELIVER_REPLY_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" });
+    return send("deliver_reply_m1", "DELIVER_REPLY_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" });
   }, {
     classifierDecision: "clear",
     models: [
-      deliverCatalogModel(DELIVER_MAIN_MODEL),
-      deliverCatalogModel(DELIVER_MODEL_A, { efforts: ["low", "high"] }),
-      deliverCatalogModel(DELIVER_MODEL_B, { efforts: ["low", "high"] }),
-      deliverCatalogModel(DELIVER_MODEL_C, { efforts: ["low", "high"] }),
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A, { efforts: ["low", "high"] }),
+      settingsCatalogModel(SETTINGS_MODEL_B, { efforts: ["low", "high"] }),
+      settingsCatalogModel(SETTINGS_MODEL_C, { efforts: ["low", "high"] }),
     ],
   });
   try {
@@ -21824,25 +21824,25 @@ test("subagent settings: the reply to a message that names a model and effort na
     expect(results.deliver_reply_m4, results.deliver_reply_m4).toContain('"ok":true');
     // The idle message: model B, and the effort high that is used in place of xhigh, starting now.
     const idleReply = results.deliver_reply_m2!;
-    expect(idleReply, "the idle reply names the model").toContain(DELIVER_MODEL_B);
+    expect(idleReply, "the idle reply names the model").toContain(SETTINGS_MODEL_B);
     expect(idleReply, "the idle reply names the effort that is used").toMatch(/\bhigh\b/i);
     expect(idleReply, "the idle reply says it starts now").toMatch(/\bnow\b/i);
     // The working subagent's message: model C, low, with the next turn.
     const nextReply = results.deliver_reply_m3!;
-    expect(nextReply, "the next-turn reply names the model").toContain(DELIVER_MODEL_C);
+    expect(nextReply, "the next-turn reply names the model").toContain(SETTINGS_MODEL_C);
     expect(nextReply, "the next-turn reply names the effort").toMatch(/\blow\b/i);
     expect(nextReply, "the next-turn reply says the next turn").toMatch(/next turn/i);
-    const turns = deliverChildTurns(notes, gateway.requests);
+    const turns = childTurns(notes, gateway.requests);
     expect(turns.length, "the subagent's turns").toBe(3);
     for (const request of turns[1]!) {
-      expect(request.model, "running turn model").toBe(DELIVER_MODEL_B);
+      expect(request.model, "running turn model").toBe(SETTINGS_MODEL_B);
       expect(request.effort, "running turn effort").toBe("high");
     }
     expect(turns[1]!.some((request) => request.latest.includes("DELIVER_REPLY_TASK_THREE")), "the running turn carried the message").toBe(true);
     expect(turns[1]!.some((request) => request.body.includes("parent_agent_steering")), "the message joined the running turn as steering").toBe(true);
     expect(turns[2]!.length, "the later turn's requests").toBeGreaterThan(0);
     expect(turns[2]![0]!.latest, "the later turn's task").toContain("DELIVER_REPLY_TASK_FOUR");
-    expect(turns[2]![0]!.model, "the later turn model").toBe(DELIVER_MODEL_C);
+    expect(turns[2]![0]!.model, "the later turn model").toBe(SETTINGS_MODEL_C);
     expect(turns[2]![0]!.effort, "the later turn effort").toBe("low");
   } finally {
     releaseAfterM3();
@@ -21855,7 +21855,7 @@ test("subagent settings: the reply to a message that names a model and effort na
 test("subagent settings: an unknown or ambiguous model is refused and the advice does not say the subagent takes the main agent's model", async () => {
   const root = createFixtureRoot("subagent-settings-unknown-model");
   const results: Record<string, string> = {};
-  const notes: DeliverChildNote[] = [];
+  const notes: SettingsChildNote[] = [];
   const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
     fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
   const gateway = startDynamicFakeGateway((body) => {
@@ -21878,13 +21878,13 @@ test("subagent settings: an unknown or ambiguous model is refused and the advice
       if (String(report.output) === "DELIVER_UNKNOWN_CHILD_ONE") return send("deliver_unknown_m2", "DELIVER_UNKNOWN_TASK_TWO", { model: "nosuch/model" });
       return fakeGatewayFinalText("DELIVER_UNKNOWN_DONE");
     }
-    return send("deliver_unknown_m1", "DELIVER_UNKNOWN_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" });
+    return send("deliver_unknown_m1", "DELIVER_UNKNOWN_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" });
   }, {
     classifierDecision: "clear",
     models: [
-      deliverCatalogModel(DELIVER_MAIN_MODEL),
-      deliverCatalogModel(DELIVER_MODEL_A),
-      deliverCatalogModel("anthropic/claude-opus-4.5"),
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A),
+      settingsCatalogModel("anthropic/claude-opus-4.5"),
     ],
   });
   try {
@@ -21894,7 +21894,7 @@ test("subagent settings: an unknown or ambiguous model is refused and the advice
       timeoutMs: 70_000,
     });
     expect(result.code, result.stderr).toBe(0);
-    const turns = deliverChildTurns(notes, gateway.requests);
+    const turns = childTurns(notes, gateway.requests);
     // Control: the first message arrived.
     expect(turns.filter((turn) => turn[0]!.latest.includes("DELIVER_UNKNOWN_TASK_ONE")).length, "the first task reached the subagent").toBe(1);
     const unknown = JSON.parse(results.deliver_unknown_m2!) as { ok: boolean };
@@ -21902,8 +21902,8 @@ test("subagent settings: an unknown or ambiguous model is refused and the advice
     const ambiguous = JSON.parse(results.deliver_unknown_m3!) as { ok: boolean };
     expect(ambiguous.ok, "the ambiguous model is refused").toBe(false);
     // The bug: neither refusal may advise taking the main agent's model. Advice that says not to is fine.
-    expect(deliverAdviceTakesMainModel(results.deliver_unknown_m2!), "the unknown model advice").toBe(false);
-    expect(deliverAdviceTakesMainModel(results.deliver_unknown_m3!), "the ambiguous model advice").toBe(false);
+    expect(adviceTakesMainModel(results.deliver_unknown_m2!), "the unknown model advice").toBe(false);
+    expect(adviceTakesMainModel(results.deliver_unknown_m3!), "the ambiguous model advice").toBe(false);
     expect(turns.length, "the subagent ran one turn only").toBe(1);
   } finally {
     gateway.stop();
@@ -21913,10 +21913,10 @@ test("subagent settings: an unknown or ambiguous model is refused and the advice
 
 test("subagent settings: a different profile and an unknown profile are refused, the same profile arrives, and the subagent keeps its own profile's tools", async () => {
   const root = createFixtureRoot("subagent-settings-profile");
-  deliverWriteProfile(root.workspace, "reva", ["read_file"]);
-  deliverWriteProfile(root.workspace, "revb", ["glob_files"]);
+  writeProfile(root.workspace, "reva", ["read_file"]);
+  writeProfile(root.workspace, "revb", ["glob_files"]);
   const results: Record<string, string> = {};
-  const notes: DeliverChildNote[] = [];
+  const notes: SettingsChildNote[] = [];
   const send = (id: string, message: string, extra: Record<string, unknown> = {}) =>
     fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent: "reviewer", message, ...extra } });
   const gateway = startDynamicFakeGateway((body) => {
@@ -21948,7 +21948,7 @@ test("subagent settings: a different profile and an unknown profile are refused,
     return send("deliver_profile_m1", "DELIVER_PROFILE_TASK_ONE", { profile: "reva" });
   }, {
     classifierDecision: "clear",
-    models: [deliverCatalogModel(DELIVER_MAIN_MODEL)],
+    models: [settingsCatalogModel(SETTINGS_MAIN_MODEL)],
   });
   try {
     const result = await runFx(["ask", "--full-access", "--json", "--", "Send profile changes to the reviewer."], {
@@ -21957,7 +21957,7 @@ test("subagent settings: a different profile and an unknown profile are refused,
       timeoutMs: 70_000,
     });
     expect(result.code, result.stderr).toBe(0);
-    const turns = deliverChildTurns(notes, gateway.requests);
+    const turns = childTurns(notes, gateway.requests);
     expect(turns.length, "the subagent's turns").toBe(3);
     // Refused: a different valid profile and an unknown profile.
     expect(JSON.parse(results.deliver_profile_m2!).ok, "a different profile is refused").toBe(false);
@@ -21989,7 +21989,7 @@ test("subagent settings: the subagent tool's text says what model, effort and pr
     return fakeGatewayFinalText("DELIVER_TEXT_MAIN");
   }, {
     classifierDecision: "clear",
-    models: [deliverCatalogModel(DELIVER_MAIN_MODEL)],
+    models: [settingsCatalogModel(SETTINGS_MAIN_MODEL)],
   });
   try {
     const result = await runFx(["ask", "--full-access", "--json", "--", "Read the tool text."], {
@@ -22041,7 +22041,7 @@ test("subagent settings: the subagent tool's text says what model, effort and pr
 test("subagent settings: a message with new settings that comes right after the first message while the subagent starts is accepted, the first turn keeps the old settings, and the next turn uses the new ones", async () => {
   const root = createFixtureRoot("subagent-settings-start-gap");
   const results: Record<string, string> = {};
-  const notes: DeliverChildNote[] = [];
+  const notes: SettingsChildNote[] = [];
   let sentInitial = false;
   let sentThree = false;
   let m3Sent = false;
@@ -22087,8 +22087,8 @@ test("subagent settings: a message with new settings that comes right after the 
     }
     if (!("deliver_gap_m1" in results) && !("deliver_gap_m2" in results)) {
       return fakeGatewaySse([
-        messageCall("deliver_gap_m1", "DELIVER_GAP_TASK_ONE", { model: DELIVER_MODEL_A, effort: "low" }),
-        messageCall("deliver_gap_m2", "DELIVER_GAP_TASK_TWO", { model: DELIVER_MODEL_B, effort: "high" }),
+        messageCall("deliver_gap_m1", "DELIVER_GAP_TASK_ONE", { model: SETTINGS_MODEL_A, effort: "low" }),
+        messageCall("deliver_gap_m2", "DELIVER_GAP_TASK_TWO", { model: SETTINGS_MODEL_B, effort: "high" }),
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]);
     }
@@ -22096,10 +22096,10 @@ test("subagent settings: a message with new settings that comes right after the 
   }, {
     classifierDecision: "clear",
     models: [
-      deliverCatalogModel(DELIVER_MAIN_MODEL),
-      deliverCatalogModel(DELIVER_MODEL_A),
-      deliverCatalogModel(DELIVER_MODEL_B),
-      deliverCatalogModel(DELIVER_MODEL_C),
+      settingsCatalogModel(SETTINGS_MAIN_MODEL),
+      settingsCatalogModel(SETTINGS_MODEL_A),
+      settingsCatalogModel(SETTINGS_MODEL_B),
+      settingsCatalogModel(SETTINGS_MODEL_C),
     ],
   });
   try {
@@ -22112,16 +22112,16 @@ test("subagent settings: a message with new settings that comes right after the 
     // The reason first: the message with new settings that comes while the subagent starts is accepted.
     expect(results.deliver_gap_m2, results.deliver_gap_m2).toContain('"ok":true');
     expect(results.deliver_gap_m3, results.deliver_gap_m3).toContain('"ok":true');
-    const turns = deliverChildTurns(notes, gateway.requests);
+    const turns = childTurns(notes, gateway.requests);
     expect(turns.length, "the subagent's turns").toBe(2);
     for (const request of turns[0]!) {
-      expect(request.model, "first turn model").toBe(DELIVER_MODEL_A);
+      expect(request.model, "first turn model").toBe(SETTINGS_MODEL_A);
       expect(request.effort, "first turn effort").toBe("low");
     }
     expect(turns[0]!.some((request) => request.latest.includes("DELIVER_GAP_TASK_TWO")), "the first turn carried the new-settings message").toBe(true);
     expect(turns[1]![0]!.latest, "the next turn's task").toContain("DELIVER_GAP_TASK_THREE");
     for (const request of turns[1]!) {
-      expect(request.model, "next turn model").toBe(DELIVER_MODEL_B);
+      expect(request.model, "next turn model").toBe(SETTINGS_MODEL_B);
       expect(request.effort, "next turn effort").toBe("high");
     }
   } finally {

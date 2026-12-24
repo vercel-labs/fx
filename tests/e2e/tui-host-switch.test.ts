@@ -11166,9 +11166,9 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
   );
 });
 
-// Deliver outside tests (TUI): a message to an existing subagent on screen, the person's own choice.
+// Messages to an existing subagent on its screen, with the person's own choice.
 
-function deliverTuiCatalogModel(id: string) {
+function tuiSettingsCatalogModel(id: string) {
   return {
     id,
     type: "language",
@@ -11177,7 +11177,7 @@ function deliverTuiCatalogModel(id: string) {
   };
 }
 
-function deliverTuiChildSettings(requests: Array<{ body: string; headers: Headers }>, marker: string) {
+function tuiChildSettings(requests: Array<{ body: string; headers: Headers }>, marker: string) {
   return requests
     .filter((request) => !isMainRequest(request.body) && latestUserText(request.body).includes(marker))
     .map((request) => ({
@@ -11186,18 +11186,18 @@ function deliverTuiChildSettings(requests: Array<{ body: string; headers: Header
     }));
 }
 
-type DeliverToolReply = { ok: boolean; result: string; error_code?: string | null };
+type SettingsToolReply = { ok: boolean; result: string; error_code?: string | null };
 
 /** The tool call's JSON reply. `toolResultText` puts the output type before the JSON. */
-function deliverToolReply(text: string): DeliverToolReply {
+function settingsToolReply(text: string): SettingsToolReply {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start < 0 || end < start) throw new Error(`no JSON reply in ${JSON.stringify(text)}`);
-  return JSON.parse(text.slice(start, end + 1)) as DeliverToolReply;
+  return JSON.parse(text.slice(start, end + 1)) as SettingsToolReply;
 }
 
 /** The user or the person as the chooser, not "you", "the agent" or a bare "was chosen". */
-const DELIVER_PERSON_CHOSE = /\b(?:the\s+)?(?:user|person)(?:['’]s)?(?:\s+\w+){0,4}\s+(?:chose|chosen|choice|picked|set|selected)\b|\b(?:chose|chosen|picked|set|selected)\b\s+by\s+(?:the\s+)?(?:user|person)\b|\b(?:choice|selection)\b\s+of\s+(?:the\s+)?(?:user|person)\b/i;
+const PERSON_CHOSE_REPLY = /\b(?:the\s+)?(?:user|person)(?:['’]s)?(?:\s+\w+){0,4}\s+(?:chose|chosen|choice|picked|set|selected)\b|\b(?:chose|chosen|picked|set|selected)\b\s+by\s+(?:the\s+)?(?:user|person)\b|\b(?:choice|selection)\b\s+of\s+(?:the\s+)?(?:user|person)\b/i;
 
 test.skipIf(!tmuxAvailable())(
   "subagent settings: a message to an idle subagent changes its effort and model, and its own screen shows the new ones",
@@ -11245,11 +11245,11 @@ test.skipIf(!tmuxAvailable())(
         expect(results.deliver_tui_m2, results.deliver_tui_m2).toContain('"ok":true');
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI_MAIN_DONE"), 45_000);
         expect(results.deliver_tui_m3, results.deliver_tui_m3).toContain('"ok":true');
-        const second = deliverTuiChildSettings(context.requests, "DELIVER_TUI_TASK_TWO");
+        const second = tuiChildSettings(context.requests, "DELIVER_TUI_TASK_TWO");
         expect(second.length, "the effort message reached the subagent once").toBe(1);
         expect(second[0]!.model, "the effort message kept the model").toBe(MODEL_A);
         expect(second[0]!.effort, "the effort message changed the effort").toBe("high");
-        const third = deliverTuiChildSettings(context.requests, "DELIVER_TUI_TASK_THREE");
+        const third = tuiChildSettings(context.requests, "DELIVER_TUI_TASK_THREE");
         expect(third.length, "the model message reached the subagent once").toBe(1);
         expect(third[0]!.model, "the model message changed the model").toBe(MODEL_B);
         expect(third[0]!.effort, "the model message kept the effort").toBe("high");
@@ -11275,9 +11275,9 @@ test.skipIf(!tmuxAvailable())(
       {},
       {
         models: [
-          deliverTuiCatalogModel(FAKE_GATEWAY_MODEL),
-          deliverTuiCatalogModel(MODEL_A),
-          deliverTuiCatalogModel(MODEL_B),
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
         ],
       },
     );
@@ -11339,26 +11339,26 @@ test.skipIf(!tmuxAvailable())(
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_SENT_TWO") || pane.includes("DELIVER_TUI4_DONE"), 45_000);
         // The reason first: the message was delivered.
         expect(results.deliver_tui4_m2, results.deliver_tui4_m2).toBeDefined();
-        const first = deliverToolReply(results.deliver_tui4_m2!);
+        const first = settingsToolReply(results.deliver_tui4_m2!);
         expect(first.ok, results.deliver_tui4_m2).toBe(true);
         expect(first.result, "the reply names the new model").toContain(MODEL_B);
         expect(first.result, "the reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
         expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
-        expect(first.result, "the reply says the person chose it").toMatch(DELIVER_PERSON_CHOSE);
+        expect(first.result, "the reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_SENT_THREE") || pane.includes("DELIVER_TUI4_DONE"), 45_000);
         // One more message asks for another effort: the person's effort stays, and the reply says so again.
-        const second = deliverToolReply(results.deliver_tui4_m3!);
+        const second = settingsToolReply(results.deliver_tui4_m3!);
         expect(second.ok, results.deliver_tui4_m3).toBe(true);
         expect(second.result, "the second reply names the new model").toContain(MODEL_A);
         expect(second.result, "the second reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
         expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
-        expect(second.result, "the second reply says the person chose it").toMatch(DELIVER_PERSON_CHOSE);
+        expect(second.result, "the second reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI4_DONE"), 45_000);
-        const secondTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI4_TASK_TWO");
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI4_TASK_TWO");
         expect(secondTask.length, "the first message reached the subagent once").toBe(1);
         expect(secondTask[0]!.model, "the first message changed the model").toBe(MODEL_B);
         expect(secondTask[0]!.effort, "the person's effort stayed").toBe("high");
-        const thirdTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI4_TASK_THREE");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI4_TASK_THREE");
         expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
         expect(thirdTask[0]!.model, "the second message changed the model").toBe(MODEL_A);
         expect(thirdTask[0]!.effort, "the person's effort still stayed").toBe("high");
@@ -11368,9 +11368,9 @@ test.skipIf(!tmuxAvailable())(
       {},
       {
         models: [
-          deliverTuiCatalogModel(FAKE_GATEWAY_MODEL),
-          deliverTuiCatalogModel(MODEL_A),
-          deliverTuiCatalogModel(MODEL_B),
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
         ],
       },
     );
@@ -11435,26 +11435,26 @@ test.skipIf(!tmuxAvailable())(
         await resumed.waitForPane((pane) => pane.includes("DELIVER_TUI5_SENT_TWO") || pane.includes("DELIVER_TUI5_DONE"), 45_000);
         // The reason first: the message was delivered after the restart.
         expect(results.deliver_tui5_m2, results.deliver_tui5_m2).toBeDefined();
-        const first = deliverToolReply(results.deliver_tui5_m2!);
+        const first = settingsToolReply(results.deliver_tui5_m2!);
         expect(first.ok, results.deliver_tui5_m2).toBe(true);
         expect(first.result, "the reply names the new model").toContain(MODEL_B);
         expect(first.result, "the reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
         expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
-        expect(first.result, "the reply says the person chose it").toMatch(DELIVER_PERSON_CHOSE);
+        expect(first.result, "the reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
         await resumed.waitForPane((pane) => pane.includes("DELIVER_TUI5_SENT_THREE") || pane.includes("DELIVER_TUI5_DONE"), 45_000);
         // One more message after the restart asks for another effort: the person's effort stays.
-        const second = deliverToolReply(results.deliver_tui5_m3!);
+        const second = settingsToolReply(results.deliver_tui5_m3!);
         expect(second.ok, results.deliver_tui5_m3).toBe(true);
         expect(second.result, "the second reply names the new model").toContain(MODEL_A);
         expect(second.result, "the second reply names the effort the subagent keeps").toMatch(/\bhigh\b/i);
         expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
-        expect(second.result, "the second reply says the person chose it").toMatch(DELIVER_PERSON_CHOSE);
+        expect(second.result, "the second reply says the person chose it").toMatch(PERSON_CHOSE_REPLY);
         await resumed.waitForPane((pane) => pane.includes("DELIVER_TUI5_DONE"), 45_000);
-        const secondTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI5_TASK_TWO");
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI5_TASK_TWO");
         expect(secondTask.length, "the first message reached the subagent once").toBe(1);
         expect(secondTask[0]!.model, "the first message changed the model").toBe(MODEL_B);
         expect(secondTask[0]!.effort, "the person's effort stayed after the restart").toBe("high");
-        const thirdTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI5_TASK_THREE");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI5_TASK_THREE");
         expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
         expect(thirdTask[0]!.model, "the second message changed the model").toBe(MODEL_A);
         expect(thirdTask[0]!.effort, "the person's effort still stayed after the restart").toBe("high");
@@ -11464,9 +11464,9 @@ test.skipIf(!tmuxAvailable())(
       {},
       {
         models: [
-          deliverTuiCatalogModel(FAKE_GATEWAY_MODEL),
-          deliverTuiCatalogModel(MODEL_A),
-          deliverTuiCatalogModel(MODEL_B),
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
         ],
       },
     );
@@ -11538,30 +11538,30 @@ test.skipIf(!tmuxAvailable())(
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI6_SENT_TWO") || pane.includes("DELIVER_TUI6_DONE"), 45_000);
         // The reason first: the message asking for another model was delivered.
         expect(results.deliver_tui6_m2, results.deliver_tui6_m2).toBeDefined();
-        const first = deliverToolReply(results.deliver_tui6_m2!);
+        const first = settingsToolReply(results.deliver_tui6_m2!);
         expect(first.ok, results.deliver_tui6_m2).toBe(true);
         expect(first.result, "the reply names the model the person chose").toContain(PICKED_MODEL);
         expect(first.result, "the reply names the new effort").toMatch(/\bhigh\b/i);
         expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
-        expect(first.result, "the reply says the person chose the model").toMatch(DELIVER_PERSON_CHOSE);
+        expect(first.result, "the reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI6_SENT_THREE") || pane.includes("DELIVER_TUI6_DONE"), 45_000);
         // One more message asks for another effort: the person's model still stays, and the reply says so again.
-        const second = deliverToolReply(results.deliver_tui6_m3!);
+        const second = settingsToolReply(results.deliver_tui6_m3!);
         expect(second.ok, results.deliver_tui6_m3).toBe(true);
         expect(second.result, "the second reply names the model the person chose").toContain(PICKED_MODEL);
         expect(second.result, "the second reply names the new effort").toMatch(/\blow\b/i);
         expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
-        expect(second.result, "the second reply says the person chose the model").toMatch(DELIVER_PERSON_CHOSE);
+        expect(second.result, "the second reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI6_DONE"), 45_000);
         // Control: the card's pick resumed the subagent on the picked model.
-        const firstTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI6_TASK_ONE");
+        const firstTask = tuiChildSettings(context.requests, "DELIVER_TUI6_TASK_ONE");
         expect(firstTask.length, "the card's retry requests").toBeGreaterThanOrEqual(2);
         expect(firstTask.at(-1)?.model, "the card's pick resumed the subagent on the picked model").toBe(PICKED_MODEL);
-        const secondTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI6_TASK_TWO");
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI6_TASK_TWO");
         expect(secondTask.length, "the first message reached the subagent once").toBe(1);
         expect(secondTask[0]!.model, "the person's model stayed").toBe(PICKED_MODEL);
         expect(secondTask[0]!.effort, "the first message changed the effort").toBe("high");
-        const thirdTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI6_TASK_THREE");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI6_TASK_THREE");
         expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
         expect(thirdTask[0]!.model, "the person's model still stayed").toBe(PICKED_MODEL);
         expect(thirdTask[0]!.effort, "the second message changed the effort again").toBe("low");
@@ -11571,8 +11571,8 @@ test.skipIf(!tmuxAvailable())(
       {},
       {
         models: [
-          deliverTuiCatalogModel(FAKE_GATEWAY_MODEL),
-          deliverTuiCatalogModel(PICKED_MODEL),
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(PICKED_MODEL),
         ],
       },
     );
@@ -11640,26 +11640,26 @@ test.skipIf(!tmuxAvailable())(
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_SENT_TWO") || pane.includes("DELIVER_TUI12_DONE"), 45_000);
         // The reason first: the message was delivered.
         expect(results.deliver_tui12_m2, results.deliver_tui12_m2).toBeDefined();
-        const first = deliverToolReply(results.deliver_tui12_m2!);
+        const first = settingsToolReply(results.deliver_tui12_m2!);
         expect(first.ok, results.deliver_tui12_m2).toBe(true);
         expect(first.result, "the reply names the model the person chose").toContain(MODEL_B);
         expect(first.result, "the reply names the new effort").toMatch(/\bhigh\b/i);
         expect(first.result, "the reply says it starts now").toMatch(/\bnow\b/i);
-        expect(first.result, "the reply says the person chose the model").toMatch(DELIVER_PERSON_CHOSE);
+        expect(first.result, "the reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_SENT_THREE") || pane.includes("DELIVER_TUI12_DONE"), 45_000);
         // One more message asks for another model and effort: the person's model stays, and the reply says so again.
-        const second = deliverToolReply(results.deliver_tui12_m3!);
+        const second = settingsToolReply(results.deliver_tui12_m3!);
         expect(second.ok, results.deliver_tui12_m3).toBe(true);
         expect(second.result, "the second reply names the model the person chose").toContain(MODEL_B);
         expect(second.result, "the second reply names the new effort").toMatch(/\blow\b/i);
         expect(second.result, "the second reply says it starts now").toMatch(/\bnow\b/i);
-        expect(second.result, "the second reply says the person chose the model").toMatch(DELIVER_PERSON_CHOSE);
+        expect(second.result, "the second reply says the person chose the model").toMatch(PERSON_CHOSE_REPLY);
         await session.waitForPane((pane) => pane.includes("DELIVER_TUI12_DONE"), 45_000);
-        const secondTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI12_TASK_TWO");
+        const secondTask = tuiChildSettings(context.requests, "DELIVER_TUI12_TASK_TWO");
         expect(secondTask.length, "the first message reached the subagent once").toBe(1);
         expect(secondTask[0]!.model, "the person's model stayed").toBe(MODEL_B);
         expect(secondTask[0]!.effort, "the first message changed the effort").toBe("high");
-        const thirdTask = deliverTuiChildSettings(context.requests, "DELIVER_TUI12_TASK_THREE");
+        const thirdTask = tuiChildSettings(context.requests, "DELIVER_TUI12_TASK_THREE");
         expect(thirdTask.length, "the second message reached the subagent once").toBe(1);
         expect(thirdTask[0]!.model, "the person's model still stayed").toBe(MODEL_B);
         expect(thirdTask[0]!.effort, "the second message changed the effort again").toBe("low");
@@ -11669,10 +11669,10 @@ test.skipIf(!tmuxAvailable())(
       {},
       {
         models: [
-          deliverTuiCatalogModel(FAKE_GATEWAY_MODEL),
-          deliverTuiCatalogModel(MODEL_A),
-          deliverTuiCatalogModel(MODEL_B),
-          deliverTuiCatalogModel(MODEL_C),
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+          tuiSettingsCatalogModel(MODEL_C),
         ],
       },
     );

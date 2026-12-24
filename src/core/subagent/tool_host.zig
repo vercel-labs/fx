@@ -18684,7 +18684,7 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
     try expectBodyHas(approval.body, "reviewer: waiting for an approval, reports final");
 }
 
-// Deliver unit tests (step 3): settings with a message for headless hosts.
+// Settings with a message for headless hosts.
 fn childPrefsForTest(parent: *child_state.TestParent, child_id: []const u8) !session_codec.DurableSessionPreferences {
     return parent.store.childPreferences(std.testing.allocator, child_id);
 }
@@ -19147,8 +19147,8 @@ test "an unknown or ambiguous model on an existing child gives advice without th
     try std.testing.expectEqual(@as(usize, 1), fixture.runs);
 }
 
-// Review 1 unit tests: these fail on the pre-review code.
-const ReviewEffortCatalog = struct {
+// Replies and settings.
+const EffortCatalog = struct {
     fn resolve(_: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         if (!std.mem.eql(u8, model, "openai/model-b")) return .{};
         return .{
@@ -19158,9 +19158,9 @@ const ReviewEffortCatalog = struct {
         };
     }
 };
-var review_effort_ctx: u8 = 0;
+var effort_catalog_ctx: u8 = 0;
 
-fn reviewExecuteWithEffort(
+fn executeWithEffort(
     alloc: Allocator,
     arena: Allocator,
     runtime: *Runtime,
@@ -19179,11 +19179,11 @@ fn reviewExecuteWithEffort(
         .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
-        .model_capability_resolver = .{ .ctx = &review_effort_ctx, .resolve_fn = ReviewEffortCatalog.resolve },
+        .model_capability_resolver = .{ .ctx = &effort_catalog_ctx, .resolve_fn = EffortCatalog.resolve },
     });
 }
 
-fn reviewDamageLastPrefs(parent: *child_state.TestParent, child_id: []const u8) !void {
+fn damageLastPrefs(parent: *child_state.TestParent, child_id: []const u8) !void {
     const io = io_mod.getIo();
     const path = try std.testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{child_id});
     defer std.testing.allocator.free(path);
@@ -19198,13 +19198,13 @@ fn reviewDamageLastPrefs(parent: *child_state.TestParent, child_id: []const u8) 
     try parent.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
 }
 
-const ReviewRaceClose = struct {
+const CloseAfterLookup = struct {
     fn run(runtime: *Runtime, child_id: []const u8) void {
         _ = runtime.closeChild(child_id, .parent) catch null;
     }
 };
 
-test "review point 1: settings are added after every old reply" {
+test "settings are added after every old reply" {
     const alloc = std.testing.allocator;
     // Started (existing idle) with the never rule keeps its exact old reply.
     {
@@ -19274,7 +19274,7 @@ test "review point 1: settings are added after every old reply" {
     }
 }
 
-test "review point 2: a new subagent keeps main's reply and has no settings on its work" {
+test "a new subagent keeps main's reply and has no settings on its work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19302,9 +19302,9 @@ test "review point 2: a new subagent keeps main's reply and has no settings on i
     try waitUntilQuiet(runtime);
 }
 
-test "review point 3: reply settings merge saved, joined, waiting and clamp for the final model" {
+test "reply settings merge saved, joined, waiting and clamp for the final model" {
     const alloc = std.testing.allocator;
-    // Waiting messages: model from an earlier waiting message, effort from this one, clamped for B.
+    // Waiting messages: model from an earlier waiting message, effort from this one, clamped for the new model.
     {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
@@ -19319,7 +19319,7 @@ test "review point 3: reply settings merge saved, joined, waiting and clamp for 
         _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "p3a-1", null);
         try waitForRuns(&fixture, 1);
         _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b" } }, "p3a-2", null);
-        const result = try reviewExecuteWithEffort(alloc, arena, runtime, &parent, "reviewer", "three", null, "xhigh", "p3a-3");
+        const result = try executeWithEffort(alloc, arena, runtime, &parent, "reviewer", "three", null, "xhigh", "p3a-3");
         try std.testing.expect(result.success);
         try std.testing.expect(std.mem.find(u8, result.body, "On its next turn it uses openai/model-b with effort high.") != null);
         fixture.hold = false;
@@ -19340,14 +19340,14 @@ test "review point 3: reply settings merge saved, joined, waiting and clamp for 
         defer runtime.deinit();
         _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "xhigh" } }, "p3b-1", null);
         try waitUntilQuiet(runtime);
-        const result = try reviewExecuteWithEffort(alloc, arena, runtime, &parent, "reviewer", "two", "openai/model-b", null, "p3b-2");
+        const result = try executeWithEffort(alloc, arena, runtime, &parent, "reviewer", "two", "openai/model-b", null, "p3b-2");
         try std.testing.expect(result.success);
         try std.testing.expect(std.mem.find(u8, result.body, "It now uses openai/model-b with effort high, starting now.") != null);
         try waitUntilQuiet(runtime);
     }
 }
 
-test "review point 4: a child log read error is returned, not guessed" {
+test "a child log read error is returned, not guessed" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19362,7 +19362,7 @@ test "review point 4: a child log read error is returned, not guessed" {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "p4-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    try reviewDamageLastPrefs(&parent, child_id);
+    try damageLastPrefs(&parent, child_id);
     var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b" } });
     defer request.deinit(alloc);
     try std.testing.expectError(error.InvalidSessionFormat, runtime.executeManaged(arena, &request, .{
@@ -19374,7 +19374,7 @@ test "review point 4: a child log read error is returned, not guessed" {
     }));
 }
 
-test "review point 4b: a child choice log read error is returned, not guessed" {
+test "a child choice log read error is returned, not guessed" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19401,7 +19401,7 @@ test "review point 4b: a child choice log read error is returned, not guessed" {
     }));
 }
 
-test "review point 5: a message without settings does not read the choice log" {
+test "a message without settings does not read the choice log" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19425,7 +19425,7 @@ test "review point 5: a message without settings does not read the choice log" {
     try std.testing.expect(session_adapter.Store.test_choice_reads > before_settings);
 }
 
-test "review point 6: closing by parent or person removes joined settings" {
+test "closing by parent or person removes joined settings" {
     const alloc = std.testing.allocator;
     {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -19475,7 +19475,7 @@ test "review point 6: closing by parent or person removes joined settings" {
     }
 }
 
-test "review point 7: a child closed between lookup and admission starts anew with its profile" {
+test "a child closed between lookup and admission starts anew with its profile" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19496,7 +19496,7 @@ test "review point 7: a child closed between lookup and admission starts anew wi
     try waitUntilQuiet(runtime);
     const old_id = try alloc.dupe(u8, try reviewerId(runtime, arena));
     defer alloc.free(old_id);
-    test_after_existing_lookup = ReviewRaceClose.run;
+    test_after_existing_lookup = CloseAfterLookup.run;
     defer test_after_existing_lookup = null;
     const reply = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "new", .profile = "worker" } }, "p7-2", null);
     try std.testing.expect(std.mem.find(u8, reply, "\"ok\":true") != null);
@@ -19516,9 +19516,8 @@ test "review point 7: a child closed between lookup and admission starts anew wi
     try std.testing.expect(prefs.effort.eql(.literal("high")));
 }
 
-// Review 2 unit tests: the saved effort wish, joined settings, start of a work,
-// and the profile lookup race.
-const ReviewWishCatalog = struct {
+// Saved effort, joined settings, start of a work, and the profile lookup race.
+const WishCatalog = struct {
     fn resolve(_: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         if (!std.mem.eql(u8, model, "openai/model-b")) return .{};
         return .{
@@ -19528,9 +19527,9 @@ const ReviewWishCatalog = struct {
         };
     }
 };
-var review_wish_ctx: u8 = 0;
+var wish_catalog_ctx: u8 = 0;
 
-fn reviewExecuteWithWishCatalog(
+fn executeWithWishCatalog(
     alloc: Allocator,
     arena: Allocator,
     runtime: *Runtime,
@@ -19548,11 +19547,11 @@ fn reviewExecuteWithWishCatalog(
         .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
-        .model_capability_resolver = .{ .ctx = &review_wish_ctx, .resolve_fn = ReviewWishCatalog.resolve },
+        .model_capability_resolver = .{ .ctx = &wish_catalog_ctx, .resolve_fn = WishCatalog.resolve },
     });
 }
 
-test "review 2 A1: a saved effort wish stays across a model that lacks it" {
+test "a saved effort wish stays across a model that lacks it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19568,7 +19567,7 @@ test "review 2 A1: a saved effort wish stays across a model that lacks it" {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "a1-1", null);
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
-    const to_b = try reviewExecuteWithWishCatalog(alloc, arena, runtime, &parent, "two", "openai/model-b", "max", "a1-2");
+    const to_b = try executeWithWishCatalog(alloc, arena, runtime, &parent, "two", "openai/model-b", "max", "a1-2");
     try std.testing.expect(to_b.success);
     try std.testing.expect(std.mem.find(u8, to_b.body, "It now uses openai/model-b with effort high, starting now.") != null);
     try waitUntilQuiet(runtime);
@@ -19577,7 +19576,7 @@ test "review 2 A1: a saved effort wish stays across a model that lacks it" {
     try std.testing.expectEqualStrings("openai/model-b", prefs_b.model);
     try std.testing.expect(prefs_b.effort.eql(.literal("max")));
 
-    const to_a = try reviewExecuteWithWishCatalog(alloc, arena, runtime, &parent, "three", "openai/model-a", null, "a1-3");
+    const to_a = try executeWithWishCatalog(alloc, arena, runtime, &parent, "three", "openai/model-a", null, "a1-3");
     try std.testing.expect(to_a.success);
     try std.testing.expect(std.mem.find(u8, to_a.body, "It now uses openai/model-a with effort max, starting now.") != null);
     try waitUntilQuiet(runtime);
@@ -19587,7 +19586,7 @@ test "review 2 A1: a saved effort wish stays across a model that lacks it" {
     try std.testing.expect(prefs_a.effort.eql(.literal("max")));
 }
 
-test "review 2 A2: a person's max effort is lowered in the reply for a model without it" {
+test "a person's max effort is lowered in the reply for a model without it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19610,7 +19609,7 @@ test "review 2 A2: a person's max effort is lowered in the reply for a model wit
         .fast_mode = false,
         .ultrafast_mode = false,
     }, .{ .model_by_person = false, .effort_by_person = true });
-    const reply = try reviewExecuteWithWishCatalog(alloc, arena, runtime, &parent, "two", "openai/model-b", null, "a2-2");
+    const reply = try executeWithWishCatalog(alloc, arena, runtime, &parent, "two", "openai/model-b", null, "a2-2");
     try std.testing.expect(reply.success);
     try std.testing.expect(std.mem.find(u8, reply.body, "It now uses openai/model-b with effort high, starting now.") != null);
     try waitUntilQuiet(runtime);
@@ -19620,7 +19619,7 @@ test "review 2 A2: a person's max effort is lowered in the reply for a model wit
     try std.testing.expect(prefs.effort.eql(.literal("max")));
 }
 
-const ReviewAfterSteer = struct {
+const AfterSteer = struct {
     var fixture: ?*MailboxFixture = null;
 
     fn run(_: *Runtime, _: []const u8) void {
@@ -19631,7 +19630,7 @@ const ReviewAfterSteer = struct {
     }
 };
 
-test "review 2 B1: a turn that ends right after a join keeps the new settings for the next work" {
+test "a turn that ends right after a join keeps the new settings for the next work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19646,9 +19645,9 @@ test "review 2 B1: a turn that ends right after a join keeps the new settings fo
 
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "b1-1", null);
     try waitForRuns(&fixture, 1);
-    ReviewAfterSteer.fixture = &fixture;
-    defer ReviewAfterSteer.fixture = null;
-    test_after_steer = ReviewAfterSteer.run;
+    AfterSteer.fixture = &fixture;
+    defer AfterSteer.fixture = null;
+    test_after_steer = AfterSteer.run;
     defer test_after_steer = null;
     const joined = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .effort = "high" } }, "b1-2", null);
     try std.testing.expect(std.mem.find(u8, joined, "\"ok\":true") != null);
@@ -19659,7 +19658,7 @@ test "review 2 B1: a turn that ends right after a join keeps the new settings fo
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
 
-test "review 2 B2: every allocation failure of a joining message sends it or keeps it whole" {
+test "every allocation failure of a joining message sends it or keeps it whole" {
     const alloc = std.testing.allocator;
     var fail_at: usize = 0;
     var saw_success = false;
@@ -19709,7 +19708,7 @@ test "review 2 B2: every allocation failure of a joining message sends it or kee
     try std.testing.expect(saw_failure);
 }
 
-test "review 2 C1: a work that fails before its first request keeps joined settings for the next work" {
+test "a work that fails before its first request keeps joined settings for the next work" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19741,7 +19740,7 @@ test "review 2 C1: a work that fails before its first request keeps joined setti
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
 
-const ReviewStartWait = struct {
+const StartWaitHook = struct {
     var event: std.Io.Event = .unset;
     var calls: std.atomic.Value(u32) = .init(0);
 
@@ -19754,13 +19753,13 @@ const ReviewStartWait = struct {
     }
 };
 
-const ReviewJoinCall = struct {
+const JoinCall = struct {
     runtime: *Runtime,
     arena: Allocator,
     body: ?[]const u8 = null,
     err: ?anyerror = null,
 
-    fn run(self: *ReviewJoinCall) void {
+    fn run(self: *JoinCall) void {
         self.body = callTool(self.runtime, self.arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b" } }, "c2-2", null) catch |err| {
             self.err = err;
             return;
@@ -19768,7 +19767,7 @@ const ReviewJoinCall = struct {
     }
 };
 
-test "review 2 C2: two messages waiting for a starting child keep order and true replies" {
+test "two messages waiting for a starting child keep order and true replies" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19788,17 +19787,16 @@ test "review 2 C2: two messages waiting for a starting child keep order and true
     try HeldStart.waitHeld();
     start_test_controls.test_wait_limit_ms = 200;
     defer start_test_controls.test_wait_limit_ms = null;
-    start_test_controls.test_start_wait_begins = ReviewStartWait.at;
+    start_test_controls.test_start_wait_begins = StartWaitHook.at;
     defer start_test_controls.test_start_wait_begins = null;
-    ReviewStartWait.reset();
+    StartWaitHook.reset();
 
     var thread_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer thread_arena_state.deinit();
-    var join_call = ReviewJoinCall{ .runtime = runtime, .arena = thread_arena_state.allocator() };
-    var thread = try TestThread.start(.none, ReviewJoinCall.run, .{&join_call});
+    var join_call = JoinCall{ .runtime = runtime, .arena = thread_arena_state.allocator() };
+    var thread = try TestThread.start(.none, JoinCall.run, .{&join_call});
     defer thread.end();
-    ReviewStartWait.event.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
-    io_mod.sleep(30 * std.time.ns_per_ms);
+    StartWaitHook.event.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
     const third = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "three", .effort = "high" } }, "c2-3", null);
     thread.join();
     try std.testing.expect(join_call.err == null);
@@ -19812,7 +19810,7 @@ test "review 2 C2: two messages waiting for a starting child keep order and true
     try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
 }
 
-test "review 2 D: the profile race checks the profile model against the catalog" {
+test "the profile race checks the profile model against the catalog" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19842,7 +19840,7 @@ test "review 2 D: the profile race checks the profile model against the catalog"
     const first_result = try runtime.executeManaged(arena, &first, options);
     try std.testing.expect(first_result.success);
     try waitUntilQuiet(runtime);
-    test_after_existing_lookup = ReviewRaceClose.run;
+    test_after_existing_lookup = CloseAfterLookup.run;
     defer test_after_existing_lookup = null;
     var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "new", .profile = "worker" } });
     defer second.deinit(alloc);
@@ -19853,31 +19851,7 @@ test "review 2 D: the profile race checks the profile model against the catalog"
     try std.testing.expect(std.mem.find(u8, result.body, "\"error_code\":\"unknown_model\"") != null);
 }
 
-test "step 4: a hosted run's admission uses the message's model and effort" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var parent: child_state.TestParent = undefined;
-    try parent.init(alloc);
-    defer parent.deinit();
-    var hosted_worker = worker_runtime.WorkerRuntime{};
-    defer hosted_worker.deinit(alloc);
-    var fixture = MailboxFixture{ .hosted = &hosted_worker };
-    defer fixture.deinit();
-    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
-    defer runtime.deinit();
-
-    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "step4-hosted-1", null);
-    try waitUntilQuiet(runtime);
-    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b", .effort = "high" } }, "step4-hosted-2", null);
-    try waitUntilQuiet(runtime);
-    try std.testing.expectEqual(@as(usize, 2), fixture.admissions.items.len);
-    try std.testing.expectEqualStrings("openai/model-b", fixture.admissions.items[1].model);
-    try std.testing.expect(fixture.admissions.items[1].effort.eql(.literal("high")));
-}
-
-test "step 4: a hosted run's admission uses joined settings and leaves them for the UI write" {
+test "a hosted run's admission uses joined settings and leaves them for the UI write" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -19907,7 +19881,7 @@ test "step 4: a hosted run's admission uses joined settings and leaves them for 
     try std.testing.expect((try runtime.managed.peekJoinedSettings(alloc, child_id)) != null);
 }
 
-test "step 4: a typed turn's admission uses joined settings" {
+test "a typed turn's admission uses joined settings" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

@@ -6003,8 +6003,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn applyChildAdmissionSettingsInner(app: *App, child: *ChildAgent, run: *agents.ChildRun) !void {
             const agent = &child.agent;
-            const v2 = agent.session_persistence.v2 orelse return;
             const host = hostOf(app, child) orelse return;
+            host.forgetJoinedSettings(child.id);
+            const v2 = agent.session_persistence.v2 orelse return;
             const persistence = &agent.session_persistence;
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
@@ -6044,7 +6045,6 @@ pub fn Runtime(comptime App: type) type {
                 keep_next = true;
             }
             agent.effort = next.effort;
-            host.forgetJoinedSettings(child.id);
         }
 
         /// Gives a child agent its next run, replacing the last one, and takes
@@ -7224,7 +7224,7 @@ const ChildAdmissionSettingsTest = struct {
     }
 };
 
-test "review 3: a main message still runs when child settings cannot be read" {
+test "a main message still runs when child settings cannot be read" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
@@ -7234,12 +7234,12 @@ test "review 3: a main message still runs when child settings cannot be read" {
     try ChildAdmissionSettingsTest.Agents.startInContext(.{ .post = &post, .child = &t.child }, &t.app, &t.child.agent);
     try std.testing.expectEqual(@as(usize, 1), t.app.messages.items.len);
     try std.testing.expectEqualStrings("from main", t.app.messages.items[0]);
-    try std.testing.expect(t.joinedStillSaved() catch false);
+    try std.testing.expect(!(try t.joinedStillSaved()));
     try std.testing.expectEqualStrings("openai/model-b", t.child.agent.child_run.?.admission.model);
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
 }
 
-test "review 3: child settings save failure keeps the turn's new admission and old saved preferences" {
+test "child settings save failure keeps the turn's new admission and old saved preferences" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
@@ -7250,11 +7250,11 @@ test "review 3: child settings save failure keeps the turn's new admission and o
     try std.testing.expect(t.child.agent.session_persistence.session_preferences.?.effort.eql(types.ReasoningEffort.literal("low")));
     try std.testing.expectEqualStrings("openai/model-b", t.child.agent.child_run.?.admission.model);
     try std.testing.expect(t.child.agent.child_run.?.admission.effort.eql(types.ReasoningEffort.literal("high")));
-    try std.testing.expect(t.joinedStillSaved() catch false);
+    try std.testing.expect(!(try t.joinedStillSaved()));
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
 }
 
-test "review 3: a typed turn keeps its run when child settings cannot be saved" {
+test "a typed turn keeps its run when child settings cannot be saved" {
     var t: ChildAdmissionSettingsTest = undefined;
     try t.init(std.testing.allocator);
     defer t.deinit();
@@ -7266,8 +7266,27 @@ test "review 3: a typed turn keeps its run when child settings cannot be saved" 
     try std.testing.expect(t.child.agent.child_run != null);
     try std.testing.expect(t.child.agent.child_run.?.admission.effort.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expectEqualStrings("openai/model-a", t.child.agent.session_persistence.session_preferences.?.model);
-    try std.testing.expect(t.joinedStillSaved() catch false);
+    try std.testing.expect(!(try t.joinedStillSaved()));
     try std.testing.expect(std.mem.find(u8, t.app.notices.items[0], "session persistence degraded") != null);
+}
+
+test "a failed join and a failed later message do not leave joined settings for a plain message" {
+    var t: ChildAdmissionSettingsTest = undefined;
+    try t.init(std.testing.allocator);
+    defer t.deinit();
+    session_adapter.Store.test_preferences_error = error.NoSpaceLeft;
+    defer session_adapter.Store.test_preferences_error = null;
+    ChildAdmissionSettingsTest.Agents.applyChildAdmissionSettings(&t.app, &t.child, &t.child.agent.child_run.?);
+    const run = &t.child.agent.child_run.?;
+    t.alloc.free(run.admission.model);
+    run.admission.model = try t.alloc.dupe(u8, "openai/model-c");
+    run.admission.effort = types.ReasoningEffort.literal("low");
+    ChildAdmissionSettingsTest.Agents.applyChildAdmissionSettings(&t.app, &t.child, run);
+    try std.testing.expect(!(try t.joinedStillSaved()));
+    var admitted = try t.host.admitUserTurn(t.alloc, &t.child_id, .ask);
+    defer admitted.deinit(t.alloc);
+    try std.testing.expect(!std.mem.eql(u8, admitted.admission.model, "openai/model-joined"));
+    try std.testing.expect(!admitted.admission.effort.eql(types.ReasoningEffort.literal("high")));
 }
 
 test "postDelivery and postAndWait set delivery_posted before waking and consume the mark once" {
