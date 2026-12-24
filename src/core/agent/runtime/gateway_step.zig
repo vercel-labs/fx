@@ -66,6 +66,7 @@ pub fn streamModelCompletion(
         return agent_stream_provider.failResult(error.Cancelled);
     }
     const started_at_ms = io_mod.milliTimestamp();
+    const started_awake = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     // The trace lists the request while it runs; its network record comes
     // when it settles.
     const in_flight = diagnostics.beginInFlight(.{
@@ -104,9 +105,15 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, .{
+        var facts: runtime_telemetry.GatewayCallFacts = .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
+        };
+        applyAttemptMetric(&facts, .{
+            .started_awake = started_awake,
+            .evidence = request.attempt_evidence,
+            .delivery = request.delivery,
         });
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, facts);
         return err;
     };
     defer result.deinit(request_alloc);
@@ -119,7 +126,11 @@ pub fn streamModelCompletion(
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
     } });
 
-    recordProviderResultMetric(request.model, provider.trace_name, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms);
+    recordProviderResultMetric(request.model, provider.trace_name, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms, .{
+        .started_awake = started_awake,
+        .evidence = request.attempt_evidence,
+        .delivery = request.delivery,
+    });
     return switch (result) {
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
@@ -172,6 +183,32 @@ fn checkedText(text: ?[]const u8) []const u8 {
     return if (types.validModelCallText(value)) value else "";
 }
 
+const AttemptMetric = struct {
+    started_awake: ?std.Io.Clock.Timestamp = null,
+    evidence: ?*const AttemptEvidence = null,
+    delivery: ?*const DeliveryCertainty = null,
+};
+
+fn applyAttemptMetric(facts: *runtime_telemetry.GatewayCallFacts, attempt: AttemptMetric) void {
+    if (attempt.started_awake) |started_awake| {
+        const elapsed_ms = started_awake.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+        facts.awake_ms = @as(u32, @intCast(std.math.clamp(elapsed_ms, 0, std.math.maxInt(u32))));
+    }
+    if (attempt.evidence) |evidence| {
+        facts.host = evidence.host();
+        facts.dns_error = evidence.dnsError();
+        facts.so_error = evidence.soError();
+        facts.x_vercel_id = evidence.xVercelId();
+        facts.request_bytes = evidence.request_bytes;
+    }
+    if (attempt.delivery) |delivery| {
+        facts.delivery = switch (delivery.load()) {
+            .definitely_unsent => .definitely_unsent,
+            .possibly_sent => .possibly_sent,
+        };
+    }
+}
+
 fn recordProviderResultMetric(
     model: []const u8,
     provider_name: []const u8,
@@ -181,6 +218,7 @@ fn recordProviderResultMetric(
     credential: ?[]const u8,
     sent_effort: ?types.ReasoningEffort,
     first_output_at_ms: ?i64,
+    attempt: AttemptMetric,
 ) void {
     const completion: types.ModelCompletion = switch (result) {
         .completed => |value| value.completion,
@@ -230,6 +268,7 @@ fn recordProviderResultMetric(
         facts: {
             var facts = gatewayCallFacts(completion, &sent_effort);
             facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
+            applyAttemptMetric(&facts, attempt);
             // The rule the turn takes a reply by, so a reply that did not
             // answer, such as one cut off before its finish, is no success.
             if (failure == null) facts.disposition = types.classifyProviderCompletion(completion);
@@ -354,7 +393,7 @@ test "token counts reach the trace as reported: zero stays zero, unreported stay
     } } };
     const failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error, .http_status = .internal_server_error } };
     for ([_]agent_stream_provider.Result{ unreported, zero, huge, failed }) |result| {
-        recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null);
+        recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null, .{});
     }
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
@@ -381,8 +420,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
         .generation_id = "gen_01JC7P5XQ2M8VZ000000000001",
         .resolved_provider = "bedrock",
     } } };
-    recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null, null);
-    recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null, null);
+    recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null, null, .{});
+    recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null, null, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
@@ -402,7 +441,7 @@ test "a provider error event's words and its cause reach the trace, with this ca
         .provider_failure_cause = .non_retryable,
         .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk. Key " ++ key ++ " was sent.",
     } } };
-    recordProviderResultMetric("test/model", "", 0, refused, .{ .turn_id = 1, .step_id = 1, .try_number = 1 }, key, null, null);
+    recordProviderResultMetric("test/model", "", 0, refused, .{ .turn_id = 1, .step_id = 1, .try_number = 1 }, key, null, null, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotNetworkCalls(&calls));
@@ -424,7 +463,7 @@ test "a reply that came back with status 200 but did not answer is a failed call
     const answered: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
     const at_limit: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "long", .finish_reason = .length } } };
     for ([_]agent_stream_provider.Result{ cut, error_frame, mismatched, answered, at_limit }) |result| {
-        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null);
+        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null, .{});
     }
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;

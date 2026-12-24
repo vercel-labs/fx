@@ -500,6 +500,9 @@ pub const AgentRuntimeDeps = struct {
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.
     cache_warmer: ?*cache_warmer.Warmer = null,
+    /// `SessionRuntime.warmingEpoch` captured when the turn was queued; a
+    /// completion whose epoch no longer matches is ignored by `Warmer.arm`.
+    cache_warmer_epoch: u64 = 0,
     /// Saves the turn's prompt images in the session before its first
     /// request is built, so the note naming each saved file is true when
     /// that request is sent (D89). It sets `blob_path`, allocated with

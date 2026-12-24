@@ -1765,6 +1765,7 @@ pub fn Runtime(comptime App: type) type {
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
+            deps.cache_warmer_epoch = job.warming_epoch;
             deps.compaction_failure = failure_provenance;
             watchPersonCancel(agent, &deps, job.turn_id);
             // Hiding a tool does not stop a call to it: a subagent's calls are
@@ -1830,7 +1831,7 @@ pub fn Runtime(comptime App: type) type {
         /// Unit tests share the real provider bundles and never ping.
         fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../agent/runtime/cache_warmer.zig").Warmer {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
-            if (!app.cache_warming) return null;
+            if (!app.cache_warming.load(.acquire)) return null;
             return agent.session.cacheWarmer();
         }
 
@@ -2461,6 +2462,10 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
+                .subagent_name = if (parent_run) |run|
+                    (if (run.turn) |t| t.child_name orelse run.program_agent_path else run.program_agent_path)
+                else
+                    "",
                 .trace_chat = traceChat(app, agent),
             };
         }
