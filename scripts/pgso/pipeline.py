@@ -239,10 +239,14 @@ FX_CODEGEN_FLAGS = (
     "-homogeneous-prolog-epilog",
 )
 
-# Lower AArch64's jump-table threshold from LLVM's default of 10 so medium
-# switches emit compact PC-relative tables instead of compare/branch chains.
+# In LLVM 22.1.8, AArch64 uses a minimum of 10 entries for jump tables at -O2
+# and 4 entries under minsize. Setting 10 globally leaves hot -O2 functions
+# unchanged (10 -> 10) while raising minsize from 4 to 10 so small cold
+# switches emit compare/branch chains instead of 4 to 9 entry jump tables.
+# (Lowering below 10 regressed approval-transcript by adding jump tables to
+# hot -O2 code, and LLVM 22.1.8 has no per-function threshold attribute.)
 FX_AARCH64_CODEGEN_FLAGS = (
-    "-aarch64-min-jump-table-entries=6",
+    "-aarch64-min-jump-table-entries=10",
 )
 
 
