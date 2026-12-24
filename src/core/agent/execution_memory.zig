@@ -21,52 +21,61 @@ pub fn makePersistedToolResult(
     output_src: []const u8,
     memory: ?types.ToolResultMemory,
 ) !types.PersistedToolResult {
-    const tool_call_id = try durableIdentifier(alloc, tool_call_id_src);
-    errdefer alloc.free(tool_call_id);
-    const tool_name = try alloc.dupe(u8, tool_name_src);
-    errdefer alloc.free(tool_name);
-    const output = try alloc.dupe(u8, output_src);
-    errdefer alloc.free(output);
-    const output_handle = if (memory) |info| if (info.output_handle) |handle| try alloc.dupe(u8, handle) else null else null;
-    errdefer if (output_handle) |handle| alloc.free(handle);
-    const preview = if (memory) |info| if (info.preview) |text| try alloc.dupe(u8, text) else null else null;
-    errdefer if (preview) |text| alloc.free(text);
-    const command_output_replay = if (memory) |info| if (info.command_output_replay) |replay|
-        try types.dupeCommandOutputReplay(alloc, replay)
-    else
-        null else null;
-    errdefer if (command_output_replay) |replay| types.freeCommandOutputReplay(alloc, replay);
-    const tool_image_handle = if (memory) |info| if (info.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null else null;
-    errdefer if (tool_image_handle) |handle| alloc.free(handle);
-    const tool_images = if (memory) |info| if (tool_image_handle == null) try types.dupeToolImages(alloc, info.tool_images) else try alloc.alloc(types.ToolImage, 0) else try alloc.alloc(types.ToolImage, 0);
-    errdefer types.freeToolImages(alloc, tool_images);
-    const opened_record = try types.dupeOpenedRecord(alloc, if (memory) |info| info.opened_record else null);
-    errdefer types.freeOpenedRecord(alloc, opened_record);
-    const display_output = if (memory) |info| if (info.display_output) |value| try alloc.dupe(u8, value) else null else null;
-    errdefer if (display_output) |value| alloc.free(value);
     var result: types.PersistedToolResult = .{
-        .tool_images = tool_images,
-        .tool_image_handle = tool_image_handle,
-        .tool_call_id = tool_call_id,
-        .tool_name = tool_name,
+        .tool_images = &.{},
+        .tool_image_handle = null,
+        .tool_call_id = &.{},
+        .tool_name = &.{},
         .status = status,
-        .output = output,
-        .output_handle = output_handle,
-        .preview = preview,
+        .output = &.{},
+        .output_handle = null,
+        .preview = null,
         .output_bytes = if (memory) |info| info.output_bytes else output_src.len,
-        .stored_output_bytes = if (memory) |info| info.stored_output_bytes else output.len,
+        .stored_output_bytes = if (memory) |info| info.stored_output_bytes else output_src.len,
         .truncated = if (memory) |info| info.truncated else false,
         .provider_native = false,
         .review_feedback = if (memory) |info| info.review_feedback else false,
         .created_at_ms = io_mod.milliTimestamp(),
-        .command_output_replay = command_output_replay,
+        .command_output_replay = null,
         .command_process_presentation = if (memory) |info| info.command_process_presentation else null,
         .terminal_action_presentation = if (memory) |info| info.terminal_action_presentation else null,
         .subagent_started = if (memory) |info| info.subagent_started else false,
-        .opened_record = opened_record,
-        .display_output = display_output,
+        .opened_record = null,
+        .display_output = null,
         .view_cap_bytes = if (memory) |info| info.view_cap_bytes else null,
     };
+    errdefer types.freePersistedToolResult(alloc, result);
+    result.tool_call_id = try durableIdentifier(alloc, tool_call_id_src);
+    result.tool_name = try alloc.dupe(u8, tool_name_src);
+    result.output = try alloc.dupe(u8, output_src);
+    if (memory) |info| {
+        if (info.output_handle) |handle| {
+            const duped = try alloc.dupe(u8, handle);
+            result.output_handle = duped;
+        }
+        if (info.preview) |text| {
+            const duped = try alloc.dupe(u8, text);
+            result.preview = duped;
+        }
+        if (info.command_output_replay) |replay| {
+            const duped = try types.dupeCommandOutputReplay(alloc, replay);
+            result.command_output_replay = duped;
+        }
+        if (info.tool_image_handle) |handle| {
+            const duped = try alloc.dupe(u8, handle);
+            result.tool_image_handle = duped;
+        }
+        if (result.tool_image_handle == null) {
+            const duped = try types.dupeToolImages(alloc, info.tool_images);
+            result.tool_images = duped;
+        }
+        const opened = try types.dupeOpenedRecord(alloc, info.opened_record);
+        result.opened_record = opened;
+        if (info.display_output) |value| {
+            const duped = try alloc.dupe(u8, value);
+            result.display_output = duped;
+        }
+    }
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
             result.committed_file_presentation = dupeCommittedFilePresentation(

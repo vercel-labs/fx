@@ -103,26 +103,28 @@ pub const ActiveWork = struct {
     }
 
     pub fn clone(self: ActiveWork, alloc: Allocator) !ActiveWork {
-        const id = try alloc.dupe(u8, self.id);
-        errdefer alloc.free(id);
-        const message = try alloc.dupe(u8, self.message);
-        errdefer alloc.free(message);
-        const context = try alloc.dupe(u8, self.root_user_intent_context);
-        errdefer alloc.free(context);
-        const replaces = if (self.replaces) |value| try alloc.dupe(u8, value) else null;
-        errdefer if (replaces) |value| alloc.free(value);
-        return .{
-            .id = id,
+        var out: ActiveWork = .{
+            .id = &.{},
             .request_fingerprint = self.request_fingerprint,
-            .message = message,
-            .root_user_intent_context = context,
-            .root_user_messages = try cloneStrings(alloc, self.root_user_messages),
+            .message = &.{},
+            .root_user_intent_context = &.{},
+            .root_user_messages = &.{},
             .root_user_evidence_complete = self.root_user_evidence_complete,
             .permission_mode = self.permission_mode,
             .created_at_ms = self.created_at_ms,
             .started_by = self.started_by,
-            .replaces = replaces,
+            .replaces = null,
         };
+        errdefer out.deinit(alloc);
+        out.id = try alloc.dupe(u8, self.id);
+        out.message = try alloc.dupe(u8, self.message);
+        out.root_user_intent_context = try alloc.dupe(u8, self.root_user_intent_context);
+        if (self.replaces) |value| {
+            const duped = try alloc.dupe(u8, value);
+            out.replaces = duped;
+        }
+        out.root_user_messages = try cloneStrings(alloc, self.root_user_messages);
+        return out;
     }
 
     pub fn queuedMessage(
@@ -248,36 +250,16 @@ pub const Child = struct {
     }
 
     fn clone(self: Child, alloc: Allocator) !Child {
-        const id = try alloc.dupe(u8, self.id);
-        errdefer alloc.free(id);
-        var kind = switch (self.kind) {
-            .one_off => Kind.one_off,
-            .persistent => |persistent| Kind{ .persistent = try persistent.clone(alloc) },
-        };
-        errdefer switch (kind) {
-            .one_off => {},
-            .persistent => |*persistent| persistent.deinit(alloc),
-        };
-        var active = if (self.active) |value| try value.clone(alloc) else null;
-        errdefer if (active) |*value| value.deinit(alloc);
-        const profile = if (self.profile) |name| try alloc.dupe(u8, name) else null;
-        errdefer if (profile) |name| alloc.free(name);
-        const started_with = if (self.started_with) |started| try started_with_mod.dupe(alloc, started) else null;
-        errdefer if (started_with) |started| started_with_mod.free(alloc, started);
-        const purpose = if (self.purpose) |text| try alloc.dupe(u8, text) else null;
-        errdefer if (purpose) |text| alloc.free(text);
-        var last_admission = if (self.last_admission) |value| try value.clone(alloc) else null;
-        errdefer if (last_admission) |*value| value.deinit(alloc);
-        return .{
-            .id = id,
-            .kind = kind,
+        var out: Child = .{
+            .id = &.{},
+            .kind = .one_off,
             .phase = self.phase,
-            .profile = profile,
-            .started_with = started_with,
-            .purpose = purpose,
+            .profile = null,
+            .started_with = null,
+            .purpose = null,
             .work_generation = self.work_generation,
-            .active = active,
-            .last_work_id = if (self.last_work_id) |value| try alloc.dupe(u8, value) else null,
+            .active = null,
+            .last_work_id = null,
             .last_request_fingerprint = self.last_request_fingerprint,
             .last_outcome = self.last_outcome,
             .last_failure = self.last_failure,
@@ -285,8 +267,42 @@ pub const Child = struct {
             .last_end = self.last_end,
             .report_rule = self.report_rule,
             .logged_rule = self.logged_rule,
-            .last_admission = last_admission,
+            .last_admission = null,
         };
+        errdefer out.deinit(alloc);
+        out.id = try alloc.dupe(u8, self.id);
+        switch (self.kind) {
+            .one_off => {},
+            .persistent => |persistent| {
+                const cloned = try persistent.clone(alloc);
+                out.kind = .{ .persistent = cloned };
+            },
+        }
+        if (self.active) |value| {
+            const cloned = try value.clone(alloc);
+            out.active = cloned;
+        }
+        if (self.profile) |name| {
+            const duped = try alloc.dupe(u8, name);
+            out.profile = duped;
+        }
+        if (self.started_with) |started| {
+            const duped = try started_with_mod.dupe(alloc, started);
+            out.started_with = duped;
+        }
+        if (self.purpose) |text| {
+            const duped = try alloc.dupe(u8, text);
+            out.purpose = duped;
+        }
+        if (self.last_admission) |value| {
+            const cloned = try value.clone(alloc);
+            out.last_admission = cloned;
+        }
+        if (self.last_work_id) |value| {
+            const duped = try alloc.dupe(u8, value);
+            out.last_work_id = duped;
+        }
+        return out;
     }
 
     pub fn agentName(self: Child) ?[]const u8 {

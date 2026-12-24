@@ -1857,42 +1857,14 @@ fn render_json(alloc: Allocator, value: anytype) ![]u8 {
 }
 
 fn clone_record(alloc: Allocator, wire: RecordWire) Allocator.Error!Record {
-    const session_id = try alloc.dupe(u8, wire.session_id);
-    errdefer alloc.free(session_id);
-    const owner_session_id = try alloc.dupe(u8, wire.owner_session_id);
-    errdefer alloc.free(owner_session_id);
-    const host_identity = try alloc.dupe(u8, wire.host_identity);
-    errdefer alloc.free(host_identity);
-    const backend_identity = try alloc.dupe(u8, wire.backend_identity);
-    errdefer alloc.free(backend_identity);
-    const shell = try alloc.dupe(u8, wire.shell);
-    errdefer alloc.free(shell);
-    const cwd = try alloc.dupe(u8, wire.cwd);
-    errdefer alloc.free(cwd);
-    const command = if (wire.command) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (command) |value| alloc.free(value);
-    const pid = if (wire.pid) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (pid) |value| alloc.free(value);
-    const takeover_owner_pid = if (wire.takeover_owner_pid) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (takeover_owner_pid) |value| alloc.free(value);
-    const takeover_owner_process_token = if (wire.takeover_owner_process_token) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (takeover_owner_process_token) |value| alloc.free(value);
-    const journal_files = try alloc.dupe(JournalFile, wire.journal_files);
-    errdefer alloc.free(journal_files);
-    return .{
-        .session_id = session_id,
-        .owner_session_id = owner_session_id,
-        .host_identity = host_identity,
-        .backend_identity = backend_identity,
-        .shell = shell,
-        .cwd = cwd,
-        .command = command,
+    var out: Record = .{
+        .session_id = &.{},
+        .owner_session_id = &.{},
+        .host_identity = &.{},
+        .backend_identity = &.{},
+        .shell = &.{},
+        .cwd = &.{},
+        .command = null,
         .timeout_ms = wire.timeout_ms,
         .timeout_at_ms = wire.timeout_at_ms,
         .timed_out = wire.timed_out,
@@ -1900,13 +1872,10 @@ fn clone_record(alloc: Allocator, wire: RecordWire) Allocator.Error!Record {
         .lifecycle = wire.lifecycle,
         .attention = wire.attention,
         .dimensions = wire.dimensions,
-        .pid = pid,
-        .process_token = if (wire.process_token) |value|
-            try alloc.dupe(u8, value)
-        else
-            null,
-        .takeover_owner_pid = takeover_owner_pid,
-        .takeover_owner_process_token = takeover_owner_process_token,
+        .pid = null,
+        .process_token = null,
+        .takeover_owner_pid = null,
+        .takeover_owner_process_token = null,
         .output_cursor = wire.output_cursor,
         .available_from = wire.available_from,
         .raw_gap = wire.raw_gap,
@@ -1914,7 +1883,7 @@ fn clone_record(alloc: Allocator, wire: RecordWire) Allocator.Error!Record {
         .screen_recovery = wire.screen_recovery,
         .checkpoint_payload_bytes = wire.checkpoint_payload_bytes,
         .journal_payload_bytes = wire.journal_payload_bytes,
-        .journal_files = journal_files,
+        .journal_files = &.{},
         .journal_cleanup_through = wire.journal_cleanup_through,
         .checkpoint_generation = wire.checkpoint_generation,
         .checkpoint_cleanup_generation = wire.checkpoint_cleanup_generation,
@@ -1929,6 +1898,35 @@ fn clone_record(alloc: Allocator, wire: RecordWire) Allocator.Error!Record {
         .created_at_ms = wire.created_at_ms,
         .updated_at_ms = wire.updated_at_ms,
     };
+    errdefer out.deinit(alloc);
+    out.session_id = try alloc.dupe(u8, wire.session_id);
+    out.owner_session_id = try alloc.dupe(u8, wire.owner_session_id);
+    out.host_identity = try alloc.dupe(u8, wire.host_identity);
+    out.backend_identity = try alloc.dupe(u8, wire.backend_identity);
+    out.shell = try alloc.dupe(u8, wire.shell);
+    out.cwd = try alloc.dupe(u8, wire.cwd);
+    if (wire.command) |value| {
+        const duped = try alloc.dupe(u8, value);
+        out.command = duped;
+    }
+    if (wire.pid) |value| {
+        const duped = try alloc.dupe(u8, value);
+        out.pid = duped;
+    }
+    if (wire.takeover_owner_pid) |value| {
+        const duped = try alloc.dupe(u8, value);
+        out.takeover_owner_pid = duped;
+    }
+    if (wire.takeover_owner_process_token) |value| {
+        const duped = try alloc.dupe(u8, value);
+        out.takeover_owner_process_token = duped;
+    }
+    out.journal_files = try alloc.dupe(JournalFile, wire.journal_files);
+    if (wire.process_token) |value| {
+        const duped = try alloc.dupe(u8, value);
+        out.process_token = duped;
+    }
+    return out;
 }
 
 fn parse_record(alloc: Allocator, bytes: []const u8) !Record {
