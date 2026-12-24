@@ -1,4 +1,5 @@
 const std = @import("std");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const edit_range = @import("../../core/tooling/edit_range.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -297,7 +298,7 @@ fn imageToolResult(
     const first_frame: ?[]const u8 = switch (try image_data.stillImage(arena, file_bytes)) {
         .first_frame => |copy| copy,
         .already_still => null,
-        .unreadable => return try imageNotAttached(ctx, rel, mime_type, file_size, "the image is animated and its first frame could not be read", save_first_frame_advice),
+        .unreadable => return try imageNotAttached(ctx, rel, mime_type, file_size, "animated_unreadable", "the image is animated and its first frame could not be read", save_first_frame_advice),
     };
     const bytes = first_frame orelse file_bytes;
     // A read limit that cut the file short can still hold its whole first frame.
@@ -307,6 +308,14 @@ fn imageToolResult(
     if (incomplete or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
         dimensions.?.exceeds(image_data.max_single_image_dimension))
     {
+        const reason_code: []const u8 = if (incomplete)
+            "file_too_large"
+        else if (dimensions == null)
+            "dimensions_unknown"
+        else if (encoded_len > image_data.max_encoded_image_bytes)
+            "encoded_too_large"
+        else
+            "dimensions_exceed_limit";
         const reason = if (incomplete)
             "the file exceeds read_file's 10 MiB read limit"
         else if (dimensions == null)
@@ -315,7 +324,7 @@ fn imageToolResult(
             "the image exceeds the 5 MiB encoded attach limit"
         else
             "the image exceeds 8000 pixels per side";
-        return try imageNotAttached(ctx, rel, mime_type, file_size, reason, save_smaller_copy_advice);
+        return try imageNotAttached(ctx, rel, mime_type, file_size, reason_code, reason, save_smaller_copy_advice);
     }
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer text.deinit();
@@ -350,9 +359,11 @@ fn imageNotAttached(
     rel: []const u8,
     mime_type: []const u8,
     file_size: u64,
+    reason_code: []const u8,
     reason: []const u8,
     advice: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    debug_trace.logf("images", "event=read_file_image_rejected reason={s} count=1", .{reason_code});
     tool_dispatch.reportToolResultMemory(ctx, .{ .model_view_covers_full_file = false });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
@@ -1232,6 +1243,32 @@ test "read_file gives an actionable path for an image over 8000 pixels" {
     try std.testing.expect(std.mem.find(u8, result.body, "image exceeds 8000 pixels per side") != null);
     try std.testing.expect(std.mem.find(u8, result.body, path) != null);
     try std.testing.expectEqual(@as(usize, 0), result.images.len);
+}
+
+test "read_file traces rejected oversized image with explicit reason and count" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpPath(std.testing.allocator, tmp, ".");
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.testing.allocator.print("{s}/trace.log", .{root});
+    defer std.testing.allocator.free(trace_path);
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "images");
+    defer debug_trace.resetForTest();
+    try writeTestPngHeader(tmp.dir, "huge.png", 8001, 1);
+    const path = try tmpPath(std.testing.allocator, tmp, "huge.png");
+    defer std.testing.allocator.free(path);
+    const args = try std.testing.allocator.print("{{\"path\":\"{s}\"}}", .{path});
+    defer std.testing.allocator.free(args);
+    const result = try dispatchReadFile(std.testing.allocator, args);
+    defer result.deinit(std.testing.allocator);
+    debug_trace.shutdown();
+    var trace_file = try tmp.dir.openFile(std.testing.io, "trace.log", .{});
+    defer trace_file.close(std.testing.io);
+    const bytes = try io_mod.readFileToEnd(std.testing.allocator, &trace_file, 64 * 1024);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "[images]") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "reason=dimensions_exceed_limit") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "count=1") != null);
 }
 
 test "read_file reports start_line beyond file length" {

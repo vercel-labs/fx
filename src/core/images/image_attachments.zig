@@ -1085,7 +1085,7 @@ pub const AttachmentDimensionCache = collections.StringArrayMap(?image_data.Dime
 
 /// Pixel size of an attachment, or null when it cannot be read. Unreadable
 /// snapshots are reported where the request loads them.
-fn attachmentDimensions(
+pub fn attachmentDimensions(
     cache_alloc: std.mem.Allocator,
     cache: *AttachmentDimensionCache,
     attachment: types.ImageAttachment,
@@ -1118,7 +1118,7 @@ fn attachmentRawBytes(attachment: types.ImageAttachment) ?usize {
     return std.math.cast(usize, stat.size);
 }
 
-fn attachmentFitsEncodedLimit(attachment: types.ImageAttachment) bool {
+pub fn attachmentFitsEncodedLimit(attachment: types.ImageAttachment) bool {
     const size = attachmentRawBytes(attachment) orelse return false;
     return image_data.fitsEncodedImageLimit(size);
 }
@@ -1231,7 +1231,7 @@ pub fn withholdEarlierImages(
     return result orelse messages;
 }
 
-fn writeWithheldAttachmentNotice(
+pub fn writeWithheldAttachmentNotice(
     writer: *std.Io.Writer,
     attachment: types.ImageAttachment,
     dimensions: ?image_data.Dimensions,
@@ -1282,7 +1282,7 @@ const AttachmentProjection = struct {
 /// path of each one's saved copy (`types.ImageAttachment.savedPath`) when
 /// it has one. History is not modified. `cache` and its keys use `cache_alloc` and
 /// should outlive the requests of one turn.
-pub fn withholdOversizedAttachments(
+fn withholdOversizedAttachments(
     arena: std.mem.Allocator,
     cache_alloc: std.mem.Allocator,
     cache: *AttachmentDimensionCache,

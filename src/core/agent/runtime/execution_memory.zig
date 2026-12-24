@@ -3,6 +3,7 @@ const experiment_build = @import("../../config/experiment_build.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const image_data = @import("../../images/image_data.zig");
 const tool_image_display = @import("../../images/tool_image_display.zig");
@@ -28,6 +29,7 @@ const Allocator = std.mem.Allocator;
 
 comptime {
     std.debug.assert(command_replay_store.model_handle_notice_reserve_bytes < tool_result_limits.min_configured_tool_result_bytes);
+    std.debug.assert(result_store.saved_image_notice_reserve_bytes < tool_result_limits.min_configured_tool_result_bytes);
 }
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
@@ -1163,14 +1165,18 @@ fn prepareExecutionOutputIn(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
+    // Match `retainToolImages`: only reserve when images are still inline and a
+    // `session_child_capability` exists to persist them (never `tool_result_dir`).
+    const reserve_saved_images = storage.session_child_capability != null and
+        if (execution.tool_result_memory) |memory| memory.tool_images.len > 0 and memory.tool_image_handle == null else false;
     var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
-        try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture)
+        try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture, reserve_saved_images)
     else blk: {
         if (capture != null) return error.InvalidSkillContentResult;
         const full = try text_utils.sanitizeModelText(arena, execution.model_output);
         defer if (full.ptr != execution.model_output.ptr) arena.free(full);
         if (full.len > max_tool_result_bytes) return error.SkillContentLimitExceeded;
-        var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null);
+        var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null, false);
         if (!std.mem.eql(u8, skill_prepared.model_output, full)) {
             const whole = try arena.dupe(u8, full);
             arena.free(skill_prepared.model_output);
@@ -1225,7 +1231,7 @@ pub fn prepareCapturedToolModelOutput(
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
-    return prepareCapturedOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, raw_output, capture);
+    return prepareCapturedOutputIn(arena, .of(config), max_tool_result_bytes, tool_call, raw_output, capture, false);
 }
 
 fn prepareCapturedOutputIn(
@@ -1235,13 +1241,15 @@ fn prepareCapturedOutputIn(
     tool_call: ToolCall,
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
+    reserve_saved_images: bool,
 ) !result_store.PreparedResult {
+    const saved_images_reserve: usize = if (reserve_saved_images) result_store.saved_image_notice_reserve_bytes else 0;
     if (std.mem.eql(u8, tool_call.name, "read_tool_result")) {
         const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
             arena,
             tool_call.name,
             raw_output,
-            max_tool_result_bytes,
+            max_tool_result_bytes -| saved_images_reserve,
         );
         errdefer arena.free(prepared.model_output);
         var memory: types.ToolResultMemory = .{
@@ -1265,7 +1273,7 @@ fn prepareCapturedOutputIn(
             .memory = memory,
         };
     }
-    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes);
+    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes) -| saved_images_reserve;
     const required_command_replay = if (capture) |candidate|
         candidate.policy() == .required
     else
@@ -1331,6 +1339,7 @@ fn prepareCapturedOutputIn(
 /// reloading and re-parsing from disk on every remaining step of the turn, and
 /// `makePersistedToolResult` drops inline copies once the turn persists.
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
+    _ = max_tool_result_bytes;
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
     // A host whose terminal draws images shows them whether or not the
@@ -1347,13 +1356,29 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     };
     defer scratch.free(stored_handle);
     const handle = try arena.dupe(u8, stored_handle);
-    const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
-    const limit = max_tool_result_bytes -| notice.len;
-    const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
-    const model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
-    if (keep < prepared.model_output.len) memory.truncated = true;
+    // Keep `model_output` and `truncated` clean; `projectSavedImagesNotice`
+    // synthesizes the `Saved images:` line once at request projection time.
     memory.tool_image_handle = handle;
-    prepared.model_output = model_output;
+}
+
+/// Prepends `Saved images:` once per tool message carrying `tool_image_handle`
+/// whose content does not already start with `result_store.saved_images_prefix`.
+/// Never re-slices against `max_tool_result_bytes` so live and resumed requests
+/// match even across cap changes (live output reserved 256 B upfront).
+pub noinline fn projectSavedImagesNotice(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const ChatMessage {
+    var projected: ?[]ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        if (message.role != .tool) continue;
+        const memory = message.tool_result_memory orelse continue;
+        const handle = memory.tool_image_handle orelse continue;
+        const content = message.content orelse "";
+        if (std.mem.startsWith(u8, content, result_store.saved_images_prefix)) continue;
+        const notice = try result_store.formatSavedImagesNotice(arena, handle);
+        const out = projected orelse try arena.dupe(ChatMessage, messages);
+        projected = out;
+        out[index].content = try std.mem.concat(arena, u8, &.{ notice, content });
+    }
+    return projected orelse messages;
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1388,15 +1413,31 @@ pub fn materializeToolImages(arena: Allocator, config: Config, max_tool_result_b
     return materialized;
 }
 
-fn requestToolImageFits(image: types.ToolImage, max_dimension: u32) bool {
+pub fn requestToolImageFits(image: types.ToolImage, max_dimension: u32) bool {
     const dimensions = image_data.encodedImageDimensions(image.data) orelse return false;
     return !dimensions.exceeds(max_dimension) and
         image.data.len <= image_data.max_encoded_image_bytes and
         image_data.supportedMediaType(image.mime_type);
 }
 
+pub noinline fn writeWithheldToolImageNotice(writer: *std.Io.Writer, image: types.ToolImage, max_dimension: u32) std.Io.Writer.Error!void {
+    const dimensions = image_data.encodedImageDimensions(image.data);
+    if (dimensions) |size| {
+        try fmt_rt.print(writer, "[Image not sent: {s} is {d}x{d} pixels; this request permits at most {d} per side and 5 MiB encoded per image. ", .{ image.mime_type, size.width, size.height, max_dimension });
+    } else if (image.source_ref != null and image.data.len == 0) {
+        try fmt_rt.print(writer, "[Image not sent: only a host source reference was supplied; this request permits at most {d} per side and 5 MiB encoded per image. ", .{max_dimension});
+    } else {
+        try writer.writeAll("[Image not sent: its dimensions could not be verified. ");
+    }
+    if (image.source_ref) |source_ref| {
+        try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
+    } else {
+        try writer.writeAll("If this tool result names a local file, use an available image tool to save a smaller copy, then read_file the copy. If no tool or path is available, ask the user; ask before installing software.]\n");
+    }
+}
+
 /// Builds a safe request view without changing the tool images saved in history.
-pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage, max_dimension: u32, text_limit: usize) ![]const ChatMessage {
+fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage, max_dimension: u32, text_limit: usize) ![]const ChatMessage {
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
         const memory = message.tool_result_memory orelse continue;
@@ -1411,21 +1452,11 @@ pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage
                 kept.appendAssumeCapacity(image);
                 continue;
             }
-            const dimensions = image_data.encodedImageDimensions(image.data);
-            if (dimensions) |size| {
-                try notice.writer.print("[Image not sent: {s} is {d}x{d} pixels; this request permits at most {d} per side and 5 MiB encoded per image. ", .{ image.mime_type, size.width, size.height, max_dimension });
-            } else if (image.source_ref != null and image.data.len == 0) {
-                try notice.writer.print("[Image not sent: only a host source reference was supplied; this request permits at most {d} per side and 5 MiB encoded per image. ", .{max_dimension});
-            } else {
-                try notice.writer.writeAll("[Image not sent: its dimensions could not be verified. ");
-            }
-            if (image.source_ref) |source_ref| {
-                try image_data.writeHostImageRecoveryNotice(&notice.writer, source_ref, max_dimension);
-            } else {
-                try notice.writer.writeAll("If this tool result names a local file, use an available image tool to save a smaller copy, then read_file the copy. If no tool or path is available, ask the user; ask before installing software.]\n");
-            }
+            try writeWithheldToolImageNotice(&notice.writer, image, max_dimension);
         }
-        if (kept.items.len == memory.tool_images.len) continue;
+        const dropped = memory.tool_images.len - kept.items.len;
+        if (dropped == 0) continue;
+        debug_trace.logf("images", "event=tool_images_withheld reason=dimensions_exceed_limit count={d}", .{dropped});
         const output = projected orelse try arena.dupe(ChatMessage, messages);
         projected = output;
         output[index].tool_result_memory.?.tool_images = kept.items;
@@ -1434,7 +1465,7 @@ pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage
     return projected orelse messages;
 }
 
-fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8, limit: usize) Allocator.Error![]u8 {
+pub fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8, limit: usize) Allocator.Error![]u8 {
     const utf8_prefix_length = @import("../../config/context_limits.zig").utf8PrefixLength;
     const notice_keep = utf8_prefix_length(notice, limit);
     const keep = utf8_prefix_length(content, limit -| notice.len);
@@ -1615,6 +1646,93 @@ test "retainToolImages keeps store scratch off the turn arena and leaves images 
     try std.testing.expect(failed_prepared.memory.tool_image_handle == null);
     try std.testing.expectEqual(@as(usize, 1), failed_prepared.memory.tool_images.len);
     try std.testing.expect(failed_turn.requested_bytes < encoded.len / 2);
+}
+
+test "retainToolImages leaves model_output clean and does not flip truncated" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = testImageConfig(&cancel);
+    config.session_child_capability = &capability;
+    const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 10, 10)};
+    const body = try arena.alloc(u8, tool_result_limits.min_configured_tool_result_bytes);
+    @memset(body, 'a');
+    var prepared = result_store.PreparedResult{ .model_output = body, .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, toolCall("call_1", "read_file", "{}"), &prepared);
+    try std.testing.expect(prepared.memory.tool_image_handle != null);
+    try std.testing.expectEqualStrings(body, prepared.model_output);
+    try std.testing.expect(!prepared.memory.truncated);
+}
+
+test "Saved images reserve applies on capability only for read_tool_result and effective_cap and projection is idempotent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+    const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 10, 10)};
+    const cap = tool_result_limits.min_configured_tool_result_bytes; // 1024
+    const big = try arena.alloc(u8, cap * 3);
+    @memset(big, 'z');
+    const exec = runtime_tool_contracts.ToolExecutionResult{
+        .status = .success,
+        .model_output = big,
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+
+    // With capability: both effective_cap and read_tool_result reserve 256 B, keeping </tool_result> intact.
+    const with_cap = try prepareExecutionOutputIn(arena, .{ .session_child_capability = &capability }, cap, toolCall("c1", "mcp_x_shot", "{}"), exec, null);
+    try std.testing.expect(with_cap.model_output.len <= cap - result_store.saved_image_notice_reserve_bytes);
+    try std.testing.expect(result_store.storedPreview(with_cap.model_output) != null);
+    try std.testing.expect(std.mem.find(u8, with_cap.model_output, "</tool_result_handle>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, with_cap.model_output, "literal query."));
+    try std.testing.expect(with_cap.memory.preview.?.len <= result_store.summary_preview_bytes);
+    try std.testing.expect(std.mem.find(u8, with_cap.memory.preview.?, result_store.saved_images_prefix) == null);
+
+    const rtr_cap = try prepareExecutionOutputIn(arena, .{ .session_child_capability = &capability }, cap, toolCall("c2", "read_tool_result", "{}"), exec, null);
+    try std.testing.expect(rtr_cap.model_output.len <= cap - result_store.saved_image_notice_reserve_bytes);
+
+    // tool_result_dir-only skips reserve (retainToolImages requires session_child_capability).
+    const narrow = try arena.alloc(u8, cap - 100);
+    @memset(narrow, 'n');
+    const narrow_exec = runtime_tool_contracts.ToolExecutionResult{
+        .status = .success,
+        .model_output = narrow,
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+    const dir_only = try prepareExecutionOutputIn(arena, .{ .tool_result_dir = root }, cap, toolCall("c3", "read_file", "{}"), narrow_exec, null);
+    try std.testing.expect(!dir_only.memory.truncated);
+    try std.testing.expectEqualStrings(narrow, dir_only.model_output);
+    const cap_narrow = try prepareExecutionOutputIn(arena, .{ .session_child_capability = &capability }, cap, toolCall("c4", "read_file", "{}"), narrow_exec, null);
+    try std.testing.expect(cap_narrow.memory.truncated);
+
+    // projectSavedImagesNotice is idempotent, handles empty content, skips user role, never re-slices.
+    const long_content = try arena.alloc(u8, 2000);
+    @memset(long_content, 'q');
+    const msgs = [_]ChatMessage{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .tool, .content = long_content, .tool_result_memory = .{ .tool_image_handle = "image-result-abc.txt" } },
+        .{ .role = .tool, .content = null, .tool_result_memory = .{ .tool_image_handle = "image-result-empty.txt" } },
+    };
+    const once = try projectSavedImagesNotice(arena, &msgs);
+    try std.testing.expect(std.mem.startsWith(u8, once[1].content.?, "Saved images: image-result-abc.txt."));
+    try std.testing.expect(std.mem.endsWith(u8, once[1].content.?, long_content));
+    try std.testing.expect(std.mem.startsWith(u8, once[2].content.?, "Saved images: image-result-empty.txt."));
+    const twice = try projectSavedImagesNotice(arena, once);
+    try std.testing.expectEqual(once.ptr, twice.ptr);
 }
 
 test "request image notices remain bounded without mutating retained text" {
@@ -2730,7 +2848,7 @@ test "stored tool views own the replacement for non-text output" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const expected = "binary or non-utf8 tool output omitted (3 bytes)";
-    const result = try prepareCapturedOutputIn(arena.allocator(), .{ .tool_result_dir = dir }, 1024, toolCall("unsafe-output", "read_file", "{}"), "a\x00b", null);
+    const result = try prepareCapturedOutputIn(arena.allocator(), .{ .tool_result_dir = dir }, 1024, toolCall("unsafe-output", "read_file", "{}"), "a\x00b", null, false);
     try std.testing.expectEqualStrings(expected, result.model_output);
     const stored = try result_store.readWhole(alloc, dir, result.memory.output_handle.?);
     defer alloc.free(stored);
@@ -2751,7 +2869,7 @@ test "saved reads do not allocate a second full result while preparing the model
         @memset(body, 'x');
         var turn = TurnArena.init();
         defer turn.deinit();
-        const result = try prepareCapturedOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, cap, call, body, null);
+        const result = try prepareCapturedOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, cap, call, body, null, false);
         const handle = result.memory.output_handle orelse return error.TestExpectedStoredResult;
         try std.testing.expectEqual(cap < body.len, result.memory.truncated);
         try std.testing.expect(result.model_output.len <= cap);

@@ -29,9 +29,9 @@ pub const RequestCost = struct {
     image_order: ?types.ImageOrderDigest = null,
 };
 
-/// The most images whose order a measurement keeps. A request re-sends at
-/// most 100 images (`request_image_budget`); past this many, only the same
-/// images match a calibration.
+/// The most images whose order a measurement keeps. Past this many (for
+/// providers allowing more than 128 images), calibration falls back to matching
+/// only the exact same images (`image_identity`).
 const max_ordered_images: usize = 128;
 
 /// A request's images in the order it sends them, one 64-bit digest each.

@@ -119,8 +119,9 @@ pub const Agent = struct {
     learned_context_window: ?LearnedContextWindowState = null,
     /// The images this conversation's model took and the ones a provider
     /// refused, which later requests leave out. Kept through a compaction,
-    /// since a refused image can stay in the turns it keeps. Plain value
-    /// state.
+    /// since a refused image can stay in the turns it keeps. Owned by the agent
+    /// and freed with its allocator in `clearHistory`, `restoreHistory`, and
+    /// `deinit`.
     image_refusals: request_image_budget.ImageRefusals = .{},
     /// The toolbox menu this conversation sent first. Later requests send the
     /// same bytes until the conversation is cleared, compactions included,
@@ -210,7 +211,7 @@ pub const Agent = struct {
         // The new conversation's instructions and tools can differ, so its
         // first request measures its own fixed part.
         self.request_fixed_tokens = null;
-        self.image_refusals = .{};
+        self.image_refusals.clear(alloc);
     }
 
     /// Frees every saved turn so a compaction can put its checkpoint in their
@@ -646,7 +647,7 @@ pub const Agent = struct {
         // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
-        self.image_refusals = .{};
+        self.image_refusals.clear(alloc);
         // The rules belonged to the history replaced here; the next request
         // restores the ones `history` saved, or gathers them (D93).
         self.sent_rules.clear(alloc);
