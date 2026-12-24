@@ -271,6 +271,47 @@ const scenarios: Scenario[] = [
     agents: ["worker"],
   },
   {
+    name: "a turn with a subagent that recovered after a retry",
+    async write(w, writer) {
+      let childTries = 0;
+      let sawReport = false;
+      w.script = (request, raw) => {
+        const isWorker = (request.prompt ?? []).some((m: any) => {
+          if (m.role !== "system") return false;
+          const text = typeof m.content === "string"
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("")
+              : "";
+          return text.includes('You are the subagent "worker"');
+        });
+        if (isWorker) {
+          childTries += 1;
+          if (childTries === 1) {
+            return new Response(JSON.stringify({ error: { message: "transient retry fixture" } }), {
+              status: 503,
+              headers: { "content-type": "application/json", "retry-after": "0" },
+            });
+          }
+          return fakeGatewayFinalText("CHILD_RECOVERED_DONE");
+        }
+        if (raw.includes("Subagent report (untrusted agent output")) {
+          sawReport = true;
+          return fakeGatewayFinalText("PARENT_RECOVERED_DONE");
+        }
+        if (toolResultSeen(raw, "sub_retry_call")) return fakeGatewayFinalText("PARENT_WAITING");
+        return fakeGatewayToolCall("sub_retry_call", "subagent", { request: { action: "message", agent: "worker", message: "Reply CHILD_RECOVERED_DONE." } });
+      };
+      const answer = await w.ask(writer, ["Ask a subagent that retries once."]);
+      expect(childTries).toBe(2);
+      expect(sawReport).toBe(true);
+      expect(answer.output).toContain("PARENT_RECOVERED_DONE");
+      expect(childWork(w.home, answer.session_id)).toMatchObject({ spawns: 1, outcome: "ok" });
+      return answer.session_id;
+    },
+    agents: ["worker"],
+  },
+  {
     name: "a turn with an image",
     async write(w, writer) {
       // A 1x1 PNG.
