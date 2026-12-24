@@ -18509,22 +18509,42 @@ fn processQueuedPromptLoop(
                 };
             }
         } else {
-            try prepareOversizedTerminalsWithoutContext(
+            prepareOversizedTerminalsWithoutContext(
                 arena,
                 deps,
                 &classifier_ctx,
                 prepared_tool_calls,
                 toolbox_subjects,
                 &preparation_batch,
-            );
+            ) catch |err| {
+                return settleFailedContextGate(
+                    deps,
+                    &stream_ctx.provisional_statuses,
+                    stream_ctx.alloc,
+                    turn_id,
+                    effective_tool_calls,
+                    advertised_dynamic_tool_names,
+                    err,
+                );
+            };
         }
-        try boundRejectedOversizedArguments(
+        boundRejectedOversizedArguments(
             arena,
             prepared_tool_calls,
             effective_tool_calls,
             toolbox_subjects,
             preparation_batch.preparations,
-        );
+        ) catch |err| {
+            return settleFailedContextGate(
+                deps,
+                &stream_ctx.provisional_statuses,
+                stream_ctx.alloc,
+                turn_id,
+                effective_tool_calls,
+                advertised_dynamic_tool_names,
+                err,
+            );
+        };
 
         const context_deferred_calls = arena.alloc(bool, prepared_tool_calls.len) catch |err| {
             return settleFailedContextGate(

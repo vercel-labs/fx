@@ -2243,4 +2243,116 @@ test "boundedRejectedArguments respects path encoding cap, toolbox wrapping, and
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+
+    // Malformed JSON, escaped path values, and nested "path" keys stay bounded and valid.
+    const malformed_inputs = [_][]const u8{
+        "",
+        "{",
+        "{\"path\":\"unterminated",
+        "{\"path\":",
+        "[1,2,3]",
+        "{\"a\":\"\\uDEAD\"}",
+        "\"just a string\"",
+    };
+    for (malformed_inputs) |bad| {
+        const out = try boundedRejectedArguments(alloc, bad, null, bad.len);
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= max_rejected_placeholder_bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+        try std.testing.expect(parsed.value.object.get("path") == null);
+        try std.testing.expect(parsed.value.object.get("omitted").?.bool);
+    }
+
+    const nested_out = try boundedRejectedArguments(
+        alloc,
+        "{\"nested\":{\"path\":\"inner.txt\"},\"arr\":[{\"path\":\"arr.txt\"}]}",
+        null,
+        60,
+    );
+    defer alloc.free(nested_out);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, nested_out, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("path") == null);
+    }
+
+    const escaped_out = try boundedRejectedArguments(alloc, "{\"path\":\"dir\\\\a\\\"b\\nc.txt\"}", null, 30);
+    defer alloc.free(escaped_out);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, escaped_out, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("dir\\a\"b\nc.txt", parsed.value.object.get("path").?.string);
+    }
+}
+
+const bounded_rejected_arguments_fuzz_bytes = 2048;
+
+test "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try std.testing.fuzz({}, fuzzBoundedRejectedArguments, .{
+        .corpus = &(fuzz_seed.slices(.{
+            "",
+            "{",
+            "{\"path\":\"notes.txt\",\"content\":\"x\"}",
+            "{\"nested\":{\"path\":\"inner.txt\"},\"pa\\u0074h\":\"outer.txt\"}",
+            "{\"path\":\"dir\\\\\\\"a\\nb\"}",
+        }) ++ @import("fuzz_corpus").bounded_rejected_arguments.*),
+    });
+}
+
+test "every saved input of the bounded_rejected_arguments fuzz target is a valid slice" {
+    const fuzz_seed = @import("fuzz_seed");
+    const saved = @import("fuzz_corpus").bounded_rejected_arguments;
+    try fuzz_seed.expectSavedSlicesWithin(saved, bounded_rejected_arguments_fuzz_bytes);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzBoundedRejectedArguments, saved);
+}
+
+fn fuzzBoundedRejectedArguments(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [bounded_rejected_arguments_fuzz_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const raw = input_buffer[0..len];
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const run_names = [_]?[]const u8{ null, "write_file", text_utils.repeat("r", 950) };
+    for (run_names) |run_name| {
+        const out = try boundedRejectedArguments(arena, raw, run_name, raw.len);
+        try std.testing.expect(out.len <= max_rejected_placeholder_bytes);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{});
+        try std.testing.expect(parsed == .object);
+        const inner = if (parsed.object.get("arguments")) |args| blk: {
+            try std.testing.expect(args == .object);
+            break :blk args.object;
+        } else parsed.object;
+        try std.testing.expect(inner.get("omitted").?.bool);
+        try std.testing.expectEqual(@as(i64, @intCast(raw.len)), inner.get("original_bytes").?.integer);
+    }
+
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})) |orig| {
+        const out = try boundedRejectedArguments(arena, raw, null, raw.len);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, out, .{});
+        if (orig == .object) {
+            if (orig.object.get("path")) |orig_path| {
+                if (orig_path == .string) {
+                    var check_buf: [max_rejected_placeholder_path_json_bytes]u8 = undefined;
+                    var w = std.Io.Writer.fixed(&check_buf);
+                    if (text_utils.writeJsonCompact(orig_path.string, &w)) |_| {
+                        if (parsed.object.get("path")) |kept| {
+                            try std.testing.expect(kept == .string);
+                        }
+                    } else |_| {
+                        try std.testing.expect(parsed.object.get("path") == null);
+                    }
+                } else {
+                    try std.testing.expect(parsed.object.get("path") == null);
+                }
+            }
+        } else {
+            try std.testing.expect(parsed.object.get("path") == null);
+        }
+    } else |_| {}
 }
