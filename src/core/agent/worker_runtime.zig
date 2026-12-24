@@ -515,6 +515,10 @@ pub const QueuedPrompt = struct {
     /// The first turn after a resume whose history names shell handles this
     /// process does not own. The turn starts with a note saying so (D93).
     stale_shell_handles: bool = false,
+    /// `SessionRuntime.warmingEpoch` captured when the prompt was snapshotted.
+    /// Never updated while queued so a stale queued prompt cannot arm after a
+    /// mid-turn auth, route, or setting change.
+    warming_epoch: u64 = 0,
 };
 
 pub const ContextCompactionTask = struct {

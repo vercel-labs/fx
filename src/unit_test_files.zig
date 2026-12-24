@@ -67,6 +67,7 @@ test {
     _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
+    _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
     _ = @import("core/agent/runtime/model_call_record.zig");
     _ = @import("core/agent/runtime/observation.zig");
