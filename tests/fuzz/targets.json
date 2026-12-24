@@ -108,6 +108,7 @@
     {"name": "codex_refresh_reply", "module": "fx", "test": "a Codex refresh frees each token once on fuzzed replies", "iterations": 30000},
     {"name": "responses_text", "module": "fx", "test": "Responses text finalization fuzzes chunking and capture boundaries", "iterations": 40000},
     {"name": "sse_framing", "module": "fx", "test": "provider framing fuzzes chunk-invariant event data", "iterations": 1300000},
+    {"name": "sse_repetition", "module": "fx", "test": "streaming repetition breaker: fuzzes chunk-invariant repetition detection", "iterations": 20000},
     {"name": "responses_stream", "module": "fx", "test": "Responses streams give the same result however they are cut into events and reads", "iterations": 48000},
     {"name": "vercel_stream", "module": "fx", "test": "Gateway streams give the same result however they are cut into events and reads", "iterations": 130000},
     {"name": "gateway_charge", "module": "fx", "test": "a finish frame's debit reads or is refused on fuzzed bytes", "iterations": 2000000},
@@ -169,6 +170,7 @@
     {"name": "subagent_parallel_groups", "module": "fx", "test": "fuzzed subagent calls never run two calls to one subagent at once", "iterations": 2000},
     {"name": "capture_retention_parse", "module": "fx", "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes", "iterations": 3000000},
     {"name": "safe_git_output", "module": "fx", "test": "safe git parses fuzzed index listings and version lines without inventing entries", "iterations": 1500000},
+    {"name": "git_config_parse", "module": "fx", "test": "git config parser rejects null bytes and never panics on fuzzed bytes", "iterations": 400000},
     {"name": "mcp_call_error_text", "module": "fx", "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends", "iterations": 150000},
     {"name": "unsupported_tool_name", "module": "fx", "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends", "iterations": 300000},
     {"name": "mcp_tool_alias", "module": "fx", "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes", "iterations": 400000},
@@ -179,6 +181,7 @@
     {"name": "login_index", "module": "fx", "test": "a login index parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
     {"name": "login_entry", "module": "fx", "test": "a login store entry parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
     {"name": "login_credential", "module": "fx", "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
+    {"name": "old_login_swap_digest", "module": "fx", "test": "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes", "iterations": 200000},
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
     {"name": "login_picker_keys", "module": "fx", "test": "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes", "iterations": 1000000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 120000},
@@ -269,6 +272,8 @@
     {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000},
     {"name": "recovery_retry_budget", "module": "fx", "test": "recovery_retry_budget: retryBudgetFromValue and budgeted step keep their invariants on fuzzed input", "iterations": 500000},
     {"name": "read_file_clip_format", "module": "fx", "test": "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes", "iterations": 200000},
-    {"name": "encode_terminal_safe_whitespace", "module": "fx", "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes", "iterations": 200000}
+    {"name": "encode_terminal_safe_whitespace", "module": "fx", "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes", "iterations": 200000},
+    {"name": "clip_line_around_match", "module": "fx", "test": "clipLineAroundMatch stays bounded and preserves valid UTF-8 boundaries on fuzzed bytes", "iterations": 200000},
+    {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000}
   ]
 }

@@ -2808,6 +2808,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             credential.accountId(),
         );
     }
+    if (comptime !std_builtin.is_test) if (io_mod.homeDir()) |home| {
+        if (configureSavedCatalogCopy(&ctx, home, options.save_session)) startCatalogLoad(&ctx);
+    };
 
     // A team with Token Pass starts a new session on the Token Pass default
     // when nothing chose the model. The check refreshes the saved answer
@@ -3009,6 +3012,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         startup.session_title_generation,
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
+        if (token_pass_run) |*tp| tp else null,
     );
     scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -3217,6 +3221,7 @@ fn maybeStartAskTitleTask(
     setting_enabled: bool,
     prompt: []const u8,
     fresh_session: bool,
+    token_pass_run: ?*token_pass_check.Check,
 ) ?*session_title_generation.Task {
     // Unit tests share the real provider bundles; never spawn network side
     // calls from a test process. Wiring is covered by e2e mock servers.
@@ -3229,11 +3234,18 @@ fn maybeStartAskTitleTask(
     const provider_title_model = bundle.title_model orelse return null;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model the catalog marks, so the title waits for the catalog
-    // the turn would load anyway.
+    // unless a warm cached copy already lists `ctx.model` and Token Pass
+    // fallback does not need live catalog marks to decide its title model.
     const title_model = if (ctx.provider == .gateway) title: {
-        _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
-            debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
-        };
+        const needs_live_token_pass = if (token_pass_run) |tp| blk: {
+            tp.takeAnswer(ctx.alloc);
+            break :blk !tp.answered and !tp.has_pass and token_pass_team.snapshot().models.contains(ctx.model);
+        } else false;
+        if (!availableModelCapabilities(ctx, ctx.model).catalog_listed or needs_live_token_pass) {
+            _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
+                debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
+            };
+        }
         break :title token_pass_team.modelForSideCall(.title, ctx.model, provider_title_model);
     } else provider_title_model;
     const agent_stream = bundle.agent_stream orelse return null;
@@ -3251,6 +3263,10 @@ fn maybeStartAskTitleTask(
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
         .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
+        .reasoning = if (ctx.provider == .gateway)
+            session_title_generation.reasoningFor(ctx.provider, availableModelCapabilities(ctx, title_model))
+        else
+            null,
     }) catch return null;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -3641,6 +3657,12 @@ fn dupeModelCatalogAccess(ctx: *AskContext, alloc: Allocator) Allocator.Error!cr
     return gateway_provider.dupeCatalogAccess(alloc, ctx.model_catalog_access);
 }
 
+fn configureSavedCatalogCopy(ctx: *AskContext, home: []const u8, save_session: bool) bool {
+    if (save_session) ctx.capability_resolver.keepCopiesUnder(home);
+    const catalog = ctx.cfg.provider_set.select(ctx.provider).model_catalog orelse return false;
+    return ctx.capability_resolver.adoptSavedCatalog(ctx.alloc, home, catalog, ctx.cfg.gateway_models_path, ctx.model_catalog_access);
+}
+
 fn startCatalogLoad(ctx: *AskContext) void {
     if (comptime std_builtin.is_test) return;
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
@@ -3704,6 +3726,7 @@ fn flaggedModel(values: session_codec.RunValues) ?[]const u8 {
 fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?bool {
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return null;
+    if (availableModelCapabilities(ctx, model).catalog_listed) return true;
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
@@ -3732,6 +3755,8 @@ fn saveStartModel(alloc: Allocator, v2: *session_adapter.Session, model: []const
 /// owns the text.
 fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
     if (!model_capabilities.effortNeedsCatalog(effort)) return null;
+    const cached = availableModelCapabilities(ctx, ctx.model);
+    if (cached.catalog_listed and model_capabilities.reasoningEffortSupported(cached, effort)) return null;
     // A cancelled resolve ends the run before its first request anyway.
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
     // Only a catalog that answered names the model's levels; a provider with
@@ -3992,6 +4017,7 @@ fn finishCliPermissionOutcome(
     outcome: command_admission.PermissionOutcome,
 ) !command_admission.PermissionOutcome {
     if (outcome.decision != .permission_required) return outcome;
+    if (outcome.warning) |warning| try pushSystemNotice(@ptrCast(ctx), warning);
     const label = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = tool_ctx.tool_registry,
         .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
@@ -4084,6 +4110,11 @@ fn requestCliPermission(
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    if (request.explanation) |explanation| {
+        if (cliContextPermissionPromptAllowed(ctx) and !cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) {
+            try pushSystemNotice(raw_ctx, explanation);
+        }
+    }
     return cliPermissionResponse(alloc, try promptCliPermissionApproval(ctx, request.label, null));
 }
 
@@ -4999,14 +5030,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawRestartNotice(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
-                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                if (text.len > 0 and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
             .quiet => {
-                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                if (text.len > 0 and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .terminal, .terminal_no_color => try ctx.presenter.?.pushRestartNotice(text),
+            .terminal, .terminal_no_color => if (text.len > 0) try ctx.presenter.?.pushRestartNotice(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
             .raw, .json, .stream_events => try pushRawAssistantText(ctx, text),
@@ -7928,6 +7959,107 @@ test "a chosen effort stands on a provider with no catalog, which leaves the res
     try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
 }
 
+test "fx ask warm disk_copy honors --no-save and never falsely rejects unlisted effort or model" {
+    if (comptime std_builtin.target.os.tag == .windows or std_builtin.target.os.tag == .wasi or std_builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    const model_catalog_cache = @import("../model_catalog_cache/model_catalog_cache.zig");
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null);
+    const name = model_catalog_cache.fileName("ask-test-scope", .init(access));
+    const seed_bytes = "{\"version\":1,\"models\":[{\"id\":\"provider/warm\",\"model_type\":\"language\",\"has_reasoning\":true,\"reasoning_efforts\":[\"low\"],\"context_window\":128000}]}";
+    try model_catalog_cache.writeBytes(alloc, home, &name, seed_bytes);
+
+    const Fake = struct {
+        calls: usize = 0,
+        fail: bool = true,
+        efforts: []const []const u8 = &.{ "low", "high" },
+
+        fn scope(s_alloc: Allocator, _: []const u8, _: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+            return try s_alloc.dupe(u8, "ask-test-scope");
+        }
+        fn fetch(raw: ?*anyopaque, f_alloc: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            if (self.fail) return .{ .failure = .{ .category = .transport } };
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(f_alloc, &entries);
+            const id = try f_alloc.dupe(u8, "provider/warm");
+            errdefer f_alloc.free(id);
+            const model_type = try f_alloc.dupe(u8, "language");
+            errdefer f_alloc.free(model_type);
+            var list: std.ArrayList(types.ReasoningEffort) = .empty;
+            errdefer list.deinit(f_alloc);
+            for (self.efforts) |label| try list.append(f_alloc, types.ReasoningEffort.parse(label).?);
+            try entries.append(f_alloc, .{ .id = id, .model_type = model_type, .has_reasoning = true, .reasoning_efforts = list });
+            return .{ .catalog = entries };
+        }
+        fn provider(self: *@This()) model_catalog.Provider {
+            return .{ .context = self, .fetch_fn = fetch, .copy_scope_fn = scope };
+        }
+    };
+
+    var fake: Fake = .{};
+    var cfg = testConfig();
+    var bundle = test_builtin_gateway.provider_bundle;
+    bundle.capabilities.authoritative_model_catalog = true;
+    bundle.model_catalog = fake.provider();
+    cfg.provider_set = provider_set.gateway_only(bundle);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.model = "provider/warm";
+    ctx.model_catalog_access = access;
+
+    // --no-save adopts read-only and leaves copy_home null.
+    try std.testing.expect(configureSavedCatalogCopy(&ctx, home, false));
+    try std.testing.expect(ctx.capability_resolver.copy_home == null);
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    // Cached effort and model fast-accept with zero live fetches.
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal("low")));
+    try std.testing.expectEqual(@as(?bool, true), catalogListsModel(&ctx, alloc, "provider/warm"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // Unlisted effort or model waits live; when live fails, disk_copy never rejects.
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal("high")));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    try std.testing.expectEqual(@as(?bool, null), catalogListsModel(&ctx, alloc, "provider/brand-new"));
+    const match = try resolveModelOverride(@ptrCast(&ctx), alloc, "provider/brand-new");
+    try std.testing.expect(match == .no_catalog);
+
+    // When live succeeds, new effort passes, unlisted effort rejects, and --no-save keeps disk untouched.
+    var live_ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer live_ctx.deinit();
+    live_ctx.model = "provider/warm";
+    live_ctx.model_catalog_access = access;
+    fake.fail = false;
+    try std.testing.expect(configureSavedCatalogCopy(&live_ctx, home, false));
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&live_ctx, alloc, types.ReasoningEffort.literal("high")));
+    const rejected = (try chosenEffortRejection(&live_ctx, alloc, types.ReasoningEffort.literal("max"))).?;
+    defer alloc.free(rejected);
+    try std.testing.expectEqual(@as(?bool, false), catalogListsModel(&live_ctx, alloc, "provider/brand-new"));
+    var still_seed = (try model_catalog_cache.read(alloc, home, &name)).?;
+    defer model_catalog.freeModelCatalog(alloc, &still_seed);
+    try std.testing.expectEqual(@as(usize, 1), still_seed.items[0].reasoning_efforts.items.len);
+
+    // Saving enabled configures copy_home.
+    var save_ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer save_ctx.deinit();
+    save_ctx.model_catalog_access = access;
+    try std.testing.expect(configureSavedCatalogCopy(&save_ctx, home, true));
+    try std.testing.expectEqualStrings(home, save_ctx.capability_resolver.copy_home.?);
+}
+
 test "fx ask's report sink queues a report as its subagent's message" {
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
@@ -10160,6 +10292,47 @@ test "piped fx ask starts a permission prompt on its own line after an unended a
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
     try std.testing.expectEqualStrings("I'll write hello.txt now.", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("\nfx wants to run:\n  file_mutation\n\nApprove? [y/N] ", stderr_capture.bytes.items);
+}
+
+test "git config null byte prints explanation on CLI permission prompt" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const call: ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git diff\"}" };
+    var response = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "git diff",
+        .command = "git diff",
+        .explanation = "Git config contains a null byte and cannot be verified automatically.",
+    }, call, null, null);
+    defer response.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "null byte") != null);
+
+    // Non-interactive permission required emits the warning to stderr and JSON notices before failing.
+    stderr_capture.bytes.clearRetainingCapacity();
+    ctx.output_mode = .json;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const warning = "Git config contains a null byte and cannot be verified automatically.";
+    try std.testing.expectError(
+        error.NonInteractivePermissionRequired,
+        finishCliPermissionOutcome(&ctx, cliAdmissionContext(&ctx, &.{}, null), arena_state.allocator(), call, .ask, .{
+            .decision = .permission_required,
+            .warning = warning,
+        }),
+    );
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, warning) != null);
+    try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+    try std.testing.expectEqualStrings(warning, ctx.notice_log.items.items[0].text);
 }
 
 test "a command's request whose cancel came while it waited for an earlier prompt shows no prompt" {
@@ -16678,4 +16851,23 @@ test "AskContext defaults recovery_retry_budget_ms and runAskChild forwards it" 
     try std.testing.expect(turn.failure_diagnostic != null);
     try std.testing.expect(!ctx.retry_budget_exhausted);
     try std.testing.expect(!ctx.failed);
+}
+
+test "streaming repetition breaker: empty assistant_restarted clears json preview without stray stderr newline" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    try ctx.writeStderr("open");
+    try pushText(&ctx, .assistant_started);
+    try pushText(&ctx, .{ .assistant_source = "DISCARD_ME" });
+    try pushText(&ctx, .{ .assistant_restarted = "" });
+    try pushText(&ctx, .assistant_started);
+    try std.testing.expectEqualStrings("", ctx.assistant_output.items);
+    try std.testing.expect(!ctx.has_model_output);
+    try std.testing.expectEqualStrings("open", stderr_capture.bytes.items);
 }

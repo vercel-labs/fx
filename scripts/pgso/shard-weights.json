@@ -46,6 +46,7 @@
     "verify-mcp-stdio": 635,
     "verify-mcp-subagent-bridge": 19,
     "verify-mcp-verbs": 173,
+    "verify-model-catalog-cache": 25,
     "verify-network-chaos-sandbox": 68,
     "verify-network-recovery-rsi": 35,
     "verify-oauth-keychain-migration": 3,
