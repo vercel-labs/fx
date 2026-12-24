@@ -218,13 +218,20 @@ class AddonInspectionTests(unittest.TestCase):
 
     def test_a_candidate_like_the_control_has_no_problems(self) -> None:
         self.assertEqual([], addon.candidate_problems(described(), described(frame_records=3800)))
+        # ICF, merging, and outlining can legitimately lower the count below the
+        # control while staying at or above the package-size floor.
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=2500)))
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=addon.MIN_FRAME_RECORDS)))
 
     def test_each_difference_the_host_can_see_is_a_problem(self) -> None:
         for change in (
             {"exports": ["napi_register_module_v1", "__llvm_profile_runtime"]},
             {"profile_sections": ["__llvm_prf_cnts"]},
             {"unwind_sections": [".eh_frame"]},
-            {"frame_records": 3599},
+            {"frame_records": addon.MIN_FRAME_RECORDS - 1},
+            {"frame_records": 0},
+            {"frame_records": -1},
+            {"frame_records": True},
         ):
             with self.subTest(change=change):
                 self.assertEqual(1, len(addon.candidate_problems(described(), described(**change))))
@@ -694,6 +701,40 @@ class RepositoryCopyTests(unittest.TestCase):
         with self.snapshot() as copy:
             self.assertEqual(b"X", (copy / "zig-out/linkdir/x.js").read_bytes())
             self.assertEqual(b"TRACKED", (copy / "zig-out/tracked.txt").read_bytes())
+
+    def test_the_snapshot_is_removed_when_it_contains_read_only_directories(self) -> None:
+        outside_ro = self.root / "outside-ro"
+        outside_ro.mkdir()
+        (outside_ro / "keep.txt").write_bytes(b"KEEP")
+        outside_ro.chmod(0o500)
+        self.addCleanup(lambda: outside_ro.chmod(0o700) if outside_ro.exists() else None)
+        os.symlink(outside_ro, self.repo / "zig-out" / "ro-link")
+        with self.snapshot() as copy:
+            locked = copy / "locked"
+            nested = locked / "nested"
+            nested.mkdir(parents=True)
+            (nested / "secret.txt").write_bytes(b"data")
+            (nested / "secret.txt").chmod(0o400)
+            nested.chmod(0o000)
+            locked.chmod(0o500)
+        self.assertEqual([], list(self.temp.iterdir()))
+        # Symlink target outside the snapshot must never be chmodded or deleted.
+        self.assertEqual(0o500, stat.S_IMODE(outside_ro.stat().st_mode))
+        outside_ro.chmod(0o700)
+        self.assertEqual(b"KEEP", (outside_ro / "keep.txt").read_bytes())
+
+    def test_the_snapshot_removal_handler_chmods_and_retries_on_permission_error(self) -> None:
+        # Exercise the rmtree error callback directly even when the upfront walk is bypassed.
+        folder = self.temp / "direct-retry"
+        locked = folder / "locked"
+        locked.mkdir(parents=True)
+        victim = locked / "file"
+        victim.write_bytes(b"x")
+        locked.chmod(0o500)
+        self.addCleanup(lambda: (locked.exists() and locked.chmod(0o700), folder.exists() and shutil.rmtree(folder)))
+        with mock.patch.object(repository_copy_module, "_restore_owner_access"):
+            repository_copy_module._remove_snapshot(folder)
+        self.assertFalse(folder.exists())
 
     def test_the_snapshot_is_removed_when_its_run_fails(self) -> None:
         with self.assertRaises(RuntimeError):
