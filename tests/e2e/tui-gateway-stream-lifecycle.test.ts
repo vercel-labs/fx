@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { processAlive as isProcessAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -107,7 +108,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -295,7 +296,7 @@ test.skipIf(!tmuxAvailable())("a parent's stop of a subagent turn stops the comm
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -387,7 +388,7 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     const last = request.prompt.at(-1);
     if (last?.role !== "tool") return null;
     const part = (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result");
-    return part ? { id: part.toolCallId as string, output: JSON.parse(part.output.value) } : null;
+    return part ? { id: part.toolCallId as string, output: parseToolResultJson(part.output) } : null;
   };
   const host = startDynamicFakeGateway(raw => {
     try {
@@ -2105,7 +2106,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     try {
       await session!.sendText("Read the notes.");
       // The wait after the 503, not the one after the cut-off stream.
-      await session!.waitForText(/retrying in \ds \(try 3\)/, TIMEOUT);
+      await session!.waitForText(/· in \ds \(try 3\)/, TIMEOUT);
       expect(queuedGateway.requests).toHaveLength(2);
       await session!.sendText(waitSteer);
       // The steer joins the request during its wait, and the module keeps the provider's wait.
@@ -2164,11 +2165,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.waitForStableComposer(TIMEOUT);
     expect(queuedGateway.requests).toHaveLength(2);
     expect(JSON.parse(queuedGateway.requests[0]!.body).reasoning).toBeUndefined();
-    expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBe("low");
+    expect(JSON.parse(queuedGateway.requests[1]!.body).reasoning).toBeUndefined();
     expect(existsSync(join(root!, "workspace", sentinel))).toBe(false);
     const scrollback = await session!.captureFullScrollback();
     // The notice wraps at the pane's width.
-    expect(scrollback.replace(/\s+/g, " ")).toContain("Asking the model to do it in smaller steps, at low effort.");
+    const normalizedScrollback = scrollback.replace(/\s+/g, " ");
+    expect(normalizedScrollback).toContain("Asking the model to do it in smaller steps.");
+    expect(normalizedScrollback).not.toContain("low effort");
     expect(scrollback).not.toContain("did not run them");
     expect(scrollback).not.toContain("The response hit the provider's length limit and may be incomplete.");
     expect(scrollback).not.toContain("UnknownToolLifecycleIdentity");
@@ -2176,7 +2179,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session!.sendText("Confirm a later prompt is still usable.");
     await session!.waitForReplyAndTurnEnd("LATER_PROMPT_OK", TIMEOUT);
     await session!.waitForStableComposer(TIMEOUT);
-    // The later prompt goes back to the selected effort.
+    // The later prompt keeps the selected effort.
     expect(queuedGateway.requests).toHaveLength(3);
     expect(JSON.parse(queuedGateway.requests[2]!.body).reasoning).toBeUndefined();
     await session!.sendText("/quit");
@@ -2436,7 +2439,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(scrollback).toContain(
       "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again.",
     );
-    expect(scrollback).not.toContain("retrying in");
+    expect(scrollback).not.toMatch(/· in \d+/);
     expect(scrollback).not.toContain("Tool state needs review");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
@@ -5718,10 +5721,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Recover from provider route failure.");
       // The module's own countdown, refreshed once a second.
-      await session.waitForText("⚠ Gateway error · retrying in 4s (try 2)", TIMEOUT);
-      await session.waitForText("retrying in 3s (try 2)", TIMEOUT);
-      await session.waitForText("retrying in 2s (try 2)", TIMEOUT);
-      await session.waitForText("retrying in 1s (try 2)", TIMEOUT);
+      await session.waitForText("⚠ Gateway error · in 4s (try 2)", TIMEOUT);
+      await session.waitForText("· in 3s (try 2)", TIMEOUT);
+      await session.waitForText("· in 2s (try 2)", TIMEOUT);
+      await session.waitForText("· in 1s (try 2)", TIMEOUT);
       await waitForCondition(
         () => queuedGateway.requests.length === 2,
         "silent-head retry request",
@@ -5731,8 +5734,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // in the thinking row's place, and never plain "Thinking". Nothing
       // else on screen changes, yet its bullet blinks once a second, like
       // the thinking row's, so the row never looks stuck.
-      const retryRow = /^(•| ) Gateway error · retrying \(try 2\)$/;
-      await session.waitForText("Gateway error · retrying (try 2)", TIMEOUT);
+      const retryRow = /^(•| ) (?:Connecting|Sending|Waiting for reply) \((?:\d+m )?\d+s\) · try 2$/;
+      await session.waitForPane((pane) => pane.split("\n").some((row) => retryRow.test(row.trimEnd())), TIMEOUT);
       const silentUntil = Date.now() + 5_000;
       let silentFrames = 0;
       let bulletFlips = 0;
@@ -5752,10 +5755,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(bulletFlips).toBeGreaterThanOrEqual(4);
       expect(queuedGateway.requests.length).toBe(2);
 
-      await session.resizeWindow(32, 24);
+      await session.resizeWindow(28, 24);
       // A narrow row wraps the status onto a second row.
       const narrowPane = await session.capturePane();
-      expect(narrowPane).toMatch(/^(?:•| ) Gateway error · retrying \(try\n  2\)$/m);
+      expect(narrowPane).toMatch(/^(?:•| ) Waiting for reply \((?:\d+m )?\d+s\)(?: ·\n  |\n  · )try 2$/m);
       expect(narrowPane).not.toContain("Thinking");
       await session.resizeWindow(72, 24);
 
@@ -5991,9 +5994,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The resend keeps its retry status while the held response stays
       // silent, and the thinking row never takes the line. The bullet
       // blinks, so match the text alone.
-      await session!.waitForText("Gateway error · retrying (try 11)", TIMEOUT);
+      const retryRow = /(?:Connecting|Sending|Waiting for reply) \((?:\d+m )?\d+s\) · try 11/;
+      await session!.waitForText(retryRow, TIMEOUT);
       const silentPane = await session!.capturePane();
-      expect(silentPane).toContain("Gateway error · retrying (try 11)");
+      expect(silentPane).toMatch(retryRow);
       expect(silentPane).not.toContain("Thinking");
       continued.release?.();
       try {
@@ -6591,7 +6595,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Keep the canonical fallback through restart.");
       await session!.waitForText(
-        "⚠ Gateway error · retrying in",
+        "⚠ Gateway error · in",
         TIMEOUT,
       );
       expect(queuedGateway.requests).toHaveLength(1);
@@ -6670,7 +6674,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Cancel during provider recovery backoff.");
       await session!.waitForText(
-        /⚠ Gateway error · retrying in \ds \(try 4\)/,
+        /⚠ Gateway error · in \ds \(try 4\)/,
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
@@ -10886,7 +10890,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             request: { action: "run", command: "cat source.txt", profile: "clean", yield_time_ms: 30000 },
           });
         }
-        const handle = (JSON.parse(source) as { full_output_handle: string | null }).full_output_handle;
+        const handle = parseToolResultJson<{ full_output_handle: string | null }>(source).full_output_handle;
         if (!handle) return new Response("missing saved output handle", { status: 500 });
         return fakeGatewaySse([
           {

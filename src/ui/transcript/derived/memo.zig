@@ -182,7 +182,8 @@ pub const Memo = struct {
     pub fn borrowBefore(self: *const Memo, alloc: Allocator, start: usize, suffix: *Projection) !Projection {
         var projection: Projection = .{};
         errdefer projection.deinit(alloc);
-        try projection.entry_actions.appendSlice(alloc, self.actions()[0..start]);
+        try projection.entry_actions.ensureTotalCapacity(alloc, start + suffix.entry_actions.items.len);
+        projection.entry_actions.appendSliceAssumeCapacity(self.actions()[0..start]);
         try projection.replaceSuffix(alloc, start, suffix);
         return projection;
     }

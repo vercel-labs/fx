@@ -166,6 +166,10 @@ export type Scenario = {
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
   /// for tests that assert mid-fill state before sending a prompt.
   sliceBytes?: number;
+  /// Holds resumed-history catch-up slices via `FX_TEST_HISTORY_FILL_RELEASE`
+  /// until the prompt is submitted (default for `send !== "launch"`) or
+  /// `steps.releaseFill()` is called.
+  holdFill?: boolean;
   /// The key `duringFill` types. The run reports what the frames after fx
   /// read it wrote (`key_frame`).
   typedKey?: string;
@@ -758,6 +762,19 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
   const tracePath = join(root, "resume.trace");
   const tapePath = join(root, "resume.fxtape");
   const stderrPath = join(root, "resume.stderr");
+  const holdHistoryFill =
+    scenario.holdFill ??
+    (scenario.send !== "launch" ||
+      scenario.duringFill !== undefined ||
+      (scenario.stopReader !== undefined && scenario.replyWhileStopped === undefined) ||
+      scenario.escThenSecond === true ||
+      scenario.escOnly === true);
+  const fillReleasePath = holdHistoryFill ? join(root, "history-fill.release") : undefined;
+  const releaseFill = () => {
+    if (fillReleasePath !== undefined && !existsSync(fillReleasePath)) {
+      writeFileSync(fillReleasePath, "go\n");
+    }
+  };
   writeFileSync(tracePath, "");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -767,19 +784,6 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
-    const holdHistoryFill =
-      scenario.send !== "launch" ||
-      scenario.duringFill !== undefined ||
-      (scenario.stopReader !== undefined && scenario.replyWhileStopped === undefined) ||
-      scenario.escThenSecond === true ||
-      scenario.escOnly === true;
-    const historyFillReleasePath = join(root, "history-fill.release");
-    let fillReleased = !holdHistoryFill;
-    const releaseFill = () => {
-      if (fillReleased) return;
-      fillReleased = true;
-      writeFileSync(historyFillReleasePath, "1");
-    };
     const traceScopes = process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit,terminal" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped && !scenario.busyTerminal ? ",terminal" : ""}${scenario.replyWhileStopped !== undefined ? ",agent" : ""}${scenario.heldRedraw?.suspend ? ",app" : ""}`;
     const terminalEnv = {
       ...env,
@@ -790,7 +794,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       FX_RECORD: tapePath,
       ...(scenario.typedKey !== undefined ? { FX_RECORD_INPUT: "1" } : {}),
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
-      ...(holdHistoryFill ? { FX_TEST_HISTORY_FILL_RELEASE: historyFillReleasePath } : {}),
+      ...(fillReleasePath !== undefined ? { FX_TEST_HISTORY_FILL_RELEASE: fillReleasePath } : {}),
     };
     const args = scenario.send === "picker"
       ? " -r"
@@ -818,7 +822,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     });
     const trace = () => readFileSync(tracePath, "utf8");
     if (scenario.send === "picker") {
-      await terminal.waitForText("enter resume", TIMEOUT);
+      await terminal.waitForText("Seed one turn.", TIMEOUT);
       await terminal.sendKeys("Enter");
       // The picker's own frames commit at offset 0; wait for the session's.
       await waitFor(() => /transcript_transition_commit state=stable start=\d+ visual_offset=[1-9]/.test(trace()), "the opened session's first frame", TIMEOUT);
@@ -829,7 +833,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
       await terminal.sendText(prompt);
       await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the typed prompt to land while history is owed", TIMEOUT);
-      if (scenario.duringFill === undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+      if (!scenario.holdFill && scenario.duringFill === undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
         releaseFill();
       }
     }
@@ -847,7 +851,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       },
       releaseFill,
     });
-    if (scenario.duringFill !== undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+    if (scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
       releaseFill();
     }
     let heldRedraw: { resets_cut: number; frames_while_owed: number; progress_reports: number; held_seconds: number; cpu_seconds: number } | undefined;
@@ -1172,6 +1176,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       progress,
     };
   } finally {
+    releaseFill();
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
       console.error(`resume fill evidence kept: ${root}; steps=${steps} held=${held}`);
