@@ -165,6 +165,21 @@ const AppendMessages = *const fn (
 /// The errors the session's projection declares.
 const AppendMessagesError = Allocator.Error || error{InvalidReplayHandle};
 
+/// Measures the uncalibrated token count of the rebuilt request for a
+/// candidate checkpoint, or returns null when no request can be built.
+/// Callbacks must allocate only from `arena` and leave session state unchanged.
+pub const RebuiltMeasure = struct {
+    context: *anyopaque,
+    measure_fn: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        summary: []const u8,
+        kept_history: []const types.HistoryTurn,
+        cut: types.ContextHistoryCut,
+        drop_kept_reasoning: bool,
+    ) anyerror!?usize,
+};
+
 pub const Request = struct {
     /// The saved conversation, oldest first, including earlier checkpoints.
     history: []const types.HistoryTurn,
@@ -174,6 +189,9 @@ pub const Request = struct {
     /// The turn still running when compaction happens in the middle of it.
     active: ?types.AssistantHistoryTurn = null,
     size: Size,
+    /// Measures the uncalibrated token count of the rebuilt request for a
+    /// candidate checkpoint, or null when no enclosing request exists.
+    measure_rebuilt: ?RebuiltMeasure = null,
     /// Reaches the conversation's model, which writes the summary.
     caller: ModelCaller,
     /// Where M, T and L records are saved. Without one (a session that is
@@ -633,8 +651,65 @@ fn compactWithProvider(
         .reasoning_anchor = request.reasoning_anchor,
     };
     payload.toolbox_menu = request.toolbox_menu;
+    if (request.size.usable_tokens) |usable| if (request.measure_rebuilt) |measurer| {
+        if (!try providerBlockFits(work, request, chosen, payload, exact.compacted, usable, measurer)) return null;
+    };
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });
     return try finished(arena, request.history, chosen, payload, exact.text, false);
+}
+
+/// Returns whether `payload`'s provider block fits within `usable` on the
+/// caller's rebuilt request, or is no larger than `exact`'s local fallback.
+fn providerBlockFits(
+    work: Allocator,
+    request: Request,
+    chosen: window.Window,
+    payload: checkpoint.Payload,
+    exact: checkpoint.Payload,
+    usable: usize,
+    measurer: RebuiltMeasure,
+) !bool {
+    var scratch_state: std.heap.ArenaAllocator = .init(work);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const candidate = try checkpoint.encode(scratch, payload);
+    const rebuilt_tokens = (try measurer.measure_fn(
+        measurer.context,
+        scratch,
+        candidate,
+        chosen.retained_history,
+        chosen.cut,
+        false,
+    )) orelse return true;
+    if (rebuilt_tokens <= usable) return true;
+
+    _ = scratch_state.reset(.retain_capacity);
+    const drop_kept_reasoning = request.caller.bindsReasoning();
+    var fallback = exact;
+    fallback.provider = null;
+    fallback.toolbox_menu = request.toolbox_menu;
+    fallback.runtime_context = request.summary_runtime_context;
+    if (drop_kept_reasoning) fallback.kept_reasoning = checkpoint.kept_reasoning_dropped;
+    const fallback_summary = try checkpoint.encode(scratch, fallback);
+    const fallback_kept = if (drop_kept_reasoning) try withoutReasoning(scratch, chosen.retained_history) else chosen.retained_history;
+    const fallback_tokens = (try measurer.measure_fn(
+        measurer.context,
+        scratch,
+        fallback_summary,
+        fallback_kept,
+        chosen.cut,
+        drop_kept_reasoning,
+    )) orelse return true;
+    if (rebuilt_tokens <= fallback_tokens) return true;
+
+    trace.failure(
+        request.trace_ctx,
+        .provider_block_failed,
+        "model={s} reason=too_large rebuilt_tokens={d} fallback_tokens={d} usable_tokens={d}; fx writes its own summary and keeps the latest turns without their reasoning",
+        .{ request.caller.model, rebuilt_tokens, fallback_tokens, usable },
+    );
+    Progress.ownSummary(request.progress, .{ .block_failed = .overflow });
+    return false;
 }
 
 fn latestCompactionCount(history: []const types.HistoryTurn) usize {
@@ -672,14 +747,20 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var projected = messages.items;
         var user: []const u8 = "";
         var author: types.MessageAuthor = .user;
+        var user_images: std.ArrayList(checkpoint.ImageRef) = .empty;
+        var images: std.ArrayList(checkpoint.ImageRef) = .empty;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
             user = try userText(arena, projected[0]);
             author = projected[0].author;
+            try appendImageRefs(arena, &user_images, projected[0]);
             projected = projected[1..];
         }
         var items: std.ArrayList(summarize.Item) = .empty;
-        for (projected) |message| try appendItems(arena, &items, message);
-        try turns.append(arena, .{ .user = user, .author = author, .items = items.items });
+        for (projected) |message| {
+            try appendItems(arena, &items, message);
+            if (message.role == .user and message.context_origin == .user_turn) try appendImageRefs(arena, &images, message);
+        }
+        try turns.append(arena, .{ .user = user, .author = author, .items = items.items, .user_images = user_images.items, .images = images.items });
     }
     return turns.items;
 }
@@ -691,6 +772,11 @@ fn legacyEarlier(arena: Allocator, store: ?Store, summary: []const u8) !?summari
     const ref = checkpoint.legacyStateRef(summary) orelse return null;
     const bytes = try records.readExact(arena, store orelse return null, ref.handle, ref.bytes) orelse return null;
     return checkpoint.parseLegacyState(arena, ref, bytes);
+}
+
+/// Adds the saved file of each image `message` carried, in order.
+fn appendImageRefs(arena: Allocator, images: *std.ArrayList(checkpoint.ImageRef), message: types.ChatMessage) Allocator.Error!void {
+    for (message.images) |image| try images.append(arena, .{ .id = image.id, .path = image.savedPath() });
 }
 
 fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message: types.ChatMessage) !void {
@@ -1539,6 +1625,417 @@ test "after an overflow the turn in progress alone goes to fx's own summary, and
     try std.testing.expectEqualDeep(@as(?OwnSummaryReason, .overflow_recovery), told.reason);
 }
 
+const FitCheckProvider = struct {
+    block_text: []const u8,
+    block_parts_json: []const u8 = "[]",
+    blocks: usize = 0,
+    sends: usize = 0,
+
+    fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+        return .{};
+    }
+
+    fn send(context: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.sends += 1;
+        return .{ .text = try alloc.dupe(u8, "Turn 1\nIn between: none\n") };
+    }
+
+    fn writeBlock(context: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.blocks += 1;
+        const provider = try alloc.dupe(u8, "gateway");
+        errdefer alloc.free(provider);
+        const text = try alloc.dupe(u8, self.block_text);
+        errdefer alloc.free(text);
+        const parts_json = try alloc.dupe(u8, self.block_parts_json);
+        return .{ .block = .{ .provider = provider, .text = text, .parts_json = parts_json } };
+    }
+
+    fn appendTurns(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), turns: []const types.HistoryTurn) AppendMessagesError!void {
+        for (turns) |turn| switch (turn) {
+            .assistant => |entry| {
+                try messages.append(alloc, .{ .role = .user, .content = entry.user.text, .context_origin = .user_turn });
+                try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant });
+            },
+            else => {},
+        };
+    }
+
+    fn caller(self: *@This(), model_name: []const u8, kind: @import("../config/model_capabilities.zig").ProviderCompaction, keeps_turns_after_block: bool) ModelCaller {
+        return .{
+            .context = self,
+            .vtable = &.{ .capabilities = capabilities, .send = send, .compact_with_provider = writeBlock },
+            .model = model_name,
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .sends_after_conversation = true,
+            .provider_compaction = kind,
+            .keeps_turns_after_block = keeps_turns_after_block,
+        };
+    }
+};
+
+const FitCheckProgress = struct {
+    reason: ?OwnSummaryReason = null,
+    count: usize = 0,
+
+    fn report(_: *anyopaque, _: Step) anyerror!void {}
+
+    fn ownSummary(context: *anyopaque, reason: OwnSummaryReason) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.reason = reason;
+        self.count += 1;
+    }
+
+    fn interface(self: *@This()) Progress {
+        return .{ .context = self, .report_fn = report, .own_summary_fn = ownSummary };
+    }
+};
+
+const FitCheckMeasurer = struct {
+    results: []const ?usize = &.{},
+    fail: ?anyerror = null,
+    calls: usize = 0,
+    had_block: [2]bool = .{ false, false },
+    dropped_reasoning: [2]bool = .{ false, false },
+    fallback_kept_has_replay: bool = false,
+    fallback_runtime_context_len: usize = 0,
+    candidate_runtime_context_len: usize = 0,
+
+    fn measure(
+        context: *anyopaque,
+        arena: Allocator,
+        summary: []const u8,
+        kept_history: []const types.HistoryTurn,
+        _: types.ContextHistoryCut,
+        drop_kept_reasoning: bool,
+    ) anyerror!?usize {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const index = self.calls;
+        self.calls += 1;
+        if (self.fail) |err| return err;
+        if (index < 2) {
+            const payload = (try checkpoint.parse(arena, summary)).?;
+            self.had_block[index] = payload.provider != null;
+            self.dropped_reasoning[index] = drop_kept_reasoning;
+            if (payload.provider) |block| {
+                self.candidate_runtime_context_len = block.runtime_context.len;
+            } else {
+                self.fallback_runtime_context_len = payload.runtime_context.len;
+                for (kept_history) |turn| switch (turn) {
+                    .assistant => |entry| if (entry.provider_replay != null) {
+                        self.fallback_kept_has_replay = true;
+                    },
+                    else => {},
+                };
+            }
+        }
+        return if (index < self.results.len) self.results[index] else null;
+    }
+
+    fn interface(self: *@This()) RebuiltMeasure {
+        return .{ .context = self, .measure_fn = measure };
+    }
+};
+
+fn shortFitCheckHistory() [6]types.HistoryTurn {
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| {
+        turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    }
+    return history;
+}
+
+test "provider compaction block fit check: discards oversized Anthropic text and OpenAI parts blocks" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var history = shortFitCheckHistory();
+    history[5].assistant.provider_replay = .{
+        .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" },
+        .parts_json = "[{\"type\":\"reasoning\"}]",
+    };
+    const runtime_ctx = [_][]const u8{"kept_rt"};
+    const summary_ctx = [_][]const u8{ "fresh_rt_1", "fresh_rt_2" };
+    const Case = struct {
+        model: []const u8,
+        kind: @import("../config/model_capabilities.zig").ProviderCompaction,
+        keeps_turns_after_block: bool,
+        text: []const u8,
+        parts_json: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .model = "anthropic/claude-fable-5.2",
+            .kind = .anthropic,
+            .keeps_turns_after_block = true,
+            .text = "OVERSIZED_SENTINEL",
+            .parts_json = "[]",
+        },
+        .{
+            .model = "openai/gpt-6.3-astra",
+            .kind = .openai,
+            .keeps_turns_after_block = false,
+            .text = "",
+            .parts_json = "[{\"type\":\"compaction\",\"encryptedContent\":\"OVERSIZED_SENTINEL\"}]",
+        },
+    };
+    for (cases) |case| {
+        var provider: FitCheckProvider = .{ .block_text = case.text, .block_parts_json = case.parts_json };
+        var told: FitCheckProgress = .{};
+        var measurer: FitCheckMeasurer = .{ .results = &.{ 4_500, 2_000 } };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = FitCheckProvider.appendTurns,
+            .toolbox_name = null,
+            .toolbox_opened = null,
+            .size = .{ .compact_at_tokens = 2_000, .usable_tokens = 4_000 },
+            .measure_rebuilt = measurer.interface(),
+            .runtime_context = &runtime_ctx,
+            .summary_runtime_context = &summary_ctx,
+            .caller = provider.caller(case.model, case.kind, case.keeps_turns_after_block),
+            .progress = told.interface(),
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        })).?;
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 2), measurer.calls);
+        try std.testing.expectEqual([2]bool{ true, false }, measurer.had_block);
+        try std.testing.expectEqual([2]bool{ false, true }, measurer.dropped_reasoning);
+        try std.testing.expect(!measurer.fallback_kept_has_replay);
+        try std.testing.expectEqual(@as(usize, 1), measurer.candidate_runtime_context_len);
+        try std.testing.expectEqual(@as(usize, 2), measurer.fallback_runtime_context_len);
+        try std.testing.expect((try checkpoint.providerBlock(arena, result.checkpoint.summary)) == null);
+        try std.testing.expect(result.checkpoint.kept_without_reasoning);
+        try std.testing.expect(std.mem.find(u8, result.model_text, "OVERSIZED_SENTINEL") == null);
+        try std.testing.expect(std.mem.find(u8, result.model_text, "question") != null);
+        try std.testing.expectEqual(@as(usize, 1), provider.blocks);
+        try std.testing.expectEqual(@as(usize, 1), told.count);
+        try std.testing.expectEqualDeep(@as(?OwnSummaryReason, .{ .block_failed = .overflow }), told.reason);
+    }
+}
+
+test "provider compaction block fit check: accepts fitting block without measuring fallback" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = shortFitCheckHistory();
+    const parts_json = "[{\"type\":\"compaction\",\"encryptedContent\":\"" ++ text_utils.repeat("a", 3_955) ++ "\"}]";
+    for ([_]usize{ 4_000, 10_000 }) |rebuilt| {
+        var provider: FitCheckProvider = .{ .block_text = "", .block_parts_json = parts_json };
+        var told: FitCheckProgress = .{};
+        var measurer: FitCheckMeasurer = .{ .results = &.{ rebuilt, 1 } };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = FitCheckProvider.appendTurns,
+            .toolbox_name = null,
+            .toolbox_opened = null,
+            .size = .{ .compact_at_tokens = 2_000, .usable_tokens = 10_000 },
+            .measure_rebuilt = measurer.interface(),
+            .caller = provider.caller("openai/gpt-6.1-sol", .openai, true),
+            .progress = told.interface(),
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        })).?;
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), measurer.calls);
+        try std.testing.expect(measurer.had_block[0]);
+        try std.testing.expect(!measurer.dropped_reasoning[0]);
+        try std.testing.expect((try checkpoint.providerBlock(arena, result.checkpoint.summary)) != null);
+        try std.testing.expectEqual(@as(usize, 0), told.count);
+        try std.testing.expectEqual(@as(usize, 0), provider.sends);
+    }
+}
+
+test "provider compaction block fit check: keeps block when rebuilt is at most fallback" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = shortFitCheckHistory();
+    for ([_]usize{ 5_000, 5_500 }) |fallback| {
+        var provider: FitCheckProvider = .{ .block_text = "compact" };
+        var told: FitCheckProgress = .{};
+        var measurer: FitCheckMeasurer = .{ .results = &.{ 5_000, fallback } };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = FitCheckProvider.appendTurns,
+            .toolbox_name = null,
+            .toolbox_opened = null,
+            .size = .{ .compact_at_tokens = 1_000, .usable_tokens = 4_000 },
+            .measure_rebuilt = measurer.interface(),
+            .caller = provider.caller("openai/gpt-6.3-astra", .openai, false),
+            .progress = told.interface(),
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        })).?;
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 2), measurer.calls);
+        try std.testing.expect((try checkpoint.providerBlock(arena, result.checkpoint.summary)) != null);
+        try std.testing.expectEqual(@as(usize, 0), told.count);
+        try std.testing.expectEqual(@as(usize, 0), provider.sends);
+    }
+}
+
+test "provider compaction block fit check: skips check when usable_tokens is null" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = shortFitCheckHistory();
+    var provider: FitCheckProvider = .{ .block_text = "OVERSIZED_SENTINEL" };
+    var told: FitCheckProgress = .{};
+    var measurer: FitCheckMeasurer = .{ .results = &.{ 99_999, 1 } };
+    var cancel = std.atomic.Value(bool).init(false);
+    var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = FitCheckProvider.appendTurns,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 1_000, .usable_tokens = null },
+        .measure_rebuilt = measurer.interface(),
+        .caller = provider.caller("anthropic/claude-fable-5.2", .anthropic, true),
+        .progress = told.interface(),
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 0), measurer.calls);
+    try std.testing.expect((try checkpoint.providerBlock(arena, result.checkpoint.summary)) != null);
+    try std.testing.expectEqual(@as(usize, 0), told.count);
+    try std.testing.expectEqual(@as(usize, 0), provider.sends);
+}
+
+test "provider compaction block fit check: skips when measurer is absent or returns null and propagates errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = shortFitCheckHistory();
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var no_measurer_provider: FitCheckProvider = .{ .block_text = "kept" };
+    var no_measurer_told: FitCheckProgress = .{};
+    var no_measurer = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = FitCheckProvider.appendTurns,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 1_000, .usable_tokens = 100 },
+        .measure_rebuilt = null,
+        .caller = no_measurer_provider.caller("openai/gpt-6.1-sol", .openai, true),
+        .progress = no_measurer_told.interface(),
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer no_measurer.deinit();
+    try std.testing.expect((try checkpoint.providerBlock(arena, no_measurer.checkpoint.summary)) != null);
+    try std.testing.expectEqual(@as(usize, 0), no_measurer_told.count);
+
+    for ([_][]const ?usize{ &.{null}, &.{ 5_000, null } }) |results| {
+        var provider: FitCheckProvider = .{ .block_text = "kept" };
+        var told: FitCheckProgress = .{};
+        var measurer: FitCheckMeasurer = .{ .results = results };
+        var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = FitCheckProvider.appendTurns,
+            .toolbox_name = null,
+            .toolbox_opened = null,
+            .size = .{ .compact_at_tokens = 1_000, .usable_tokens = 4_000 },
+            .measure_rebuilt = measurer.interface(),
+            .caller = provider.caller("openai/gpt-6.1-sol", .openai, true),
+            .progress = told.interface(),
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        })).?;
+        defer result.deinit();
+        try std.testing.expectEqual(results.len, measurer.calls);
+        try std.testing.expect((try checkpoint.providerBlock(arena, result.checkpoint.summary)) != null);
+        try std.testing.expectEqual(@as(usize, 0), told.count);
+    }
+
+    var err_provider: FitCheckProvider = .{ .block_text = "kept" };
+    var err_measurer: FitCheckMeasurer = .{ .fail = error.Cancelled };
+    try std.testing.expectError(error.Cancelled, compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = FitCheckProvider.appendTurns,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 1_000, .usable_tokens = 4_000 },
+        .measure_rebuilt = err_measurer.interface(),
+        .caller = err_provider.caller("openai/gpt-6.1-sol", .openai, true),
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    }));
+}
+
+test "provider compaction block fit check: rejects at usable plus one and ignores calibrated fixed_tokens" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = shortFitCheckHistory();
+    const usable: usize = 6_000;
+    const size: Size = .{ .compact_at_tokens = 3_000, .usable_tokens = usable, .fixed_tokens = 500_000 };
+
+    for ([_]bool{ false, true }) |keeps| {
+        var cancel = std.atomic.Value(bool).init(false);
+
+        var ok_provider: FitCheckProvider = .{ .block_text = "", .block_parts_json = "[{\"type\":\"compaction\"}]" };
+        var ok_told: FitCheckProgress = .{};
+        var ok_measurer: FitCheckMeasurer = .{ .results = &.{usable} };
+        var ok_result = (try compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = FitCheckProvider.appendTurns,
+            .toolbox_name = null,
+            .toolbox_opened = null,
+            .size = size,
+            .measure_rebuilt = ok_measurer.interface(),
+            .caller = ok_provider.caller("openai/gpt-6.1-sol", .openai, keeps),
+            .progress = ok_told.interface(),
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        })).?;
+        defer ok_result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), ok_measurer.calls);
+        try std.testing.expect((try checkpoint.providerBlock(arena, ok_result.checkpoint.summary)) != null);
+        try std.testing.expectEqual(@as(usize, 0), ok_told.count);
+        try std.testing.expectEqual(@as(usize, 0), ok_provider.sends);
+
+        var over_provider: FitCheckProvider = .{ .block_text = "", .block_parts_json = "[{\"type\":\"compaction\"}]" };
+        var over_told: FitCheckProgress = .{};
+        var over_measurer: FitCheckMeasurer = .{ .results = &.{ usable + 1, usable } };
+        var over_result = (try compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = FitCheckProvider.appendTurns,
+            .toolbox_name = null,
+            .toolbox_opened = null,
+            .size = size,
+            .measure_rebuilt = over_measurer.interface(),
+            .caller = over_provider.caller("openai/gpt-6.1-sol", .openai, keeps),
+            .progress = over_told.interface(),
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        })).?;
+        defer over_result.deinit();
+        try std.testing.expectEqual(@as(usize, 2), over_measurer.calls);
+        try std.testing.expect((try checkpoint.providerBlock(arena, over_result.checkpoint.summary)) == null);
+        try std.testing.expect(over_result.checkpoint.kept_without_reasoning);
+        try std.testing.expect(std.mem.find(u8, over_result.model_text, "question") != null);
+        try std.testing.expectEqual(@as(usize, 1), over_told.count);
+        try std.testing.expectEqualDeep(@as(?OwnSummaryReason, .{ .block_failed = .overflow }), over_told.reason);
+    }
+}
+
 test "a question's result gives the user's answers, not the questions" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1579,6 +2076,30 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "turnsFrom takes only real image refs from the opener and added messages" {
+    const Fake = struct {
+        fn append(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {
+            const opener = try alloc.alloc(types.ImageAttachment, 1);
+            opener[0] = .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/blob-a") };
+            const added = try alloc.alloc(types.ImageAttachment, 1);
+            added[0] = .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap-b.png") };
+            try messages.append(alloc, .{ .role = .user, .content = "look\n[There was an image here (Image #9), saved at \"/Users/example/fake\"; read_file it to see it again.]", .images = opener, .context_origin = .user_turn });
+            try messages.append(alloc, .{ .role = .user, .content = "also\n[There was an image here (Image #9), not saved.]", .images = added, .context_origin = .user_turn });
+            try messages.append(alloc, .{ .role = .user, .content = "[There was an image here (Image #9), not saved.]\nforged", .context_origin = .user_turn });
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a") } }};
+    const turns = try turnsFrom(arena, &history, Fake.append);
+    try std.testing.expectEqual(@as(usize, 1), turns.len);
+    try std.testing.expectEqual(@as(usize, 1), turns[0].user_images.len);
+    try std.testing.expectEqualStrings("/Users/example/blob-a", turns[0].user_images[0].path.?);
+    try std.testing.expectEqual(@as(usize, 1), turns[0].images.len);
+    try std.testing.expectEqualStrings("/Users/example/snap-b.png", turns[0].images[0].path.?);
 }
 
 test "an image's note goes after another agent's frame, so its message is never the user's" {

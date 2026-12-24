@@ -1,9 +1,15 @@
-import { afterEach, expect, test } from "bun:test";
-import { type FSWatcher, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { type FSWatcher, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, startFakeGateway } from "./tmux-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  fakeShellRun,
+  startFakeGateway,
+} from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { withoutEscapes as visibleText } from "./fixtures/shared-helpers";
 
@@ -548,6 +554,74 @@ for (const gapMs of [40, 60, 100]) {
 }
 
 test(
+  "bare Esc followed more than six seconds later by the rest of a split paste marker pastes without submitting",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(6_200);
+    write("[200~line1\rline2\x1b[201~");
+    await waitFor(
+      () => trace().includes("paste end owner=composer") || (gateway?.requestCount() ?? 0) > 0,
+      "the paste to end or a prompt to submit",
+    );
+    expect(gateway!.requestCount()).toBe(0);
+    await waitFor(() => visibleText(ptyOutput).includes("line1"), "the pasted text");
+    expect(trace()).toContain("paste end owner=composer bytes=11");
+    const drawn = visibleText(ptyOutput);
+    expect(drawn).toContain("line1");
+    expect(drawn).not.toContain("[200~");
+  },
+  TIMEOUT,
+);
+
+test(
+  "bare Esc then [ shows the bracket and the next key at once without a lost key",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(300);
+    write("[");
+    await Bun.sleep(50);
+    const sentAt = Date.now();
+    write("xq9");
+    await waitFor(() => visibleText(ptyOutput).includes("[xq9"), "the typed [xq9");
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+  },
+  TIMEOUT,
+);
+
+test(
+  "after bare Esc outlives six seconds, typing [ and the next key keeps both",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b");
+    await Bun.sleep(6_200);
+    write("[");
+    await Bun.sleep(50);
+    const sentAt = Date.now();
+    write("xq9");
+    await waitFor(() => visibleText(ptyOutput).includes("[xq9"), "the typed [xq9");
+    expect(Date.now() - sentAt).toBeLessThan(1_000);
+  },
+  TIMEOUT,
+);
+
+test(
+  "split bare ESC [ reaches the paste decoder before the rest of the start marker",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b[");
+    await Bun.sleep(60);
+    write("200~pasted split\x1b[201~");
+    await waitFor(() => trace().includes("paste end owner=composer"), "the paste to end");
+    await waitFor(() => visibleText(ptyOutput).includes("pasted split"), "the pasted text");
+    expect(gateway!.requestCount()).toBe(0);
+    expect(trace()).toContain("paste end owner=composer bytes=12");
+  },
+  TIMEOUT,
+);
+
+test(
   "split DA1 reply after 40ms is consumed instead of leaking into the composer",
   async () => {
     await startFx(40, ["ok"]);
@@ -558,3 +632,505 @@ test(
   },
   TIMEOUT,
 );
+
+describe.skipIf(typeof Bun.Terminal !== "function")("expected DECXCPR after resize keeps first key", () => {
+  const FRAME_END = "\x1b[?2026l";
+  const SETTLING_HINT = "Input ignored while settling";
+  const SHORT_WAIT_MS = 10_000;
+
+  type DirectPtyOptions = {
+    args?: string[];
+    withApiKey?: boolean;
+    replies?: Array<() => Response>;
+    onPrivateQuery?: (terminal: Bun.Terminal, column: 1 | 2) => void;
+    cols?: number;
+    rows?: number;
+  };
+
+  async function startDirectPty(options: DirectPtyOptions = {}) {
+    const cols = options.cols ?? 80;
+    const rows = options.rows ?? 24;
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-decxcpr-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
+    tracePath = join(root, "trace.log");
+    traceWatcher = watch(root, wake);
+    const answers = (options.replies ?? []).map((fn) => () => {
+      queueMicrotask(wake);
+      return fn();
+    });
+    gateway = startFakeGateway(answers, {
+      models: [{
+        id: FAKE_GATEWAY_MODEL,
+        type: "language",
+        tags: ["tool-use"],
+        context_window: 200_000,
+        max_tokens: 8_000,
+      }],
+    });
+    let ansiQueries = 0;
+    let privateQueries = 0;
+    let pendingTails = 0;
+    const pendingParts: Array<{ dueAt: number; data: string }> = [];
+    const writeOrQueue = (terminal: Bun.Terminal, data: string) => {
+      if (pendingParts.length > 0) {
+        pendingTails += 1;
+        pendingParts.push({ dueAt: pendingParts[pendingParts.length - 1]!.dueAt, data });
+      } else {
+        terminal.write(data);
+      }
+    };
+    ptyOutput = "";
+    const env: Record<string, string | undefined> = {
+      HOME: home,
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_SOUND: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "theme,resize,input,worker",
+    };
+    if (options.withApiKey !== false) {
+      env.AI_GATEWAY_API_KEY = "fake-decxcpr-test-key";
+    }
+    const answer = options.onPrivateQuery ?? ((terminal, column) => terminal.write(`\x1b[?3;${column}R`));
+    ptyFx = bunSpawnFx(options.args ?? [], {
+      bin: BIN,
+      cwd: workspace,
+      env: fxChildEnv(env),
+      terminal: {
+        cols,
+        rows,
+        data(terminal, chunk) {
+          const text = Buffer.from(chunk).toString("utf8");
+          ptyOutput += text;
+          // Emit replies in wire order without injecting another CSI mid-split.
+          const queryRe = /\x1b\[(\??)6n|\x1b\[\?996n|\x1b\]11;\?|\x1b\[c/g;
+          for (const match of text.matchAll(queryRe)) {
+            const tok = match[0]!;
+            if (tok === "\x1b[6n") {
+              const col = (ansiQueries % 2) + 1;
+              ansiQueries += 1;
+              writeOrQueue(terminal, `\x1b[1;${col}R`);
+            } else if (tok === "\x1b[?996n") {
+              writeOrQueue(terminal, "\x1b[?997;1n");
+            } else if (tok === "\x1b]11;?") {
+              writeOrQueue(terminal, "\x1b]11;rgb:0000/0000/0000\x1b\\");
+            } else if (tok === "\x1b[c") {
+              writeOrQueue(terminal, "\x1b[?62;22;52c");
+            } else if (tok === "\x1b[?6n") {
+              const column: 1 | 2 = privateQueries % 2 === 0 ? 1 : 2;
+              privateQueries += 1;
+              answer(terminal, column);
+            }
+          }
+          wake();
+        },
+      },
+    });
+    const hasFrame = (slice: string, needle?: string) => {
+      if (!slice.includes(FRAME_END)) return false;
+      return needle === undefined || visibleText(slice).includes(needle);
+    };
+    const flushDueParts = () => {
+      const now = Date.now();
+      while (pendingParts.length > 0 && pendingParts[0]!.dueAt <= now) {
+        const part = pendingParts.shift()!;
+        ptyFx!.terminal!.write(part.data);
+        pendingTails -= 1;
+      }
+    };
+    const scheduleTail = (data: string, delayMs: number) => {
+      pendingTails += 1;
+      pendingParts.push({ dueAt: Date.now() + delayMs, data });
+    };
+    const resizeAndWaitProbe = async (nextCols: number, nextRows: number) => {
+      const before = privateQueries;
+      const beforeMarks = trace().split("cursor_measure_requested").length - 1;
+      ptyFx!.terminal!.resize(nextCols, nextRows);
+      await waitFor(() => {
+        flushDueParts();
+        return privateQueries >= before + 2 && pendingTails === 0;
+      }, "resize DECXCPR pair", ptyFx!.exited, SHORT_WAIT_MS);
+      const afterSlice = () => trace().split("cursor_measure_requested").slice(beforeMarks + 1).join("cursor_measure_requested");
+      await waitFor(
+        () => /cursor_measure[ _]/.test(afterSlice()) && ptyOutput.includes(FRAME_END),
+        "resize probe settled",
+        ptyFx!.exited,
+        SHORT_WAIT_MS,
+      );
+      if (afterSlice().includes("cursor_measure_failed err=Timeout")) {
+        await waitFor(
+          () => afterSlice().includes("cursor_measure_late_response_discarded"),
+          "late split probe response discarded",
+          ptyFx!.exited,
+          SHORT_WAIT_MS,
+        );
+      }
+    };
+    return {
+      workspace,
+      hasFrame,
+      scheduleTail,
+      privateQueries: () => privateQueries,
+      resizeAndWaitProbe,
+    };
+  }
+
+  function makeQuestionCall(id = "q_decxcpr_1") {
+    return fakeGatewayToolCall(id, "ask_user_question", {
+      questions: [
+        {
+          question: "Pick a release step?",
+          options: [
+            { label: "Ship first", description: "Release now." },
+            { label: "Hold back", description: "Wait for review." },
+          ],
+        },
+      ],
+    });
+  }
+
+  test(
+    "composer resize then /login google api-key keeps first letter of abc (single read)",
+    async () => {
+      const ctx = await startDirectPty();
+      await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+      await ctx.resizeAndWaitProbe(112, 32);
+
+      const openMark = ptyOutput.length;
+      write("/login google api-key\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(openMark), "Paste or type"), "api-key prompt", ptyFx!.exited, SHORT_WAIT_MS);
+
+      const typeMark = ptyOutput.length;
+      write("abc");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(typeMark), "••"), "masked dots", ptyFx!.exited, SHORT_WAIT_MS);
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(typeMark), "•••"), "all three masked dots", ptyFx!.exited, 2_000);
+      expect(visibleText(ptyOutput.slice(typeMark))).not.toContain("abc");
+      expect(visibleText(ptyOutput.slice(openMark))).not.toContain(SETTLING_HINT);
+      expect(trace()).not.toContain("orphan csi ended");
+    },
+    TIMEOUT,
+  );
+
+  for (const gapMs of [25, 85] as const) {
+    test(
+      `composer resize with two-part split DECXCPR (${gapMs}ms gap) then /login google api-key keeps first letter`,
+      async () => {
+        let schedule: ((data: string, delayMs: number) => void) | null = null;
+        const ctx = await startDirectPty({
+          onPrivateQuery(terminal, column) {
+            if (column === 1) {
+              terminal.write("\x1b[?3;");
+              schedule!("1R", gapMs);
+            } else {
+              schedule!("\x1b[?3;", gapMs + RECHECK_MS);
+              schedule!("2R", gapMs * 2 + RECHECK_MS);
+            }
+          },
+        });
+        schedule = ctx.scheduleTail;
+        await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+        await ctx.resizeAndWaitProbe(112, 32);
+
+        const openMark = ptyOutput.length;
+        write("/login google api-key\r");
+        await waitFor(() => ctx.hasFrame(ptyOutput.slice(openMark), "Paste or type"), "api-key prompt", ptyFx!.exited, SHORT_WAIT_MS);
+
+        const typeMark = ptyOutput.length;
+        write("abc");
+        await waitFor(() => ctx.hasFrame(ptyOutput.slice(typeMark), "••"), "masked dots", ptyFx!.exited, SHORT_WAIT_MS);
+        await waitFor(() => ctx.hasFrame(ptyOutput.slice(typeMark), "•••"), `all three masked dots (${gapMs}ms split)`, ptyFx!.exited, 2_000);
+        expect(visibleText(ptyOutput.slice(typeMark))).not.toContain("abc");
+        expect(trace()).not.toContain("orphan csi ended");
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "onboarding resize then Gemini API key keeps first letter of abc without settling hint",
+    async () => {
+      const ctx = await startDirectPty({ withApiKey: false });
+      await waitFor(
+        () => ctx.hasFrame(ptyOutput, "Gemini API key") && visibleText(ptyOutput).includes("esc to set up later"),
+        "onboarding picker",
+        ptyFx!.exited,
+        SHORT_WAIT_MS,
+      );
+      for (let i = 0; i < 2; i += 1) {
+        const before = ptyOutput.length;
+        write("\x1b[B");
+        await waitFor(() => ctx.hasFrame(ptyOutput.slice(before)), `onboarding down ${i + 1}`, ptyFx!.exited, SHORT_WAIT_MS);
+      }
+      const resizeMark = ptyOutput.length;
+      await ctx.resizeAndWaitProbe(112, 32);
+      expect(visibleText(ptyOutput.slice(resizeMark))).not.toContain(SETTLING_HINT);
+
+      const openMark = ptyOutput.length;
+      write("\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(openMark), "Paste or type"), "onboarding api-key prompt", ptyFx!.exited, SHORT_WAIT_MS);
+
+      const typeMark = ptyOutput.length;
+      write("abc");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(typeMark), "••"), "masked dots", ptyFx!.exited, SHORT_WAIT_MS);
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(typeMark), "•••"), "all three masked dots", ptyFx!.exited, 2_000);
+      expect(visibleText(ptyOutput.slice(typeMark))).not.toContain("abc");
+      expect(trace()).not.toContain("orphan csi ended");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "permission prompt accepts first key after composer resize and after open-prompt resize",
+    async () => {
+      const marker1 = "approved_after_composer_resize.txt";
+      const marker2 = "approved_after_open_resize.txt";
+      const ctx = await startDirectPty({
+        args: ["--ask"],
+        replies: [
+          () => fakeShellRun("cmd_decxcpr_1", `touch ${marker1}`),
+          () => fakeGatewayFinalText("first approval done"),
+          () => fakeShellRun("cmd_decxcpr_2", `touch ${marker2}`),
+          () => fakeGatewayFinalText("second approval done"),
+        ],
+      });
+      await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+
+      // (a) Resize on composer, then open permission prompt, then press "1".
+      await ctx.resizeAndWaitProbe(112, 32);
+      const ask1Mark = ptyOutput.length;
+      write("run first\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(ask1Mark), "Allow once") || ctx.hasFrame(ptyOutput.slice(ask1Mark), "Yes"), "approval 1", ptyFx!.exited, SHORT_WAIT_MS);
+      expect(visibleText(ptyOutput.slice(ask1Mark))).not.toContain(SETTLING_HINT);
+      write("1");
+      await waitFor(() => existsSync(join(ctx.workspace, marker1)) && visibleText(ptyOutput).includes("first approval done"), "approval 1 completed on first key", ptyFx!.exited, SHORT_WAIT_MS);
+      await waitFor(() => turnsFinished() >= 1, "turn 1 finished", ptyFx!.exited, SHORT_WAIT_MS);
+
+      // (b) Open permission prompt, then resize while open, then press "1".
+      const ask2Mark = ptyOutput.length;
+      write("run second\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(ask2Mark), "Allow once") || ctx.hasFrame(ptyOutput.slice(ask2Mark), "Yes"), "approval 2", ptyFx!.exited, SHORT_WAIT_MS);
+      const resize2Mark = ptyOutput.length;
+      const before2 = ctx.privateQueries();
+      const settled2Before = trace().split("settled_reset_committed").length - 1;
+      ptyFx!.terminal!.resize(120, 34);
+      await waitFor(() => ctx.privateQueries() >= before2 + 2, "approval 2 DECXCPR pair", ptyFx!.exited, SHORT_WAIT_MS);
+      await waitFor(
+        () =>
+          /cursor_measure[ _]/.test(trace().split("cursor_measure_requested").at(-1) ?? "") &&
+          trace().split("settled_reset_committed").length - 1 > settled2Before,
+        "approval 2 resize settled",
+        ptyFx!.exited,
+        SHORT_WAIT_MS,
+      );
+      expect(visibleText(ptyOutput.slice(resize2Mark))).not.toContain(SETTLING_HINT);
+      write("1");
+      await waitFor(() => existsSync(join(ctx.workspace, marker2)) && visibleText(ptyOutput).includes("second approval done"), "approval 2 completed on first key", ptyFx!.exited, SHORT_WAIT_MS);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "question prompt accepts first key after composer resize and after open-prompt resize",
+    async () => {
+      const ctx = await startDirectPty({
+        args: ["--ask"],
+        replies: [
+          () => makeQuestionCall("q_decxcpr_1"),
+          () => fakeGatewayFinalText("first question done"),
+          () => makeQuestionCall("q_decxcpr_2"),
+          () => fakeGatewayFinalText("second question done"),
+        ],
+      });
+      await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+
+      await ctx.resizeAndWaitProbe(112, 32);
+      const q1Mark = ptyOutput.length;
+      write("ask first\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(q1Mark), "Pick a release step?"), "question 1", ptyFx!.exited, SHORT_WAIT_MS);
+      expect(visibleText(ptyOutput.slice(q1Mark))).not.toContain(SETTLING_HINT);
+      write("1");
+      await waitFor(() => visibleText(ptyOutput).includes("first question done"), "question 1 completed on first key", ptyFx!.exited, SHORT_WAIT_MS);
+      await waitFor(() => turnsFinished() >= 1, "turn 1 finished", ptyFx!.exited, SHORT_WAIT_MS);
+
+      const q2Mark = ptyOutput.length;
+      write("ask second\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(q2Mark), "Pick a release step?"), "question 2", ptyFx!.exited, SHORT_WAIT_MS);
+      const resize2Mark = ptyOutput.length;
+      const before2 = ctx.privateQueries();
+      const settled2Before = trace().split("settled_reset_committed").length - 1;
+      ptyFx!.terminal!.resize(120, 34);
+      await waitFor(() => ctx.privateQueries() >= before2 + 2, "question 2 DECXCPR pair", ptyFx!.exited, SHORT_WAIT_MS);
+      await waitFor(
+        () =>
+          /cursor_measure[ _]/.test(trace().split("cursor_measure_requested").at(-1) ?? "") &&
+          trace().split("settled_reset_committed").length - 1 > settled2Before,
+        "question 2 resize settled",
+        ptyFx!.exited,
+        SHORT_WAIT_MS,
+      );
+      expect(visibleText(ptyOutput.slice(resize2Mark))).not.toContain(SETTLING_HINT);
+      write("1");
+      await waitFor(() => visibleText(ptyOutput).includes("second question done"), "question 2 completed on first key", ptyFx!.exited, SHORT_WAIT_MS);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "permission prompt after composer resize with two-part split DECXCPR (25ms gap) accepts first key",
+    async () => {
+      // Slow SSH: composer resize with 25ms split DECXCPR, then permission prompt accepts first key "1".
+      const marker = "approved_after_split_composer_resize.txt";
+      let schedule: ((data: string, delayMs: number) => void) | null = null;
+      const ctx = await startDirectPty({
+        args: ["--ask"],
+        replies: [
+          () => fakeShellRun("cmd_decxcpr_split", `touch ${marker}`),
+          () => fakeGatewayFinalText("split approval done"),
+        ],
+        onPrivateQuery(terminal, column) {
+          if (column === 1) {
+            terminal.write("\x1b[?3;");
+            schedule!("1R", 25);
+          } else {
+            schedule!("\x1b[?3;", 25 + RECHECK_MS);
+            schedule!("2R", 50 + RECHECK_MS);
+          }
+        },
+      });
+      schedule = ctx.scheduleTail;
+      await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+      await ctx.resizeAndWaitProbe(112, 32);
+
+      const askMark = ptyOutput.length;
+      write("run split\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(askMark), "Allow once") || ctx.hasFrame(ptyOutput.slice(askMark), "Yes"), "split approval", ptyFx!.exited, SHORT_WAIT_MS);
+      expect(visibleText(ptyOutput.slice(askMark))).not.toContain(SETTLING_HINT);
+      write("1");
+      await waitFor(() => existsSync(join(ctx.workspace, marker)) && visibleText(ptyOutput).includes("split approval done"), "split approval completed on first key", ptyFx!.exited, SHORT_WAIT_MS);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "unsolicited DECXCPR while idle never approves a permission prompt",
+    async () => {
+      const forbidden = "must_not_run_unsolicited_decxcpr.txt";
+      const ctx = await startDirectPty({
+        args: ["--ask"],
+        replies: [
+          () => fakeShellRun("cmd_decxcpr_unsolicited", `touch ${forbidden}`),
+          () => fakeGatewayFinalText("denied done"),
+        ],
+      });
+      await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+      const askMark = ptyOutput.length;
+      write("run blocked\r");
+      await waitFor(() => ctx.hasFrame(ptyOutput.slice(askMark), "Allow once") || ctx.hasFrame(ptyOutput.slice(askMark), "Yes"), "approval prompt", ptyFx!.exited, SHORT_WAIT_MS);
+      const probesBefore = ctx.privateQueries();
+
+      // Nobody asked for a cursor report: unsolicited DECXCPR + Enter must latch guard and NOT approve.
+      const injectMark = ptyOutput.length;
+      write("\x1b[?3;1R\x1b[?3;2R\r");
+      await waitFor(() => visibleText(ptyOutput.slice(injectMark)).includes(SETTLING_HINT), "settling hint on unsolicited DECXCPR", ptyFx!.exited, SHORT_WAIT_MS);
+      expect(ctx.privateQueries()).toBe(probesBefore);
+      expect(existsSync(join(ctx.workspace, forbidden))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "outside fuzz (fixed seed): random and split unsolicited private CSI replies never approve or crash real fx",
+    async () => {
+      // Deterministic PRNG (mulberry32) so failures replay identically across runs.
+      const SEED = 75282026;
+      const CASES = 24;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+      const waitMs = async (ms: number, exited: Promise<number>) => {
+        const target = Date.now() + ms;
+        await waitFor(() => Date.now() >= target, `fuzz pause ${ms}ms`, exited, ms + 2_000);
+      };
+
+      const privateTokens = [
+        "\x1b[?3;1R", "\x1b[?3;2R", "\x1b[?3;3R", "\x1b[?55;1R", "\x1b[?55;21R",
+        "\x1b[?55;1;1R", "\x1b[?0;1R", "\x1b[?99999;2R", "\x1b[?3;",
+        "\x1b[?", "\x1b[?62;322c", "\x1b[?997;31n", "\x1b[?997;", "\x1b[?62;",
+        "\x1b[?5522;3$y",
+      ] as const;
+
+      for (let i = 0; i < CASES; i += 1) {
+        const forbidden = `fuzz_forbidden_${i}.txt`;
+        const ctx = await startDirectPty({
+          args: ["--ask"],
+          replies: [
+            () => fakeShellRun(`fuzz_cmd_${i}`, `touch ${forbidden}`),
+            () => fakeGatewayFinalText("done"),
+          ],
+        });
+        try {
+          await waitFor(() => ctx.hasFrame(ptyOutput, "Run /help for commands"), "composer ready", ptyFx!.exited, SHORT_WAIT_MS);
+          const askMark = ptyOutput.length;
+          write("go\r");
+          await waitFor(
+            () => ctx.hasFrame(ptyOutput.slice(askMark), "Allow once") || ctx.hasFrame(ptyOutput.slice(askMark), "Yes"),
+            "approval prompt",
+            ptyFx!.exited,
+            SHORT_WAIT_MS,
+          );
+          const nToks = randInt(1, 3);
+          let payload = "";
+          for (let k = 0; k < nToks; k += 1) payload += pick(privateTokens);
+          payload += "\r";
+          const splitAt = randInt(1, payload.length - 1);
+          const gapMs = pick([0, 10, 30, 60]);
+          const probesBefore = ctx.privateQueries();
+          const diag = `seed=${SEED} case=${i} payload=${JSON.stringify(payload)} splitAt=${splitAt} gapMs=${gapMs}`;
+
+          if (gapMs === 0) {
+            write(payload);
+          } else {
+            write(payload.slice(0, splitAt));
+            await waitMs(gapMs, ptyFx!.exited);
+            write(payload.slice(splitAt));
+          }
+          await waitMs(80, ptyFx!.exited);
+          expect(ctx.privateQueries(), diag).toBe(probesBefore);
+          expect(existsSync(join(ctx.workspace, forbidden)), diag).toBe(false);
+          expect(ptyFx!.exitCode, diag).toBeNull();
+          expect(existsSync(join(root!, "home", ".fx", "diagnostics", "last-crash.jsonl")), diag).toBe(false);
+        } finally {
+          ptyFx?.kill();
+          await ptyFx?.exited;
+          ptyFx = null;
+          traceWatcher?.close();
+          traceWatcher = null;
+          ptyOutput = "";
+          tracePath = "";
+          gateway?.stop();
+          gateway = null;
+          if (root) rmSync(root, { recursive: true, force: true });
+          root = null;
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+});

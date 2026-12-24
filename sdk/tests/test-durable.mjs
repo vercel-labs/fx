@@ -464,7 +464,7 @@ const until = async (check, what, ms = 10_000) => {
 
 // A prompt the fake model echoes back, so its turn stores more than 64 KiB
 // and its end saves a checkpoint.
-const bulky = "x".repeat(40 * 1024);
+const bulky = Array.from({ length: 160 }, (_, i) => `${i.toString(36).padStart(7, "0")}${"x".repeat(249)}`).join("");
 
 // A child process for the crash tests. With a tool, it starts a turn whose
 // tool never finishes and prints the session id once the tool runs. With

@@ -547,7 +547,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) tooling_presentation.non_object_arguments_reason else tooling_presentation.malformed_arguments_reason },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -835,6 +835,18 @@ pub const ProvisionalToolStatuses = struct {
         complete_calls: []const ToolCall,
     ) !void {
         try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran");
+    }
+
+    /// Settles the row of every streamed start: the reply went on past its end
+    /// with a message nobody sent, so none of its calls runs.
+    pub fn finishImitatedStarts(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+    ) !void {
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, &.{}, "Dropped before {s} ran");
     }
 
     fn finishUnmatchedStarts(
@@ -2556,8 +2568,8 @@ fn failureStatusDetail(
     advertised_dynamic_tool_names: []const []const u8,
 ) !?[]const u8 {
     switch (call.argument_integrity) {
-        .malformed_json => return "invalid JSON arguments",
-        .non_object_json => return "non-object arguments",
+        .malformed_json => return tooling_presentation.malformed_arguments_reason,
+        .non_object_json => return tooling_presentation.non_object_arguments_reason,
         .valid => {},
     }
     if (result.status_detail) |detail| {
