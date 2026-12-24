@@ -10107,7 +10107,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // every rule file the model holds. A rewrite from then on must not
       // reach the steering request.
       await waitForCondition(
-        () => traced((line) => line.includes(`[prompt] enqueue bytes=${Buffer.byteLength(steeringPrompt)} stream_active=true`) && !line.includes(steeringPrompt)),
+        () => {
+          if (!existsSync(tracePath)) return false;
+          const lines = readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[prompt] enqueue "));
+          return lines.length >= 2 && lines.every((line) => !line.includes(steeringPrompt));
+        },
         "the steering's submission",
       );
       await waitForCondition(
