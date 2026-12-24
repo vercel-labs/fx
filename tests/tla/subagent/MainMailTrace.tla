@@ -17,8 +17,9 @@
 (*             (`steering_taken` closed=true);                             *)
 (*   "abort"   the turn ended without closing;                             *)
 (*   "finish"  the turn finished (`processing_finished`);                  *)
-(*   "next"    the oldest waiting mail started main's next turn            *)
-(*             (`queued_prompt_taken` marked=true);                        *)
+(*   "next"    the oldest waiting mail started main's next turn, absorbing *)
+(*             `count` trailing entries (`queued_prompt_taken` marked=true *)
+(*             absorbed=N);                                                *)
 (*   "wait"    wait answered that the mail follows or starts the next turn *)
 (*             (`mail_joins_checked`).                                     *)
 (* Every change to main's queue writes one of these lines, so no step of   *)
@@ -52,6 +53,7 @@ Observable(o) ==
      /\ Finish
   \/ /\ o.op = "next"
      /\ NextTurn
+     /\ Len(SelectSeq(queue', LAMBDA e : e.t = turn')) = o.count
   \/ /\ o.op = "wait"
      /\ (IF Joined # <<>> THEN "follows" ELSE "next") = o.said
      /\ Wait

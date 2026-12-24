@@ -747,6 +747,40 @@
       "test_file": "tui-native-clear-recovery.test.ts"
     },
     {
+      "name": "verify-network-chaos-sandbox",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-chaos-sandbox.test.ts"
+      ],
+      "test_file": "network-chaos-sandbox.test.ts"
+    },
+    {
+      "name": "verify-network-recovery-rsi",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-recovery-rsi.test.ts"
+      ],
+      "test_file": "network-recovery-rsi.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-network-recovery-rsi",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-network-recovery-rsi.test.ts"
+      ],
+      "test_file": "tui-network-recovery-rsi.test.ts"
+    },
+    {
       "name": "verify-tui-gateway-stream-lifecycle",
       "argv": [
         "bun",
@@ -1304,6 +1338,52 @@
         "./tui-wait-wakeups.test.ts"
       ],
       "test_file": "tui-wait-wakeups.test.ts"
+    },
+    {
+      "name": "verify-tui-cache-warming-stop",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-cache-warming-stop.test.ts"
+      ],
+      "test_file": "tui-cache-warming-stop.test.ts"
+    },
+    {
+      "name": "verify-imitated-turn",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./imitated-turn.test.ts"
+      ],
+      "test_file": "imitated-turn.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-imitated-turn-providers",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./imitated-turn-providers.test.ts"
+      ],
+      "test_file": "imitated-turn-providers.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-imitated-turn",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-imitated-turn.test.ts"
+      ],
+      "test_file": "tui-imitated-turn.test.ts"
     },
     {
       "name": "verify-subagent-retrying-status",
