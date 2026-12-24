@@ -16869,6 +16869,95 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("fx ask --json hints the shell tool when a model calls interact or stop", async () => {
+    const root = createFixtureRoot("shell-action-tool-hints");
+    const tracePath = join(root.root, "trace.log");
+    const responses = [
+      fakeGatewayToolCall("interact_1", "interact", { session_id: "s1" }),
+      fakeGatewayToolCall("stop_1", "stop", { session_id: "s1" }),
+      fakeGatewayFinalText("Recovered after shell action hints."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Check a running shell session."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(json.final_output).toBe("Recovered after shell action hints.");
+      expect(gateway.requestCount()).toBe(3);
+
+      const offered = (gatewayRequest(gateway.requests[0]!.body).tools ?? []).map(
+        (tool: { name?: string }) => tool.name,
+      );
+      expect(offered).toContain("shell");
+      expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+        { name: "interact", status: "error" },
+        { name: "stop", status: "error" },
+      ]);
+
+      const interactOut = toolResultOutput(gateway.requests[1]!.body, "interact_1");
+      const stopOut = toolResultOutput(gateway.requests[2]!.body, "stop_1");
+      const failures: string[] = [];
+      if (!interactOut.includes("Unsupported tool: interact") || !interactOut.includes("Use shell instead.")) {
+        failures.push(`interact result missing shell hint: ${JSON.stringify(interactOut)}`);
+      }
+      if (!stopOut.includes("Unsupported tool: stop") || !stopOut.includes("Use shell instead.")) {
+        failures.push(`stop result missing shell hint: ${JSON.stringify(stopOut)}`);
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("fx ask --json hints shell for bash and leaves unrelated unknown tools without a shell hint", async () => {
+    const root = createFixtureRoot("bash-and-unknown-tool-hints");
+    const tracePath = join(root.root, "trace.log");
+    const responses = [
+      fakeGatewayToolCall("bash_ctrl_1", "bash", { command: "printf ok" }),
+      fakeGatewayToolCall("wizard_ctrl_1", "summon_wizard", {}),
+      fakeGatewayFinalText("Recovered after control hints."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run a tool."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.exit_code).toBe(0);
+      expect(gateway.requestCount()).toBe(3);
+
+      const bashOut = toolResultOutput(gateway.requests[1]!.body, "bash_ctrl_1");
+      const wizardOut = toolResultOutput(gateway.requests[2]!.body, "wizard_ctrl_1");
+      expect(bashOut).toContain("Unsupported tool: bash. Use shell instead.");
+      expect(wizardOut).toContain("Unsupported tool: summon_wizard");
+      expect(wizardOut).not.toContain("Use shell instead.");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("fx ask --json suggests the offered tool closest to a name it does not know, and runs nothing", async () => {
     const root = createFixtureRoot("close-tool-hint");
     const tracePath = join(root.root, "trace.log");

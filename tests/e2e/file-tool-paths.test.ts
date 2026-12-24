@@ -2800,6 +2800,251 @@ describe("filesystem path handling", () => {
     TIMEOUT,
   );
 
+  test(
+    "grep_files files_with_matches scans past 2000 matching lines in an earlier file",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "a.txt"), "NEEDLE_TOKEN line\n".repeat(2500));
+        writeFileSync(join(root.workspace, "b.txt"), "NEEDLE_TOKEN line\n");
+        writeFileSync(join(root.workspace, "c.txt"), "other line\n");
+
+        const [output] = await runToolSequence(root, [
+          { name: "grep_files", input: { pattern: "NEEDLE_TOKEN", mode: "files_with_matches" } },
+        ]);
+
+        const failures: string[] = [];
+        if (!output!.includes("[grep] 2 files with matches for NEEDLE_TOKEN")) {
+          failures.push(`expected 2 files with matches header, got: ${JSON.stringify(output)}`);
+        }
+        if (occurrenceCount(output!, " - a.txt\n") !== 1) {
+          failures.push(`expected a.txt once, got: ${JSON.stringify(output)}`);
+        }
+        if (occurrenceCount(output!, " - b.txt\n") !== 1) {
+          failures.push(`expected b.txt once, got: ${JSON.stringify(output)}`);
+        }
+        if (output!.includes("c.txt")) {
+          failures.push(`unexpected non-matching c.txt in: ${JSON.stringify(output)}`);
+        }
+        if (output!.includes("match collection cap reached")) {
+          failures.push(`unexpected match collection cap note in: ${JSON.stringify(output)}`);
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files skips target outside a git repository while keeping explicit path and tracked git files",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "target"), { recursive: true });
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        writeFileSync(join(root.workspace, "target", "artifact.rs"), "fn art() {}\n");
+        writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
+
+        const note = "... skipped 1 entry named target outside a git repository; pass path to search one\n";
+        const [nonGitGlob, nonGitCount, explicitTarget] = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+          { name: "glob_files", input: { pattern: "**/*.rs", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.rs", path: "target" } },
+        ]);
+
+        const failures: string[] = [];
+        const expectedNonGitGlob = `[glob] 1 matches for **/*.rs\n - src/main.rs\n${note}`;
+        const expectedNonGitCount = `[glob] count 1 matches for **/*.rs\n${note}`;
+        const expectedExplicitTarget = "[glob] 1 matches for **/*.rs\n - target/artifact.rs\n";
+        if (nonGitGlob !== expectedNonGitGlob) {
+          failures.push(`non-git glob mismatch: got ${JSON.stringify(nonGitGlob)}, expected ${JSON.stringify(expectedNonGitGlob)}`);
+        }
+        if (nonGitCount !== expectedNonGitCount) {
+          failures.push(`non-git count mismatch: got ${JSON.stringify(nonGitCount)}, expected ${JSON.stringify(expectedNonGitCount)}`);
+        }
+        if (explicitTarget !== expectedExplicitTarget) {
+          failures.push(`explicit target path mismatch: got ${JSON.stringify(explicitTarget)}, expected ${JSON.stringify(expectedExplicitTarget)}`);
+        }
+
+        const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root.workspace });
+        expect(init.exitCode).toBe(0);
+        const add = Bun.spawnSync(["git", "add", "src/main.rs", "target/artifact.rs"], { cwd: root.workspace });
+        expect(add.exitCode).toBe(0);
+
+        const [gitTrackedGlob] = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+        ]);
+        const expectedGitTracked = "[glob] 2 matches for **/*.rs\n - src/main.rs\n - target/artifact.rs\n";
+        if (gitTrackedGlob !== expectedGitTracked) {
+          failures.push(`git tracked glob mismatch: got ${JSON.stringify(gitTrackedGlob)}, expected ${JSON.stringify(expectedGitTracked)}`);
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "edit_file reports trailing context for duplicate matches and code points for replacement or control characters",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const dupPath = join(root.workspace, "dup.txt");
+        const dupContent = [
+          "one_before_3",
+          "one_before_2",
+          "one_before_1",
+          "DUPLICATE_TARGET",
+          "one_after_1",
+          "one_after_2",
+          "one_after_3",
+          "spacer",
+          "two_before_3",
+          "two_before_2",
+          "two_before_1",
+          "DUPLICATE_TARGET",
+          "two_after_1",
+          "two_after_2",
+          "two_after_3",
+          "",
+        ].join("\n");
+        writeFileSync(dupPath, dupContent);
+        writeFileSync(
+          join(root.workspace, "replacement.txt"),
+          'alpha line\nconst greeting_message = "hello_world_\uFFFD_marker";\ndelta line\n',
+        );
+        writeFileSync(
+          join(root.workspace, "control.txt"),
+          'alpha line\nconst greeting_message = "hello_world_\x0b_marker";\ndelta line\n',
+        );
+
+        const [dupOut, replacementOut, controlOut] = await runToolSequence(root, [
+          {
+            name: "edit_file",
+            input: { path: "dup.txt", old_string: "DUPLICATE_TARGET", new_string: "REPLACED" },
+            status: "error",
+          },
+          {
+            name: "edit_file",
+            input: {
+              path: "replacement.txt",
+              old_string: 'const greeting_message = "hello_world_?_marker";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+          {
+            name: "edit_file",
+            input: {
+              path: "control.txt",
+              old_string: 'const greeting_message = "hello_world_ _marker";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+        ]);
+
+        expect(readFileSync(dupPath, "utf8")).toBe(dupContent);
+
+        const failures: string[] = [];
+        for (const required of [
+          "not unique",
+          "Lines 2-6 read:",
+          "one_before_2",
+          "one_before_1",
+          "one_after_1",
+          "one_after_2",
+          "Lines 10-14 read:",
+          "two_before_2",
+          "two_before_1",
+          "two_after_1",
+          "two_after_2",
+        ]) {
+          if (!dupOut!.includes(required)) {
+            failures.push(`duplicate output missing ${JSON.stringify(required)}: ${JSON.stringify(dupOut)}`);
+          }
+        }
+        for (const excluded of ["one_before_3", "one_after_3", "two_before_3", "two_after_3"]) {
+          if (dupOut!.includes(excluded)) {
+            failures.push(`duplicate output unexpectedly included ${JSON.stringify(excluded)}: ${JSON.stringify(dupOut)}`);
+          }
+        }
+
+        if (!replacementOut!.includes("closest match")) {
+          failures.push(`replacement char edit missing closest match: ${JSON.stringify(replacementOut)}`);
+        }
+        if (!/U\+FFFD/i.test(replacementOut!)) {
+          failures.push(`replacement char edit missing U+FFFD note: ${JSON.stringify(replacementOut)}`);
+        }
+
+        if (!controlOut!.includes("closest match")) {
+          failures.push(`control char edit missing closest match: ${JSON.stringify(controlOut)}`);
+        }
+        if (!/U\+000B/i.test(controlOut!)) {
+          failures.push(`control char edit missing U+000B note: ${JSON.stringify(controlOut)}`);
+        }
+
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "grep_files returns normal matches, glob_files returns non-skipped source files, and plain edit_file mismatches omit code point notes",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        mkdirSync(join(root.workspace, "target"), { recursive: true });
+        writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
+        writeFileSync(join(root.workspace, "target", "artifact.rs"), "fn art() {}\n");
+        writeFileSync(join(root.workspace, "one.txt"), "TOKEN_CTRL first\nTOKEN_CTRL second\n");
+        writeFileSync(join(root.workspace, "two.txt"), "TOKEN_CTRL third\n");
+        writeFileSync(join(root.workspace, "heavy.txt"), "COUNT_ONLY\n".repeat(2500));
+        writeFileSync(join(root.workspace, "tail.txt"), "COUNT_ONLY\n");
+        writeFileSync(
+          join(root.workspace, "plain.txt"),
+          'alpha line\nconst greeting_message = "hello_world_alpha";\ndelta line\n',
+        );
+
+        const [filesOut, matchesOut, countOut, globOut, plainEditOut] = await runToolSequence(root, [
+          { name: "grep_files", input: { pattern: "TOKEN_CTRL", mode: "files_with_matches" } },
+          { name: "grep_files", input: { pattern: "TOKEN_CTRL", mode: "matches", head_limit: 2 } },
+          { name: "grep_files", input: { pattern: "COUNT_ONLY", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+          {
+            name: "edit_file",
+            input: {
+              path: "plain.txt",
+              old_string: 'const greeting_message = "hello_world_alphb";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+        ]);
+
+        expect(filesOut).toBe("[grep] 2 files with matches for TOKEN_CTRL\n - one.txt\n - two.txt\n");
+        expect(matchesOut).toContain("TOKEN_CTRL first");
+        expect(matchesOut).toContain("TOKEN_CTRL second");
+        expect(matchesOut).not.toContain("TOKEN_CTRL third");
+        expect(countOut).toBe("[grep] count 2501 matching lines in 2 files for COUNT_ONLY\n");
+        expect(globOut).toContain(" - src/main.rs\n");
+        expect(plainEditOut).toContain("closest match");
+        expect(plainEditOut).not.toMatch(/U\+[0-9A-F]{4}/i);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   liveTest(
     "live Gateway uses shell for removed filesystem operations",
     async () => {
