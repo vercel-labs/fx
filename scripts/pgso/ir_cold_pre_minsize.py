@@ -81,7 +81,7 @@ RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES: tuple[str, ...] = (
 
 _HASH_MISMATCH_RE = re.compile(r"hash mismatch\)\s+(.+?)(?:\s+Hash\s*=|$)")
 _RETURN_PATH_RE = re.compile(
-    r"Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
+    r"Profile in (\S(?:(?:(?! partially ignored).)*\S)?) partially ignored, possibly due to the lack of a return path\."
 )
 
 
@@ -215,6 +215,40 @@ def profiled_function_names(proftext: str) -> set[str]:
         else:
             idx += 1
     return names
+
+
+def probe_hot_function_names(
+    listing_text: str,
+    *,
+    min_count: int = 1000,
+) -> set[str]:
+    """Return functions in `llvm-profdata show --all-functions --counts` with peak count >= `min_count`."""
+    hot: set[str] = set()
+    current: str | None = None
+    peak = 0
+    for line in listing_text.splitlines():
+        stripped = line.strip()
+        if line.startswith("  ") and not line.startswith("    ") and stripped.endswith(":"):
+            if current is not None and peak >= min_count:
+                hot.add(current)
+            raw_name = stripped[:-1]
+            current = _profile_record_function_name(raw_name)
+            peak = 0
+        elif current is not None and stripped.startswith("Function count:"):
+            try:
+                value = int(stripped.split(":", 1)[1].strip())
+            except ValueError:
+                continue
+            if value > peak:
+                peak = value
+        elif current is not None and stripped.startswith("Block counts:"):
+            for token in re.findall(r"\d+", stripped):
+                value = int(token)
+                if value > peak:
+                    peak = value
+    if current is not None and peak >= min_count:
+        hot.add(current)
+    return hot
 
 
 def profile_hot_function_names(
@@ -502,27 +536,33 @@ def classify_unprofiled_bench_inlined(
     return allowed_missing, allowed_extra
 
 
-def find_deinlined_hot_callees(
+def find_newly_exposed_excluded_callees(
     cand_info: Mapping[str, Any],
     base_callees: Mapping[str, Iterable[str]],
-    cold_mark: set[str],
-    protected_callers: set[str],
+    excluded: set[str],
 ) -> list[str]:
-    """Return `cold_mark` functions forced out-of-line as `minsize` from a
-    protected/hot/startup/excluded caller that did not call them out-of-line
-    in the base `-O2` build (base inlined them into that caller)."""
-    cand_min = set(cand_info["minsize"]) & cold_mark
-    if not cand_min:
+    """Return functions reachable from `excluded` in `cand_info` along call edges
+    that did not exist in `base_callees` (base `-O2` inlined them into an excluded
+    caller, and cold pre-minsize forced them out-of-line)."""
+    if not excluded:
         return []
-    deinlined: set[str] = set()
-    for caller, callees in cand_info["callees"].items():
-        if caller not in protected_callers:
-            continue
+    cand_callees = cand_info["callees"]
+    exposed: set[str] = set()
+    stack: list[str] = []
+    for caller in excluded:
         base_set = base_callees.get(caller, ())
-        for callee in callees:
-            if callee in cand_min and callee not in base_set:
-                deinlined.add(callee)
-    return sorted(deinlined)
+        for callee in cand_callees.get(caller, ()):
+            if callee not in excluded and callee not in base_set and callee not in exposed:
+                exposed.add(callee)
+                stack.append(callee)
+    while stack:
+        cur = stack.pop()
+        base_set = base_callees.get(cur, ())
+        for callee in cand_callees.get(cur, ()):
+            if callee not in excluded and callee not in base_set and callee not in exposed:
+                exposed.add(callee)
+                stack.append(callee)
+    return sorted(exposed)
 
 
 def select_hot_diff_unmark_targets(
@@ -590,6 +630,7 @@ def apply_warning_round_update(
     prep_callees: Mapping[str, Iterable[str]],
     prep_insns: Mapping[str, int],
     hot_cone_pinned: set[str] | None = None,
+    soft_pinned: set[str] | None = None,
 ) -> None:
     """Apply one deterministic convergence update from profile-use warning targets."""
     round_cold_mark = set(cold_mark)
@@ -611,6 +652,16 @@ def apply_warning_round_update(
                 cold_mark -= cone - round_force_cold
             else:
                 pinned_unmarked.discard(fn)
+                force_cold_warned.add(fn)
+                cold_mark.add(fn)
+        elif soft_pinned is not None and fn in soft_pinned:
+            cone = expand_hash_warning_cone(
+                fn, prep_callees, prep_insns, hops=min(attempt, 2)
+            )
+            if cone & round_unmarkable:
+                cold_mark -= cone - round_force_cold
+            else:
+                soft_pinned.discard(fn)
                 force_cold_warned.add(fn)
                 cold_mark.add(fn)
         else:

@@ -25,9 +25,10 @@ from scripts.pgso.ir_cold_pre_minsize import (
     expand_hash_warning_cone,
     extract_hash_mismatch_functions,
     extract_return_path_warning_functions,
-    find_deinlined_hot_callees,
+    find_newly_exposed_excluded_callees,
     initial_cold_mark,
     invert_call_graph,
+    probe_hot_function_names,
     profile_hot_function_names,
     profiled_function_names,
     require_zero_hash_warnings,
@@ -82,7 +83,7 @@ from scripts.zig_imports import display
 # such as a loop that only exits by returning an error. It warns and goes on, so
 # profile use allows exactly this warning; any other stderr still stops the build.
 _RETURN_PATH_WARNING = re.compile(
-    r"warning: .+?: Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
+    r"warning: \S+: Profile in (\S(?:(?:(?! partially ignored).)*\S)?) partially ignored, possibly due to the lack of a return path\."
 )
 # A few such functions cost little; many would mean the profile no longer fits
 # the code, so past this the build stops instead of quietly getting worse.
@@ -192,7 +193,7 @@ COLD_PRE_MINSIZE_WARNING_PROBE_FLAGS = (
     "-disable-output",
 )
 
-COLD_PRE_MINSIZE_MAX_ROUNDS = 14
+COLD_PRE_MINSIZE_MAX_ROUNDS = 16
 
 # Each outliner input first goes through `ir_size.py expand-constant-exprs`,
 # `ir_size.py swap-compares`, and `ir_size.py widen-constants`, and each
@@ -2423,7 +2424,9 @@ class _ColdPreMinsizeContext:
     protected: set[str]
     k_roots: set[str]
     cold_mark: set[str]
+    probe_hot: set[str]
     base_callees: dict[str, set[str]]
+    cold_rodata_exclude: set[str]
     baseline_symbols: tuple[tuple[str, str], ...]
     after_prep: pathlib.Path
     prep_callees: dict[str, list[str]]
@@ -2444,6 +2447,7 @@ def _prepare_cold_pre_minsize_context(
     after_prep: pathlib.Path | None = None,
     profile: pathlib.Path,
     protected: set[str],
+    cold_rodata_exclude: set[str] | None = None,
     baseline_return_path_warnings: set[str],
     fallback_hot: list[tuple[str, ...] | None] | None = None,
 ) -> _ColdPreMinsizeContext:
@@ -2516,10 +2520,24 @@ def _prepare_cold_pre_minsize_context(
         )
         proftext = read_text(orig_proftext, "merged text profile")
         profiled_names = profiled_function_names(proftext)
-        # Keep functions whose own profile count meets LLVM's cold cutoff out
-        # of `cold_mark`: an inlined hot helper reached from a cold wrapper
-        # through a larger hot caller must never be pre-marked `minsize`.
-        profile_hot = profile_hot_function_names(proftext)
+        # Keep functions whose own profile count meets LLVM's 60% cutoff and
+        # hot inlined helpers (top 99% not already `minsize` in base) in
+        # `k_roots`. Also exclude top-99% profiled and probe-observed
+        # startup/TUI/TLS functions that landed in `base_min` directly from
+        # `cold_mark` (without adding them to `k_roots`'s transitive BFS) so
+        # LLVM preserves base `-O2` inlining on those paths before
+        # `pgo-instr-use` marks them `minsize` identically to base.
+        profile_hot_99 = profile_hot_function_names(proftext, cutoff=990_000)
+        probe_hot: set[str] = set()
+        probe_listing = paths.logs / "cold-rodata-probes.txt"
+        if checked_is_file(probe_listing):
+            probe_hot = probe_hot_function_names(
+                read_text(probe_listing, "cold-rodata probe function listing", errors="surrogateescape"),
+                min_count=1000,
+            )
+        profile_hot = profile_hot_function_names(proftext) | (profile_hot_99 - base_min)
+        if not probe_hot:
+            profile_hot |= profile_hot_function_names(proftext, cutoff=950_000)
         if profile_hot:
             protected = protected | profile_hot
             k_roots, cold_mark = initial_cold_mark(
@@ -2530,13 +2548,22 @@ def _prepare_cold_pre_minsize_context(
                 prep_info,
                 require_keep_prefixes=False,
             )
+        if probe_hot:
+            cold_mark -= probe_hot
+        probe_pinned = {
+            fn for fn in (probe_hot - k_roots) if prep_info["insns"].get(fn, 0) <= 5000
+        }
+    else:
+        probe_pinned = set()
     return _ColdPreMinsizeContext(
         base_hot=base_hot,
         base_opt=base_opt,
         protected=protected,
         k_roots=k_roots,
         cold_mark=cold_mark,
+        probe_hot=probe_pinned,
         base_callees={k: set(v) for k, v in base_info["callees"].items()},
+        cold_rodata_exclude=cold_rodata_exclude or set(),
         baseline_symbols=baseline_symbols,
         after_prep=after_prep,
         prep_callees=prep_info["callees"],
@@ -2681,6 +2708,7 @@ def _converge_cold_pre_minsize(
     candidate_bc = stage_dir / "candidate.bc"
     cold_mark = set(ctx.cold_mark)
     pinned_unmarked: set[str] = set()
+    soft_pinned: set[str] = set(ctx.probe_hot)
     hot_cone_pinned: set[str] = set()
     force_cold_warned: set[str] = set()
     hot_or_startup = ctx.base_hot | ctx.base_opt
@@ -2763,23 +2791,6 @@ def _converge_cold_pre_minsize(
                         )
                     cand_info = None
                     continue
-            deinlined = find_deinlined_hot_callees(
-                cand_info,
-                ctx.base_callees,
-                cold_mark,
-                ctx.base_hot | ctx.protected,
-            )
-            if deinlined and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
-                deinlined_set = set(deinlined)
-                pinned_unmarked |= deinlined_set
-                hot_cone_pinned |= deinlined_set
-                for target in deinlined:
-                    cone = expand_hash_warning_cone(target, ctx.prep_callees, ctx.prep_insns, hops=1)
-                    force_cold_warned -= cone
-                    cold_mark -= cone
-                    hot_cone_pinned |= cone
-                cand_info = None
-                continue
             break
         if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
             require_zero_hash_warnings(probe_stderr)
@@ -2798,6 +2809,7 @@ def _converge_cold_pre_minsize(
             prep_callees=ctx.prep_callees,
             prep_insns=ctx.prep_insns,
             hot_cone_pinned=hot_cone_pinned,
+            soft_pinned=soft_pinned,
         )
 
     _require_bitcode_header(candidate_bc)
@@ -2859,17 +2871,11 @@ def _verify_and_finalize_cold_pre_minsize(
             f"extra={sorted(cand_opt - ctx.base_opt)[:10]}"
         )
 
-    deinlined = find_deinlined_hot_callees(
+    exposed_rodata_callees = find_newly_exposed_excluded_callees(
         cand_info,
         ctx.base_callees,
-        cold_mark,
-        ctx.base_hot | ctx.protected,
+        ctx.cold_rodata_exclude,
     )
-    if deinlined:
-        raise PgsoError(
-            f"cold pre-minsize stopped inlining of {len(deinlined)} hot/excluded callee(s): "
-            + ", ".join(deinlined[:10])
-        )
 
     expected_hot = (ctx.base_hot - allowed_missing) | allowed_extra
     extra_hot = sorted(raw_extra - allowed_extra)
@@ -2941,6 +2947,7 @@ def _verify_and_finalize_cold_pre_minsize(
         "cold_only_survivors": len(extra_hot),
         "inlined_unprofiled_bench_hot": sorted(allowed_missing),
         "kept_unprofiled_bench_hot": sorted(allowed_extra),
+        "newly_exposed_rodata_excluded": exposed_rodata_callees,
     }
     write_text(
         paths.logs / "cold-pre-minsize.json",
@@ -2996,7 +3003,9 @@ def _refine_cold_pre_minsize(
         _read_optional_function_names(opt_size_functions, "opt-size function list")
         | _read_optional_function_names(no_outline_functions, "no-outline function list")
         | _read_optional_function_names(no_merge_functions, "no-merge function list")
-        | _read_optional_function_names(cold_rodata_exclude_functions, "cold-rodata exclude list")
+    )
+    cold_rodata_exclude = _read_optional_function_names(
+        cold_rodata_exclude_functions, "cold-rodata exclude list"
     )
     stage_dir = paths.candidate / f"{paths.binary_name}.cold-pre-minsize"
     shutil.rmtree(stage_dir, ignore_errors=True)
@@ -3012,6 +3021,7 @@ def _refine_cold_pre_minsize(
             after_prep=after_prep,
             profile=profile,
             protected=protected,
+            cold_rodata_exclude=cold_rodata_exclude,
             baseline_return_path_warnings=baseline_return_path_warnings or set(),
             fallback_hot=fallback_hot,
         )
@@ -3217,7 +3227,7 @@ def apply_profile(
                 opt_size_functions=opt_size_functions if listed.strip() else None,
                 no_outline_functions=no_outline_functions,
                 no_merge_functions=no_merge_functions,
-                cold_rodata_exclude_functions=cold_rodata_exclude_functions,
+                cold_rodata_exclude_functions=cold_rodata_exclude_functions or no_merge_functions,
                 baseline_return_path_warnings=extract_return_path_warning_functions(
                     profile_use.stderr
                 ),
@@ -3353,13 +3363,49 @@ def apply_profile(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    rewrite_sparse_constants(
-        toolchain,
-        paths,
-        no_merge_functions=no_merge_functions,
-        cold_rodata_exclude_functions=cold_rodata_exclude_functions,
-        exclude_cold_scheduling_functions=no_outline_functions,
-    )
+    effective_cold_rodata_exclude = cold_rodata_exclude_functions
+    staged_cold_rodata_exclude: pathlib.Path | None = None
+    base_rodata_exclude = cold_rodata_exclude_functions or no_merge_functions
+    if base_rodata_exclude is not None:
+        summary_path = paths.logs / "cold-pre-minsize.json"
+        if checked_is_file(summary_path):
+            try:
+                summary_data = json.loads(read_text(summary_path, "cold pre-minsize summary"))
+            except (PgsoError, ValueError):
+                summary_data = {}
+            extra_excluded = (
+                summary_data.get("newly_exposed_rodata_excluded", ())
+                if isinstance(summary_data, dict) and summary_data.get("applied")
+                else ()
+            )
+            if extra_excluded:
+                merged_excluded = _read_optional_function_names(
+                    base_rodata_exclude, "cold-rodata exclude list"
+                ) | {str(name) for name in extra_excluded if str(name).strip()}
+                staged_cold_rodata_exclude = (
+                    paths.candidate / f"{paths.binary_name}.cold-rodata-exclude.txt"
+                )
+                write_text(
+                    staged_cold_rodata_exclude,
+                    "\n".join(sorted(merged_excluded)) + "\n",
+                    "staged cold-rodata exclude list",
+                )
+                effective_cold_rodata_exclude = staged_cold_rodata_exclude
+    try:
+        rewrite_sparse_constants(
+            toolchain,
+            paths,
+            no_merge_functions=no_merge_functions,
+            cold_rodata_exclude_functions=effective_cold_rodata_exclude,
+            exclude_cold_scheduling_functions=no_outline_functions,
+        )
+    finally:
+        if staged_cold_rodata_exclude is not None:
+            remove_file(
+                staged_cold_rodata_exclude,
+                "staged cold-rodata exclude list",
+                missing_ok=True,
+            )
     outlined_symbols = _defined_external_symbols(
         toolchain,
         paths.profile_use_bitcode,
