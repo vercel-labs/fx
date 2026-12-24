@@ -465,7 +465,7 @@ pub const State = struct {
     active_wait_hash: u64 = 0,
     wait_file_present: bool = false,
 
-    fn enabled(self: *const State) bool {
+    pub fn enabled(self: *const State) bool {
         return self.root_dir != null;
     }
 

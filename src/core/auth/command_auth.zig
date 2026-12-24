@@ -133,6 +133,11 @@ var entries: [configured_provider.max_providers]Entry = @splat(.{});
 /// Set by `shutdown` under `mutex`. No helper starts once it is set, and a
 /// request that waits when it is set fails.
 var closing: bool = false;
+/// Tracks whether any `token` call has ever entered (`active`), or whether
+/// `shutdown` already closed the table while idle (`closed_idle`), so exit
+/// skips `io_mod.getIo()`, locking, and the 32-entry scan when unused.
+const Lifecycle = enum(u8) { idle, active, closed_idle };
+var lifecycle: std.atomic.Value(Lifecycle) = .init(.idle);
 
 /// Returns a lease for `connection`'s current token, running the helper if
 /// needed. Caller owns the returned `Lease` and calls `deinit`.
@@ -142,6 +147,10 @@ pub fn token(
     cancel_flag: *const std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
 ) TokenError!Lease {
+    if (lifecycle.load(.acquire) == .closed_idle) return error.HelperFailed;
+    if (lifecycle.cmpxchgStrong(.idle, .active, .acq_rel, .acquire)) |prev| {
+        if (prev == .closed_idle) return error.HelperFailed;
+    }
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -197,6 +206,11 @@ pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator
 /// start that was awaiting an earlier task has left that await, and no start
 /// after this one spawns a helper.
 pub fn shutdown() void {
+    if (lifecycle.cmpxchgStrong(.idle, .closed_idle, .acq_rel, .acquire)) |prev| {
+        if (prev == .closed_idle) return;
+    } else {
+        return;
+    }
     const io = io_mod.getIo();
     var tasks: [configured_provider.max_providers]?std.Io.Future(void) = @splat(null);
     {
@@ -549,6 +563,7 @@ pub fn resetForTest() void {
     defer mutex.unlock(io);
     for (&entries) |*entry| entry.clear();
     closing = false;
+    lifecycle.store(.idle, .release);
 }
 
 fn waiterCountForTest(identity: [32]u8) u16 {

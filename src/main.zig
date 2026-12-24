@@ -139,6 +139,7 @@ const js_host_url_opener = @import("core/hosts/js_host_url_opener.zig");
 const js_host_workspace = @import("core/hosts/js_host_workspace.zig");
 const host_target = @import("core/hosts/target.zig");
 const native_host = @import("core/hosts/native.zig");
+const native_keychain = @import("core/hosts/native_keychain.zig");
 const debug_trace = @import("core/shared/debug_trace.zig");
 const loop_trace = @import("core/shared/loop_trace.zig");
 const display_width = @import("core/shared/display_width.zig");
@@ -965,7 +966,18 @@ const App = struct {
         launch: *cli_surface.InteractiveLaunch,
         auth_mode: credentials.AuthMode,
     ) !Self {
-        var app = Self{
+        var app: Self = undefined;
+        try app.initInto(alloc, launch, auth_mode);
+        return app;
+    }
+
+    pub fn initInto(
+        app: *Self,
+        alloc: Allocator,
+        launch: *cli_surface.InteractiveLaunch,
+        auth_mode: credentials.AuthMode,
+    ) !void {
+        app.* = .{
             .alloc = alloc,
             .auth = undefined,
             .usage_dashboard = undefined,
@@ -979,6 +991,7 @@ const App = struct {
 
             .main_agent = .{ .session_persistence = undefined, .session = undefined },
         };
+        errdefer app.* = undefined;
         auth_runtime.Runtime.initIntoWithMode(
             &app.auth,
             app_api_key_validator,
@@ -1027,7 +1040,7 @@ const App = struct {
         errdefer cli_surface.freeArgs(alloc, app.launch_args);
         if (comptime !host_target.is_wasm) {
             try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_input);
-            ControlAppRuntime.adoptHandoffState(&app);
+            ControlAppRuntime.adoptHandoffState(app);
         }
         errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
@@ -1038,7 +1051,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -1048,7 +1061,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
-        app.init_address = @intFromPtr(&app);
+        app.init_address = @intFromPtr(app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
         // Take over the status record that the fx before an update restart
         // left in the terminal before anything paints: a first frame that
@@ -1070,7 +1083,7 @@ const App = struct {
             if (app.tool_image_display) |*display| display.deinit();
         };
         try BootstrapAppRuntime.bootstrap(
-            &app,
+            app,
             &app.main_agent,
             footer_rows,
             builtin_gateway.default_model,
@@ -1097,14 +1110,14 @@ const App = struct {
         );
         errdefer app.deinit();
         app.launch_permission_override = launch.modifiers.permission_override;
-        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
+        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
         try app.instances.seed.captureProfile(alloc, launch.modifiers.profile_name);
         app.instances.launched = 1;
         app.instances.startup_count = launch.modifiers.instances orelse app_instances_runtime.testHookCount();
         try WorkspaceAppRuntime.applyLaunch(
-            &app,
+            app,
             launch.modifiers.additional_directories,
             launch.modifiers.saved_directories_suppressed,
         );
@@ -1123,14 +1136,14 @@ const App = struct {
         // toolbox.
         if (launch.modifiers.profile_name != null) {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.narrowProfileTools(&app, &app.main_agent, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.narrowProfileTools(app, &app.main_agent, builtin_tools.advertisement_set);
             }
         }
         if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
             if (app.requested_resume != null) {
                 const resumed = if (launch.upgrade_relaunch != null)
                     SessionAppRuntime.resumeRequestedSessionAfterUpgrade(
-                        &app,
+                        app,
                         &app.main_agent,
                         app_version,
                         build_update_channel,
@@ -1138,7 +1151,7 @@ const App = struct {
                         build_revision,
                     )
                 else
-                    SessionAppRuntime.resumeRequestedSession(&app, &app.main_agent);
+                    SessionAppRuntime.resumeRequestedSession(app, &app.main_agent);
                 const group_restore = resumed catch |err| {
                     // Why a v1 session could not be converted, for the exit message (D61).
                     launch.resume_refusal = SessionAppRuntime.conversionRefusal(&app.main_agent, alloc, err);
@@ -1150,12 +1163,12 @@ const App = struct {
                     .at_startup => app.instances.restore_pending = true,
                     .on_pick => app.instances.restore_on_pick = true,
                 }
-                SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
+                SessionAppRuntime.syncTerminalTitle(app, &app.main_agent);
             } else if (launch.upgrade_relaunch) |relaunch| {
-                SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
+                SessionAppRuntime.writeUpgradeNotice(app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
                     debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
             } else {
-                SessionAppRuntime.queueInterruptedTurnHint(&app);
+                SessionAppRuntime.queueInterruptedTurnHint(app);
             }
         }
         const env_disabled = env_settings.autoUpgradeEnvOff();
@@ -1163,9 +1176,8 @@ const App = struct {
             app.auto_upgrade_enabled = false;
         }
         if (comptime !host_profile.auto_upgrade) app.auto_upgrade_enabled = false;
-        try HostConfigAppRuntime.restore(&app, &app.main_agent, builtin_modes.registry);
-        SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
-        return app;
+        try HostConfigAppRuntime.restore(app, &app.main_agent, builtin_modes.registry);
+        SessionAppRuntime.syncTerminalTitle(app, &app.main_agent);
     }
 
     pub fn persistAcceptedModel(self: *App, model: []const u8) !void {
@@ -2728,7 +2740,7 @@ const App = struct {
 
     /// Sends the request a resumed session left unfinished, once the worker
     /// runs.
-    pub fn startPendingResume(self: *App, agent: *agents.Agent) void {
+    pub noinline fn startPendingResume(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.startPendingResume(self, agent);
     }
 
@@ -3552,6 +3564,10 @@ const App = struct {
     fn collectDraftSkillRefresh(self: *App) void {
         const drafting = self.input_runtime.edit_state.input.items.len > 0;
         if (!self.skills.draftRefreshWanted(drafting, self.anyAgentLoopActive())) return;
+        self.startDraftSkillRefreshCold();
+    }
+
+    noinline fn startDraftSkillRefreshCold(self: *App) void {
         const generation = self.requestSkillsRefresh() catch |err| {
             // Safe to skip: the prompt starts a refresh of its own when it is sent.
             debug_trace.logf("skills", "draft refresh not started err={s}", .{@errorName(err)});
@@ -4814,7 +4830,7 @@ const App = struct {
         }
     }
 
-    fn collectNativeClearProbeFacts(self: *App) !void {
+    noinline fn collectNativeClearProbeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
         switch (InputAppRuntime.pollCursorProbe(self, now_ms)) {
             .none => {},
@@ -4839,7 +4855,7 @@ const App = struct {
         self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
     }
 
-    fn collectThemeFacts(self: *App) !void {
+    noinline fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
         self.noteOwnBackground();
         InputAppRuntime.pollThemeMonitor(self, now_ms);
@@ -4919,6 +4935,10 @@ const App = struct {
 
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
+        self.rearmBracketedPasteCold();
+    }
+
+    noinline fn rearmBracketedPasteCold(self: *App) void {
         self.terminal.enableBracketedPaste(self.terminal_input_runtime.pasteEventsActiveOnTerminal()) catch |err| {
             debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
         };
@@ -5048,7 +5068,7 @@ const App = struct {
         InstancesAppRuntime.syncRecord(self);
         if (comptime experiment_build.included and host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
         if (comptime !host_target.is_wasm) {
-            ControlAppRuntime.tick(self);
+            if (self.control.enabled()) self.tickControlCold();
         }
 
         if (try self.model_cache.pollLoadTransition(self.input_runtime.edit_state.input.items)) {
@@ -5064,23 +5084,27 @@ const App = struct {
                 RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
             }
         }
-        if (try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent())) {
-            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        if (self.model_cache.holdsModelQuery()) {
+            if (try self.collectHeldModelQueryFactsCold()) {
+                RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+            }
         }
-        if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
-            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        if (self.input_runtime.usage_menu.active) {
+            if (try self.collectUsageDashboardFactsCold()) {
+                RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+            }
         }
-        if (try app_commands.Handlers(App).collectInfoPanelFacts(self)) {
-            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        if (self.input_runtime.info_panel.active) {
+            if (try self.collectInfoPanelFactsCold()) {
+                RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+            }
         }
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
-        try app_commands.Handlers(App).collectTraceFacts(self);
-        try app_commands.Handlers(App).collectSkillsInstallFacts(self);
-        try app_commands.Handlers(App).collectFeedbackFacts(self);
-        try app_commands.Handlers(App).collectCopyFacts(self);
-        AuthAppRuntime.collectSignInBrowserFacts(self);
+        if (self.trace_job.finished() != null) try self.collectTraceFactsCold();
+        if (self.skills_install_job.running() or self.skills_install_job.retired != null) try self.collectSkillsInstallFactsCold();
+        if (self.host_calls.running()) try self.collectHostCallFactsCold();
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -5088,7 +5112,7 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectShellSnapshotFacts(self);
-        try app_commands.Handlers(App).collectCreditsFacts(self);
+        if (self.credits_lookup.task != null or self.credits_lookup.retired != null) try self.collectCreditsFactsCold();
         if (try TokenPassCheckRuntime.collect(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -5151,13 +5175,7 @@ const App = struct {
             if (dropped) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         if (self.shell.transcript_archive_request) |back| {
-            // A Ctrl+O page needs an older compaction cycle from the log,
-            // which a background thread reads.
-            SessionAppRuntime.loadTranscriptArchive(self, self.screenAgent(), back) catch |err| {
-                debug_trace.logf("full_transcript_cache", "archive_load_failed back={d} err={s}", .{ back, @errorName(err) });
-                if (err == error.TranscriptArchiveDamaged) self.shell.damageTranscriptArchive() else self.shell.failTranscriptArchive();
-                RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
-            };
+            self.loadTranscriptArchiveCold(back);
         }
         const archive_installed = SessionAppRuntime.pollTranscriptArchive(self, self.screenAgent()) catch |err| blk: {
             debug_trace.logf("full_transcript_cache", "archive_load_failed err={s}", .{@errorName(err)});
@@ -5183,33 +5201,10 @@ const App = struct {
             self.terminal.alternate_screen_owner == .none and
             !self.screenAgent().approval_prompt.isActive())
         {
-            try app_lifecycle.openFullTranscript(
-                self.alloc,
-                &self.terminal,
-                &self.shell,
-                &self.metrics,
-            );
-            debug_trace.logf(
-                "full_transcript",
-                "depth_transition from=inline to=full route=root trigger=ctrl_o",
-                .{},
-            );
-            RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
+            try self.openFullTranscriptCold();
         }
         if (self.shell.takeFullTranscriptPreparationFailure()) {
-            if (self.shell.fullTranscriptActive()) {
-                try app_lifecycle.closeFullTranscript(
-                    self.alloc,
-                    &self.terminal,
-                    &self.shell,
-                    &self.metrics,
-                );
-            }
-            try self.writeDomainNotice(.{
-                .topic = "transcript",
-                .tone = .@"error",
-                .body = "Full transcript preparation failed. The reader was closed instead of showing stale content.",
-            }, true);
+            try self.handleFullTranscriptPreparationFailureCold();
         }
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
@@ -5248,6 +5243,81 @@ const App = struct {
         // closed (`settleModelChoiceTarget`), gave its draft back above.
         self.syncSkillListToGivenBackDraft();
         InputAppRuntime.syncDecisionPasteEvents(self);
+    }
+
+    noinline fn tickControlCold(self: *App) void {
+        ControlAppRuntime.tick(self);
+    }
+
+    noinline fn collectHeldModelQueryFactsCold(self: *App) !bool {
+        return app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent());
+    }
+
+    noinline fn collectUsageDashboardFactsCold(self: *App) !bool {
+        return app_commands.Handlers(App).collectUsageDashboardFacts(self);
+    }
+
+    noinline fn collectInfoPanelFactsCold(self: *App) !bool {
+        return app_commands.Handlers(App).collectInfoPanelFacts(self);
+    }
+
+    noinline fn collectTraceFactsCold(self: *App) !void {
+        try app_commands.Handlers(App).collectTraceFacts(self);
+    }
+
+    noinline fn collectSkillsInstallFactsCold(self: *App) !void {
+        try app_commands.Handlers(App).collectSkillsInstallFacts(self);
+    }
+
+    noinline fn collectHostCallFactsCold(self: *App) !void {
+        try app_commands.Handlers(App).collectFeedbackFacts(self);
+        try app_commands.Handlers(App).collectCopyFacts(self);
+        AuthAppRuntime.collectSignInBrowserFacts(self);
+    }
+
+    noinline fn collectCreditsFactsCold(self: *App) !void {
+        try app_commands.Handlers(App).collectCreditsFacts(self);
+    }
+
+    noinline fn loadTranscriptArchiveCold(self: *App, back: u32) void {
+        // A Ctrl+O page needs an older compaction cycle from the log,
+        // which a background thread reads.
+        SessionAppRuntime.loadTranscriptArchive(self, self.screenAgent(), back) catch |err| {
+            debug_trace.logf("full_transcript_cache", "archive_load_failed back={d} err={s}", .{ back, @errorName(err) });
+            if (err == error.TranscriptArchiveDamaged) self.shell.damageTranscriptArchive() else self.shell.failTranscriptArchive();
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
+        };
+    }
+
+    noinline fn openFullTranscriptCold(self: *App) !void {
+        try app_lifecycle.openFullTranscript(
+            self.alloc,
+            &self.terminal,
+            &self.shell,
+            &self.metrics,
+        );
+        debug_trace.logf(
+            "full_transcript",
+            "depth_transition from=inline to=full route=root trigger=ctrl_o",
+            .{},
+        );
+        RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
+    }
+
+    noinline fn handleFullTranscriptPreparationFailureCold(self: *App) !void {
+        if (self.shell.fullTranscriptActive()) {
+            try app_lifecycle.closeFullTranscript(
+                self.alloc,
+                &self.terminal,
+                &self.shell,
+                &self.metrics,
+            );
+        }
+        try self.writeDomainNotice(.{
+            .topic = "transcript",
+            .tone = .@"error",
+            .body = "Full transcript preparation failed. The reader was closed instead of showing stale content.",
+        }, true);
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -6123,70 +6193,54 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
 pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) callconv(.c) c_int {
     // First, so a key fd is never readable by another process while fx starts.
     app_control_runtime.protectBeforeStart(c_argc, c_argv);
-    // fx exports its own C main, so Zig's start code does not set up the signal stack or the segfault handler.
-    std.Thread.maybeAttachSignalStack();
-    std.debug.maybeEnableSegfaultHandler();
     io_mod.reserveClosedStandardStreams();
     mainC(c_argc, c_argv, c_envp) catch return 1;
     return 0;
 }
 
 fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !void {
+    const raw_args = rawArgs(c_argc, c_argv);
+    const raw_env: RawEnviron = @ptrCast(c_envp);
+    // Exit single-flag `--version` / `-v` and top-level help before attaching
+    // the signal stack, scanning the environment, or resolving `FX_HOME`.
+    // When `writeVersionFast` wrote nothing (for example closed stdout), fall
+    // through so `cli_surface` emits its standard error message and trace.
+    if (isTopLevelVersionRaw(raw_args) and writeVersionFast()) exitFast(0);
+    if (isTopLevelHelpRaw(raw_args)) {
+        if (comptime experiment_build.included) {
+            std.Thread.maybeAttachSignalStack();
+            std.debug.maybeEnableSegfaultHandler();
+            try useFxHomeFromEnv(raw_env);
+        }
+        try writeTopLevelHelpFast(raw_env);
+        exitFast(0);
+    }
+    // fx exports its own C main, so Zig's start code does not set up the signal stack or the segfault handler.
+    std.Thread.maybeAttachSignalStack();
+    std.debug.maybeEnableSegfaultHandler();
     // Before any mode reads the environment or starts a program, so none inherits the terminal's token or the status
     // record an update restart handed over.
     ui_program_resume.takeToken(c_envp);
     ui_program_status.takeRelaunchRecord(c_envp);
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);
-    const raw_args = rawArgs(c_argc, c_argv);
-    const raw_env: RawEnviron = @ptrCast(c_envp);
     // The built-in remote runner comes first (spec L4): no settings, update check, sessions, MCP or terminal setup.
     if (experiment_build.included and isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
     // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
 
-    if (upgrade_helpers.isCheckModeRaw(raw_args)) {
-        io_mod.setRawEnviron(raw_env);
-        const process_args = argsFromRaw(raw_args);
-        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
-        io_mod.setIo(threaded.io());
-        debug_trace.configureFromEnv(processAllocator(), ".");
-        const code = upgrade_helpers.runCheckMode(raw_args);
-        threaded.deinit();
-        exitFast(code);
-    }
-
+    if (upgrade_helpers.isCheckModeRaw(raw_args)) runUpgradeCheckMode(raw_args, raw_env);
     if (mcp_owner.isModeRaw(raw_args)) {
-        io_mod.setRawEnviron(raw_env);
-        const process_args = argsFromRaw(raw_args);
-        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
-        defer threaded.deinit();
-        io_mod.setIo(threaded.io());
-        // The servers run here now, so a session's trace asks this process
-        // for them; it starts in the session's directory.
-        debug_trace.configureFromEnv(processAllocator(), ".");
-        // The owner's build is the session's: it names its socket and lock
-        // from this binary and the environment the session gave it.
-        try mcp_owner.run(processAllocator(), std.mem.sliceTo(raw_args[2], 0), build_options.app_version);
+        try runMcpOwnerMode(raw_args, raw_env);
         return;
     }
 
     if (comptime terminal_native_session.isSupported()) {
         if (terminal_native_session.isControlModeRaw(raw_args)) {
-            io_mod.setRawEnviron(raw_env);
-            const process_args = argsFromRaw(raw_args);
-            var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
-            defer threaded.deinit();
-            io_mod.setIo(threaded.io());
-            try terminal_native_session.runControlMarker(raw_args);
+            try runControlMarkerMode(raw_args, raw_env);
             return;
         }
         if (terminal_native_session.isLauncherModeRaw(raw_args)) {
-            io_mod.setRawEnviron(raw_env);
-            const process_args = argsFromRaw(raw_args);
-            var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
-            defer threaded.deinit();
-            io_mod.setIo(threaded.io());
-            try terminal_native_session.runLauncher(processAllocator());
+            try runLauncherMode(raw_args, raw_env);
             return;
         }
     }
@@ -6201,24 +6255,67 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     var cli_arg_buf: [64][:0]const u8 = undefined;
     const cli_args = if (raw_args.len <= 1) &.{} else try cliArgsFromRaw(raw_args, &cli_arg_buf);
     if (command_runner.isForegroundSessionInvocation(cli_args)) {
-        io_mod.setRawEnviron(raw_env);
-        const process_args = argsFromRaw(raw_args);
-        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
-        defer threaded.deinit();
-        io_mod.setIo(threaded.io());
-        try command_runner.runForegroundSessionBootstrap(cli_args);
+        try runForegroundSessionMode(raw_args, raw_env, cli_args);
         return;
-    }
-    if (cli_args.len > 0 and isTopLevelHelp(cli_args)) {
-        try writeTopLevelHelpFast(raw_env);
-        exitFast(0);
     }
     try runNonBenchmark(raw_args, raw_env, cli_args);
 }
 
+noinline fn runUpgradeCheckMode(raw_args: []const [*:0]const u8, raw_env: RawEnviron) noreturn {
+    io_mod.setRawEnviron(raw_env);
+    const process_args = argsFromRaw(raw_args);
+    var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+    io_mod.setIo(threaded.io());
+    debug_trace.configureFromEnv(processAllocator(), ".");
+    const code = upgrade_helpers.runCheckMode(raw_args);
+    threaded.deinit();
+    exitFast(code);
+}
+
+noinline fn runMcpOwnerMode(raw_args: []const [*:0]const u8, raw_env: RawEnviron) !void {
+    io_mod.setRawEnviron(raw_env);
+    const process_args = argsFromRaw(raw_args);
+    var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+    defer threaded.deinit();
+    io_mod.setIo(threaded.io());
+    // The servers run here now, so a session's trace asks this process
+    // for them; it starts in the session's directory.
+    debug_trace.configureFromEnv(processAllocator(), ".");
+    // The owner's build is the session's: it names its socket and lock
+    // from this binary and the environment the session gave it.
+    try mcp_owner.run(processAllocator(), std.mem.sliceTo(raw_args[2], 0), build_options.app_version);
+}
+
+noinline fn runControlMarkerMode(raw_args: []const [*:0]const u8, raw_env: RawEnviron) !void {
+    io_mod.setRawEnviron(raw_env);
+    const process_args = argsFromRaw(raw_args);
+    var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+    defer threaded.deinit();
+    io_mod.setIo(threaded.io());
+    try terminal_native_session.runControlMarker(raw_args);
+}
+
+noinline fn runLauncherMode(raw_args: []const [*:0]const u8, raw_env: RawEnviron) !void {
+    io_mod.setRawEnviron(raw_env);
+    const process_args = argsFromRaw(raw_args);
+    var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+    defer threaded.deinit();
+    io_mod.setIo(threaded.io());
+    try terminal_native_session.runLauncher(processAllocator());
+}
+
+noinline fn runForegroundSessionMode(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_args: []const [:0]const u8) !void {
+    io_mod.setRawEnviron(raw_env);
+    const process_args = argsFromRaw(raw_args);
+    var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+    defer threaded.deinit();
+    io_mod.setIo(threaded.io());
+    try command_runner.runForegroundSessionBootstrap(cli_args);
+}
+
 /// `FX_HOME` replaces `~/.fx` for the whole process. A bad value stops
 /// fx before it reads or writes anything there.
-fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
+noinline fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     const value = rawEnvValue(raw_env, "FX_HOME") orelse return;
     profile_paths.useFxHome(value, rawEnvValue(raw_env, "HOME")) catch |err| {
         try writeStderrFast(switch (err) {
@@ -6304,6 +6401,34 @@ test "FX_HOME creates missing parent folders without replacing existing files" {
     try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
 }
 
+fn writeVersionFast() bool {
+    @setRuntimeSafety(false);
+    if (comptime builtin.target.os.tag == .windows) return false;
+    var line_buf: [update_target.max_version_label_bytes + 1]u8 = undefined;
+    const build: update_target.CurrentBuild = .{
+        .channel = compiled_update_channel,
+        .version = version,
+        .revision = build_options.git_commit,
+    };
+    const label = build.writeVersionLabel(line_buf[0..update_target.max_version_label_bytes]) catch return false;
+    line_buf[label.len] = '\n';
+    const text = line_buf[0 .. label.len + 1];
+    const first = std.c.write(std.posix.STDOUT_FILENO, text.ptr, text.len);
+    if (first == @as(isize, @intCast(text.len))) return true;
+    if (first <= 0) return false;
+    var remaining = text[@intCast(first)..];
+    while (remaining.len > 0) {
+        const written = std.c.write(std.posix.STDOUT_FILENO, remaining.ptr, remaining.len);
+        if (written <= 0) {
+            if (std.posix.errno(written) == .INTR) continue;
+            writeStderrFast("fx: couldn't write the output\n") catch {};
+            exitFast(1);
+        }
+        remaining = remaining[@intCast(written)..];
+    }
+    return true;
+}
+
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const columns = topLevelHelpColumns(raw_env);
     const style = topLevelHelpStyle(raw_env);
@@ -6339,7 +6464,7 @@ fn runBuiltinRunner(raw_args: []const [*:0]const u8, raw_env: RawEnviron) noretu
     exitFast(code);
 }
 
-fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_args: []const [:0]const u8) !void {
+noinline fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_args: []const [:0]const u8) !void {
     io_mod.setRawEnviron(raw_env);
 
     const alloc = processAllocator();
@@ -6356,7 +6481,7 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
 
     var early_threaded: ?std.Io.Threaded = null;
     defer if (early_threaded) |*threaded| threaded.deinit();
-    if (needsEarlyThreadedIo(cli_args)) {
+    if (needsEarlyThreadedIoFor(cli_args, builtin.target.os.tag, auth_mode, raw_env)) {
         const env_block = environBlockFromRaw(raw_env);
         const process_args = argsFromRaw(raw_args);
         early_threaded = std.Io.Threaded.init(alloc, processIoOptions(process_args, env_block));
@@ -6390,9 +6515,10 @@ noinline fn runInteractiveToExit(
     io_mod.setIo(threaded.io());
     var owned_launch = launch;
     // Shutdown already saved the session and ended child processes. Keep the
-    // app alive until exit because background threads may still reference it.
-    var app: App = undefined;
-    const outcome = app_entry_runtime.runInteractive(App, &app, alloc, &owned_launch, auth_mode) catch exitFast(1);
+    // app alive on the heap until exit because background threads may still
+    // reference it, and to keep `App` off the call stack.
+    const app = alloc.create(App) catch exitFast(1);
+    const outcome = app_entry_runtime.runInteractive(App, app, alloc, &owned_launch, auth_mode) catch exitFast(1);
     exitFast(switch (outcome) {
         .returned => 0,
         .exit => |code| code,
@@ -6452,21 +6578,23 @@ fn rawEnvValue(raw_env: RawEnviron, comptime key: []const u8) ?[]const u8 {
 
 fn topLevelHelpColumns(raw_env: RawEnviron) usize {
     if (terminal_env.stdoutColumns()) |columns| return columns;
-    if (rawEnvValue(raw_env, "COLUMNS")) |value| {
-        if (parseColumnCount(value)) |columns| return columns;
-    }
     if (comptime builtin.link_libc) {
         if (std.c.getenv("COLUMNS")) |value_z| {
             if (parseColumnCount(std.mem.sliceTo(value_z, 0))) |columns| return columns;
         }
+        return command_specs.top_level_help_default_width;
+    }
+    if (rawEnvValue(raw_env, "COLUMNS")) |value| {
+        if (parseColumnCount(value)) |columns| return columns;
     }
     return command_specs.top_level_help_default_width;
 }
 
 fn topLevelHelpStyle(raw_env: RawEnviron) command_specs.HelpStyle {
+    if (!terminal_env.stdoutIsTerminal()) return .plain;
     const no_color = terminal_env.noColorValue(rawEnvValue(raw_env, "NO_COLOR"));
     const dumb_terminal = terminal_env.dumbTerminalValue(rawEnvValue(raw_env, "TERM"));
-    return topLevelHelpStyleForValues(terminal_env.stdoutIsTerminal(), no_color, dumb_terminal);
+    return topLevelHelpStyleForValues(true, no_color, dumb_terminal);
 }
 
 fn topLevelHelpStyleForValues(is_terminal: bool, no_color: bool, dumb_terminal: bool) command_specs.HelpStyle {
@@ -6497,9 +6625,14 @@ fn cliArgsFromRaw(raw_args: []const [*:0]const u8, stack_buf: [][:0]const u8) ![
     return if (args.len > 0) args[1..] else args[0..0];
 }
 
-fn isTopLevelHelp(args: []const [:0]const u8) bool {
-    if (args.len == 0) return false;
-    return command_specs.matchesTopLevel(builtin_commands.top_level_registry, args[0], .help);
+fn isTopLevelHelpRaw(raw_args: []const [*:0]const u8) bool {
+    if (raw_args.len < 2) return false;
+    return command_specs.matchesTopLevel(builtin_commands.top_level_registry, std.mem.sliceTo(raw_args[1], 0), .help);
+}
+
+fn isTopLevelVersionRaw(raw_args: []const [*:0]const u8) bool {
+    if (raw_args.len != 2) return false;
+    return cli_surface.isVersionFlag(std.mem.sliceTo(raw_args[1], 0));
 }
 
 fn processAllocator() Allocator {
@@ -6559,11 +6692,27 @@ fn needsFullEntryConfig(args: []const [:0]const u8) bool {
 }
 
 fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
+    return needsEarlyThreadedIoFor(args, builtin.target.os.tag, .local, null);
+}
+
+fn needsEarlyThreadedIoFor(
+    args: []const [:0]const u8,
+    os_tag: std.Target.Os.Tag,
+    auth_mode: credentials.AuthMode,
+    raw_env: ?RawEnviron,
+) bool {
     if (cli_surface.plainCommandHelp(builtin_commands.top_level_registry, args) != null) return false;
     if (needsFullEntryConfig(args)) return true;
     const effective_args = cli_surface.argsAfterGlobalLaunchArgs(args);
     if (effective_args.len == 0) return false;
     const command = effective_args[0];
+    if (std.mem.eql(u8, command, "status")) {
+        // Only macOS reads a stored credential from Keychain out of process;
+        // other targets and disabled or host-managed modes only read local files.
+        if (os_tag != .macos or auth_mode == .host_managed) return false;
+        const disable = if (raw_env) |env| rawEnvValue(env, "FX_DISABLE_KEYCHAIN") else null;
+        return native_keychain.mayUseKeychainFor(os_tag, disable);
+    }
     if (std.mem.eql(u8, command, "mcp")) {
         if (effective_args.len < 2) return false;
         // `add` connects to a new HTTP server to sign in when it needs a login.
@@ -6592,7 +6741,6 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "upgrade") or
         std.mem.eql(u8, command, "update") or
         // Resolve a stored credential, which reads the platform key store out of process.
-        std.mem.eql(u8, command, "status") or
         std.mem.eql(u8, command, "doctor") or
         std.mem.eql(u8, command, "models") or
         std.mem.eql(u8, command, "credits") or
@@ -6645,8 +6793,20 @@ test "credential-reading commands use early threaded io without full entry confi
     for ([_][:0]const u8{ "status", "doctor", "models", "credits" }) |command| {
         const args = &.{command};
         try std.testing.expect(!needsFullEntryConfig(args));
-        try std.testing.expect(needsEarlyThreadedIo(args));
+        try std.testing.expectEqual(
+            !std.mem.eql(u8, command, "status") or builtin.target.os.tag == .macos,
+            needsEarlyThreadedIo(args),
+        );
     }
+    const status_args = &.{@as([:0]const u8, "status")};
+    const disabled_one = [_:null]?[*:0]const u8{"FX_DISABLE_KEYCHAIN=1"};
+    const disabled_true = [_:null]?[*:0]const u8{"FX_DISABLE_KEYCHAIN=true"};
+    const empty_env = [_:null]?[*:0]const u8{};
+    try std.testing.expect(needsEarlyThreadedIoFor(status_args, .macos, .local, &empty_env));
+    try std.testing.expect(!needsEarlyThreadedIoFor(status_args, .macos, .local, &disabled_one));
+    try std.testing.expect(!needsEarlyThreadedIoFor(status_args, .macos, .local, &disabled_true));
+    try std.testing.expect(!needsEarlyThreadedIoFor(status_args, .macos, .host_managed, &empty_env));
+    try std.testing.expect(!needsEarlyThreadedIoFor(status_args, .linux, .local, &empty_env));
 }
 
 test "MCP credential commands use early threaded io" {
@@ -6669,21 +6829,27 @@ test "MCP credential commands use early threaded io" {
 }
 
 test "early threaded io is resolved after global launch args" {
-    try std.testing.expect(needsEarlyThreadedIo(&.{
+    const empty_env = [_:null]?[*:0]const u8{};
+    try std.testing.expect(needsEarlyThreadedIoFor(&.{
         @as([:0]const u8, "--add-dir"),
         @as([:0]const u8, "/tmp/shared"),
         @as([:0]const u8, "status"),
-    }));
+    }, .macos, .local, &empty_env));
+    try std.testing.expect(!needsEarlyThreadedIoFor(&.{
+        @as([:0]const u8, "--add-dir"),
+        @as([:0]const u8, "/tmp/shared"),
+        @as([:0]const u8, "status"),
+    }, .linux, .local, &empty_env));
     try std.testing.expect(needsEarlyThreadedIo(&.{
         @as([:0]const u8, "--no-additional-dirs"),
         @as([:0]const u8, "login"),
     }));
-    try std.testing.expect(needsEarlyThreadedIo(&.{
+    try std.testing.expect(needsEarlyThreadedIoFor(&.{
         @as([:0]const u8, "--model"),
         @as([:0]const u8, "provider/model"),
         @as([:0]const u8, "--fast"),
         @as([:0]const u8, "status"),
-    }));
+    }, .macos, .local, &empty_env));
     try std.testing.expect(needsEarlyThreadedIo(&.{
         @as([:0]const u8, "--provider"),
         @as([:0]const u8, "grok"),
