@@ -176,7 +176,7 @@ fn computeElfImageRange() ?ImageRange {
         const phdr_addr = getauxval(std.elf.AT.PHDR);
         const phentsize = getauxval(std.elf.AT.PHENT);
         const phnum = getauxval(std.elf.AT.PHNUM);
-        if (phdr_addr == 0 or phentsize < @sizeOf(std.elf.ElfN.Phdr) or phnum == 0) return null;
+        if (phdr_addr == 0) return null;
         return computeElfImageRangeFromPhdrs(@ptrFromInt(phdr_addr), phdr_addr, phentsize, phnum, null);
     } else {
         const Ehdr = struct {
@@ -202,38 +202,24 @@ fn computeElfImageRangeFromPhdrs(
 ) ?ImageRange {
     if (phentsize < @sizeOf(std.elf.ElfN.Phdr) or phnum == 0) return null;
     const table_bytes = std.math.mul(usize, phnum, phentsize) catch return null;
-    const phdr_end = std.math.add(usize, phdr_addr, table_bytes) catch return null;
+    _ = std.math.add(usize, phdr_addr, table_bytes) catch return null;
 
     var pt_phdr_vaddr: ?std.elf.ElfN.Addr = null;
     var base_vaddr: ?std.elf.ElfN.Addr = null;
-    var phdr_in_unrelocated_load = false;
     for (0..phnum) |i| {
         const entry_off = i * phentsize;
         const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, phdr_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
         if (phdr.type == .PHDR and pt_phdr_vaddr == null) {
             pt_phdr_vaddr = phdr.vaddr;
-        } else if (phdr.type == .LOAD) {
-            if (phdr.offset == 0 and base_vaddr == null) {
-                base_vaddr = phdr.vaddr;
-            }
-            if (!phdr_in_unrelocated_load) {
-                if (std.math.cast(usize, phdr.vaddr)) |seg_start| {
-                    if (std.math.cast(usize, phdr.memsz)) |seg_memsz| {
-                        if (phdr_addr >= seg_start and phdr_end - seg_start <= seg_memsz) {
-                            phdr_in_unrelocated_load = true;
-                        }
-                    }
-                }
-            }
+        } else if (phdr.type == .LOAD and phdr.offset == 0 and base_vaddr == null) {
+            base_vaddr = phdr.vaddr;
         }
     }
     const load_vaddr = base_vaddr orelse return null;
     const base = known_base orelse blk: {
-        const load_bias: usize = if (pt_phdr_vaddr) |vaddr| bias: {
-            const pt_vaddr = std.math.cast(usize, vaddr) orelse return null;
-            if (phdr_addr < pt_vaddr) return null;
-            break :bias phdr_addr - pt_vaddr;
-        } else if (phdr_in_unrelocated_load) 0 else return null;
+        // AT_PHDR alone cannot distinguish a fixed image from a relocated one.
+        const phdr_vaddr = std.math.cast(usize, pt_phdr_vaddr orelse return null) orelse return null;
+        const load_bias = std.math.sub(usize, phdr_addr, phdr_vaddr) catch return null;
         const load_vaddr_usize = std.math.cast(usize, load_vaddr) orelse return null;
         break :blk std.math.add(usize, load_bias, load_vaddr_usize) catch return null;
     };
@@ -1261,6 +1247,8 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
         try std.testing.expectEqual(@as(?usize, fn_offset), pcOffsetFromBase(@intFromPtr(&handle), imageRange()));
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, imageRange()));
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + 0x4000_0000, imageRange()));
+    } else if (comptime builtin.target.os.tag == .linux and builtin.output_mode == .Exe) {
+        return error.ExecutableImageRangeMissing;
     }
 }
 
@@ -1281,6 +1269,20 @@ fn testPhdr(
         .memsz = memsz,
         .@"align" = 0x1000,
     };
+}
+
+test "crash panic rejects a relocated ELF image with overlapping addresses and no PT_PHDR" {
+    const Phdr = std.elf.ElfN.Phdr;
+    const link_base = 0x40_0000;
+    const load_bias = 0x2000;
+    const headers = [_]Phdr{
+        testPhdr(.LOAD, .{ .R = true, .X = true }, 0, link_base, 0x8000),
+    };
+    const phdr_addr = link_base + load_bias + @sizeOf(std.elf.ElfN.Ehdr);
+    try std.testing.expectEqual(
+        @as(?ImageRange, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&headers), phdr_addr, @sizeOf(Phdr), headers.len, null),
+    );
 }
 
 test "crash panic computeElfImageRangeFromPhdrs computes base and extent for relocated and fixed images" {
@@ -1325,30 +1327,21 @@ test "crash panic computeElfImageRangeFromPhdrs computes base and extent for rel
         computeElfImageRangeFromPhdrs(@ptrCast(&fixed_with_phdr), 0x100_0040, stride, fixed_with_phdr.len, null),
     );
 
-    // 4. Fixed non-PIE image without PT_PHDR, where AT_PHDR sits inside an un-relocated LOAD.
-    const fixed_no_phdr = [_]Phdr{
+    // Non-Linux ELF keeps the linker-provided base even without PT_PHDR.
+    const no_phdr = [_]Phdr{
         testPhdr(.LOAD, r_flags, 0, 0x40_0000, 0x1000),
         testPhdr(.LOAD, rx_flags, 0x1000, 0x40_1000, 0x6000),
     };
     try std.testing.expectEqual(
         @as(?ImageRange, .{ .base = 0x40_0000, .extent = 0x7000 }),
-        computeElfImageRangeFromPhdrs(@ptrCast(&fixed_no_phdr), 0x40_0040, stride, fixed_no_phdr.len, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&no_phdr), 0x40_0040, stride, no_phdr.len, 0x40_0000),
     );
-
-    // 5. Relocated image without PT_PHDR: AT_PHDR falls outside un-relocated LOADs, so reject instead of miscomputing base.
     try std.testing.expectEqual(
         @as(?ImageRange, null),
-        computeElfImageRangeFromPhdrs(@ptrCast(&fixed_no_phdr), 0x5555_5555_0040, stride, fixed_no_phdr.len, null),
-    );
-    const pie_no_phdr = [_]Phdr{
-        testPhdr(.LOAD, rx_flags, 0, 0, 0x5000),
-    };
-    try std.testing.expectEqual(
-        @as(?ImageRange, null),
-        computeElfImageRangeFromPhdrs(@ptrCast(&pie_no_phdr), 0x5555_5555_0040, stride, pie_no_phdr.len, null),
+        computeElfImageRangeFromPhdrs(@ptrCast(&no_phdr), 0x40_0040, stride, no_phdr.len, null),
     );
 
-    // 6. Larger entry stride (phentsize > @sizeOf(Phdr)) and multiple executable LOAD segments.
+    // Larger entry stride and multiple executable LOAD segments.
     const padded_stride = stride + 8;
     var padded_buf: [3 * padded_stride]u8 = @splat(0);
     const padded_entries = [_]Phdr{
