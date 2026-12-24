@@ -9416,12 +9416,14 @@ test "native clear probe waits for an open reply after a stop only as long as th
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
 
-    const Case = struct { rtt_ms: ?i64, waits_ms: i64 };
+    const Case = struct { rtt_ms: ?i64, read: []const u8 = "", waits_ms: i64 };
     for ([_]Case{
         .{ .rtt_ms = 2, .waits_ms = 50 },
         .{ .rtt_ms = 60, .waits_ms = 120 },
         .{ .rtt_ms = 5_000, .waits_ms = cursor_probe.native_clear_idle_timeout_ms },
         .{ .rtt_ms = null, .waits_ms = cursor_probe.native_clear_idle_timeout_ms },
+        // The held half of a reply must not take the next typed key.
+        .{ .rtt_ms = 2, .read = "\x1b[19;", .waits_ms = 2_500 },
     }) |case| {
         var app = nativeClearProbeExitTestApp(alloc, written_file);
         defer app.deinit();
@@ -9434,6 +9436,7 @@ test "native clear probe waits for an open reply after a stop only as long as th
         try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 
         app.terminal_input_runtime.native_clear_probe.last_rtt_ms = case.rtt_ms;
+        for (case.read) |byte| try app.handleAfterLaunchCursorByte(byte);
         app.suspendNativeClearProbeForJobControl();
         const resumed_ms = io_mod.milliTimestamp();
         app.resumeNativeClearProbeAfterJobControl();
@@ -9441,6 +9444,12 @@ test "native clear probe waits for an open reply after a stop only as long as th
         try std.testing.expect(app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
         try std.testing.expect(probe.deadline_ms >= resumed_ms + case.waits_ms);
         try std.testing.expect(probe.deadline_ms <= io_mod.milliTimestamp() + case.waits_ms);
+
+        if (case.read.len > 0) {
+            try app.handleAfterLaunchCursorByte('z');
+            try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+            continue;
+        }
 
         // The shell took the reply during the stop, so the wait just ends.
         probe.deadline_ms = io_mod.milliTimestamp() - 1;
@@ -9453,38 +9462,6 @@ test "native clear probe waits for an open reply after a stop only as long as th
         for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
         try std.testing.expect(app.shell.terminal_reset_pending);
     }
-}
-
-test "native clear probe keeps the key typed after a stop that split a reply" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var written_file = try tmp.dir.createFile(io, "written-stop-split-reply", .{ .truncate = true, .read = true });
-    defer written_file.close(io);
-
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-
-    var app = nativeClearProbeExitTestApp(alloc, written_file);
-    defer app.deinit();
-    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
-    try app.shell.initBacking(alloc);
-    app.shell.has_committed_frame = true;
-    app.shell.footer_viewport.has_frame = true;
-    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
-    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 2;
-    app.maybeProbeNativeClearBeforeFrame(false, false, true);
-    for ("\x1b[19;") |byte| try app.handleAfterLaunchCursorByte(byte);
-
-    app.suspendNativeClearProbeForJobControl();
-    app.resumeNativeClearProbeAfterJobControl();
-    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
-    try std.testing.expect(probe.deadline_ms > io_mod.milliTimestamp() + cursor_probe.native_clear_idle_timeout_ms);
-    try app.handleAfterLaunchCursorByte('z');
-    try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
