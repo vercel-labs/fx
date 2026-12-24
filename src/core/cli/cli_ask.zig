@@ -5030,14 +5030,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawRestartNotice(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
-                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                if (text.len > 0 and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
             .quiet => {
-                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                if (text.len > 0 and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .terminal, .terminal_no_color => try ctx.presenter.?.pushRestartNotice(text),
+            .terminal, .terminal_no_color => if (text.len > 0) try ctx.presenter.?.pushRestartNotice(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
             .raw, .json, .stream_events => try pushRawAssistantText(ctx, text),
@@ -16851,4 +16851,23 @@ test "AskContext defaults recovery_retry_budget_ms and runAskChild forwards it" 
     try std.testing.expect(turn.failure_diagnostic != null);
     try std.testing.expect(!ctx.retry_budget_exhausted);
     try std.testing.expect(!ctx.failed);
+}
+
+test "streaming repetition breaker: empty assistant_restarted clears json preview without stray stderr newline" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    try ctx.writeStderr("open");
+    try pushText(&ctx, .assistant_started);
+    try pushText(&ctx, .{ .assistant_source = "DISCARD_ME" });
+    try pushText(&ctx, .{ .assistant_restarted = "" });
+    try pushText(&ctx, .assistant_started);
+    try std.testing.expectEqualStrings("", ctx.assistant_output.items);
+    try std.testing.expect(!ctx.has_model_output);
+    try std.testing.expectEqualStrings("open", stderr_capture.bytes.items);
 }

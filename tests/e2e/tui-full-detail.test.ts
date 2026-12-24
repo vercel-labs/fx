@@ -474,7 +474,7 @@ describe("Ctrl+O full detail", () => {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Wait, then stop");
       await session.waitForText("Gateway error · in", TIMEOUT);
-      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.sendKeys("Escape");
       await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       // The person stopped a wait for the gateway, not fx's work, so the
@@ -575,7 +575,7 @@ describe("Ctrl+O full detail", () => {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Wait, then stop");
       await session.waitForPane((pane) => /· in \d+/.test(pane), TIMEOUT);
-      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.sendKeys("Escape");
       await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");

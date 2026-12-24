@@ -6676,7 +6676,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         /⚠ Gateway error · in \ds \(try 4\)/,
         TIMEOUT,
       );
-      await session!.sendInterruptEscapePair(TIMEOUT);
+      await session!.sendKeys("Escape");
       await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
@@ -16959,5 +16959,393 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       }
     },
     TIMEOUT * 4,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("TUI streaming repetition recovery", () => {
+  test(
+    "a single Escape cancels a repeating-reply retry wait immediately",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeatingResponse = (attempt: number): Response => {
+        const unit = `TUI_REP_ESC_${attempt}_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH`;
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_${attempt}`, delta: unit.repeat(2) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_${attempt}` })}\n\n`));
+          },
+          pull(controller) {
+            if (cancelled || sent >= 8_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-rep-esc-wait-",
+        [
+          // Three repeats reach the 4s backoff slot (try 4) so Escape lands cleanly during the wait.
+          () => makeRepeatingResponse(1),
+          () => makeRepeatingResponse(2),
+          () => makeRepeatingResponse(3),
+          (body) => {
+            if (body.includes("Follow up after cancel.")) {
+              return fakeGatewayFinalText("FOLLOW_UP_AFTER_ESC_OK");
+            }
+            return fakeGatewayFinalText("SHOULD_NOT_SEND_AFTER_ESC");
+          },
+        ],
+        { width: 100 },
+      );
+
+      await session!.sendText("Start a repeating reply.");
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 4\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+
+      // One Escape stops the timed retry countdown without needing a second press.
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) =>
+          pane.includes("Cancelled") &&
+          !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+      const paneAfterEsc = await session!.capturePane();
+      expect(paneAfterEsc).not.toContain("SHOULD_NOT_SEND_AFTER_ESC");
+      expect(paneAfterEsc).not.toContain("TUI_REP_ESC_3_");
+
+      await session!.sendText("Follow up after cancel.");
+      const paneAfterFollowUp = await session!.waitForReplyAndTurnEnd("FOLLOW_UP_AFTER_ESC_OK", TIMEOUT);
+      expect(paneAfterFollowUp).not.toContain("SHOULD_NOT_SEND_AFTER_ESC");
+      expect(queuedGateway.requests).toHaveLength(4);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "pressing Escape twice quickly during a retry wait stops the turn and keeps the composer draft",
+    async () => {
+      const draft = "KEEP_MY_RETRY_DRAFT";
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-retry-double-esc-draft-",
+        [
+          () => retryAfterUnavailable(15),
+          fakeGatewayFinalText("SHOULD_NOT_SEND_AFTER_DOUBLE_ESC"),
+        ],
+        { width: 100 },
+      );
+
+      await session!.sendText("Trigger a retry wait.");
+      await session!.waitForText(/Gateway error · in \d+s \(try 2\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+
+      await session!.sendLiteralText(draft);
+      await session!.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes(draft) ?? false,
+        TIMEOUT,
+      );
+
+      // Press Escape twice quickly: the first cancels the retry wait, and the
+      // second must not clear the unsent draft.
+      session!.sendKeysImmediate(["Escape", "Escape"]);
+      let settledSince: number | null = null;
+      const paneAfter = await session!.waitForPane((pane) => {
+        const ok =
+          pane.includes("Cancelled") &&
+          !pane.includes("Cancelling") &&
+          !pane.includes("Gateway error · in") &&
+          (lastComposerLine(pane)?.includes(draft) ?? false);
+        if (!ok) {
+          settledSince = null;
+          return false;
+        }
+        settledSince ??= Date.now();
+        return Date.now() - settledSince >= 300;
+      }, TIMEOUT);
+      expect(lastComposerLine(paneAfter)).toContain(draft);
+      expect(paneAfter).not.toContain("SHOULD_NOT_SEND_AFTER_DOUBLE_ESC");
+      expect(queuedGateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "requested file with 20 KB of zeros finishes in the terminal on the third try",
+    async () => {
+      const encoder = new TextEncoder();
+      const content = "0".repeat(20 * 1024);
+      const args = { path: "zeros-20k.txt", content };
+      const serialized = JSON.stringify(args);
+      const chunkSize = 512;
+      const makeWriteResponse = (attempt: number): Response => {
+        let offset = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-input-start", id: `w_tui_z_${attempt}`, toolName: "write_file" })}\n\n`),
+            );
+          },
+          pull(controller) {
+            if (cancelled) return;
+            if (offset < serialized.length) {
+              const slice = serialized.slice(offset, offset + chunkSize);
+              offset += chunkSize;
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ type: "tool-input-delta", id: `w_tui_z_${attempt}`, delta: slice })}\n\n`),
+              );
+              return;
+            }
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-input-end", id: `w_tui_z_${attempt}` })}\n\n`),
+            );
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "tool-call", toolCallId: `w_tui_z_${attempt}`, toolName: "write_file", input: args })}\n\n`),
+            );
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } })}\n\n`),
+            );
+            try {
+              controller.close();
+            } catch {}
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-zeros-20k-",
+        [
+          () => makeWriteResponse(1),
+          () => makeWriteResponse(2),
+          () => makeWriteResponse(3),
+          () => fakeGatewayFinalText("TUI_ZEROS_20K_WRITTEN"),
+        ],
+        { width: 100, cmd: `${shellQuote(FX_BIN)} --yolo`, traceScopes: "gateway,stream" },
+      );
+
+      await session!.sendText("Create zeros-20k.txt with 20 KB of zeros.");
+      await session!.waitForReplyAndTurnEnd("TUI_ZEROS_20K_WRITTEN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(4);
+      const targetPath = join(root!, "workspace", "zeros-20k.txt");
+      expect(existsSync(targetPath)).toBe(true);
+      expect(readFileSync(targetPath, "utf8")).toBe(content);
+      const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+        (m) => Number(m[1]),
+      );
+      expect(limits).toEqual([8192, 8192]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "identical endless repeating replies cut every third try at 64 KiB and Escape stops the wait",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeEndlessZeros = (attempt: number): Response => {
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_endless_${attempt}`, delta: "0".repeat(256) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_endless_${attempt}` })}\n\n`));
+          },
+          pull(controller) {
+            if (cancelled || sent >= 2_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-endless-64k-cadence-",
+        [
+          () => makeEndlessZeros(1),
+          () => makeEndlessZeros(2),
+          () => makeEndlessZeros(3),
+          () => makeEndlessZeros(4),
+          () => makeEndlessZeros(5),
+          () => makeEndlessZeros(6),
+          () => fakeGatewayFinalText("SHOULD_NOT_SEND_7"),
+        ],
+        { width: 100, traceScopes: "gateway,stream" },
+      );
+
+      await session!.sendText("Keep printing zeros.");
+      // After 6 identical cuts (backoff ~1+2+4+8+16 = 31s), wait for try 7 (30s slot) and cancel with one Esc.
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 7\)/, TIMEOUT * 3);
+      expect(queuedGateway.requests).toHaveLength(6);
+
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) => pane.includes("Cancelled") && !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(6);
+      const limits = [...readFileSync(tracePath, "utf8").matchAll(/event=repetition_cut [^\n]*limit_bytes=(\d+)/g)].map(
+        (m) => Number(m[1]),
+      );
+      expect(limits).toEqual([8192, 8192, 65536, 8192, 8192, 65536]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "Escape during repetition retry wait drops discarded provider search from live and resumed history",
+    async () => {
+      const encoder = new TextEncoder();
+      const makeRepeating = (attempt: number, withExa: boolean): Response => {
+        const unit = `TUI_REP_EXA_${attempt}_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH`;
+        const frame = encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_ex_${attempt}`, delta: unit.repeat(2) })}\n\n`);
+        let sent = 0;
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-start", id: `t_ex_${attempt}` })}\n\n`));
+            if (withExa) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: `t_ex_${attempt}`, delta: "PREFIX_DISCARDED_ESC_P1 " })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-input-start", id: "exa_discard_esc_1", toolName: "exa_search", providerExecuted: true })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-call", toolCallId: "exa_discard_esc_1", toolName: "exa_search", input: { query: "discarded esc query" }, providerExecuted: true })}\n\n`));
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "tool-result", toolCallId: "exa_discard_esc_1", toolName: "exa_search", result: { content: "RESULT_DISCARDED_ESC_E1" }, providerExecuted: true })}\n\n`));
+            }
+          },
+          pull(controller) {
+            if (cancelled || sent >= 8_000) {
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            sent += 1;
+            controller.enqueue(frame);
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      };
+
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-rep-exa-esc-",
+        [
+          () => makeRepeating(1, true),
+          () => makeRepeating(2, false),
+          () => makeRepeating(3, false),
+          (body) => {
+            if (body.includes("Live follow up after Esc.")) return fakeGatewayFinalText("LIVE_FOLLOW_UP_CLEAN");
+            return fakeGatewayFinalText("UNEXPECTED_LIVE_REQUEST");
+          },
+          (body) => {
+            if (body.includes("Resumed follow up after Esc.")) return fakeGatewayFinalText("RESUMED_FOLLOW_UP_CLEAN");
+            return fakeGatewayFinalText("UNEXPECTED_RESUMED_REQUEST");
+          },
+        ],
+        { width: 100 },
+      );
+
+      const home = join(root!, "home");
+      const workspace = realpathSync(join(root!, "workspace"));
+      await session!.sendText("Search and repeat.");
+      await session!.waitForText(/The model repeated itself · in \d+s \(try 4\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+
+      await session!.sendKeys("Escape");
+      await session!.waitForPane(
+        (pane) => pane.includes("Cancelled") && !pane.includes("The model repeated itself · in"),
+        TIMEOUT,
+      );
+      await session!.waitForStableComposer(TIMEOUT);
+
+      await session!.sendText("Live follow up after Esc.");
+      await session!.waitForReplyAndTurnEnd("LIVE_FOLLOW_UP_CLEAN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(4);
+      const liveBody = queuedGateway.requests[3]!.body;
+      expect(liveBody).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(liveBody).not.toContain("RESULT_DISCARDED_ESC_E1");
+      expect(liveBody).not.toContain("exa_discard_esc_1");
+
+      await session!.kill();
+      const resumedStderr = join(root!, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        stderrPath: resumedStderr,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: MODEL,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      const resumedPane = await session.capturePane();
+      expect(resumedPane).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(resumedPane).not.toContain("RESULT_DISCARDED_ESC_E1");
+
+      await session.sendText("Resumed follow up after Esc.");
+      await session.waitForReplyAndTurnEnd("RESUMED_FOLLOW_UP_CLEAN", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(5);
+      const resumedBody = queuedGateway.requests[4]!.body;
+      expect(resumedBody).not.toContain("PREFIX_DISCARDED_ESC_P1");
+      expect(resumedBody).not.toContain("RESULT_DISCARDED_ESC_E1");
+      expect(resumedBody).not.toContain("exa_discard_esc_1");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
   );
 });

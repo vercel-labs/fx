@@ -265,6 +265,64 @@ const output_limit_continue_text =
     "Its text is above. Continue exactly where it stopped, without repeating it. If you planned to use tools, call them now, one small step at a time.";
 const output_limit_act_now =
     "Think less and take one small step now: one or two tool calls, or a short answer.";
+// Status labels and ephemeral retry guidance when a gateway stream is cut for
+// repetition or aggregate size (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+const repetition_cause_text = "The model repeated itself";
+const stream_too_large_cause_text = "Reply exceeded 64 MiB";
+const repetition_retry_guidance =
+    "Last reply repeated and was discarded. If long repeated text was asked for, make it with a small command, or in pieces under 8 KiB. " ++ output_limit_smaller_steps;
+const stream_too_large_retry_guidance =
+    "Last reply exceeded the 64 MiB stream limit and was discarded. " ++ output_limit_smaller_steps;
+
+/// Ephemeral per-step repetition-breaker state (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+/// Kept out of `within_turn_suffix` so retries never stack duplicate guidance or
+/// bloat saved sessions. After two consecutive 8 KiB cuts with identical bytes,
+/// the next attempt uses a 64 KiB repeat limit; if cut again, it resets to 8 KiB.
+const RepetitionRetryState = struct {
+    guidance: ?[]const u8 = null,
+    last_fingerprint: ?[32]u8 = null,
+    same_streak: u8 = 0,
+    relaxed: bool = false,
+
+    fn reset(self: *RepetitionRetryState) void {
+        self.* = .{};
+    }
+
+    noinline fn onError(self: *RepetitionRetryState, err: anyerror, fingerprint: ?[32]u8, steered: bool) void {
+        if (steered) {
+            self.reset();
+            return;
+        }
+        if (err == error.GatewayStreamRepetition) {
+            self.guidance = repetition_retry_guidance;
+            if (self.relaxed) {
+                self.last_fingerprint = null;
+                self.same_streak = 0;
+                self.relaxed = false;
+            } else if (fingerprint) |fp| {
+                if (self.last_fingerprint) |prev| {
+                    if (std.mem.eql(u8, &prev, &fp)) {
+                        self.same_streak +|= 1;
+                    } else {
+                        self.last_fingerprint = fp;
+                        self.same_streak = 1;
+                    }
+                } else {
+                    self.last_fingerprint = fp;
+                    self.same_streak = 1;
+                }
+                if (self.same_streak >= 2) self.relaxed = true;
+            } else {
+                self.last_fingerprint = null;
+                self.same_streak = 0;
+            }
+        } else if (err == error.GatewayStreamTooLarge) {
+            self.* = .{ .guidance = stream_too_large_retry_guidance };
+        } else {
+            self.reset();
+        }
+    }
+};
 
 /// The output limit a step's request asks for: fx's raised limit after a cut
 /// reply, or the model's own.
@@ -3313,6 +3371,8 @@ fn normalize_terminal_request_tool_calls(
     attempt_eligible: bool,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
+    // libfx's kernel never registers `.terminal` tools (`allowsNativeTools()` is false).
+    if (comptime build_options.libfx_kernel) return source;
     if (!attempt_eligible) return source;
 
     var normalized: ?[]ToolCall = null;
@@ -3389,6 +3449,8 @@ fn normalize_subagent_request_tool_calls(
     attempt_eligible: bool,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
+    // libfx's kernel never registers `.subagent` tools (`allowsNativeTools()` is false).
+    if (comptime build_options.libfx_kernel) return source;
     if (!attempt_eligible) return source;
 
     var normalized: ?[]ToolCall = null;
@@ -6853,6 +6915,8 @@ noinline fn effectiveRecoveryToolEvidence(
     completion: ?types.ModelCompletion,
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
 ) resend_strategy.ToolEvidence {
+    // Never let a newer attempt's local observation erase an unresolved uncertain call (RULES.md R3.3).
+    if (preserved == .uncertain) return .uncertain;
     const observed = recoveryToolEvidence(completion, stream_ctx);
     return if (observed == .none) preserved else observed;
 }
@@ -6873,6 +6937,9 @@ fn settledAttemptToolEvidence(
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
 ) resend_strategy.ToolEvidence {
     const evidence = effectiveRecoveryToolEvidence(preserved, completion, stream_ctx);
+    // Once a prior attempt left an unresolved uncertain call, a later read-only
+    // provider call cannot downgrade it to `.repeatable` (RULES.md R3.3).
+    if (preserved == .uncertain) return .uncertain;
     if (disposition != .interrupted and disposition != .provider_failure) return evidence;
     if (evidence != .uncertain) return evidence;
     const calls: []const types.ToolCall = if (completion) |value| value.tool_calls else &.{};
@@ -7176,6 +7243,30 @@ fn saveRunningCalls(
     });
 }
 
+/// Marks earlier `tool_running` and `assistant_running` entries of the open v2
+/// turn as discarded before retrying a stream-guard abort, so cancellation,
+/// crashes, or reused call IDs never resurrect a dropped attempt's searches.
+noinline fn discardRunningCalls(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+) !void {
+    // libfx hosts (`fx-core.wasm`, `fx-term.wasm`, Node addon) never enable `session_log_turns`.
+    if (comptime build_options.libfx) return;
+    if (deps.append_turn_piece == null or !deps.session_log_turns) return;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer mem_utils.deinit_arena(scratch);
+    const arena = scratch.allocator();
+    const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
+    try appendTurnPiece(deps, finalization, .{
+        .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .execution = try finalization.persistedExecution(arena, execution),
+        .saved_execution = finalization.savedExecution(execution),
+        .discard_running = true,
+    });
+}
+
 /// Streams one main-model completion, then has the host confirm it still
 /// owns the session, so no tool call runs in a session another process
 /// took over. A lost writer fails like the stream itself, through the same
@@ -7184,6 +7275,8 @@ fn saveRunningCalls(
 /// one (`tests/tla/cache_warming/CacheWarming.tla` NoPingWhileSending), and
 /// the usage of its pings is saved with the session's.
 fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
+    // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return;
     const warmer = deps.cache_warmer orelse return;
     warmer.disarm("request");
     const usage = warmer.takeUsage() orelse return;
@@ -7216,6 +7309,8 @@ const CacheWarmingRequest = struct {
 
 /// A main request completed: keep its cache entry warm until the next one.
 fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) void {
+    // libfx's kernel leaves `cache_warmer` null (`acpCacheWarmer` in `src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return;
     const warmer = deps.cache_warmer orelse return;
     if (cache_warming.skipReason(request.candidate)) |reason| {
         if (reason != .not_claude) debug_trace.logf("cache_warming", "event=skipped reason={s} model={s}", .{ @tagName(reason), request.candidate.model });
@@ -9957,6 +10052,7 @@ fn onRequiredVisionStreamToolStart(
 
 const ProviderEventContext = struct {
     saved_search_text_len: usize = 0,
+    saved_running_search: bool = false,
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
     messages: []const ChatMessage,
@@ -9991,15 +10087,18 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     };
     // A crash can precede the reply's finish. The running record is only
     // a fallback: the finished step supersedes it by call ID (D28).
-    if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
-        var saved = call;
-        saved.provider_result = prepared.model_output;
-        const text = stream.raw_text.items;
-        const prefix = if (text.len > ctx.saved_search_text_len) text else null;
-        if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
-            ctx.saved_search_text_len = text.len;
-        } else |err| {
-            debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+    if (comptime !build_options.libfx) {
+        if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
+            var saved = call;
+            saved.provider_result = prepared.model_output;
+            const text = stream.raw_text.items;
+            const prefix = if (text.len > ctx.saved_search_text_len) text else null;
+            if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
+                ctx.saved_search_text_len = text.len;
+                ctx.saved_running_search = true;
+            } else |err| {
+                debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+            }
         }
     }
     // With no input-start event, finishExecutedCall opens the row itself.
@@ -10031,7 +10130,16 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .content_delta => {},
         .reasoning_delta, .reasoning_started => ctx.stream.own_reply.partEnded(),
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
-            if (ctx.stream.own_reply.cut) return;
+            if (ctx.stream.own_reply.cut) {
+                // Keep `.uncertain` provider-tool evidence even after hiding an
+                // imitated suffix so a later stream cut cannot re-run it (`RULES.md` R3.3).
+                switch (event) {
+                    .tool_started => |tool| if (tool.provider_executed) runtime_assistant_stream.noteProviderToolStart(ctx.stream, tool.name),
+                    .provider_tool_result => |call| runtime_assistant_stream.noteProviderToolStart(ctx.stream, call.name),
+                    else => {},
+                }
+                return;
+            }
             runtime_assistant_stream.onStreamToolEvent(ctx.stream);
         },
     }
@@ -10041,13 +10149,20 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
         .tool_started => |tool| {
+            if (tool.provider_executed) {
+                runtime_assistant_stream.noteProviderToolStart(ctx.stream, tool.name);
+                if (tool.id.len == 0) return;
+            }
             if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
             if (ctx.required_vision)
                 onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
             else
                 runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json);
         },
-        .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
+        .provider_tool_result => |call| {
+            runtime_assistant_stream.noteProviderToolStart(ctx.stream, call.name);
+            finishStreamedProviderCall(ctx, call);
+        },
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
 }
@@ -14463,6 +14578,11 @@ fn processQueuedPromptLoop(
         var image_refusal_resent_routes: std.ArrayList([]const u8) = .empty;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
+        var repetition_retry: RepetitionRetryState = .{};
+        // Whether any attempt in this step saved a streamed provider search as
+        // `tool_running`, so a stream-guard discard clears it even across retries.
+        var step_saved_running_search = false;
+        if (comptime build_options.libfx) _ = &step_saved_running_search;
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
@@ -14702,6 +14822,12 @@ fn processQueuedPromptLoop(
                 &gateway_messages,
                 recovery_strategy,
             );
+            if (repetition_retry.guidance) |guidance| {
+                try gateway_messages.append(overlay_arena, .{
+                    .role = .user,
+                    .content = guidance,
+                });
+            }
             for (gateway_messages.items, 0..) |*message, index| message.request_source = @intCast(index);
             const recovery_source_messages = gateway_messages.items;
             // One image decision per request, read from one capability
@@ -15528,6 +15654,7 @@ fn processQueuedPromptLoop(
                 .admission = .{ .context = &provider_admission, .admit_fn = ProviderAdmission.admit },
                 .cancel_flag = config.cancel_flag,
                 .provider_attempt_owner = .agent,
+                .relaxed_repetition_limit = repetition_retry.relaxed,
             };
             send: while (true) {
                 request_recovery.beginSend();
@@ -15545,7 +15672,10 @@ fn processQueuedPromptLoop(
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                 request_recovery.endSend();
-                runtime_assistant_stream.finishStreamContent(&stream_ctx);
+                // Skip flushing bytes held by `own_reply` when discarding the
+                // attempt for repetition or aggregate size (`discardRepetitiveAttempt`).
+                const is_stream_guard_err = if (streamed) |_| false else |err| err == error.GatewayStreamRepetition or err == error.GatewayStreamTooLarge;
+                if (!is_stream_guard_err) runtime_assistant_stream.finishStreamContent(&stream_ctx);
                 stream_result = streamed catch |err| {
                     runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
                         debug_trace.logf("agent", "token progress publication failed source=gateway_error err={s}", .{@errorName(progress_err)});
@@ -15568,6 +15698,13 @@ fn processQueuedPromptLoop(
                         }
                         break :blk evidence;
                     } else null;
+                    const stream_guard_abort = err == error.GatewayStreamRepetition or err == error.GatewayStreamTooLarge;
+                    const stream_guard_cause_text: ?[]const u8 = if (err == error.GatewayStreamRepetition)
+                        repetition_cause_text
+                    else if (err == error.GatewayStreamTooLarge)
+                        stream_too_large_cause_text
+                    else
+                        null;
                     const failure_cause: types.ModelRecoveryCause = if (network_failure) |evidence|
                         switch (evidence.cause) {
                             // Saved sessions name only causes every version reads.
@@ -15575,6 +15712,8 @@ fn processQueuedPromptLoop(
                             .connectivity_lost => .connectivity_lost,
                             .stream_stalled => .provider_stream_timeout,
                         }
+                    else if (stream_guard_abort)
+                        .network_interrupted
                     else
                         recovery_cause;
                     const unnamed_os_error = if (gateway_attempt_evidence.network_failure) |evidence|
@@ -15609,6 +15748,8 @@ fn processQueuedPromptLoop(
                             },
                             failure_tool_evidence,
                         )
+                    else if (stream_guard_abort)
+                        resend_strategy.select(.possibly_sent, failure_tool_evidence)
                     else
                         null;
                     const replay_safe = network_failure != null and streamReplaySafe(&stream_ctx);
@@ -15624,6 +15765,7 @@ fn processQueuedPromptLoop(
                     // failure is not fx's own, also one whose retry limit ended
                     // the request, and neither is running out of memory.
                     const not_sent = gateway_attempt_evidence.network_failure == null and
+                        !stream_guard_abort and
                         err != error.OutOfMemory and
                         !cancel_requested and
                         gateway_delivery.load() == .definitely_unsent and
@@ -15635,7 +15777,10 @@ fn processQueuedPromptLoop(
                     // turn's error notice did before.
                     const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
                     const not_sent_reason = connection_words orelse failure_diagnostic.humanText(&not_sent_words);
-                    const failure_cause_text = if (not_sent) notSentCause(&cause_text_buf, not_sent_reason) else cause_text;
+                    const failure_cause_text = if (not_sent)
+                        notSentCause(&cause_text_buf, not_sent_reason)
+                    else
+                        stream_guard_cause_text orelse cause_text;
                     // The status line cuts a long reason, and a narrow one shows
                     // none, so the transcript keeps it whole, as the turn's error
                     // notice did before.
@@ -15645,6 +15790,12 @@ fn processQueuedPromptLoop(
                     // thrown error keeps its terminal path.
                     const failure_kind: ?runtime_request_recovery.Failure.Kind = if (network_failure) |evidence|
                         if (evidence.cause == .unreadable_reply) .unreadable else runtime_request_recovery.failureKind(failure_cause)
+                    else if (stream_guard_abort)
+                        // Reuse `.dropped` so repetition and 64 MiB cuts share the
+                        // network backoff table and retry status line without
+                        // `.unreadable`'s 3-reply cap or a new saved-record byte
+                        // (`tests/tla/agent_runtime/RepetitionBreaker.tla`).
+                        .dropped
                     else if (not_sent)
                         .not_sent
                     else
@@ -15670,6 +15821,21 @@ fn processQueuedPromptLoop(
                             if (will_auto_retry) "true" else "false",
                         },
                     );
+                    if (comptime !build_options.libfx) {
+                        if (provider_events.saved_running_search) step_saved_running_search = true;
+                    }
+                    if (stream_guard_abort) {
+                        try stream_ctx.discardRepetitiveAttempt();
+                        runtime_assistant_stream.endToolsPhase(&stream_ctx);
+                        provider_events.saved_search_text_len = 0;
+                        if (comptime !build_options.libfx) {
+                            if (step_saved_running_search) {
+                                try discardRunningCalls(deps, finalization, job, within_turn_suffix.items);
+                                provider_events.saved_running_search = false;
+                                step_saved_running_search = false;
+                            }
+                        }
+                    }
                     if (stop_state.retained_candidate != null) {
                         try copyLatestStopPartial(
                             arena,
@@ -15753,7 +15919,13 @@ fn processQueuedPromptLoop(
                                 recovery_has_unexecuted_tool_start = true;
                             }
                         }
-                        reset_stream_for_next_attempt = true;
+                        repetition_retry.onError(err, gateway_attempt_evidence.repetition_fingerprint, steered_during_wait);
+                        if (stream_guard_abort) {
+                            reset_stream_for_next_attempt = false;
+                            call_rows.beginAttempt(&request_recovery);
+                        } else {
+                            reset_stream_for_next_attempt = true;
+                        }
                         continue :attempt;
                     }
                     if (reconciliation_tool_violation) {
@@ -15876,6 +16048,13 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            if (comptime !build_options.libfx) {
+                if (provider_events.saved_running_search) step_saved_running_search = true;
+            }
+            // A stream that returned without a stream-guard abort ends any active
+            // repetition streak, relaxation, and ephemeral guidance before later
+            // in-step retries (language mismatch, 413, overflow, 5xx, content filter).
+            repetition_retry.reset();
             switch (stream_result) {
                 .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
