@@ -747,6 +747,17 @@
       "test_file": "tui-native-clear-recovery.test.ts"
     },
     {
+      "name": "verify-network-chaos-sandbox",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./network-chaos-sandbox.test.ts"
+      ],
+      "test_file": "network-chaos-sandbox.test.ts"
+    },
+    {
       "name": "verify-network-recovery-rsi",
       "argv": [
         "bun",
