@@ -1454,6 +1454,7 @@ fn recordAutoReview(
     trace: ReviewTrace,
     started_ms: i64,
     ended_ms: i64,
+    record_network_calls: bool,
 ) void {
     diagnostics.recordAutoReview(.{
         .outcome = trace.outcome,
@@ -1471,6 +1472,27 @@ fn recordAutoReview(
         .attempts_omitted = trace.attempts_omitted,
         .at_ms = started_ms,
     });
+    if (!record_network_calls) return;
+    for (trace.attempts, 0..) |attempt, index| {
+        if (attempt.result == .cancelled) continue;
+        var net_call: diagnostics.NetworkCall = .{
+            .kind = .auto_review,
+            .chat = chat,
+            .started_at_ms = if (attempt.started_at_ms > 0) attempt.started_at_ms else started_ms,
+            .duration_ms = attempt.elapsed_ms,
+            .status = if (attempt.result == .cancelled) 0 else if (attempt.result == .answered and attempt.http_status == 0) 200 else attempt.http_status,
+            .try_number = @intCast(@min(@as(usize, trace.attempts_omitted) + index + 1, std.math.maxInt(u16))),
+        };
+        if (attempt.result != .cancelled) {
+            const err_name = attempt.errorName();
+            if (err_name.len > 0) {
+                net_call.setError(err_name);
+            } else if (attempt.result == .malformed or (attempt.result != .answered and attempt.http_status == 0)) {
+                net_call.setError(@tagName(attempt.result));
+            }
+        }
+        diagnostics.recordNetworkCall(net_call);
+    }
 }
 
 /// Records, for `/trace`, a hold the turn's review cache returned for `call`
@@ -1519,7 +1541,7 @@ fn reviewerUnavailableOutcome(
 ) !command_admission.PermissionOutcome {
     traceReviewerUnavailable(call, failure);
     const now_ms = io_mod.milliTimestamp();
-    recordAutoReview(input.trace_chat, call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms);
+    recordAutoReview(input.trace_chat, call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms, false);
     return .{
         .decision = .deny,
         .denial_reason = .review_unavailable,
@@ -1722,21 +1744,24 @@ fn automaticReviewOutcome(
 fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewRequest) []const diagnostics.AutoReviewAttempt {
     const log = request.attempt_log orelse return &.{};
     const out = arena.alloc(diagnostics.AutoReviewAttempt, log.slice().len) catch return &.{};
-    for (log.slice(), out) |attempt, *slot| slot.* = .init(
-        switch (attempt.result) {
-            .answered => .answered,
-            .malformed => .malformed,
-            .timed_out => .timed_out,
-            .transient_failure => .transient_failure,
-            .permanent_failure => .permanent_failure,
-            .call_failed => .call_failed,
-            .cancelled => .cancelled,
-        },
-        attempt.elapsed_ms,
-        attempt.error_name,
-        attempt.http_status,
-        attempt.gateway_reason.text(),
-    );
+    for (log.slice(), out) |attempt, *slot| {
+        slot.* = .init(
+            switch (attempt.result) {
+                .answered => .answered,
+                .malformed => .malformed,
+                .timed_out => .timed_out,
+                .transient_failure => .transient_failure,
+                .permanent_failure => .permanent_failure,
+                .call_failed => .call_failed,
+                .cancelled => .cancelled,
+            },
+            attempt.elapsed_ms,
+            attempt.error_name,
+            attempt.http_status,
+            attempt.gateway_reason.text(),
+        );
+        slot.started_at_ms = attempt.started_at_ms;
+    }
     return out;
 }
 
@@ -1814,19 +1839,20 @@ fn runAutomaticReview(
         "event=auto_review_start tool_name={s} action_kind={s} call_id={s}",
         .{ call.name, @tagName(std.meta.activeTag(request.action)), call.id },
     );
+    const record_network_calls = if (input.auto_classifier.provider) |provider| !provider.records_network_calls else false;
     const review = runAutomaticReviewWithAuthRefresh(input, arena, call, request) catch |err| {
         debug_trace.logf(
             "permission",
             "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
             .{ call.name, @errorName(err), io_mod.milliTimestamp() - started_ms, call.id },
         );
-        recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
+        recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp(), record_network_calls);
         return err;
     };
     var trace = reviewTraceOf(review);
     trace.attempts = traceAttempts(arena, request);
     trace.attempts_omitted = traceAttemptsOmitted(request);
-    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
+    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp(), record_network_calls);
     switch (review) {
         .valid => |result| debug_trace.logf(
             "permission",

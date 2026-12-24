@@ -287,7 +287,7 @@ fn sendReview(
     const runtime: *Runtime = @ptrCast(@alignCast(raw));
     if (cancel_flag.load(.seq_cst)) return .cancelled;
     if (!std.Io.Clock.Timestamp.compare(
-        std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake),
+        std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock),
         .lt,
         deadline,
     )) return .{ .failed = .{ .kind = .timed_out, .error_name = "deadline_passed" } };
