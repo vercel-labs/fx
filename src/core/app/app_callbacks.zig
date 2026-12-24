@@ -1146,6 +1146,7 @@ pub fn Bindings(comptime App: type) type {
                 dest.* = .{
                     .text = text,
                     .author = message.author,
+                    .peer_tainted = message.peer_tainted,
                     .input_id = message.input_id,
                     .peer_mentions = if (comptime experiment_build.native and !host_target.is_wasm)
                         try agent_mentions.dupeRefs(arena, message.peer_mentions)

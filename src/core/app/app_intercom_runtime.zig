@@ -22,6 +22,7 @@ const intercom = @import("../intercom/intercom.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
+const app_session_message_tool = @import("app_session_message_tool.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const hooks_trust = @import("../hooks_host/hooks_host.zig").trust;
 const approval_prompt = @import("../permissions/approval_prompt.zig");
@@ -2175,12 +2176,7 @@ pub fn Runtime(comptime App: type) type {
                 .ctx = &app.intercom,
                 .self_id = self_id,
                 .peer_seen = if (comptime hasPeerSeenField()) &agent.session.agent.peer_seen else null,
-                .info_fn = toolInfoFn,
-                .open_scope_fn = toolOpenScopeFn,
-                .prepare_send_fn = toolPrepareSendFn,
-                .record_send_fn = toolRecordSendFn,
-                .find_receipt_fn = toolFindReceiptFn,
-                .recent_receipts_fn = toolRecentReceiptsFn,
+                .execute_fn = toolExecuteFn,
             };
         }
     };
@@ -2829,6 +2825,26 @@ fn openScopeFolderReadOnly(io: std.Io, scope: []const u8) intercom.OpenScopeResu
     defer root.close(io);
     const dir_opt = intercom.openScopeFolderReadOnly(io, root, scope) catch return .failed;
     return if (dir_opt) |d| .{ .dir = d } else .missing;
+}
+
+fn toolExecuteFn(
+    raw: *anyopaque,
+    self_id: []const u8,
+    peer_seen: ?*std.atomic.Value(bool),
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return app_session_message_tool.callWithHost(.{
+        .ctx = raw,
+        .self_id = self_id,
+        .peer_seen = peer_seen,
+        .info_fn = toolInfoFn,
+        .open_scope_fn = toolOpenScopeFn,
+        .prepare_send_fn = toolPrepareSendFn,
+        .record_send_fn = toolRecordSendFn,
+        .find_receipt_fn = toolFindReceiptFn,
+        .recent_receipts_fn = toolRecentReceiptsFn,
+    }, ctx, erased);
 }
 
 fn toolInfoFn(raw: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool {

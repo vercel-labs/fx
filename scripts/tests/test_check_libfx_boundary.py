@@ -79,6 +79,15 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([("src/acp/server.zig", "src/core/app/app_lifecycle.zig")], [(c.source, c.target) for c in found])
 
+    def test_the_intercom_folder_is_banned_too(self) -> None:
+        found = self.crossings(
+            {
+                "src/acp/server.zig": 'const intercom = @import("../core/intercom/intercom.zig");\n',
+                "src/core/intercom/intercom.zig": "",
+            }
+        )
+        self.assertEqual([("src/acp/server.zig", "src/core/intercom/intercom.zig")], [(c.source, c.target) for c in found])
+
     def test_an_import_in_a_test_block_counts(self) -> None:
         found = self.crossings(
             {

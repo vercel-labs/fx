@@ -45,6 +45,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const error_words = @import("../shared/error_words.zig");
 const doctor_areas = @import("doctor_areas.zig");
+const doctor_intercom = @import("doctor_intercom.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
@@ -7855,6 +7856,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         .halt = .{ .context = &stop, .requested = DoctorSessionStop.halted },
         .progress = .{ .context = &progress, .report = DoctorProgress.sessions },
         .limit_ms = if (opts.deep) null else deadline_ms,
+        .intercom_check = if (comptime experiment_build.native and intercom.supported) doctor_intercom.append else null,
     };
     // Doctor checks the sessions while the network checks run, within their
     // deadline. `--deep` has no limit, so it checks them after. After a

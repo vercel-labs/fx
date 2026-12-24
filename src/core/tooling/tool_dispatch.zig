@@ -2,7 +2,6 @@ const std = @import("std");
 const build_options = @import("build_options");
 const experiment_build = @import("../config/experiment_build.zig");
 const host_target = @import("../hosts/target.zig");
-const intercom = @import("../intercom/intercom.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -88,78 +87,18 @@ pub const SessionMessageHandle = if (session_message_supported) struct {
     self_id: []const u8,
     /// Optional monotonic latch updated when `list` sees at least one peer.
     peer_seen: ?*std.atomic.Value(bool) = null,
-    /// Copies scope/host metadata under the host's leaf lock. Returns `false`
-    /// if intercom is disabled, closed, or unavailable.
-    info_fn: *const fn (ctx: *anyopaque, io: std.Io, out: *intercom.ToolInfo) bool,
-    /// Opens an independent descriptor for `scope`; caller closes `.dir`.
-    open_scope_fn: *const fn (ctx: *anyopaque, io: std.Io, scope: []const u8) intercom.OpenScopeResult,
-    /// Evaluates idempotency, mute, hop limit, and pair cap atomically.
-    prepare_send_fn: *const fn (
+    /// Runs `list`, `send`, or `status` in the native intercom host without
+    /// coupling `tool_dispatch` or `session_message` to `src/core/intercom/`.
+    execute_fn: *const fn (
         ctx: *anyopaque,
-        io: std.Io,
         self_id: []const u8,
-        to_id: []const u8,
-        message_id: []const u8,
-        payload_hash: [32]u8,
-        is_peer_turn: bool,
-    ) intercom.SendPreflight,
-    /// Stores `receipt` in the per-session 256-entry LRU and, when
-    /// `count_outbound` is true, records the outbound message in `PeerGuardState`.
-    record_send_fn: *const fn (
-        ctx: *anyopaque,
-        io: std.Io,
-        self_id: []const u8,
-        receipt: intercom.SentReceipt,
-        count_outbound: bool,
-    ) void,
-    /// Looks up one tracked sent receipt by caller `message_id`.
-    find_receipt_fn: *const fn (
-        ctx: *anyopaque,
-        io: std.Io,
-        self_id: []const u8,
-        message_id: []const u8,
-    ) ?intercom.SentReceipt,
-    /// Copies up to `out.len` most recent sent receipts, newest first.
-    recent_receipts_fn: *const fn (
-        ctx: *anyopaque,
-        io: std.Io,
-        self_id: []const u8,
-        out: []intercom.SentReceipt,
-    ) usize,
+        peer_seen: ?*std.atomic.Value(bool),
+        dispatch_ctx: DispatchContext,
+        input: ToolInput,
+    ) DispatchError!ToolResult,
 
-    pub fn info(self: @This(), io: std.Io, out: *intercom.ToolInfo) bool {
-        return self.info_fn(self.ctx, io, out);
-    }
-
-    pub fn openScope(self: @This(), io: std.Io, scope: []const u8) intercom.OpenScopeResult {
-        return self.open_scope_fn(self.ctx, io, scope);
-    }
-
-    pub fn prepareSend(
-        self: @This(),
-        io: std.Io,
-        to_id: []const u8,
-        message_id: []const u8,
-        payload_hash: [32]u8,
-        is_peer_turn: bool,
-    ) intercom.SendPreflight {
-        return self.prepare_send_fn(self.ctx, io, self.self_id, to_id, message_id, payload_hash, is_peer_turn);
-    }
-
-    pub fn recordSend(self: @This(), io: std.Io, receipt: intercom.SentReceipt, count_outbound: bool) void {
-        self.record_send_fn(self.ctx, io, self.self_id, receipt, count_outbound);
-    }
-
-    pub fn findReceipt(self: @This(), io: std.Io, message_id: []const u8) ?intercom.SentReceipt {
-        return self.find_receipt_fn(self.ctx, io, self.self_id, message_id);
-    }
-
-    pub fn recentReceipts(self: @This(), io: std.Io, out: []intercom.SentReceipt) usize {
-        return self.recent_receipts_fn(self.ctx, io, self.self_id, out);
-    }
-
-    pub fn notePeerSeen(self: @This()) void {
-        if (self.peer_seen) |flag| flag.store(true, .release);
+    pub fn execute(self: @This(), dispatch_ctx: DispatchContext, input: ToolInput) DispatchError!ToolResult {
+        return self.execute_fn(self.ctx, self.self_id, self.peer_seen, dispatch_ctx, input);
     }
 } else void;
 
