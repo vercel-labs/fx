@@ -1240,7 +1240,11 @@ def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
         )
 
 
-def parse_compiler_runtime(output: str) -> pathlib.Path:
+def parse_compiler_runtime(
+    output: str,
+    *,
+    cwd: pathlib.Path | None = None,
+) -> pathlib.Path:
     lines = tuple(line.strip() for line in output.splitlines() if line.strip())
     link_lines = tuple(line for line in lines if line.startswith("zig ld "))
     unknown_lines = tuple(
@@ -1252,17 +1256,42 @@ def parse_compiler_runtime(output: str) -> pathlib.Path:
         raise PgsoError(
             "unexpected compiler runtime probe output; expected one zig ld line"
         )
-    matches = re.findall(
-        r"(?<![^\s\"'])(/[^\s\"']*libcompiler_rt\.a)(?![^\s\"'])",
+    if cwd is None:
+        matches = re.findall(
+            r"(?<![^\s\"'])(/[^\s\"']*libcompiler_rt\.a)(?![^\s\"'])",
+            link_lines[0],
+        )
+        unique = tuple(dict.fromkeys(matches))
+        if len(unique) != 1:
+            raise PgsoError(
+                "compiler runtime probe must contain exactly one absolute "
+                f"libcompiler_rt.a path; found {len(unique)}"
+            )
+        return pathlib.Path(unique[0])
+    # Zig 0.17 prints paths inside ZIG_GLOBAL_CACHE_DIR relative to cwd even
+    # when ZIG_GLOBAL_CACHE_DIR itself is absolute (for example
+    # cache/global/o/.../libcompiler_rt.a when cwd is paths.root).
+    base = resolved(cwd, "compiler runtime probe working directory")
+    raw_matches = re.findall(
+        r"(?<![^\s\"'])((?:[^\s\"']*/)?libcompiler_rt\.a)(?![^\s\"'])",
         link_lines[0],
     )
-    unique = tuple(dict.fromkeys(matches))
-    if len(unique) != 1:
+    found_paths: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    for raw in raw_matches:
+        candidate = pathlib.Path(raw)
+        if not candidate.is_absolute():
+            candidate = resolved(base / candidate, "Zig compiler runtime archive")
+        key = resolved(candidate, "Zig compiler runtime archive")
+        if key not in seen:
+            seen.add(key)
+            found_paths.append(candidate)
+    if len(found_paths) != 1:
         raise PgsoError(
             "compiler runtime probe must contain exactly one absolute "
-            f"libcompiler_rt.a path; found {len(unique)}"
+            f"libcompiler_rt.a path; found {len(found_paths)}"
         )
-    return pathlib.Path(unique[0])
+    return found_paths[0]
 
 
 def validate_archive_unchanged(
@@ -1298,7 +1327,10 @@ def _discover_compiler_runtime(
         timeout_s=120,
         log_path=paths.logs / "compiler-runtime-probe.json",
     )
-    archive = parse_compiler_runtime(result.stdout + "\n" + result.stderr)
+    archive = parse_compiler_runtime(
+        result.stdout + "\n" + result.stderr,
+        cwd=paths.root,
+    )
     _require_nonempty_file(archive, "Zig compiler runtime archive")
     return archive
 

@@ -4167,6 +4167,54 @@ else:
         self.assertEqual(archive, found)
         self.assertEqual(str(self.paths.global_cache), captured["env"]["ZIG_GLOBAL_CACHE_DIR"])
 
+    def test_discover_compiler_runtime_resolves_relative_cache_path(self) -> None:
+        from scripts.pgso.pipeline import _discover_compiler_runtime
+
+        archive = self.paths.global_cache / "o" / "abc123" / "libcompiler_rt.a"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"archive")
+        relative = archive.relative_to(self.paths.root)
+
+        def fake_run(argv, **kwargs):
+            self.assertEqual(self.paths.root, kwargs["cwd"])
+            return types.SimpleNamespace(
+                stdout=f"zig ar cache/global/o/abc123/compiler_rt_zcu.o\nzig ld {relative}\n",
+                stderr="",
+            )
+
+        with mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run):
+            found = _discover_compiler_runtime(self.toolchain, self.paths)
+        self.assertEqual(archive.resolve(), found)
+        self.assertTrue(found.is_absolute())
+
+    def test_compiler_runtime_probe_resolves_relative_path_against_cwd(self) -> None:
+        archive = self.paths.global_cache / "o" / "deadbeef" / "libcompiler_rt.a"
+        relative = "cache/global/o/deadbeef/libcompiler_rt.a"
+
+        self.assertEqual(
+            archive.resolve(),
+            parse_compiler_runtime(f"zig ld {relative}", cwd=self.paths.root),
+        )
+        self.assertEqual(
+            archive.resolve(),
+            parse_compiler_runtime(f"zig ld '{relative}'", cwd=self.paths.root),
+        )
+        self.assertEqual(
+            archive.resolve(),
+            parse_compiler_runtime(
+                f"zig ld {relative} {archive.resolve()}",
+                cwd=self.paths.root,
+            ),
+        )
+        for output in (
+            "zig ld without a runtime",
+            f"zig ld {relative} /other/libcompiler_rt.a",
+            "zig ld cache/global/not-libcompiler_rt.a",
+        ):
+            with self.subTest(output=output):
+                with self.assertRaisesRegex(PgsoError, "exactly one absolute"):
+                    parse_compiler_runtime(output, cwd=self.paths.root)
+
     def test_compiler_runtime_probe_requires_one_absolute_archive(self) -> None:
         archive = self.root / "libcompiler_rt.a"
 
