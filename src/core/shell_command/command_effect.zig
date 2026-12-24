@@ -13,6 +13,15 @@ const max_git_pathspecs = 64;
 const max_line_count = 10_000;
 const max_git_log_count = 1_000;
 pub const max_direct_pipeline_stages = 8;
+pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
+pub const repoConfigHasNullByte = safe_git.repoConfigHasNullByte;
+
+/// Whether `command` begins with the bare word `git`.
+pub fn startsWithGit(command: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, command, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "git")) return false;
+    return trimmed.len == 3 or std.mem.findScalar(u8, " \t\r\n;|&", trimmed[3]) != null;
+}
 
 /// Returns true only for a small parsed set of ordinary development commands
 /// whose effects are expected and recoverable in auto mode. Unknown syntax,
@@ -1779,7 +1788,7 @@ test "planner blanks repository filters and falls back to review when safe git r
     var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter);
     defer admission.deinit(std.testing.allocator);
     const argv = admission.direct_read_only.stages[0].argv;
-    for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=" }) |override| {
+    for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=", "filter.evil.required=false" }) |override| {
         for (argv, 0..) |arg, index| {
             if (std.mem.eql(u8, arg, override)) {
                 try std.testing.expectEqualStrings("-c", argv[index - 1]);
@@ -1795,6 +1804,24 @@ test "planner blanks repository filters and falls back to review when safe git r
     // Subcommands that are never auto-run keep their own reason.
     try expectApprovalWithGit("git push origin HEAD", false, .linux, .command_owned_input, refused);
     try expectApprovalWithGit("git status --ignored", false, .linux, .unsupported_argument, test_git);
+}
+
+test "git config null byte helper detects startsWithGit and keeps unavailable refusal unsafe_git" {
+    const unavail: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
+    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
+        try expectApprovalWithGit(command, false, .linux, .unsafe_git, unavail);
+    }
+
+    try std.testing.expect(startsWithGit("git"));
+    try std.testing.expect(startsWithGit("git status"));
+    try std.testing.expect(startsWithGit("  \tgit\tdiff"));
+    try std.testing.expect(startsWithGit("git|cat"));
+    try std.testing.expect(startsWithGit("git;echo"));
+    try std.testing.expect(!startsWithGit(""));
+    try std.testing.expect(!startsWithGit("git-lfs"));
+    try std.testing.expect(!startsWithGit("github"));
+    try std.testing.expect(!startsWithGit("echo git"));
+    try std.testing.expect(!startsWithGit("git/foo"));
 }
 
 test "planner limits bounded readers to pipeline input" {

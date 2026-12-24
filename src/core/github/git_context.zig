@@ -130,20 +130,33 @@ pub fn queryParts(
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const checks: safe_git.CheckRunner = .{ .context = &limit, .run = runCheckBefore };
-    const prepared = safe_git.prepareWith(arena, cwd, checks) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.TimeoutExpired => {
-            if (limit.cancelled()) return error.Canceled;
-            var parts: Parts = .{ .timed_out = true };
-            for (queries) |query| parts.unfinished.put(query.part, .timeout);
-            logUnfinished(parts, budget_ms);
-            return parts;
-        },
-    };
+    if (limit.cancelled()) return error.Canceled;
+    const remaining_ms = limit.deadline_ms - io_mod.milliTimestamp();
+    if (remaining_ms <= 0) {
+        var parts: Parts = .{ .timed_out = true };
+        for (queries) |query| parts.unfinished.put(query.part, .timeout);
+        logUnfinished(parts, budget_ms);
+        return parts;
+    }
+    // Use `prepareWithin` directly so safe git's `config -z` listing receives
+    // raw stdout with intact NUL separators rather than `direct_command`'s
+    // terminal-escaped projection (which previously hid hooks from `/trace`).
+    const prepared = try safe_git.prepareWithin(arena, cwd, .{
+        .timeout_ms = remaining_ms,
+        .cancel = cancel,
+    });
     const ready = switch (prepared) {
         .ready => |ready| ready,
-        .refused => |refusal| return .{ .refused = refusal },
+        .refused => |refusal| switch (refusal) {
+            .timed_out, .cancelled => {
+                if (limit.cancelled() or refusal == .cancelled) return error.Canceled;
+                var parts: Parts = .{ .timed_out = true };
+                for (queries) |query| parts.unfinished.put(query.part, .timeout);
+                logUnfinished(parts, budget_ms);
+                return parts;
+            },
+            else => return .{ .refused = refusal },
+        },
     };
     var result: Parts = .{};
     errdefer result.deinit(alloc);
@@ -275,28 +288,6 @@ fn runDirect(
     }
     alloc.free(captured.stdout);
     return .failed;
-}
-
-/// Runs one of safe git's own checks before the deadline `context` points
-/// to.
-fn runCheckBefore(
-    context: ?*const anyopaque,
-    arena: Allocator,
-    argv: []const []const u8,
-    cwd: []const u8,
-    output_limit: usize,
-) safe_git.CheckError!?[]const u8 {
-    const limit: *const Limit = @ptrCast(@alignCast(context.?));
-    const outcome = runBefore(arena, argv, cwd, limit.*, output_limit) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // safe git's checks stop at a cancel as at the deadline, and
-        // `queryParts` tells the two apart.
-        error.TimeoutExpired, error.Canceled => return error.TimeoutExpired,
-    };
-    return switch (outcome) {
-        .output => |stdout| stdout,
-        .failed, .signal => null,
-    };
 }
 
 /// `stdout` without the line breaks at its end, or null when nothing is
