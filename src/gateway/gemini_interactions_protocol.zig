@@ -873,7 +873,7 @@ const Reducer = struct {
         if (non_null(interaction, "usage")) |usage| try self.accept_usage(usage);
         const status = try string(interaction.get("status") orelse return error.InvalidEvent);
         if (std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "cancelled")) {
-            try self.set_failure(.provider_error, data, image_refusal(first_error(interaction)));
+            try self.set_failure(.provider_error, data, first_error(interaction));
             return;
         }
         const finish_reasons = std.StaticStringMap(types.ProviderFinishReason).initComptime(.{
@@ -897,12 +897,17 @@ const Reducer = struct {
 
     fn accept_error(self: *Reducer, data: []const u8, root: std.json.ObjectMap) Error!void {
         const kind = if (error_code(root)) |code| failure_kind(code) else .provider_error;
-        try self.set_failure(kind, data, image_refusal(non_null(root, "error")));
+        try self.set_failure(kind, data, non_null(root, "error"));
     }
 
-    fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8, refusal: stream_provider.ImageRefusal) Allocator.Error!void {
+    fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8, cause: ?std.json.Value) Allocator.Error!void {
+        if (gemini_errors.namesContextOverflow(error_message(cause))) {
+            self.failure = .{ .kind = .invalid_request, .detail = try self.alloc.dupe(u8, context_overflow_message), .image_refusal = .other_cause };
+            self.phase = .failed;
+            return;
+        }
         const detail = try self.alloc.dupe(u8, if (data.len > max_error_detail_bytes) "Provider error details exceeded the local limit" else data);
-        self.failure = .{ .kind = kind, .detail = detail, .image_refusal = refusal };
+        self.failure = .{ .kind = kind, .detail = detail, .image_refusal = image_refusal(cause) };
         self.phase = .failed;
     }
 
@@ -1017,6 +1022,10 @@ const Reducer = struct {
     }
 };
 
+/// Worded as `stream_provider.isContextOverflow` reads it, so the turn makes
+/// the conversation shorter and goes on.
+pub const context_overflow_message = "Gemini request exceeds the context window.";
+
 /// The first of a failed interaction's `errors`.
 fn first_error(interaction: std.json.ObjectMap) ?std.json.Value {
     const errors = non_null(interaction, "errors") orelse return null;
@@ -1029,8 +1038,14 @@ fn image_refusal(value: ?std.json.Value) stream_provider.ImageRefusal {
     const fields = value orelse return .unclear;
     if (fields != .object) return .unclear;
     const code = fields.object.get("code") orelse .null;
-    const message = fields.object.get("message") orelse .null;
-    return gemini_errors.imageRefusal(if (code == .string) code.string else null, if (message == .string) message.string else "");
+    return gemini_errors.imageRefusal(if (code == .string) code.string else null, error_message(value));
+}
+
+fn error_message(value: ?std.json.Value) []const u8 {
+    const fields = value orelse return "";
+    if (fields != .object) return "";
+    const message = fields.object.get("message") orelse return "";
+    return if (message == .string) message.string else "";
 }
 
 fn error_code(root: std.json.ObjectMap) ?[]const u8 {

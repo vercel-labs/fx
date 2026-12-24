@@ -651,6 +651,46 @@ describe("Google provider (Gemini API key)", () => {
       }, TIMEOUT);
     }
 
+    for (const { how, refuse } of [
+      { how: "as HTTP 400", refuse: refused("invalid_request", "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).") },
+      { how: "in the stream", refuse: streamed({ event_type: "error", error: { code: "invalid_request", message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)." } }) },
+    ]) {
+      test(`because the chat is too long, ${how}, makes the chat shorter and keeps the image`, async () => {
+        let last = false;
+        let refusals = 0;
+        const f = createGeminiFixture((request) => {
+          if (!last && request.body.input.at(-1).type === "user_input") {
+            const turn = f.requests.length;
+            return functionCallReply({ model: MODEL, id: `int_read_${turn}`, callId: `read_${turn}`, name: "read_file", signature: `sig-${turn}`, args: { path: "big.txt" } });
+          }
+          if (!last) return textTurnResponse("Read.");
+          if (!request.rawBody.includes('"type":"image"')) return textTurnResponse("Earlier turns, in short.");
+          refusals += 1;
+          return refusals === 1 ? refuse() : textTurnResponse("SHORT_OK");
+        });
+        writeFileSync(join(f.workspace, "big.txt"), "A line of an early file.\n".repeat(2000));
+        const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+        const base = ["ask", "--provider", "google", "--model", MODEL, "--json"];
+        const first = await runFx([...base, "Turn 1"], opts);
+        const session = JSON.parse(first.stdout).session_id;
+        for (let turn = 2; turn <= 4; turn += 1) await runFx([...base, "--resume", session, `Turn ${turn}`], opts);
+        last = true;
+        const before = f.requests.length;
+        const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+        const result = await runFx([...base, "--resume", session, "--image", image, "LAST_QUESTION"], opts);
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        expect(JSON.parse(result.stdout).final_output).toBe("SHORT_OK");
+        const turns = f.requests.slice(before).filter((request) => request.rawBody.includes('"type":"image"'));
+        expect(turns).toHaveLength(2);
+        expect(turns[1]!.rawBody.length).toBeLessThan(turns[0]!.rawBody.length);
+        expect(turns[0]!.rawBody).not.toContain("Earlier turns, in short.");
+        expect(turns[1]!.rawBody).toContain("Earlier turns, in short.");
+        expect(turns[1]!.rawBody).toContain("LAST_QUESTION");
+        for (const text of [NAMED, UNCLEAR]) expect(result.stderr).not.toContain(text);
+        expect(turns[1]!.rawBody).not.toContain("not sent");
+      }, TIMEOUT * 2);
+    }
+
     test("that Google calls too large goes again with fewer images", async () => {
       const f = createGeminiFixture((_request, index) => index === 0
         ? refused("invalid_request", "Request payload size exceeds the limit: 20971520 bytes.")()
