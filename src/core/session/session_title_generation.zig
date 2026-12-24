@@ -14,6 +14,7 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_event = @import("../shared/testing_event.zig");
@@ -274,6 +275,15 @@ fn capUtf8(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..end];
 }
 
+/// Turns reasoning off for an AI Gateway title call when the model lists
+/// `none`; other providers and models without `none` omit the field so the
+/// provider keeps its default.
+pub fn reasoningFor(provider: model_provider.ProviderId, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
+    if (provider != .gateway) return null;
+    const lowest = model_capabilities.lowestReasoningEffort(capabilities) orelse return null;
+    return if (lowest.eql(.literal("none"))) lowest else null;
+}
+
 pub const Request = struct {
     observer: ?*observation.Observer = null,
     stream_provider: stream_provider.Provider,
@@ -295,6 +305,8 @@ pub const Request = struct {
     /// The session's AI Gateway routing; the title request sends what a side
     /// request sends.
     gateway_routing: model_capabilities.GatewayRouting = .{},
+    /// Optional reasoning effort forwarded to the provider (`reasoningFor`).
+    reasoning: ?types.ReasoningEffort = null,
     /// The chat the title is for, which its trace record carries
     /// (`diagnostics.openChat`).
     trace_chat: u64 = 0,
@@ -464,7 +476,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
             .messages = &messages,
             .tools = .{},
             .tool_choice = .none,
-            .provider_options = request.gateway_routing.apply(.{}, .side),
+            .provider_options = request.gateway_routing.apply(.{ .reasoning = request.reasoning }, .side),
             .max_output_tokens = max_output_tokens,
             .budget = .{ .cancel_flag = request.cancel_flag, .deadline = deadline },
             .deadline = deadline,
@@ -564,6 +576,7 @@ pub const Task = struct {
     /// An owned copy of the session's provider list, and its strict flag.
     gateway_order: []const []const u8 = &.{},
     gateway_strict: bool = false,
+    reasoning: ?types.ReasoningEffort = null,
     title: ?[]u8 = null,
     failure: ?anyerror = null,
     started_at_ms: i64 = 0,
@@ -590,6 +603,7 @@ pub const Task = struct {
         reads_shared_sign_in: bool = false,
         stream_provider: stream_provider.Provider,
         gateway_routing: model_capabilities.GatewayRouting = .{},
+        reasoning: ?types.ReasoningEffort = null,
         trace_chat: u64 = 0,
     };
 
@@ -630,6 +644,7 @@ pub const Task = struct {
             .stream_provider = init.stream_provider,
             .gateway_order = gateway_order,
             .gateway_strict = init.gateway_routing.strict,
+            .reasoning = init.reasoning,
             .trace_chat = init.trace_chat,
         };
         return task;
@@ -761,6 +776,7 @@ pub const Task = struct {
             else
                 null,
             .gateway_routing = .{ .order = self.gateway_order, .strict = self.gateway_strict },
+            .reasoning = self.reasoning,
             .trace_chat = self.trace_chat,
         }) catch |err| {
             self.failure = err;
@@ -1680,4 +1696,719 @@ test "title generation task reports cancellation after finishing and logs numeri
     task.cancel();
     try std.testing.expect(task.isDone());
     try std.testing.expect(task.isCancelled());
+}
+
+test "reasoningFor returns none only on AI Gateway when the model lists none" {
+    const e = types.ReasoningEffort.literal;
+    const none = e("none");
+    const with_none_later: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), none }) };
+    const with_none_first: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ none, e("low") }) };
+    const without_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("medium"), e("high") }) };
+    const minimal_only: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("minimal"), e("low") }) };
+    const unranked: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("fast"), e("deep") }) };
+    const auto_only: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{types.ReasoningEffort.auto}) };
+
+    try std.testing.expect(reasoningFor(.gateway, with_none_later).?.eql(none));
+    try std.testing.expect(reasoningFor(.gateway, with_none_first).?.eql(none));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, without_none));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, minimal_only));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, unranked));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, auto_only));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, .{}));
+
+    const configured = model_provider.parse("local").?;
+    for ([_]model_provider.ProviderId{ .codex, .grok, .google, configured }) |provider| {
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(provider, with_none_later));
+    }
+}
+
+test "run and Task forward reasoning or omit it when null" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const Recorder = struct {
+        seen: ?types.ReasoningEffort = null,
+        strict: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.seen = request.provider_options.reasoning;
+            self.strict = request.provider_options.provider_strict;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+    const none = types.ReasoningEffort.literal("none");
+    const order = [_][]const u8{"openai"};
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    for ([_]?types.ReasoningEffort{ none, null }) |expected| {
+        var run_rec: Recorder = .{};
+        const outcome = try run(std.testing.allocator, .{
+            .stream_provider = .{ .context = &run_rec, .stream_fn = Recorder.stream },
+            .model = "test/title",
+            .api_key = "key",
+            .prompt_excerpt = "fix the renderer",
+            .cancel_flag = &cancelled,
+            .gateway_routing = .{ .order = &order, .strict = true },
+            .reasoning = expected,
+        });
+        std.testing.allocator.free(outcome.generated);
+        try std.testing.expect(run_rec.strict);
+        if (expected) |want| try std.testing.expect(run_rec.seen.?.eql(want)) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), run_rec.seen);
+
+        var task_rec: Recorder = .{};
+        const task = try Task.create(.{
+            .session_id = "session-reasoning",
+            .model = "test/title",
+            .prompt_excerpt = "fix the renderer",
+            .api_key = "key",
+            .stream_provider = .{ .context = &task_rec, .stream_fn = Recorder.stream },
+            .gateway_routing = .{ .order = &order, .strict = true },
+            .reasoning = expected,
+        });
+        defer task.destroy();
+        try task.spawn();
+        task.join();
+        try std.testing.expectEqual(Task.Status.generated, task.status);
+        try std.testing.expect(task_rec.strict);
+        if (expected) |want| try std.testing.expect(task_rec.seen.?.eql(want)) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), task_rec.seen);
+    }
+}
+
+test "fuzz reasoningFor across catalog JSON payloads, model IDs, and providers" {
+    const builtin_gateway = @import("../../builtins/gateway.zig");
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
+
+    const alloc = std.testing.allocator;
+    const none = types.ReasoningEffort.literal("none");
+    const oracle_ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+
+    const OracleEntry = struct {
+        id: []const u8,
+        has_tool_use: bool,
+        released: i64,
+        has_none: bool,
+        expected_count: usize,
+        expected_lowest_rank: ?usize,
+        seq: usize,
+    };
+
+    const Helpers = struct {
+        const ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+
+        fn rankOf(name: []const u8) ?usize {
+            for (ladder, 0..) |item, rank| {
+                if (std.mem.eql(u8, item, name)) return rank;
+            }
+            return null;
+        }
+
+        fn optionalEql(a: ?types.ReasoningEffort, b: ?types.ReasoningEffort) bool {
+            const left = a orelse return b == null;
+            const right = b orelse return false;
+            return left.eql(right);
+        }
+
+        fn writeFieldSep(writer: *std.Io.Writer, first: *bool) std.Io.Writer.Error!void {
+            if (!first.*) try writer.writeByte(',');
+            first.* = false;
+        }
+
+        fn oracleWinner(entries: []const OracleEntry, id: []const u8) ?OracleEntry {
+            var best: ?OracleEntry = null;
+            for (entries) |entry| {
+                if (!std.mem.eql(u8, entry.id, id)) continue;
+                const current = best orelse {
+                    best = entry;
+                    continue;
+                };
+                const better = if (entry.has_tool_use != current.has_tool_use)
+                    entry.has_tool_use
+                else if (entry.released != current.released)
+                    entry.released > current.released
+                else
+                    entry.seq < current.seq;
+                if (better) best = entry;
+            }
+            return best;
+        }
+
+        fn checkEntryInvariants(entry: model_catalog.ModelCatalogEntry, random: std.Random) !void {
+            const lit = types.ReasoningEffort.literal;
+            const none_effort = lit("none");
+            const configured = model_provider.parse("local").?;
+            const non_gateway = [_]model_provider.ProviderId{ .codex, .grok, .google, configured };
+            const wishes = [_]types.ReasoningEffort{ .auto, none_effort, lit("low"), lit("high"), lit("xhigh"), lit("custom-1") };
+
+            try std.testing.expect(entry.reasoning_efforts.items.len <= types.ReasoningEffort.max_options);
+            var has_none = false;
+            var lowest_rank: ?usize = null;
+            for (entry.reasoning_efforts.items) |effort| {
+                try std.testing.expect(!effort.isDefault());
+                if (effort.eql(none_effort)) has_none = true;
+                if (rankOf(effort.label())) |rank| {
+                    if (lowest_rank == null or rank < lowest_rank.?) lowest_rank = rank;
+                }
+            }
+
+            const fallbacks = [_]model_capabilities.Capabilities{
+                .{},
+                .{ .supports_reasoning = true },
+                .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ none_effort, lit("high") }) },
+                .{ .reasoning_efforts = .fromSlice(&.{ lit("low"), lit("medium") }) },
+            };
+            const main_caps: model_capabilities.Capabilities = .{
+                .supports_reasoning = true,
+                .reasoning_efforts = .fromSlice(&.{ lit("low"), lit("high"), lit("xhigh") }),
+            };
+            const meta = model_catalog_metadata.fromCatalogEntry(entry);
+
+            for (fallbacks) |fallback| {
+                const caps = model_capabilities.mergeCapabilities(fallback, meta);
+                const lowest = model_capabilities.lowestReasoningEffort(caps);
+                if (lowest_rank) |rank| {
+                    const got = lowest orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(!got.isDefault());
+                    try std.testing.expectEqualStrings(ladder[rank], got.label());
+                } else {
+                    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowest);
+                }
+                try std.testing.expectEqual(has_none, lowest != null and lowest.?.eql(none_effort));
+
+                const wish = wishes[random.uintLessThan(usize, wishes.len)];
+                const fast = random.boolean();
+                const main_before = model_capabilities.resolveProviderOptionsForCapabilities(main_caps, wish, fast);
+                const same_before = model_capabilities.resolveProviderOptionsForCapabilities(caps, wish, fast);
+
+                const title_reasoning = reasoningFor(.gateway, caps);
+                if (has_none) {
+                    const got = title_reasoning orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(got.eql(none_effort));
+                    try std.testing.expectEqualStrings("none", got.gatewayValue().?);
+                } else {
+                    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), title_reasoning);
+                }
+
+                for (non_gateway) |provider| {
+                    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(provider, caps));
+                }
+
+                const main_after = model_capabilities.resolveProviderOptionsForCapabilities(main_caps, wish, fast);
+                const same_after = model_capabilities.resolveProviderOptionsForCapabilities(caps, wish, fast);
+                try std.testing.expect(optionalEql(main_before.reasoning, main_after.reasoning));
+                try std.testing.expect(optionalEql(same_before.reasoning, same_after.reasoning));
+            }
+        }
+    };
+
+    const long_id_buf: [128]u8 = @splat('m');
+    const long_token_buf: [types.ReasoningEffort.max_name_bytes + 16]u8 = @splat('x');
+    const exact_token_buf: [types.ReasoningEffort.max_name_bytes]u8 = @splat('z');
+    const id_pool = [_][]const u8{
+        "openai/gpt-5.6-luna",
+        "zai/glm-5.3",
+        "",
+        " ",
+        "provider/with\nnewline",
+        "provider/with\"quote\\slash",
+        "provider/\x1b[31mred",
+        "provider/with\x00nul",
+        "provider/utf8-\xc3\xa9",
+        "no-slash",
+        "/",
+        &long_id_buf,
+    };
+    const token_pool = [_][]const u8{
+        "none",  "minimal", "low",      "medium",  "high",           "xhigh",         "max",
+        "auto",  "AUTO",    "default",  "DEFAULT", "adaptive",       "Adaptive",      "NONE",
+        "None",  "off",     "fast",     "deep",    "custom-1",       "tier_2.0",      "bad value",
+        "none ", " none",   "none\x00", "",        &exact_token_buf, &long_token_buf,
+    };
+    const released_pool = [_]i64{ -5, 0, 1, 2, 100 };
+
+    var prng = std.Random.DefaultPrng.init(0x7317_c0de_2026);
+    const random = prng.random();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var oracle: std.ArrayList(OracleEntry) = .empty;
+    defer oracle.deinit(alloc);
+    var query_ids: std.ArrayList([]const u8) = .empty;
+    defer query_ids.deinit(alloc);
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(alloc);
+
+    for (0..600) |iter| {
+        out.clearRetainingCapacity();
+        oracle.clearRetainingCapacity();
+        query_ids.clearRetainingCapacity();
+
+        try out.writer.writeAll("{\"object\":\"list\",\"data\":[");
+        const entry_count: usize = switch (iter) {
+            0 => 0,
+            1, 2, 4, 5, 6 => 1,
+            3 => 2,
+            7 => 4,
+            else => random.intRangeAtMost(usize, 0, 6),
+        };
+
+        for (0..entry_count) |idx| {
+            if (idx > 0) try out.writer.writeByte(',');
+            if (iter >= 8 and random.uintLessThan(usize, 12) == 0) {
+                const junk = [_][]const u8{ "null", "42", "true", "\"entry\"", "[]" };
+                try out.writer.writeAll(junk[random.uintLessThan(usize, junk.len)]);
+                continue;
+            }
+
+            try out.writer.writeByte('{');
+            var first_field = true;
+
+            var id_ok = false;
+            var id_slice: []const u8 = "";
+            const id_kind: usize = if (iter < 8) 2 else random.uintLessThan(usize, 12);
+            if (id_kind == 0) {
+                // Omit id.
+            } else if (id_kind == 1) {
+                try Helpers.writeFieldSep(&out.writer, &first_field);
+                const bad_ids = [_][]const u8{ "null", "123", "true", "[]" };
+                try out.writer.writeAll("\"id\":");
+                try out.writer.writeAll(bad_ids[random.uintLessThan(usize, bad_ids.len)]);
+            } else {
+                id_ok = true;
+                if (iter == 3) {
+                    id_slice = "openai/gpt-5.6-luna";
+                } else if (iter == 7) {
+                    id_slice = id_pool[2 + (idx % 10)];
+                } else if (query_ids.items.len > 0 and random.uintLessThan(usize, 4) == 0) {
+                    id_slice = query_ids.items[random.uintLessThan(usize, query_ids.items.len)];
+                } else {
+                    id_slice = id_pool[random.uintLessThan(usize, id_pool.len)];
+                }
+                try Helpers.writeFieldSep(&out.writer, &first_field);
+                try out.writer.writeAll("\"id\":");
+                try text_utils.writeJsonCompact(id_slice, &out.writer);
+                try query_ids.append(alloc, id_slice);
+            }
+
+            var type_ok = true;
+            const type_kind: usize = if (iter < 8) 1 else random.uintLessThan(usize, 10);
+            switch (type_kind) {
+                0 => {},
+                1, 2, 3, 4 => {
+                    const names = [_][]const u8{ "\"language\"", "\"LANGUAGE\"", "\"router\"", "\"virtual\"" };
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"type\":");
+                    try out.writer.writeAll(names[type_kind - 1]);
+                },
+                5, 6, 7 => {
+                    const names = [_][]const u8{ "\"embedding\"", "\"image\"", "\"\"" };
+                    type_ok = false;
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"type\":");
+                    try out.writer.writeAll(names[type_kind - 5]);
+                },
+                8 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"type\":42");
+                },
+                else => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"type\":null");
+                },
+            }
+
+            var has_tool_use = false;
+            const tags_kind: usize = if (iter == 5) 2 else if (iter < 8) 0 else random.uintLessThan(usize, 8);
+            switch (tags_kind) {
+                0 => {},
+                1 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":[]");
+                },
+                2 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":[\"reasoning\"]");
+                },
+                3 => {
+                    has_tool_use = true;
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":[\"tool-use\"]");
+                },
+                4 => {
+                    has_tool_use = true;
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":[\"tool-use\",\"reasoning\"]");
+                },
+                5 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":[\"reasoning\",\"vision\"]");
+                },
+                6 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":null");
+                },
+                else => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"tags\":\"tool-use\"");
+                },
+            }
+
+            var released: i64 = 0;
+            const rel_kind: usize = if (iter == 3) 1 else if (iter < 8) 0 else random.uintLessThan(usize, 6);
+            switch (rel_kind) {
+                0 => {},
+                1, 2, 3 => {
+                    released = if (iter == 3) (if (idx == 0) 10 else 20) else released_pool[random.uintLessThan(usize, released_pool.len)];
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.print("\"released\":{d}", .{released});
+                },
+                4 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"released\":\"2026\"");
+                },
+                else => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"released\":1.5");
+                },
+            }
+
+            var expected_count: usize = 0;
+            var expected_has_none = false;
+            var expected_lowest_rank: ?usize = null;
+            var took_effort = false;
+
+            const ro_kind: usize = switch (iter) {
+                1 => 8,
+                2 => 11,
+                3 => if (idx == 0) 10 else 8,
+                4 => 12,
+                5 => 6,
+                6 => 13,
+                else => random.uintLessThan(usize, 18),
+            };
+            switch (ro_kind) {
+                0 => {},
+                1 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":null");
+                },
+                2 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":42");
+                },
+                3 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":{\"type\":\"effort\",\"values\":[\"none\"]}");
+                },
+                4 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[]");
+                },
+                5 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"toggle\"}]");
+                },
+                6 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"toggle\",\"values\":[\"none\"]}]");
+                },
+                7 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"budget_tokens\",\"min\":1,\"max\":2048}]");
+                },
+                8 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"none\"]}]");
+                    expected_count = 1;
+                    expected_has_none = true;
+                    expected_lowest_rank = 0;
+                },
+                9 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"minimal\",\"low\"]}]");
+                    expected_count = 2;
+                    expected_lowest_rank = 1;
+                },
+                10 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"high\"]}]");
+                    expected_count = 2;
+                    expected_lowest_rank = 2;
+                },
+                11 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"max\",\"xhigh\",\"high\",\"medium\",\"low\",\"minimal\",\"none\"]}]");
+                    expected_count = 7;
+                    expected_has_none = true;
+                    expected_lowest_rank = 0;
+                },
+                12 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"effort\",\"values\":[");
+                    for (0..types.ReasoningEffort.max_options) |slot| {
+                        if (slot > 0) try out.writer.writeByte(',');
+                        try out.writer.writeAll("\"low\"");
+                    }
+                    try out.writer.writeAll(",\"none\"]}]");
+                    expected_count = types.ReasoningEffort.max_options;
+                    expected_lowest_rank = 2;
+                },
+                13 => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\"]},{\"type\":\"effort\",\"values\":[\"none\"]}]");
+                    expected_count = 1;
+                    expected_lowest_rank = 2;
+                },
+                else => {
+                    try Helpers.writeFieldSep(&out.writer, &first_field);
+                    try out.writer.writeAll("\"reasoning_options\":[");
+                    const opt_count = random.intRangeAtMost(usize, 1, 4);
+                    for (0..opt_count) |opt_idx| {
+                        if (opt_idx > 0) try out.writer.writeByte(',');
+                        const opt_kind = random.uintLessThan(usize, 7);
+                        switch (opt_kind) {
+                            0 => try out.writer.writeAll("42"),
+                            1 => try out.writer.writeAll("{}"),
+                            2 => try out.writer.writeAll("{\"type\":\"toggle\",\"values\":[\"none\"]}"),
+                            3 => try out.writer.writeAll("{\"type\":\"budget_tokens\",\"values\":[\"none\"]}"),
+                            4 => try out.writer.writeAll("{\"type\":\"effort\"}"),
+                            5 => try out.writer.writeAll("{\"type\":\"effort\",\"values\":\"none\"}"),
+                            else => {
+                                try out.writer.writeAll("{\"type\":\"effort\",\"values\":[");
+                                const val_count = random.intRangeAtMost(usize, 0, 28);
+                                for (0..val_count) |val_idx| {
+                                    if (val_idx > 0) try out.writer.writeByte(',');
+                                    if (random.uintLessThan(usize, 10) == 0) {
+                                        const non_str = [_][]const u8{ "7", "null", "true", "[]" };
+                                        try out.writer.writeAll(non_str[random.uintLessThan(usize, non_str.len)]);
+                                        continue;
+                                    }
+                                    const raw = token_pool[random.uintLessThan(usize, token_pool.len)];
+                                    try text_utils.writeJsonCompact(raw, &out.writer);
+                                    if (!took_effort and expected_count < types.ReasoningEffort.max_options) {
+                                        if (types.ReasoningEffort.parse(raw)) |parsed| {
+                                            if (!parsed.isDefault()) {
+                                                expected_count += 1;
+                                                if (parsed.eql(none)) expected_has_none = true;
+                                                if (Helpers.rankOf(parsed.label())) |rank| {
+                                                    if (expected_lowest_rank == null or rank < expected_lowest_rank.?) {
+                                                        expected_lowest_rank = rank;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                try out.writer.writeAll("]}");
+                                took_effort = true;
+                            },
+                        }
+                    }
+                    try out.writer.writeByte(']');
+                },
+            }
+
+            try out.writer.writeByte('}');
+            if (id_ok and type_ok) {
+                try oracle.append(alloc, .{
+                    .id = id_slice,
+                    .has_tool_use = has_tool_use,
+                    .released = released,
+                    .has_none = expected_has_none,
+                    .expected_count = expected_count,
+                    .expected_lowest_rank = expected_lowest_rank,
+                    .seq = oracle.items.len,
+                });
+            }
+        }
+        try out.writer.writeAll("]}");
+
+        var catalog = try builtin_gateway.parseModelCatalogForView(alloc, out.written(), .full);
+        defer model_catalog.freeModelCatalog(alloc, &catalog);
+        try std.testing.expectEqual(oracle.items.len, catalog.items.len);
+
+        for (catalog.items) |entry| {
+            try Helpers.checkEntryInvariants(entry, random);
+        }
+
+        const extra_queries = [_][]const u8{ "missing/model", "" };
+        for (query_ids.items) |qid| {
+            const win = Helpers.oracleWinner(oracle.items, qid);
+            const found = model_catalog.findEntry(catalog.items, qid);
+            if (win) |winner| {
+                const entry = found orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(winner.expected_count, entry.reasoning_efforts.items.len);
+                const caps = model_capabilities.mergeCapabilities(
+                    .{ .reasoning_efforts = .fromSlice(&.{none}) },
+                    model_catalog_metadata.fromCatalogEntry(entry.*),
+                );
+                const title_reasoning = reasoningFor(.gateway, caps);
+                if (winner.has_none) {
+                    try std.testing.expect(title_reasoning != null and title_reasoning.?.eql(none));
+                } else {
+                    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), title_reasoning);
+                }
+                const lowest = model_capabilities.lowestReasoningEffort(caps);
+                if (winner.expected_lowest_rank) |rank| {
+                    const got = lowest orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqualStrings(oracle_ladder[rank], got.label());
+                } else {
+                    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowest);
+                }
+            } else {
+                try std.testing.expectEqual(@as(?*const model_catalog.ModelCatalogEntry, null), found);
+            }
+        }
+        for (extra_queries) |qid| {
+            if (Helpers.oracleWinner(oracle.items, qid) == null) {
+                try std.testing.expectEqual(@as(?*const model_catalog.ModelCatalogEntry, null), model_catalog.findEntry(catalog.items, qid));
+            }
+        }
+    }
+
+    const base_json = "{\"data\":[{\"id\":\"openai/gpt-5.6-luna\",\"type\":\"language\",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"high\",\"none\"]}]}]}";
+    const fixed_bad = [_][]const u8{
+        "",
+        "{",
+        "[]",
+        "null",
+        "42",
+        "\"text\"",
+        "{}",
+        "{\"data\":null}",
+        "{\"data\":\"bad\"}",
+        "{\"data\":{}}",
+    };
+    const json_alphabet = "{}[]:,\"nulltruefalse0123456789\\none ";
+    for (0..200) |iter| {
+        bad.clearRetainingCapacity();
+        if (iter < fixed_bad.len) {
+            try bad.appendSlice(alloc, fixed_bad[iter]);
+        } else if (iter == fixed_bad.len) {
+            try bad.appendSlice(alloc, "{\"data\":");
+            for (0..40) |_| try bad.append(alloc, '[');
+            for (0..40) |_| try bad.append(alloc, ']');
+            try bad.append(alloc, '}');
+        } else {
+            const source = if (out.written().len > 0 and random.boolean()) out.written() else base_json;
+            const kind = random.uintLessThan(usize, 3);
+            switch (kind) {
+                0 => {
+                    const cut = random.uintLessThan(usize, source.len);
+                    try bad.appendSlice(alloc, source[0..cut]);
+                },
+                1 => {
+                    try bad.appendSlice(alloc, source);
+                    const flips = random.intRangeAtMost(usize, 1, 4);
+                    for (0..flips) |_| {
+                        const pos = random.uintLessThan(usize, bad.items.len);
+                        bad.items[pos] = random.int(u8);
+                    }
+                },
+                else => {
+                    const len = random.intRangeAtMost(usize, 0, 96);
+                    if (random.boolean()) {
+                        for (0..len) |_| {
+                            try bad.append(alloc, json_alphabet[random.uintLessThan(usize, json_alphabet.len)]);
+                        }
+                    } else {
+                        for (0..len) |_| {
+                            try bad.append(alloc, random.int(u8));
+                        }
+                    }
+                },
+            }
+        }
+
+        if (builtin_gateway.parseModelCatalogForView(alloc, bad.items, .full)) |parsed_catalog| {
+            var catalog = parsed_catalog;
+            defer model_catalog.freeModelCatalog(alloc, &catalog);
+            for (catalog.items) |entry| {
+                try Helpers.checkEntryInvariants(entry, random);
+            }
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+        }
+    }
+}
+
+test "Task isolates captured account token from caller mutation and same-team other-account stored login" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+
+    const Recorder = struct {
+        sends: usize = 0,
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn copy(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.sends += 1;
+            self.token_len = copy(&self.token_buf, request.credential.secret());
+            self.account_len = copy(&self.account_buf, request.credential.accountId());
+            self.team_len = copy(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = .unauthorized } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var recorder: Recorder = .{};
+    const task = blk: {
+        const key_buf = try alloc.dupe(u8, "tok-acct-a");
+        defer alloc.free(key_buf);
+        const acct_buf = try alloc.dupe(u8, "acct-a");
+        defer alloc.free(acct_buf);
+        const team_buf = try alloc.dupe(u8, "team-shared");
+        defer alloc.free(team_buf);
+        const created = try Task.create(.{
+            .session_id = "session-acct-iso",
+            .model = "test/title",
+            .prompt_excerpt = "fix the renderer",
+            .api_key = key_buf,
+            .account_id = acct_buf,
+            .gateway_team = team_buf,
+            .credential_source = .fx_login,
+            .reads_shared_sign_in = true,
+            .stream_provider = .{ .context = &recorder, .stream_fn = Recorder.stream },
+        });
+        // Overwrite caller storage with Account B before releasing it.
+        @memcpy(key_buf, "tok-acct-b");
+        @memcpy(acct_buf, "acct-b");
+        @memcpy(team_buf, "team-other0");
+        break :blk created;
+    };
+    defer task.destroy();
+
+    const acct_b_json =
+        "{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"tok-acct-b\",\"refresh_token\":\"refresh\"," ++
+        "\"expires_at_ms\":4102444800000,\"scope\":\"openid offline_access\"," ++
+        "\"token_type\":\"Bearer\",\"team_id\":\"team-shared\",\"account_id\":\"acct-b\"}";
+    try oauth_session.seedLoginForTest(alloc, null, acct_b_json);
+
+    try task.spawn();
+    task.join();
+    try std.testing.expectEqual(@as(usize, 1), recorder.sends);
+    try std.testing.expectEqualStrings("tok-acct-a", recorder.token_buf[0..recorder.token_len]);
+    try std.testing.expectEqualStrings("acct-a", recorder.account_buf[0..recorder.account_len]);
+    try std.testing.expectEqualStrings("team-shared", recorder.team_buf[0..recorder.team_len]);
+    try std.testing.expectEqual(Task.Status.unavailable, task.status);
+    try std.testing.expectEqual(FailureReason.provider_failure, task.failure_reason.?);
+    try std.testing.expectEqualStrings("unauthorized", task.failure_detail);
 }

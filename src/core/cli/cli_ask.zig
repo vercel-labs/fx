@@ -3263,6 +3263,10 @@ fn maybeStartAskTitleTask(
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
         .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
+        .reasoning = if (ctx.provider == .gateway)
+            session_title_generation.reasoningFor(ctx.provider, availableModelCapabilities(ctx, title_model))
+        else
+            null,
     }) catch return null;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
