@@ -67,6 +67,7 @@ fn hasUnsafeOverrideByte(name: []const u8) bool {
 /// Whether the repository config covering `cwd` fails to load solely because it
 /// holds a null byte. Reads config as data only and starts no process.
 pub fn repoConfigHasNullByte(alloc: Allocator, cwd: []const u8) Allocator.Error!bool {
+    if (comptime !supports_local_git) return false;
     const filters = indexer.repoFilters(alloc, cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RepoConfigUnavailable => return false,
@@ -192,20 +193,22 @@ fn runCheckBounded(context: ?*const anyopaque, arena: Allocator, argv: []const [
     };
 }
 
+const supports_local_git = builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding;
+
 /// `prepare` with `checks` running its git checks, so a caller can give them
 /// a deadline. A check that returns `error.TimeoutExpired` ends it with no
 /// decision, and git does not run; a timed-out version check is not cached.
 fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckError!Prepared {
+    // WebAssembly/freestanding targets cannot spawn a local git binary, so
+    // skip filter discovery and the subprocess probe graph at compile time
+    // (`fx-term.wasm` stays under its size ceiling and returns `.git_missing`).
+    if (comptime !supports_local_git) {
+        return refuse(.git_missing, cwd);
+    }
     const filters = indexer.repoFilters(arena, cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RepoConfigUnavailable => return refuse(.repo_config_unavailable, cwd),
     };
-    // WebAssembly/freestanding targets cannot spawn a local git binary, so
-    // skip the subprocess probe graph at compile time (`fx-term.wasm` stays
-    // under its size ceiling and returns the same `.git_missing` refusal).
-    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) {
-        return refuse(.git_missing, cwd);
-    }
     const executable = trustedExecutable() orelse return refuse(.git_missing, cwd);
     switch (try versionCheck(arena, executable, checks)) {
         .supported => {},

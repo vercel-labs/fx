@@ -25,7 +25,7 @@ const tree_mod = @import("tree.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const default_skipped_names = [_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage" };
+pub const default_skipped_names = [_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage", "target" };
 /// Maximum files inspected when `file_filter` is set, bounding filtered walks
 /// through trees with millions of non-matching files.
 pub const default_max_visited_files: usize = 2_000_000;
@@ -1391,6 +1391,13 @@ test "plain scan applies .gitignore files and the skipped names, also below an i
         .{ .path = "sub/dist", .kind = .file },
         .{ .path = "tracked.txt", .kind = .file },
     });
+}
+
+test "default_skipped_names includes target" {
+    for (default_skipped_names) |name| {
+        if (std.mem.eql(u8, name, "target")) return;
+    }
+    return error.TestExpectedTargetSkipped;
 }
 
 fn expectSkipped(result: Result, expected: []const []const u8) !void {
