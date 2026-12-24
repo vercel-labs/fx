@@ -275,6 +275,7 @@
     {"name": "encode_terminal_safe_whitespace", "module": "fx", "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes", "iterations": 200000},
     {"name": "clip_line_around_match", "module": "fx", "test": "clipLineAroundMatch stays bounded and preserves valid UTF-8 boundaries on fuzzed bytes", "iterations": 200000},
     {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
+    {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000}
   ]
 }

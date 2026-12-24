@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { processAlive as isProcessAlive } from "./process-alive";
 import { parseToolResultJson } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -15,6 +16,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   watch,
@@ -74,6 +76,7 @@ import {
   fakeGatewayToolCall,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
+  nonRepeatingText,
   paneExitMatches,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
@@ -4540,6 +4543,315 @@ describe("gateway stream lifecycle", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   });
+
+  const WRITE_PREPARATION_LIMIT_BYTES = 4 * 1024 * 1024;
+  // Large enough that auto-compaction does not hide the replayed tool-call input on req 2.
+  const OVERSIZED_REPLAY_CONTEXT_WINDOW = 10_000_000;
+  const MAX_REPLAY_PLACEHOLDER_BYTES = 1_024;
+  const MAX_BOUNDED_REPLAY_BYTES = 256 * 1024;
+
+  function chunkedWriteToolCallEvents(
+    id: string,
+    path: string,
+    content: string,
+  ): Array<Record<string, unknown>> {
+    const argumentsJson = JSON.stringify({ path, content });
+    const chunkBytes = 32 * 1024;
+    const events: Array<Record<string, unknown>> = [
+      { type: "tool-input-start", id, toolName: "write_file" },
+    ];
+    for (let offset = 0; offset < argumentsJson.length; offset += chunkBytes) {
+      events.push({
+        type: "tool-input-delta",
+        id,
+        delta: argumentsJson.slice(offset, offset + chunkBytes),
+      });
+    }
+    events.push({ type: "tool-input-end", id });
+    events.push({ type: "tool-call", toolCallId: id, toolName: "write_file" });
+    return events;
+  }
+
+  test("rejected oversized write_file call replays a bounded placeholder across follow-up and resume while preserving sibling arguments", async () => {
+    const root = createFixtureRoot("oversized-write-replay");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "note.txt"), "SIBLING_NOTE_CONTENT\n");
+    const content = nonRepeatingText(WRITE_PREPARATION_LIMIT_BYTES + 1, 2);
+    const middleSlice = content.slice(2 * 1024 * 1024, 2 * 1024 * 1024 + 256);
+    const responses = [
+      fakeGatewaySse([
+        ...chunkedWriteToolCallEvents("oversized_write", "oversized.txt", content),
+        {
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("Rejected the oversized write and read note.txt."),
+      fakeGatewayFinalText("Resumed with bounded history."),
+    ];
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+      {
+        classifierDecision: "clear",
+        models: [
+          {
+            id: MODEL,
+            type: "language",
+            tags: ["tool-use"],
+            context_window: OVERSIZED_REPLAY_CONTEXT_WINDOW,
+            max_tokens: 8192,
+          },
+        ],
+      },
+    );
+    try {
+      const first = await runFx(
+        ["ask", "--json", "--auto", "Write oversized.txt and read note.txt."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(first.code, first.stderr).toBe(0);
+      const firstJson = parseAskJson(first.stdout);
+      expect(firstJson.exit_code).toBe(0);
+      expect(firstJson.final_output).toBe("Rejected the oversized write and read note.txt.");
+      expect(existsSync(join(root.workspace, "oversized.txt"))).toBe(false);
+      const toolCalls = withoutCallDetails(firstJson.tool_calls);
+      expect(toolCalls).toHaveLength(2);
+      expect(toolCalls).toContainEqual({ name: "write_file", status: "error" });
+      expect(toolCalls).toContainEqual({ name: "read_file", status: "success" });
+      expect(gateway.requests).toHaveLength(2);
+
+      const resumed = await runFx(
+        [
+          "ask",
+          "--json",
+          "--auto",
+          "--resume",
+          firstJson.session_id,
+          "Continue after reviewing the note.",
+        ],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "resume.log")),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const resumedJson = parseAskJson(resumed.stdout);
+      expect(resumedJson.exit_code).toBe(0);
+      expect(resumedJson.final_output).toBe("Resumed with bounded history.");
+      expect(resumedJson.tool_calls).toEqual([]);
+      expect(gateway.requests).toHaveLength(3);
+
+      for (const [label, request] of [
+        ["follow-up request", gateway.requests[1]!],
+        ["resume request", gateway.requests[2]!],
+      ] as const) {
+        const parts = parseGatewayRequest(request.body).prompt.flatMap((message) =>
+          Array.isArray(message.content) ? message.content : []
+        ) as Array<Record<string, unknown>>;
+        const oversizedCall = parts.find(
+          (part) => part.type === "tool-call" && part.toolCallId === "oversized_write",
+        );
+        expect(oversizedCall, `${label}: missing oversized_write tool-call`).toBeDefined();
+        expect(oversizedCall!.toolName, label).toBe("write_file");
+        const input = oversizedCall!.input;
+        expect(
+          typeof input === "object" && input !== null && !Array.isArray(input),
+          `${label}: oversized_write input must be a JSON object`,
+        ).toBe(true);
+        const serializedInput = JSON.stringify(input);
+        expect(() => JSON.parse(serializedInput), label).not.toThrow();
+        expect(
+          Buffer.byteLength(serializedInput),
+          `${label}: oversized_write input bytes`,
+        ).toBeLessThanOrEqual(MAX_REPLAY_PLACEHOLDER_BYTES);
+        expect(
+          Buffer.byteLength(request.body),
+          `${label}: request body bytes`,
+        ).toBeLessThan(MAX_BOUNDED_REPLAY_BYTES);
+        expect(request.body, `${label}: body leaked oversized payload`).not.toContain(middleSlice);
+        expect(parts, label).toContainEqual(
+          expect.objectContaining({
+            type: "tool-result",
+            toolCallId: "oversized_write",
+            toolName: "write_file",
+            output: expect.objectContaining({
+              type: "error-text",
+              value: expect.stringMatching(/4 MiB|exceeds|limit|too large|oversized/i),
+            }),
+          }),
+        );
+        expect(parts, label).toContainEqual({
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        });
+        expect(parts, label).toContainEqual(
+          expect.objectContaining({
+            type: "tool-result",
+            toolCallId: "sibling_read",
+            toolName: "read_file",
+            output: expect.objectContaining({
+              type: "text",
+              value: expect.stringContaining("SIBLING_NOTE_CONTENT"),
+            }),
+          }),
+        );
+      }
+
+      const dir = sessionDir(root.home, firstJson.session_id);
+      const logBytes = statSync(join(dir, "log.jsonl")).size;
+      const blobsDir = join(dir, "blobs");
+      const blobSizes = existsSync(blobsDir)
+        ? readdirSync(blobsDir)
+            .map((name) => `${name.slice(0, 12)}=${statSync(join(blobsDir, name)).size}`)
+            .sort()
+        : [];
+      const saved = savedText(root.home, firstJson.session_id);
+      const savedBytes = Buffer.byteLength(saved);
+      expect(logBytes, `log.jsonl=${logBytes}B`).toBeLessThan(MAX_BOUNDED_REPLAY_BYTES);
+      expect(
+        savedBytes,
+        `saved session=${savedBytes}B log=${logBytes}B blobs=[${blobSizes.join(", ")}]`,
+      ).toBeLessThan(MAX_BOUNDED_REPLAY_BYTES);
+      expect(saved).not.toContain(middleSlice);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("at-cap write_file call executes and replays exact arguments across follow-up and resume", async () => {
+    const root = createFixtureRoot("at-cap-write-replay");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "note.txt"), "SIBLING_NOTE_CONTENT\n");
+    const content = nonRepeatingText(WRITE_PREPARATION_LIMIT_BYTES, 1);
+    const expectedHash = createHash("sha256").update(content).digest("hex");
+    const responses = [
+      fakeGatewaySse([
+        ...chunkedWriteToolCallEvents("maximum_write", "maximum.txt", content),
+        {
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("Wrote maximum.txt and read note.txt."),
+      fakeGatewayFinalText("Resumed with exact history."),
+    ];
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+      {
+        classifierDecision: "clear",
+        models: [
+          {
+            id: MODEL,
+            type: "language",
+            tags: ["tool-use"],
+            context_window: OVERSIZED_REPLAY_CONTEXT_WINDOW,
+            max_tokens: 8192,
+          },
+        ],
+      },
+    );
+    try {
+      const first = await runFx(
+        ["ask", "--json", "--auto", "Write maximum.txt and read note.txt."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(first.code, first.stderr).toBe(0);
+      const firstJson = parseAskJson(first.stdout);
+      expect(firstJson.exit_code).toBe(0);
+      expect(firstJson.final_output).toBe("Wrote maximum.txt and read note.txt.");
+      const target = join(root.workspace, "maximum.txt");
+      expect(existsSync(target)).toBe(true);
+      expect(statSync(target).size).toBe(WRITE_PREPARATION_LIMIT_BYTES);
+      expect(createHash("sha256").update(readFileSync(target)).digest("hex")).toBe(expectedHash);
+      const toolCalls = withoutCallDetails(firstJson.tool_calls);
+      expect(toolCalls).toHaveLength(2);
+      expect(toolCalls).toContainEqual({ name: "write_file", status: "success" });
+      expect(toolCalls).toContainEqual({ name: "read_file", status: "success" });
+      expect(gateway.requests).toHaveLength(2);
+
+      const resumed = await runFx(
+        [
+          "ask",
+          "--json",
+          "--auto",
+          "--resume",
+          firstJson.session_id,
+          "Continue after reviewing the note.",
+        ],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, join(root.root, "resume.log")),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const resumedJson = parseAskJson(resumed.stdout);
+      expect(resumedJson.exit_code).toBe(0);
+      expect(resumedJson.final_output).toBe("Resumed with exact history.");
+      expect(resumedJson.tool_calls).toEqual([]);
+      expect(gateway.requests).toHaveLength(3);
+
+      for (const [label, request] of [
+        ["follow-up request", gateway.requests[1]!],
+        ["resume request", gateway.requests[2]!],
+      ] as const) {
+        const parts = parseGatewayRequest(request.body).prompt.flatMap((message) =>
+          Array.isArray(message.content) ? message.content : []
+        ) as Array<Record<string, unknown>>;
+        const writeCall = parts.find(
+          (part) => part.type === "tool-call" && part.toolCallId === "maximum_write",
+        );
+        expect(writeCall, `${label}: missing maximum_write tool-call`).toBeDefined();
+        expect(writeCall!.toolName, label).toBe("write_file");
+        const input = writeCall!.input as Record<string, unknown>;
+        expect(Object.keys(input).sort(), label).toEqual(["content", "path"]);
+        expect(input.path, label).toBe("maximum.txt");
+        expect(typeof input.content, label).toBe("string");
+        expect(Buffer.byteLength(input.content as string), label).toBe(WRITE_PREPARATION_LIMIT_BYTES);
+        expect(createHash("sha256").update(input.content as string).digest("hex"), label).toBe(
+          expectedHash,
+        );
+        expect(parts, label).toContainEqual(
+          expect.objectContaining({
+            type: "tool-result",
+            toolCallId: "maximum_write",
+            toolName: "write_file",
+            output: expect.objectContaining({
+              type: "text",
+              value: expect.stringContaining("wrote maximum.txt"),
+            }),
+          }),
+        );
+        expect(parts, label).toContainEqual({
+          type: "tool-call",
+          toolCallId: "sibling_read",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        });
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("default ask stops a consecutive malformed argument loop", async () => {
     const root = createFixtureRoot("repeated-malformed-arguments");

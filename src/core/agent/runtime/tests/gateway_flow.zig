@@ -22396,6 +22396,371 @@ test "streaming repetition breaker: resets streak, relaxation, and guidance afte
     }
 }
 
+fn buildRepeatedContent(alloc: Allocator, byte_len: usize, seed: u8) ![]u8 {
+    const buf = try alloc.alloc(u8, byte_len);
+    for (buf, 0..) |*slot, i| {
+        const mixed = (i *% 131 +% @as(usize, seed)) % 62;
+        slot.* = if (mixed < 26)
+            @intCast('a' + mixed)
+        else if (mixed < 52)
+            @intCast('A' + (mixed - 26))
+        else
+            @intCast('0' + (mixed - 52));
+    }
+    return buf;
+}
+
+const CapturedToolPieces = struct {
+    var max_running_bytes: usize = 0;
+    var max_step_call_bytes: usize = 0;
+    var running_count: usize = 0;
+
+    fn reset() void {
+        max_running_bytes = 0;
+        max_step_call_bytes = 0;
+        running_count = 0;
+    }
+
+    fn observe(progress: runtime_deps.TurnProgress) !void {
+        for (progress.running_calls) |call| {
+            running_count += 1;
+            max_running_bytes = @max(max_running_bytes, call.arguments_json.len);
+        }
+        for (progress.execution.tool_steps) |step| {
+            for (step.tool_calls) |call| {
+                max_step_call_bytes = @max(max_step_call_bytes, call.arguments_json.len);
+            }
+        }
+    }
+};
+
+fn expectValidPlaceholderObject(alloc: Allocator, raw: []const u8, expected_path: ?[]const u8, expected_bytes: usize) !void {
+    try std.testing.expect(raw.len <= 1024);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, raw));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(true, obj.get("omitted").?.bool);
+    try std.testing.expectEqualStrings("arguments exceeded size limit", obj.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(expected_bytes)), obj.get("original_bytes").?.integer);
+    if (expected_path) |path| {
+        try std.testing.expectEqualStrings(path, obj.get("path").?.string);
+    } else {
+        try std.testing.expect(obj.get("path") == null);
+    }
+}
+
+test "oversized rejected tool arguments: write_file over cap uses bounded placeholder while sibling stays intact" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 3);
+    defer alloc.free(content);
+    const write_args = try alloc.print("{{\"path\":\"notes.txt\",\"content\":\"{s}\"}}", .{content});
+    defer alloc.free(write_args);
+    const read_args = "{\"path\":\"sibling.txt\"}";
+    const calls = [_]ToolCall{
+        .{ .id = "call_write", .name = "write_file", .arguments_json = write_args },
+        .{ .id = "call_read", .name = "read_file", .arguments_json = read_args },
+    };
+    const replay_state =
+        "[{\"type\":\"tool-call\",\"toolCallId\":\"call_write\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_oversized\"}}}]";
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .provider_state_json = replay_state },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        CapturedToolPieces.reset();
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = CapturedToolPieces.observe;
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expect(gateway.request_bodies.items[1].len < 256 * 1024);
+        try expectBodyContains(&gateway, 1, "sig_oversized");
+        try std.testing.expect(CapturedToolPieces.running_count >= 2);
+        try std.testing.expect(CapturedToolPieces.max_running_bytes <= 1024);
+        try std.testing.expect(CapturedToolPieces.max_step_call_bytes <= 1024);
+
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try std.testing.expectEqual(@as(usize, 2), step.tool_calls.len);
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, "notes.txt", write_args.len);
+        try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, step.tool_calls[0].argument_integrity);
+        try std.testing.expectEqualStrings(read_args, step.tool_calls[1].arguments_json);
+        try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, "4 MiB preparation limit") != null);
+    }
+}
+
+test "oversized rejected tool arguments: edit_file over cap replaces new_string and old_string arguments" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const big = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 7);
+    defer alloc.free(big);
+    const cases = [_]struct { field: []const u8, needle: []const u8 }{
+        .{ .field = "new_string", .needle = "new_string exceeds the 4 MiB preparation limit" },
+        .{ .field = "old_string", .needle = "old_string exceeds the 4 MiB preparation limit" },
+    };
+    for (cases) |case| {
+        const edit_args = if (std.mem.eql(u8, case.field, "new_string"))
+            try alloc.print("{{\"path\":\"app.zig\",\"old_string\":\"old\",\"new_string\":\"{s}\"}}", .{big})
+        else
+            try alloc.print("{{\"path\":\"app.zig\",\"old_string\":\"{s}\",\"new_string\":\"new\"}}", .{big});
+        defer alloc.free(edit_args);
+        const calls = [_]ToolCall{.{ .id = "call_edit", .name = "edit_file", .arguments_json = edit_args }};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = true;
+        hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, "app.zig", edit_args.len);
+        try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, case.needle) != null);
+    }
+}
+
+test "oversized rejected tool arguments: exact 4 MiB write_file stays untouched" {
+    const command_admission = @import("../../../permissions/command_admission.zig");
+    const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
+    const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
+    const Allow = struct {
+        fn request(
+            raw_ctx: *anyopaque,
+            arena: Allocator,
+            call: ToolCall,
+            _: *tooling_tool_admission.PreparedFileMutationCall,
+            review_turn: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?runtime_tool_contracts.LiveToolAuthority,
+            advertised_dynamic_tool_names: []const []const u8,
+        ) anyerror!command_admission.PermissionOutcome {
+            const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
+            return self.deps().request_tool_permission(
+                raw_ctx,
+                arena,
+                call,
+                review_turn,
+                permission_mode,
+                local_grants,
+                live_authority,
+                null,
+                advertised_dynamic_tool_names,
+                null,
+            );
+        }
+    };
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024, 11);
+    defer alloc.free(content);
+    const write_args = try alloc.print("{{\"path\":\"exact.txt\",\"content\":\"{s}\"}}", .{content});
+    defer alloc.free(write_args);
+    const calls = [_]ToolCall{.{ .id = "call_exact", .name = "write_file", .arguments_json = write_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer fake_hooks.deinit();
+        fake_hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        fake_hooks.workspace_root = workspace;
+        fake_hooks.context_enabled = context_enabled;
+        if (context_enabled) fake_hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        var deps = fake_hooks.deps();
+        deps.agent_stream_provider = gateway.provider();
+        deps.request_prepared_file_mutation_permission = Allow.request;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        try runtime_orchestrator.processAgentPrompt(
+            &agent,
+            &deps,
+            null,
+            test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace),
+            fixture.config(),
+            fixture.job(),
+        );
+
+        const step = fake_hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try std.testing.expectEqualStrings(write_args, step.tool_calls[0].arguments_json);
+        try std.testing.expectEqual(@as(usize, 1), fake_hooks.executed_names.items.len);
+    }
+}
+
+test "oversized rejected tool arguments: write_file path over max_path_bytes is bounded" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const huge_path = try alloc.alloc(u8, std.Io.Dir.max_path_bytes + 16);
+    defer alloc.free(huge_path);
+    @memset(huge_path, 'd');
+    const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hi\"}}", .{huge_path});
+    defer alloc.free(write_args);
+    const calls = [_]ToolCall{.{ .id = "call_path_cap", .name = "write_file", .arguments_json = write_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        CapturedToolPieces.reset();
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = CapturedToolPieces.observe;
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(CapturedToolPieces.max_running_bytes <= 1024);
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, null, write_args.len);
+        try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, "path exceeds the preparation limit") != null);
+    }
+}
+
+test "oversized rejected tool arguments: adversarial path over 512 encoded bytes is omitted" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const long_path = try alloc.alloc(u8, 520);
+    defer alloc.free(long_path);
+    @memset(long_path, 'p');
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 13);
+    defer alloc.free(content);
+    const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"{s}\"}}", .{ long_path, content });
+    defer alloc.free(write_args);
+    const calls = [_]ToolCall{.{ .id = "call_long_path", .name = "write_file", .arguments_json = write_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+    try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, null, write_args.len);
+}
+
+test "oversized rejected tool arguments: toolbox-wrapped write_file preserves run and bounded path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const content = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 1, 17);
+    defer alloc.free(content);
+    const inner_args = try alloc.print("{{\"path\":\"boxed.txt\",\"content\":\"{s}\"}}", .{content});
+    defer alloc.free(inner_args);
+    const outer_args = try alloc.print("{{\"run\":\"write_file\",\"arguments\":{s}}}", .{inner_args});
+    defer alloc.free(outer_args);
+    const calls = [_]ToolCall{.{ .id = "call_box", .name = "toolbox", .arguments_json = outer_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.advertised_tool_names = &.{"toolbox"};
+    config.advertised_functions = &.{builtin_tools.toolbox.model_schema};
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    const stored = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_calls[0].arguments_json;
+    try std.testing.expect(stored.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("write_file", parsed.value.object.get("run").?.string);
+    const nested = parsed.value.object.get("arguments").?.object;
+    try std.testing.expectEqualStrings("boxed.txt", nested.get("path").?.string);
+    try std.testing.expectEqual(true, nested.get("omitted").?.bool);
+    try std.testing.expectEqualStrings("arguments exceeded size limit", nested.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(inner_args.len)), nested.get("original_bytes").?.integer);
+}
+
+test "oversized rejected tool arguments: non-file validation failure over 4 MiB uses bounded placeholder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const command = try buildRepeatedContent(alloc, 4 * 1024 * 1024 + 64, 19);
+    defer alloc.free(command);
+    const shell_args = try alloc.print("{{\"action\":\"run\",\"command\":\"{s}\"}}", .{command});
+    defer alloc.free(shell_args);
+    const calls = [_]ToolCall{.{ .id = "call_shell", .name = "shell", .arguments_json = shell_args }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done." },
+    };
+    for ([_]bool{ true, false }) |context_enabled| {
+        CapturedToolPieces.reset();
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = .{ .context_window = 10_000_000 };
+        hooks.context_enabled = context_enabled;
+        if (context_enabled) hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        hooks.validation_failure_names = &.{"shell"};
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = CapturedToolPieces.observe;
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(CapturedToolPieces.max_running_bytes <= 1024);
+        const step = hooks.history_turns.items[0].assistant.execution.tool_steps[0];
+        try expectValidPlaceholderObject(alloc, step.tool_calls[0].arguments_json, null, shell_args.len);
+    }
+}
 test "interrupted provider search parity across cancel, retry, steering, handoff, step limit, and running command" {
     const session_adapter = @import("../../../session/session_adapter.zig");
     const alloc = std.testing.allocator;
