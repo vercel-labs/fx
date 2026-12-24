@@ -33,7 +33,7 @@ import json
 import os
 import pathlib
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 P = C.c_void_p
@@ -141,6 +141,7 @@ LIFETIME_INTRINSICS_PREFIX = (
 TAG_FIELD_INDEX = 1
 TAG_BITS = 16
 TAG_BYTES = 2
+LLVM_RETURN_STATUS_ACTION = 2
 
 
 class PassError(Exception):
@@ -171,6 +172,7 @@ class LlvmApi:
         self.DisposeMessage = f("LLVMDisposeMessage", None, P)
         self.ParseBC = f("LLVMParseBitcodeInContext2", C.c_int, P, P, C.POINTER(P))
         self.WriteBC = f("LLVMWriteBitcodeToFile", C.c_int, P, C.c_char_p)
+        self.VerifyModule = f("LLVMVerifyModule", C.c_int, P, C.c_int, C.POINTER(P))
         self.DisposeModule = f("LLVMDisposeModule", None, P)
         # Target data
         self.GetDL = f("LLVMGetDataLayoutStr", C.c_char_p, P)
@@ -613,6 +615,24 @@ def _attr_matches_kind(llvm: LlvmApi, attr: Any, drop_kinds: frozenset[int]) -> 
     return False
 
 
+def _fn_has_attr_kind(llvm: LlvmApi, fn: Any, index: int, kinds: frozenset[int]) -> bool:
+    count = int(llvm.GetAttrCountAt(fn, index))
+    if count == 0:
+        return False
+    buf = (P * count)()
+    llvm.GetAttrsAt(fn, index, buf)
+    return any(_attr_matches_kind(llvm, buf[i], kinds) for i in range(count))
+
+
+def _call_has_attr_kind(llvm: LlvmApi, call: Any, index: int, kinds: frozenset[int]) -> bool:
+    count = int(llvm.GetCallSiteAttrCount(call, index))
+    if count == 0:
+        return False
+    buf = (P * count)()
+    llvm.GetCallSiteAttrs(call, index, buf)
+    return any(_attr_matches_kind(llvm, buf[i], kinds) for i in range(count))
+
+
 def _copy_fn_attrs(
     llvm: LlvmApi,
     src_fn: Any,
@@ -804,7 +824,7 @@ def _rewrite_function(
     zext_attr: Any,
     mem_drop_fn_kinds: frozenset[int],
     mem_drop_p0_kinds: frozenset[int],
-) -> tuple[int, int]:
+) -> tuple[Any, bool, int, int]:
     fn_ty = llvm.GlobalValueType(fn)
     n_params = int(llvm.CountParamTypes(fn_ty))
     param_tys = (P * n_params)()
@@ -943,9 +963,92 @@ def _rewrite_function(
             llvm.SetDebugLoc(new_ret, dl)
         llvm.EraseInst(ret_inst)
 
+    if llvm.FirstUse(fn):
+        raise PassError(f"old sret function still has remaining uses: {raw_name!r}")
     llvm.GlobalClearMetadata(fn)
     llvm.DeleteFunction(fn)
-    return calls_rewritten, loads_replaced
+    return new_fn, needs_load, calls_rewritten, loads_replaced
+
+
+def _verify_rewritten_abi(
+    llvm: LlvmApi,
+    rewritten: Sequence[tuple[Any, bool]],
+    *,
+    i16_ty: Any,
+    sret_kind: int,
+    zeroext_kind: int,
+    mem_drop_p0_kinds: frozenset[int] = frozenset(),
+    old_fns: Sequence[Any] = (),
+) -> None:
+    """Verify every rewritten callee and all of its live call sites agree on
+    `fastcc`, `zeroext i16` return, no `sret` parameter attribute, no forbidden
+    param-0 memory attribute when a fallback load was inserted, and zero uses
+    left on any superseded function."""
+    sret_kinds = frozenset({sret_kind})
+    for old_fn in old_fns:
+        if llvm.FirstUse(old_fn):
+            raise PassError(f"ABI check failed: old function still has uses: {llvm.raw_name(old_fn)!r}")
+    for new_fn, needs_load in rewritten:
+        name = llvm.raw_name(new_fn)
+        fn_ty = llvm.GlobalValueType(new_fn)
+        if llvm.GetReturnType(fn_ty) != i16_ty:
+            raise PassError(f"ABI check failed: rewritten callee {name!r} does not return i16")
+        callee_cc = int(llvm.FunctionCallConv(new_fn))
+        if callee_cc != FAST_CALL_CONV:
+            raise PassError(f"ABI check failed: rewritten callee {name!r} has callconv {callee_cc}, expected {FAST_CALL_CONV}")
+        if not llvm.GetEnumAttrAt(new_fn, ATTR_RETURN_INDEX, zeroext_kind):
+            raise PassError(f"ABI check failed: rewritten callee {name!r} is missing zeroext return attribute")
+        n_params = int(llvm.CountParams(new_fn))
+        if n_params < 1:
+            raise PassError(f"ABI check failed: rewritten callee {name!r} has no parameters")
+        for i in range(n_params):
+            if _fn_has_attr_kind(llvm, new_fn, ATTR_FIRST_ARG_INDEX + i, sret_kinds):
+                raise PassError(f"ABI check failed: rewritten callee {name!r} still has sret on param {i}")
+        if needs_load and mem_drop_p0_kinds and _fn_has_attr_kind(llvm, new_fn, ATTR_FIRST_ARG_INDEX, mem_drop_p0_kinds):
+            raise PassError(f"ABI check failed: rewritten callee {name!r} still has writeonly/readnone on param 0")
+
+        use_count = 0
+        use = llvm.FirstUse(new_fn)
+        while use:
+            user = llvm.GetUser(use)
+            use = llvm.NextUse(use)
+            use_count += 1
+            if not user or not llvm.IsACallInst(user):
+                raise PassError(f"ABI check failed: rewritten callee {name!r} has non-call use")
+            if llvm.CalledValue(user) != new_fn:
+                raise PassError(f"ABI check failed: rewritten callee {name!r} is not the direct call target")
+            n_args = int(llvm.NumArgOperands(user))
+            for i in range(n_args):
+                if llvm.GetOperand(user, i) == new_fn:
+                    raise PassError(f"ABI check failed: rewritten callee {name!r} is passed as call argument {i}")
+            called_ty = llvm.CalledFunctionType(user)
+            if llvm.GetReturnType(called_ty) != i16_ty or llvm.TypeOf(user) != i16_ty:
+                raise PassError(f"ABI check failed: call to {name!r} does not return i16")
+            caller_cc = int(llvm.InstructionCallConv(user))
+            if caller_cc != callee_cc:
+                raise PassError(
+                    f"ABI check failed: call to {name!r} has callconv {caller_cc}, callee has {callee_cc}"
+                )
+            if not llvm.GetCallSiteEnumAttr(user, ATTR_RETURN_INDEX, zeroext_kind):
+                raise PassError(f"ABI check failed: call to {name!r} is missing zeroext return attribute")
+            for i in range(n_args):
+                if _call_has_attr_kind(llvm, user, ATTR_FIRST_ARG_INDEX + i, sret_kinds):
+                    raise PassError(f"ABI check failed: call to {name!r} still has sret on param {i}")
+            if needs_load and mem_drop_p0_kinds and _call_has_attr_kind(llvm, user, ATTR_FIRST_ARG_INDEX, mem_drop_p0_kinds):
+                raise PassError(f"ABI check failed: call to {name!r} still has writeonly/readnone on param 0")
+        if use_count == 0:
+            raise PassError(f"ABI check failed: rewritten callee {name!r} has no remaining callers")
+
+
+def _verify_module(llvm: LlvmApi, mod: Any) -> None:
+    msg = P()
+    failed = int(llvm.VerifyModule(mod, LLVM_RETURN_STATUS_ACTION, C.byref(msg)))
+    detail = ""
+    if msg.value:
+        detail = C.string_at(msg.value).decode("utf-8", "replace").strip()
+        llvm.DisposeMessage(msg)
+    if failed:
+        raise PassError(f"LLVM module verification failed: {detail}" if detail else "LLVM module verification failed")
 
 
 def sret_error_tag(
@@ -999,13 +1102,13 @@ def sret_error_tag(
         writeonly_kind = llvm.attr_kind(b"writeonly")
         memory_kind = llvm.attr_kind(b"memory")
         readnone_kind = llvm.attr_kind(b"readnone")
-        if not all((sret_kind, zeroext_kind, naked_kind, minsize_kind, optsize_kind, align_kind)):
+        if not all((sret_kind, zeroext_kind, naked_kind, minsize_kind, optsize_kind, align_kind, writeonly_kind, readnone_kind, memory_kind)):
             raise PassError("libLLVM does not recognize required LLVM attribute kinds")
 
         zext_attr = llvm.CreateEnumAttr(ctx, zeroext_kind, 0)
         size_kinds = (minsize_kind, optsize_kind)
-        mem_drop_p0_kinds = frozenset(k for k in (writeonly_kind,) if k)
-        mem_drop_fn_kinds = frozenset(k for k in (writeonly_kind, memory_kind, readnone_kind) if k)
+        mem_drop_p0_kinds = frozenset((writeonly_kind, readnone_kind))
+        mem_drop_fn_kinds = frozenset((writeonly_kind, memory_kind, readnone_kind))
 
         # Snapshot initial functions so rewriting never revisits newly created ones.
         initial_fns: list[Any] = []
@@ -1017,6 +1120,7 @@ def sret_error_tag(
         functions_rewritten = 0
         calls_rewritten = 0
         loads_replaced = 0
+        rewritten: list[tuple[Any, bool]] = []
 
         for fn in initial_fns:
             plan = _analyze_candidate(
@@ -1034,7 +1138,7 @@ def sret_error_tag(
             if plan is None:
                 continue
             tag_offset, call_plans, ret_plans = plan
-            c_rew, l_rep = _rewrite_function(
+            new_fn, needs_load, c_rew, l_rep = _rewrite_function(
                 llvm,
                 ctx,
                 mod,
@@ -1052,9 +1156,21 @@ def sret_error_tag(
                 mem_drop_fn_kinds=mem_drop_fn_kinds,
                 mem_drop_p0_kinds=mem_drop_p0_kinds,
             )
+            rewritten.append((new_fn, needs_load))
             functions_rewritten += 1
             calls_rewritten += c_rew
             loads_replaced += l_rep
+
+        if rewritten:
+            _verify_rewritten_abi(
+                llvm,
+                rewritten,
+                i16_ty=i16_ty,
+                sret_kind=sret_kind,
+                zeroext_kind=zeroext_kind,
+                mem_drop_p0_kinds=mem_drop_p0_kinds,
+            )
+        _verify_module(llvm, mod)
 
         if llvm.WriteBC(mod, os.fsencode(output)):
             raise PassError(f"cannot write output bitcode {output}")

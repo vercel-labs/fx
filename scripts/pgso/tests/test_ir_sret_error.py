@@ -195,6 +195,45 @@ class SretErrorTagTests(unittest.TestCase):
         c1 = _body(ir, "c1")
         self.assertNotIn("writeonly", c1)
 
+    def test_fallback_load_strips_readnone_from_param0_and_callsite(self) -> None:
+        summary, ir = self.run_pass("""
+            %EU = type { i64, i16 }
+
+            define internal fastcc void @rn_fn(ptr sret(%EU) readnone align 8 %out, i1 %c) minsize {
+            entry:
+              br i1 %c, label %a, label %b
+            a:
+              br label %done
+            b:
+              br label %done
+            done:
+              ret void
+            }
+
+            define i16 @c1(i1 %c) minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @rn_fn(ptr sret(%EU) readnone align 8 %s, i1 %c)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+
+            define i16 @c2(i1 %c) minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @rn_fn(ptr sret(%EU) readnone align 8 %s, i1 %c)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+        """)
+        self.assertEqual(1, summary["functions_rewritten"])
+        body = _body(ir, "rn_fn")
+        self.assertIn("define internal fastcc zeroext i16 @rn_fn(", body)
+        self.assertNotIn("readnone", body)
+        self.assertIn("load i16, ptr %sret.tag.ptr, align 2", body)
+        self.assertNotIn("readnone", _body(ir, "c1"))
+        self.assertNotIn("readnone", _body(ir, "c2"))
+
     def test_memcpy_in_callee_uses_aligned_fallback_load(self) -> None:
         summary, ir = self.run_pass("""
             %EU = type { [8 x i8], i16, [6 x i8] }
@@ -445,6 +484,301 @@ class SretErrorTagTests(unittest.TestCase):
         self.assertEqual(4, rewritten["loads_replaced"])
         self.assertNotIn("load i16", _body(out_ir, "c1"))
         self.assertNotIn("load i16", _body(out_ir, "c2"))
+
+    def test_hot_callee_and_hot_caller_checked_independently(self) -> None:
+        # Hot callee with two cold callers must stay untouched unless --allow-hot.
+        hot_callee_ir = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @hot_fn(ptr sret(%EU) align 8 %out) {
+              %tp = getelementptr inbounds %EU, ptr %out, i32 0, i32 1
+              store i16 3, ptr %tp, align 2
+              ret void
+            }
+
+            define i16 @cold1() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @hot_fn(ptr sret(%EU) align 8 %s)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+
+            define i16 @cold2() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @hot_fn(ptr sret(%EU) align 8 %s)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+        """
+        s_def, _ = self.run_pass(hot_callee_ir)
+        self.assertEqual(0, s_def["functions_rewritten"])
+        s_hot, _ = self.run_pass(hot_callee_ir, extra_args=("--allow-hot",))
+        self.assertEqual(1, s_hot["functions_rewritten"])
+
+        # Cold callee with one cold caller and one hot caller must stay untouched unless --allow-hot.
+        one_hot_caller_ir = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @cold_fn(ptr sret(%EU) align 8 %out) minsize {
+              %tp = getelementptr inbounds %EU, ptr %out, i32 0, i32 1
+              store i16 5, ptr %tp, align 2
+              ret void
+            }
+
+            define i16 @cold_caller() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @cold_fn(ptr sret(%EU) align 8 %s)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+
+            define i16 @hot_caller() {
+              %s = alloca %EU, align 8
+              call fastcc void @cold_fn(ptr sret(%EU) align 8 %s)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+        """
+        s_def2, _ = self.run_pass(one_hot_caller_ir)
+        self.assertEqual(0, s_def2["functions_rewritten"])
+        s_hot2, _ = self.run_pass(one_hot_caller_ir, extra_args=("--allow-hot",))
+        self.assertEqual(1, s_hot2["functions_rewritten"])
+
+    def test_internal_abi_and_verify_module_reject_planted_mismatches(self) -> None:
+        from unittest import mock
+        from scripts.pgso import ir_sret_error
+
+        valid_ir = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @w(ptr sret(%EU) align 8 %out, i1 %c) minsize {
+            entry:
+              br i1 %c, label %a, label %b
+            a:
+              br label %done
+            b:
+              br label %done
+            done:
+              ret void
+            }
+
+            define i16 @c1(i1 %c) minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @w(ptr sret(%EU) align 8 %s, i1 %c)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+
+            define i16 @c2(i1 %c) minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @w(ptr sret(%EU) align 8 %s, i1 %c)
+              %p = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %p, align 2
+              ret i16 %v
+            }
+        """
+        src_ll = self.root / "planted.ll"
+        src = self.root / "planted.bc"
+        src_ll.write_text(TARGET_ARM64 + valid_ir, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(src_ll), "-o", str(src)], check=True)
+
+        # End-to-end planted fastcc mismatch on callee (matches opt-verify blind spot).
+        def corrupt_callee_cc(api_cls_init):
+            def wrapped(api, lib):
+                api_cls_init(api, lib)
+                orig = api.SetFunctionCallConv
+                api.SetFunctionCallConv = lambda fn, cc: orig(fn, 0)
+            return wrapped
+
+        out_cc = self.root / "planted-cc.bc"
+        with mock.patch.object(ir_sret_error.LlvmApi, "__init__", corrupt_callee_cc(ir_sret_error.LlvmApi.__init__)):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "callconv"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_cc)
+        self.assertFalse(out_cc.exists())
+
+        # End-to-end planted fastcc mismatch on caller.
+        def corrupt_caller_cc(api_cls_init):
+            def wrapped(api, lib):
+                api_cls_init(api, lib)
+                orig = api.SetInstructionCallConv
+                api.SetInstructionCallConv = lambda call, cc: orig(call, 0)
+            return wrapped
+
+        out_call_cc = self.root / "planted-call-cc.bc"
+        with mock.patch.object(ir_sret_error.LlvmApi, "__init__", corrupt_caller_cc(ir_sret_error.LlvmApi.__init__)):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "callconv"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_call_cc)
+        self.assertFalse(out_call_cc.exists())
+
+        # End-to-end planted missing zeroext on callee return.
+        def drop_zext(api_cls_init):
+            def wrapped(api, lib):
+                api_cls_init(api, lib)
+                orig = api.AddAttrAt
+                def filt(fn, idx, attr):
+                    if idx == ir_sret_error.ATTR_RETURN_INDEX:
+                        return
+                    orig(fn, idx, attr)
+                api.AddAttrAt = filt
+            return wrapped
+
+        out_zext = self.root / "planted-zext.bc"
+        with mock.patch.object(ir_sret_error.LlvmApi, "__init__", drop_zext(ir_sret_error.LlvmApi.__init__)):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "zeroext"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_zext)
+        self.assertFalse(out_zext.exists())
+
+        # End-to-end planted missing zeroext on call site.
+        def drop_call_zext(api_cls_init):
+            def wrapped(api, lib):
+                api_cls_init(api, lib)
+                orig = api.AddCallSiteAttr
+                def filt(call, idx, attr):
+                    if idx == ir_sret_error.ATTR_RETURN_INDEX:
+                        return
+                    orig(call, idx, attr)
+                api.AddCallSiteAttr = filt
+            return wrapped
+
+        out_czext = self.root / "planted-czext.bc"
+        with mock.patch.object(ir_sret_error.LlvmApi, "__init__", drop_call_zext(ir_sret_error.LlvmApi.__init__)):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "zeroext"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_czext)
+        self.assertFalse(out_czext.exists())
+
+        # End-to-end planted remaining sret on callee param 0.
+        orig_copy = ir_sret_error._copy_fn_attrs
+        def keep_sret(llvm, src_fn, dst_fn, index, drop_kinds=frozenset()):
+            orig_copy(llvm, src_fn, dst_fn, index, frozenset())
+
+        out_sret = self.root / "planted-sret.bc"
+        with mock.patch.object(ir_sret_error, "_copy_fn_attrs", side_effect=keep_sret):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "sret"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_sret)
+        self.assertFalse(out_sret.exists())
+
+        # End-to-end planted remaining sret on call-site param 0.
+        orig_call_copy = ir_sret_error._copy_call_attrs
+        def keep_call_sret(llvm, src_call, dst_call, index, drop_kinds=frozenset()):
+            orig_call_copy(llvm, src_call, dst_call, index, frozenset())
+
+        out_csret = self.root / "planted-csret.bc"
+        with mock.patch.object(ir_sret_error, "_copy_call_attrs", side_effect=keep_call_sret):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "sret"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_csret)
+        self.assertFalse(out_csret.exists())
+
+        # Planted non-i16 callee return type and planted retained readnone under needs_load=True
+        # (checked directly against _verify_rewritten_abi to avoid triggering RAUW type asserts
+        # on +Asserts libLLVM builds).
+        import ctypes as C
+
+        for label, bad_ir, needs_load, pattern in (
+            (
+                "non_i16_ret",
+                """
+                define private fastcc zeroext i8 @bad(ptr %out) minsize {
+                  ret i8 0
+                }
+                define i8 @caller() minsize {
+                  %s = alloca [16 x i8], align 8
+                  %v = call fastcc zeroext i8 @bad(ptr %s)
+                  ret i8 %v
+                }
+                """,
+                False,
+                "does not return i16",
+            ),
+            (
+                "retained_readnone",
+                """
+                define private fastcc zeroext i16 @bad(ptr readnone %out) minsize {
+                  ret i16 0
+                }
+                define i16 @caller() minsize {
+                  %s = alloca [16 x i8], align 8
+                  %v = call fastcc zeroext i16 @bad(ptr %s)
+                  ret i16 %v
+                }
+                """,
+                True,
+                "writeonly/readnone",
+            ),
+        ):
+            with self.subTest(case=label):
+                ll_p = self.root / f"{label}.ll"
+                bc_p = self.root / f"{label}.bc"
+                ll_p.write_text(TARGET_ARM64 + bad_ir, encoding="utf-8")
+                subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_p), "-o", str(bc_p)], check=True)
+                api = ir_sret_error.LlvmApi(LIBLLVM)
+                ctx = api.ContextCreate()
+                mod = C.c_void_p()
+                buf = C.c_void_p()
+                msg = C.c_void_p()
+                try:
+                    self.assertEqual(0, api.CreateMemBuf(str(bc_p).encode(), C.byref(buf), C.byref(msg)))
+                    try:
+                        self.assertEqual(0, api.ParseBC(ctx, buf, C.byref(mod)))
+                    finally:
+                        api.DisposeMemBuf(buf)
+                    fn = api.FirstFunction(mod)
+                    while fn and api.raw_name(fn) != b"bad":
+                        fn = api.NextFunction(fn)
+                    self.assertTrue(fn)
+                    with self.assertRaisesRegex(ir_sret_error.PassError, pattern):
+                        ir_sret_error._verify_rewritten_abi(
+                            api,
+                            [(fn, needs_load)],
+                            i16_ty=api.Int16Ty(ctx),
+                            sret_kind=api.attr_kind(b"sret"),
+                            zeroext_kind=api.attr_kind(b"zeroext"),
+                            mem_drop_p0_kinds=frozenset((api.attr_kind(b"writeonly"), api.attr_kind(b"readnone"))),
+                        )
+                finally:
+                    if mod.value:
+                        api.DisposeModule(mod)
+                    api.ContextDispose(ctx)
+
+        # End-to-end planted remaining use on superseded old function (skip erasing old call).
+        def leak_old_call(api_cls_init):
+            def wrapped(api, lib):
+                api_cls_init(api, lib)
+                orig = api.EraseInst
+                def filt(inst):
+                    if api.IsACallInst(inst):
+                        return
+                    orig(inst)
+                api.EraseInst = filt
+            return wrapped
+
+        out_use = self.root / "planted-use.bc"
+        with mock.patch.object(ir_sret_error.LlvmApi, "__init__", leak_old_call(ir_sret_error.LlvmApi.__init__)):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "remaining uses"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_use)
+        self.assertFalse(out_use.exists())
+
+        # End-to-end real LLVMVerifyModule failure (skip erasing old ret void -> duplicate terminator).
+        def leak_old_ret(api_cls_init):
+            def wrapped(api, lib):
+                api_cls_init(api, lib)
+                orig = api.EraseInst
+                def filt(inst):
+                    if api.IsAReturnInst(inst):
+                        return
+                    orig(inst)
+                api.EraseInst = filt
+            return wrapped
+
+        out_ver = self.root / "planted-verify.bc"
+        with mock.patch.object(ir_sret_error.LlvmApi, "__init__", leak_old_ret(ir_sret_error.LlvmApi.__init__)):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "LLVM module verification failed"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src, out_ver)
+        self.assertFalse(out_ver.exists())
 
     # --- Negative cases ---
 
