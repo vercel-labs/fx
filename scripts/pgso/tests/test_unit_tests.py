@@ -594,13 +594,17 @@ print(json.dumps({{"pass": "insert-lifetime"}}))""",
 
         passes = unit_tests.build_transformed(toolchain, self.paths)
 
+        self.assertEqual({"pass": "sparse-constants"}, passes["sparse-constants"])
+        self.assertEqual({"pass": "overlay-constants"}, passes["overlay-constants"])
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
         self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        self.assertEqual({"pass": "overlay-pointer-constants"}, passes["overlay-pointer-constants"])
         self.assertEqual({"pass": "insert-lifetime"}, passes["insert-lifetime"])
+        self.assertEqual({"pass": "cold-arm64-scheduling"}, passes["cold-arm64-scheduling"])
         self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
         staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
@@ -1028,6 +1032,101 @@ print(json.dumps({{"pass": "insert-lifetime"}}))""",
                     self.assertEqual(set(), seen & matched)
                     seen |= matched
                 self.assertEqual(all_full_names, seen)
+
+    def test_required_passes_include_newly_added_and_target_specific_passes(self) -> None:
+        for pass_name in (
+            "sparse-constants",
+            "overlay-constants",
+            "overlay-pointer-constants",
+        ):
+            self.assertIn(pass_name, unit_tests.REQUIRED_PASSES)
+        self.assertIn("cold-arm64-scheduling", unit_tests.required_passes(linux.ARM64.TARGET))
+        self.assertNotIn("cold-arm64-scheduling", unit_tests.required_passes(linux.X86_64.TARGET))
+        self.assertNotIn("cold-arm64-scheduling", unit_tests.required_passes(macos.TARGET))
+
+    def test_build_transformed_rejects_zeroext_i16_and_outliner_suffix_fallbacks(self) -> None:
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeunit-tests")
+
+        def run_stub(argv: tuple[str, ...], **_kwargs: object) -> types.SimpleNamespace:
+            if "-o" in argv:
+                pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"BC\xc0\xdestub")
+            return types.SimpleNamespace(stdout="", stderr="", stderr_truncated=False)
+
+        def write_required_logs() -> None:
+            for name in unit_tests.required_passes(linux.ARM64.TARGET):
+                (self.paths.logs / f"{name}.json").write_text(
+                    json.dumps({"stdout": json.dumps({"pass": name}) + "\n"}),
+                    encoding="utf-8",
+                )
+
+        def fake_outline(_tc: object, _paths: PipelinePaths, _src: pathlib.Path, out: pathlib.Path, _name: str) -> None:
+            out.write_bytes(b"BC\xc0\xdeoutlined")
+
+        toolchain = types.SimpleNamespace(**vars(self.toolchain()), llvm_mc=self.root / "llvm-mc")
+        base_patches = (
+            mock.patch.object(unit_tests, "run_checked", side_effect=run_stub),
+            mock.patch.object(unit_tests, "outline_in_parts", side_effect=fake_outline),
+            mock.patch.object(
+                unit_tests,
+                "cleanup_outlined_ir_argv",
+                return_value=(str(toolchain.opt), "-o", str(self.paths.profile_use_bitcode)),
+            ),
+            mock.patch.object(unit_tests, "rewrite_sparse_constants", side_effect=lambda *_a, **_k: write_required_logs()),
+            mock.patch.object(unit_tests, "run_with_zeroext_i16", side_effect=lambda _tc, p, fn: fn(p)),
+            mock.patch.object(unit_tests, "run_with_outliner_suffix_fallback", side_effect=lambda _p, fn: fn(True)),
+            mock.patch.object(unit_tests, "_link_transformed"),
+        )
+
+        # zeroext-i16 fallback raises instead of passing silently.
+        with contextlib.ExitStack() as stack:
+            for patcher in base_patches:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                mock.patch.object(
+                    unit_tests,
+                    "zeroext_i16_evidence",
+                    return_value={"fx": {"applied": False, "fallback": True, "fallback_reason": "verify failed"}},
+                )
+            )
+            with self.assertRaisesRegex(PgsoError, "zeroext-i16 fell back on transformed unit tests: verify failed"):
+                unit_tests.build_transformed(toolchain, self.paths)
+
+        # outliner-suffix fallback raises instead of passing silently.
+        (self.paths.logs / "outliner-suffix.json").write_text(
+            json.dumps({"applied": False, "fallback": True, "fallback_reason": "llvm-mc failed"}),
+            encoding="utf-8",
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in base_patches:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                mock.patch.object(
+                    unit_tests,
+                    "zeroext_i16_evidence",
+                    return_value={"fx": {"applied": True, "fallback": False}},
+                )
+            )
+            with self.assertRaisesRegex(PgsoError, "outliner-suffix fell back on transformed unit tests: llvm-mc failed"):
+                unit_tests.build_transformed(toolchain, self.paths)
+
+        # When both apply, both summaries are returned.
+        (self.paths.logs / "outliner-suffix.json").write_text(
+            json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 2}),
+            encoding="utf-8",
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in base_patches:
+                stack.enter_context(patcher)
+            stack.enter_context(
+                mock.patch.object(
+                    unit_tests,
+                    "zeroext_i16_evidence",
+                    return_value={"fx": {"applied": True, "fallback": False, "functions": 1}},
+                )
+            )
+            passes = unit_tests.build_transformed(toolchain, self.paths)
+        self.assertTrue(passes["outliner-suffix"]["applied"])
+        self.assertEqual(2, passes["outliner-suffix"]["rewritten_helpers"])
 
     def test_readme_lists_every_required_pass(self) -> None:
         readme = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")

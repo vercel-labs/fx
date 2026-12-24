@@ -202,6 +202,22 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
         self.assertIn("__pgso_cold_pad_1\n# Func Hash:\n222\n# Num Counters:\n2\n# Counter Values:\n0\n0\n", renamed_text)
         self.assertIn("__pgso_cold_pad_2\n# Func Hash:\n333\n# Num Counters:\n1\n# Counter Values:\n1\n", renamed_text)
 
+    def test_rename_profile_text_handles_colon_file_prefix_and_zig_sentinel_colons(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        sentinel = "array_list.Aligned([:0]const u8,null).append"
+        proftext = (
+            ":ir\n\n"
+            "path/file.zig:cold_legacy\n"
+            "# Func Hash:\n10\n# Num Counters:\n1\n# Counter Values:\n0\n\n"
+            f"{sentinel}\n"
+            "# Func Hash:\n20\n# Num Counters:\n1\n# Counter Values:\n5\n\n"
+        )
+        renamed_text, stats = mod.rename_profile_text(proftext, {"cold_legacy", sentinel})
+        self.assertEqual({"kept": 0, "renamed": 2}, stats)
+        self.assertNotIn("cold_legacy", renamed_text)
+        self.assertNotIn(sentinel, renamed_text)
+
     def test_compute_keep_cone_never_marks_k_or_small_transitive_callees(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
 
@@ -326,6 +342,17 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "hash mismatch"):
             mod.require_zero_hash_warnings(stderr)
         mod.require_zero_hash_warnings("")
+
+    def test_extract_return_path_warning_functions_keeps_names_with_spaces(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        spaced = "array_hash_map.Custom([]const u8,false).ensureTotalCapacityContext"
+        stderr = (
+            "warning: fx.bc: Profile in plain_fn partially ignored, possibly due to the lack of a return path.\n"
+            f"warning: fx.bc: Profile in {spaced} partially ignored, possibly due to the lack of a return path.\n"
+            "warning: fx.bc: Profile in    partially ignored, possibly due to the lack of a return path.\n"
+        )
+        self.assertEqual({"plain_fn", spaced}, mod.extract_return_path_warning_functions(stderr))
 
     def test_compute_cold_reachable_excludes_hot_only_helpers(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod

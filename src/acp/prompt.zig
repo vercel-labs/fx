@@ -3783,6 +3783,7 @@ pub fn runSubagentChild(
         // The rule keeps only what this run sends: its own copy of the route.
         .route_credential = .{ .context = state, .prepare_fn = childRouteCredential },
         .credential_refresh_after_ms = route.credential_refresh_after_ms,
+        .recovery_retry_budget_ms = null,
     }, turn, message, admission, cancel);
 }
 
@@ -3895,6 +3896,7 @@ fn buildAgentConfig(
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
         .cancel_flag = &session.cancel_flag,
+        .recovery_retry_budget_ms = null,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -10775,6 +10777,7 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
             .context_registry = state.cfg.context_registry,
             .context_enabled = false,
             .route_credential = .{ .context = &state, .prepare_fn = childRouteCredential },
+            .recovery_retry_budget_ms = null,
         }, &turn, message, admission, &cancel);
     } else try runSubagentChild(&state, &turn, message, admission, &cancel);
     try std.testing.expectEqual(subagent_execution.RunOutcome.completed, outcome);

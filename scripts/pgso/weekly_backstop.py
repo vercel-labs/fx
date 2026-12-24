@@ -11,12 +11,14 @@ PGSO candidate and passes on plain control.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process
@@ -48,6 +50,8 @@ ISSUE_TITLE_PREFIX = "PGSO weekly backstop: "
 ISSUE_TITLE_SUFFIX = " failed on PGSO candidate only"
 ISSUE_LIST_LIMIT = 1000
 GH_SECONDS = 2 * 60
+MANIFEST_MAX_BYTES = 16 * 1024 * 1024
+_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 TARGET_ARTIFACT_PATTERNS: dict[str, re.Pattern[str]] = {
     "aarch64-linux": re.compile(r"^pgso-linux-arm64-candidate-([0-9a-f]{40})-attempt-([0-9]+)$"),
@@ -91,17 +95,79 @@ def run_gh(args: Sequence[str], stdin: str | None) -> str:
     return completed.stdout
 
 
+def run_gh_bytes(args: Sequence[str]) -> bytes:
+    command = " ".join(args[:2]).split("?")[0]
+    try:
+        completed = child_process.run(
+            ["gh", *args],
+            timeout_s=GH_SECONDS,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise PgsoError(f"gh {command} did not finish in {GH_SECONDS}s") from None
+    except OSError as error:
+        raise PgsoError(f"cannot run gh {command}: {error.strerror or error}") from None
+    except subprocess.CalledProcessError as error:
+        reason = (error.stderr or b"").decode("utf-8", "replace").strip()
+        raise PgsoError(
+            f"gh {command} failed with status {error.returncode}" + (f": {reason}" if reason else "")
+        ) from None
+    return completed.stdout
+
+
+def manifest_source_sha(manifest: Mapping[str, object]) -> str:
+    """Return the built commit SHA from a candidate artifact's `manifest.json`."""
+    evidence = manifest.get("evidence")
+    identity = evidence.get("identity") if isinstance(evidence, Mapping) else None
+    source_sha = identity.get("source_sha") if isinstance(identity, Mapping) else None
+    if not isinstance(source_sha, str) or _SHA.fullmatch(source_sha) is None:
+        raise PgsoError("candidate artifact manifest lacks a valid evidence.identity.source_sha")
+    return source_sha
+
+
+def _read_artifact_manifest(
+    repo: str,
+    artifact_id: int,
+    gh_bytes: Callable[[Sequence[str]], bytes],
+) -> Mapping[str, object]:
+    archive = gh_bytes(["api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"])
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as opened:
+            info = opened.getinfo("manifest.json")
+            if info.file_size > MANIFEST_MAX_BYTES:
+                raise PgsoError(f"candidate artifact {artifact_id} manifest exceeds {MANIFEST_MAX_BYTES} bytes")
+            with opened.open(info) as stream:
+                raw = stream.read(MANIFEST_MAX_BYTES + 1)
+            if len(raw) > MANIFEST_MAX_BYTES:
+                raise PgsoError(f"candidate artifact {artifact_id} manifest exceeds {MANIFEST_MAX_BYTES} bytes")
+            manifest = json.loads(raw)
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError) as error:
+        raise PgsoError(f"candidate artifact {artifact_id} holds no readable manifest.json") from error
+    if not isinstance(manifest, dict):
+        raise PgsoError(f"candidate artifact {artifact_id} manifest is not a JSON object")
+    return manifest
+
+
 def select_dry_run(
     runs: Sequence[Mapping[str, object]],
     fetch_artifacts: Callable[[int], Sequence[Mapping[str, object]]],
+    fetch_manifest: Callable[[int], Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Return the first successful run whose 3 PGSO candidate artifacts are unexpired."""
+    """Return the first successful run whose 3 PGSO candidate artifacts are unexpired.
+
+    Artifact names carry the workflow run's `head_sha` (`github.sha`), while
+    `release-dry-run.yml` can select an earlier green commit (`GREEN_SHA`).
+    When `fetch_manifest` is supplied, `source_sha` is read from each candidate
+    artifact's `manifest.json` (`evidence.identity.source_sha`) and verified to
+    agree across all three targets so callers check out the commit that built
+    the binaries rather than `head_sha`.
+    """
     for run in runs:
         if run.get("conclusion") != "success":
             continue
         run_id = run.get("id")
-        source_sha = run.get("head_sha")
-        if type(run_id) is not int or not isinstance(source_sha, str) or len(source_sha) != 40:
+        head_sha = run.get("head_sha")
+        if type(run_id) is not int or not isinstance(head_sha, str) or _SHA.fullmatch(head_sha) is None:
             continue
         artifacts = fetch_artifacts(run_id)
         found: dict[str, tuple[int, int]] = {}
@@ -114,22 +180,41 @@ def select_dry_run(
                 continue
             for target, pattern in TARGET_ARTIFACT_PATTERNS.items():
                 match = pattern.match(name)
-                if match and match.group(1) == source_sha:
+                if match and match.group(1) == head_sha:
                     attempt = int(match.group(2))
                     prev = found.get(target)
                     if prev is None or attempt > prev[0]:
                         found[target] = (attempt, art_id)
         if set(found) == set(TARGET_ARTIFACT_PATTERNS):
+            artifact_ids = {target: found[target][1] for target in TARGET_ARTIFACT_PATTERNS}
+            source_sha = head_sha
+            if fetch_manifest is not None:
+                manifest_shas = {
+                    target: manifest_source_sha(fetch_manifest(artifact_ids[target]))
+                    for target in TARGET_ARTIFACT_PATTERNS
+                }
+                unique_shas = set(manifest_shas.values())
+                if len(unique_shas) != 1:
+                    detail = ", ".join(f"{t}={s[:12]}" for t, s in sorted(manifest_shas.items()))
+                    raise PgsoError(f"run {run_id} candidate artifacts built different commits: {detail}")
+                source_sha = next(iter(unique_shas))
             return {
                 "run_id": run_id,
                 "source_sha": source_sha,
+                "head_sha": head_sha,
                 "html_url": str(run.get("html_url") or ""),
-                "artifacts": {target: found[target][1] for target in TARGET_ARTIFACT_PATTERNS},
+                "artifacts": artifact_ids,
             }
     raise PgsoError("no passing release-dry-run.yml run on main has all 3 unexpired PGSO candidate artifacts")
 
 
-def resolve_dry_run(repo: str, *, run_id: int | None = None, gh: GhRunner = run_gh) -> dict[str, object]:
+def resolve_dry_run(
+    repo: str,
+    *,
+    run_id: int | None = None,
+    gh: GhRunner = run_gh,
+    gh_bytes: Callable[[Sequence[str]], bytes] = run_gh_bytes,
+) -> dict[str, object]:
     if run_id is not None:
         raw_run = json.loads(gh(["api", f"repos/{repo}/actions/runs/{run_id}"], None))
         runs = [raw_run]
@@ -159,7 +244,11 @@ def resolve_dry_run(repo: str, *, run_id: int | None = None, gh: GhRunner = run_
             page += 1
         return items
 
-    return select_dry_run(runs, fetch_artifacts)
+    return select_dry_run(
+        runs,
+        fetch_artifacts,
+        lambda art_id: _read_artifact_manifest(repo, art_id, gh_bytes),
+    )
 
 
 def plan_backstop_shards(

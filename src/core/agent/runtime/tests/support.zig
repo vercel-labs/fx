@@ -2817,6 +2817,7 @@ pub const PromptFixture = struct {
             .gateway_chat_url = "https://example.invalid",
             .agent_step_limit = 8,
             .cancel_flag = &self.cancel_flag,
+            .recovery_retry_budget_ms = null,
             .workspace_root = self.workspace_root,
         };
     }
