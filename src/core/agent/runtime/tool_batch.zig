@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const observation = @import("observation.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -257,6 +258,15 @@ pub fn prepareParallelPrecomputed(
     return prepared;
 }
 
+// libfx artifacts start no subagent host, so live-authority rejections never occur there.
+const live_tool_authority_built = !build_options.libfx;
+
+pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
+    if (comptime !live_tool_authority_built) return false;
+    return execution.failure_kind == .denied and
+        std.mem.eql(u8, execution.model_output, types.deferred_tool_result_output);
+}
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
@@ -394,7 +404,18 @@ pub fn assembleParallelToolResults(
         for (execution.context_notices) |notice| {
             try hooks.pushContextNotice(notice);
         }
+        if (execution.system_notice) |notice| {
+            try appendToolNotice(arena, batch, notice);
+        }
+        if (execution.interactive_notice) |notice| {
+            if (hooks.push_interactive_notice) |push_notice| {
+                try push_notice(hooks.ctx, notice);
+            } else {
+                try hooks.push_system_notice(hooks.ctx, notice.body);
+            }
+        }
         debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
+        const live_authority_not_executed = precomputed != null and isLiveAuthorityNotExecuted(&execution);
         try appendToolResultContent(
             arena,
             within_turn_suffix,
@@ -403,7 +424,11 @@ pub fn assembleParallelToolResults(
             original_call,
             safe_tool_output,
             prepared.memory,
-            .{
+            if (live_authority_not_executed) .{
+                .increment_total = false,
+                .increment_error = false,
+                .status = .failure,
+            } else .{
                 .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
                 .record_completion = execution.status == .success,
                 .post_hook = precomputed == null,
