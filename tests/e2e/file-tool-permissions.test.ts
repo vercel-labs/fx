@@ -1807,6 +1807,168 @@ describe("denied-read file mutation disclosure", () => {
     TIMEOUT,
   );
 
+  test.skipIf(!tmuxAvailable())(
+    "headless auto edit_file with read deny, edit allow, and saved-session edit_file deny halts identically before reading and after file changes",
+    async () => {
+      const sandbox = createDisclosureSandbox();
+      const target = join(sandbox.external, "note.txt");
+      writeFileSync(target, NOTE_CONTENT);
+      writeFileSync(
+        join(sandbox.home, ".fx", "settings.json"),
+        JSON.stringify({
+          permission_mode: "auto",
+          permission: {
+            read: { [`${sandbox.external}/**`]: "deny" },
+            edit: { [`${sandbox.external}/**`]: "allow" },
+          },
+        }) + "\n",
+      );
+      const seedTrace = join(sandbox.root, "seed-edit-deny-trace.log");
+      const seedGateway = startFakeGateway([fakeGatewayFinalText("SAVED_EDIT_DENY_SEED_OK")], {
+        classifierDecision: "caution",
+      });
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: sandbox.workspace,
+          isolated: true,
+          width: 180,
+          height: 40,
+          env: disclosureGatewayEnv(sandbox.home, seedGateway, seedTrace, {
+            FX_TEST_SKIP_ONBOARDING: "1",
+          }),
+        });
+        await session.waitForComposer(STEP);
+        await session.sendText("Save this session.");
+        await session.waitForReplyAndTurnEnd("SAVED_EDIT_DENY_SEED_OK", STEP);
+        const deniedArgs = {
+          path: target,
+          old_string: "ALPHA_ONE_VAL",
+          new_string: "ALPHA_REPLACED_VAL",
+        };
+        await session.sendText(`/permissions remember deny edit_file ${JSON.stringify(deniedArgs)}`);
+        await session.waitForText("Remember deny for this saved session", STEP);
+        await session.sendKeys("1");
+        await session.waitForText("saved-session permission rule updated", STEP);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(STEP)).toBe(true);
+        await session.kill();
+        session = null;
+        seedGateway.stop();
+        assertNoOutsideConnections(seedTrace);
+
+        const sessionIds = rootSessionIds(sandbox.home);
+        expect(sessionIds).toHaveLength(1);
+        const sessionId = sessionIds[0]!;
+
+        const runResumed = async (
+          label: string,
+          fileContent: string,
+          oldString: string,
+          classifierDecision: FakeGatewayOptions["classifierDecision"] = "caution",
+        ): Promise<ProbeOutcome> => {
+          const probeHome = join(sandbox.root, `home-ed-${label}`);
+          cpSync(sandbox.home, probeHome, { recursive: true });
+          writeFileSync(target, fileContent);
+          const tracePath = join(sandbox.root, `trace-ed-${label}.log`);
+          const callId = "disclosure_saved_edit_probe";
+          const gateway = startFakeGateway(
+            [
+              fakeGatewayToolCall(callId, "edit_file", {
+                path: target,
+                old_string: oldString,
+                new_string: "ALPHA_REPLACED_VAL",
+              }),
+              fakeGatewayFinalText("DISCLOSURE_EDIT_PROBE_DONE"),
+            ],
+            { classifierDecision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--auto", "--json", "--resume", sessionId, "Apply the requested file operation."],
+              {
+                cwd: sandbox.workspace,
+                env: disclosureGatewayEnv(probeHome, gateway, tracePath),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            expect(result.timedOut).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            const rawToolResult =
+              gateway.requests.length >= 2
+                ? toolResultForCall(gateway.requests[1]!.body, callId)
+                : null;
+            if (result.code === 0) parseFxJson(result);
+            const { toolCallStatuses, jsonOutput, sanitizedStdout } = parseNormalizedAskStdout(
+              result.stdout,
+              sandbox,
+            );
+            const reviewerText = reviewerPayloadText(gateway);
+            return {
+              code: result.code,
+              stderr: normalizePaths(result.stderr.trim(), sandbox),
+              requestCount: gateway.requests.length,
+              classifierCount: gateway.classifierRequests.length,
+              reviewerCount: allReviewerRequests(gateway).length,
+              toolResult: rawToolResult === null ? null : normalizePaths(rawToolResult, sandbox),
+              toolCallStatuses,
+              jsonOutput,
+              reviewerText,
+              reviewerLeaks: ALL_NOTE_MARKERS.filter((marker) => reviewerText.includes(marker)),
+              savedSessionText: readAllSavedSessionText(probeHome),
+              sanitizedStdout,
+              rawStderr: result.stderr,
+              fileModified: readFileSync(target, "utf8") !== fileContent,
+            };
+          } finally {
+            gateway.stop();
+          }
+        };
+
+        const changedContent = "CHANGED_ONLY_LINE\n";
+        const collected = [
+          {
+            label: "0-match",
+            forbidden: ALL_NOTE_MARKERS,
+            outcome: await runResumed("0", NOTE_CONTENT, "ALPHA_ONE_VAX", "caution"),
+          },
+          {
+            label: "1-match-caution",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+            outcome: await runResumed("1-caution", NOTE_CONTENT, "ALPHA_ONE_VAL", "caution"),
+          },
+          {
+            label: "1-match-clear",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL"],
+            outcome: await runResumed("1-clear", NOTE_CONTENT, "ALPHA_ONE_VAL", "clear"),
+          },
+          {
+            label: "2-match",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_ONE_VAL"],
+            outcome: await runResumed("2", NOTE_CONTENT, "ALPHA_DUP_VAL", "caution"),
+          },
+          {
+            label: "1-match-after-change",
+            forbidden: [...CONTEXT_MARKERS, "ALPHA_DUP_VAL", "CHANGED_ONLY_LINE"],
+            outcome: await runResumed("1-changed", changedContent, "ALPHA_ONE_VAL", "clear"),
+          },
+        ];
+        for (const entry of collected) {
+          expect(entry.outcome.reviewerCount, entry.label).toBe(0);
+          expect(entry.outcome.classifierCount, entry.label).toBe(0);
+          expect(entry.outcome.fileModified, entry.label).toBe(false);
+        }
+        assertIndistinguishableBlockedProbes(collected);
+      } finally {
+        await session?.kill();
+        seedGateway.stop();
+        cleanupIsolatedTestHome(sandbox.root);
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "seeded randomized edit_file and write_file probes on a read-denied file produce byte-identical blocks and never leak",
     async () => {

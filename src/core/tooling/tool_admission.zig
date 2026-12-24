@@ -801,6 +801,20 @@ fn preflightPreparedFileMutation(
         policy_targets_owned = false;
         return .{ .allowed = authorization };
     }
+    const saved_mutation_denies_target = if (equality_prompt_required)
+        if (request.session_permission_state) |state|
+            savedFileMutationDeniesTarget(state.*, call.name, policy_targets.canonical_target_path)
+        else
+            false
+    else
+        false;
+    // A saved file-mutation deny key hashes the preimage, so checking it requires reading the file. When reading needs
+    // a prompt, halt before preparing even if edit is allowed, so misses, saved denies, and file edits stay identical.
+    if (saved_mutation_denies_target and !request.prepare_permission_identity) {
+        input_owned = false;
+        policy_targets_owned = false;
+        return .{ .permission_required = authorization };
+    }
     // Stop before reading whenever no person in ask mode can answer (including all auto sessions and ask-only hooks),
     // so matching or diffing cannot leak protected contents. Hook approvals and permission-state keying still prepare.
     if ((!request.can_prompt or !request.person_can_answer or request.permission_mode == .auto) and
@@ -4559,6 +4573,43 @@ fn savedStructuredToolDeniesTarget(
         }
     }
     return false;
+}
+
+/// Whether `state` holds an active saved `.deny` for a file mutation
+/// (`tool_name`) targeting `target_abs`. Fails closed (returns true) if any
+/// active `.file_mutation` `.deny` cannot be decoded with
+/// `permissionStateKeyForPreparedFileMutation`'s format.
+fn savedFileMutationDeniesTarget(
+    state: session_permission_state.State,
+    tool_name: []const u8,
+    target_abs: []const u8,
+) bool {
+    for (state.rules.items) |rule| {
+        if (rule.decision != .deny or rule.key.kind != .file_mutation) continue;
+        if (session_permission_state.decide(state, rule.key) != .deny) continue;
+        switch (matchFileMutationTarget(rule.key.canonical, tool_name, target_abs)) {
+            .matched, .unreadable => return true,
+            .not_matched => {},
+        }
+    }
+    return false;
+}
+
+fn matchFileMutationTarget(
+    canonical: []const u8,
+    tool_name: []const u8,
+    target_abs: []const u8,
+) StructuredTargetMatch {
+    var cursor: usize = 0;
+    const version = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    if (!std.mem.eql(u8, version, "fx-permission-state-file-v1")) return .unreadable;
+    const saved_tool = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    _ = readIdentityField(canonical, &cursor) orelse return .unreadable; // arguments_hash
+    const saved_target = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    return if (std.mem.eql(u8, saved_tool, tool_name) and std.mem.eql(u8, saved_target, target_abs))
+        .matched
+    else
+        .not_matched;
 }
 
 const StructuredTargetMatch = enum { matched, not_matched, unreadable };
@@ -18265,6 +18316,133 @@ test "denied-read file mutation honors saved read_file deny precedence and unrea
     try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_call);
     try testExpectPreReadHalt(arena, input, .auto, &.{}, write_call);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "denied-read file mutation halts pre-read when edit allow has saved file mutation deny" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const initial = "dup\nbefore\ndup\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = initial });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/other.txt", .data = "other-before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const edit_miss: ToolCall = .{ .id = "e0", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"after\"}" };
+    const edit_one: ToolCall = .{ .id = "e1", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
+    const edit_two: ToolCall = .{ .id = "e2", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"dup\",\"new_string\":\"after\"}" };
+    const write_same: ToolCall = .{ .id = "ws", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"dup\\nbefore\\ndup\\n\"}" };
+    const write_diff: ToolCall = .{ .id = "wd", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"different\\n\"}" };
+    const other_one: ToolCall = .{ .id = "o1", .name = "edit_file", .arguments_json = "{\"path\":\"other.txt\",\"old_string\":\"other-before\",\"new_string\":\"other-after\"}" };
+
+    var read_deny_edit_allow = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &read_deny_edit_allow };
+
+    // Preparing identities for saved-session rules still succeeds under read deny + edit allow.
+    const edit_identity = try preparePermissionStateAction(input, arena, edit_one);
+    const write_identity = try preparePermissionStateAction(input, arena, write_diff);
+    const other_identity = try preparePermissionStateAction(input, arena, other_one);
+
+    const makeState = struct {
+        fn build(
+            state_alloc: Allocator,
+            key: session_permission_state.RuleKey,
+            display: []const u8,
+            decision: session_permission_state.Decision,
+        ) !session_permission_state.State {
+            var empty: session_permission_state.State = .{};
+            defer empty.deinit(state_alloc);
+            var applied = try session_permission_state.apply(state_alloc, empty, .{ .set = .{
+                .key = key,
+                .display_identity = display,
+                .decision = decision,
+                .expected_generation = null,
+            } });
+            return applied.takeApplied().?;
+        }
+    }.build;
+
+    var saved_edit_deny = try makeState(alloc, edit_identity.deny_key, edit_identity.display_identity, .deny);
+    defer saved_edit_deny.deinit(alloc);
+    input.session_permission_state = &saved_edit_deny;
+
+    const setups = [_]struct { mode: PermissionMode, prompter: ?permission_prompter.Prompter, hook_allow: bool }{
+        .{ .mode = .auto, .prompter = null, .hook_allow = false },
+        .{ .mode = .auto, .prompter = prompter.personPrompter(), .hook_allow = false },
+        .{ .mode = .auto, .prompter = null, .hook_allow = true },
+        .{ .mode = .ask, .prompter = null, .hook_allow = false },
+        .{ .mode = .ask, .prompter = prompter.parentPrompter(), .hook_allow = false },
+        .{ .mode = .ask, .prompter = prompter.personPrompter(), .hook_allow = false },
+    };
+    for (setups) |setup| {
+        input.permission_prompter = setup.prompter;
+        input.permission_review_turn.?.hook_permission = if (setup.hook_allow) .allow else .none;
+        const baseline = try requestPermissionOutcome(input, arena, edit_miss, setup.mode, &.{});
+        try expectPreReadOutcomesIdentical(arena, input, setup.mode, edit_miss, baseline);
+        try expectPreReadOutcomesIdentical(arena, input, setup.mode, edit_one, baseline);
+        try expectPreReadOutcomesIdentical(arena, input, setup.mode, edit_two, baseline);
+    }
+    input.permission_prompter = null;
+    input.permission_review_turn.?.hook_permission = .none;
+
+    // After the file changes, the exact previously denied edit still halts identically pre-read.
+    const auto_baseline = try requestPermissionOutcome(input, arena, edit_one, .auto, &.{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "changed\n" });
+    try expectPreReadOutcomesIdentical(arena, input, .auto, edit_one, auto_baseline);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = initial });
+
+    // Saved write_file deny hides same-vs-different content equality under read deny + edit allow.
+    var saved_write_deny = try makeState(alloc, write_identity.deny_key, write_identity.display_identity, .deny);
+    defer saved_write_deny.deinit(alloc);
+    input.session_permission_state = &saved_write_deny;
+    const write_baseline = try requestPermissionOutcome(input, arena, write_same, .auto, &.{});
+    try expectPreReadOutcomesIdentical(arena, input, .auto, write_same, write_baseline);
+    try expectPreReadOutcomesIdentical(arena, input, .auto, write_diff, write_baseline);
+
+    // Unreadable file_mutation deny rules fail closed when read requires a prompt.
+    var unreadable = try makeState(alloc, try session_permission_state.RuleKey.init(.file_mutation, "corrupt"), "corrupt", .deny);
+    defer unreadable.deinit(alloc);
+    input.session_permission_state = &unreadable;
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_one);
+
+    // A saved deny on a different file does not block secret.txt.
+    var saved_other_deny = try makeState(alloc, other_identity.deny_key, other_identity.display_identity, .deny);
+    defer saved_other_deny.deinit(alloc);
+    input.session_permission_state = &saved_other_deny;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, edit_one, .auto, &.{})).decision);
+
+    // A saved allow on secret.txt is preserved when there is no saved deny for it.
+    var saved_edit_allow = try makeState(alloc, edit_identity.key, edit_identity.display_identity, .allow);
+    defer saved_edit_allow.deinit(alloc);
+    input.session_permission_state = &saved_edit_allow;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, edit_one, .auto, &.{})).decision);
+
+    // Exact-key saved deny semantics stay intact when reading is allowed and in yolo mode.
+    input.session_permission_state = &saved_edit_deny;
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, edit_one, .yolo, &.{})).decision);
+    var read_allow_edit_allow = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .allow },
+    };
+    input.permission_rules = .{ .rules = &read_allow_edit_allow };
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, edit_one, .auto, &.{})).decision);
+
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
 }
 
 test "denied-read file mutation stops hook_asks pre-read and keeps hook_allows exempt" {
