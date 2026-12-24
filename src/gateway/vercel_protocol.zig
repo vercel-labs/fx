@@ -326,7 +326,7 @@ pub const BuildBudget = struct {
             if (flag.load(.seq_cst)) return error.Cancelled;
         }
         if (self.deadline) |deadline| {
-            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
             if (now.raw.nanoseconds >= deadline.raw.nanoseconds) return error.TimedOut;
         }
     }

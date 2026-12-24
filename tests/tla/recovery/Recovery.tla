@@ -838,13 +838,14 @@ Relaunch ==
     /\ PickKept
 
 \* fx stops the request for its own restart (Ctrl+G for an upgrade), at
-\* the save right before a send (src/core/quiesce/quiesce.zig): it sends
-\* `closing`, so the record is clean, and exits before the send leaves.
-\* A yield is not a fault: nothing went wrong in the world. Once is enough
-\* for every rule below.
+\* the save right before a send (src/core/quiesce/quiesce.zig) or while waiting
+\* between retries: it sends `closing`, so the record is clean, and exits before
+\* the send leaves. A yield is not a fault: nothing went wrong in the world.
+\* Once is enough for every rule below.
 \* Like a close, it happens only in a host that keeps a record.
 Yield ==
-    /\ alive /\ ~unattended /\ phase = "working" /\ inflight /\ ~flowing /\ ~polling
+    /\ alive /\ ~unattended
+    /\ (phase = "waiting" \/ (phase = "working" /\ inflight /\ ~flowing /\ ~polling))
     /\ yielded = 0
     /\ yielded' = 1
     /\ alive' = FALSE
