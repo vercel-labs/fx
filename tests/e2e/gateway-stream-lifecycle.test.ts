@@ -14104,6 +14104,162 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 60_000);
 
+  test("fx ask resume after a subagent-only change emits a compact roster update without turn context or static boilerplate", async () => {
+    const root = createFixtureRoot("subagent-compact-resume");
+    const tracePath = join(root.root, "trace.log");
+    const runs: Record<"first" | "second" | "third", string[]> = { first: [], second: [], third: [] };
+    let phase: "first" | "second" | "third" = "first";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes('"name":"subagent"')) {
+        return fakeGatewayFinalText("COMPACT_ROSTER_CHILD_DONE");
+      }
+      runs[phase].push(body);
+      if (phase === "first" && runs.first.length === 1) {
+        return fakeGatewayToolCall("compact_roster_spawn", "subagent", {
+          request: {
+            action: "message",
+            agent: "worker",
+            instructions: "Check the helper module.",
+            message: "Reply COMPACT_ROSTER_CHILD_DONE.",
+            report: "never",
+          },
+        });
+      }
+      return fakeGatewayFinalText(`COMPACT_ROSTER_${phase.toUpperCase()}`);
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const leadingSystem = (body: string) => {
+      const prompt = gatewayRequest(body).prompt;
+      const firstNonSystem = prompt.findIndex((message) => message.role !== "system");
+      return JSON.stringify(prompt.slice(0, firstNonSystem < 0 ? prompt.length : firstNonSystem));
+    };
+    const rawLatestUser = (body: string) => contentText(
+      gatewayRequest(body).prompt.filter((message) => message.role === "user").at(-1)?.content ?? "",
+    );
+    try {
+      const env = fixtureEnv(root, gateway, tracePath);
+      const first = await runFx(["ask", "--json", "--auto", "Start the worker."], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = parseAskJson(first.stdout).session_id;
+      expect(runs.first).toHaveLength(2);
+      expect(rawLatestUser(runs.first[0]!)).not.toContain("<fx-context-update>");
+      expect(rawLatestUser(runs.first[1]!)).not.toContain("<fx-context-update>");
+
+      phase = "second";
+      const second = await runFx(
+        ["ask", "--json", "--auto", "--resume", sessionId, "Continue with the same settings."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(second.code, second.stderr).toBe(0);
+      expect(runs.second).toHaveLength(1);
+      expect(leadingSystem(runs.second[0]!)).toBe(leadingSystem(runs.first[0]!));
+
+      const turn2User = rawLatestUser(runs.second[0]!);
+      const updateMatch = turn2User.match(/<fx-context-update>[\s\S]*?<\/fx-context-update>/);
+      expect(updateMatch, `expected <fx-context-update> in:\n${turn2User}`).not.toBeNull();
+      const updateBlock = updateMatch![0];
+      expect(updateBlock).toContain("- worker: idle");
+      expect(updateBlock).not.toContain("<fx-turn-context>");
+      expect(updateBlock).not.toContain("fx_version:");
+      expect(updateBlock).not.toContain("workspace_root:");
+      expect(updateBlock).not.toContain("operating_system:");
+      expect(updateBlock).not.toContain("Runtime context: permission mode is ");
+      expect(updateBlock).not.toContain("Manage them with judgment, as a lead manages a team");
+
+      phase = "third";
+      const third = await runFx(
+        ["ask", "--json", "--auto", "--resume", sessionId, "Continue with no changes."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(third.code, third.stderr).toBe(0);
+      expect(runs.third).toHaveLength(1);
+      expect(rawLatestUser(runs.third[0]!)).not.toContain("<fx-context-update>");
+      expect(first.stderr + second.stderr + third.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("fx ask resume after a model or permission mode change still emits full context update with turn context", async () => {
+    const root = createFixtureRoot("context-update-full-on-change");
+    const tracePath = join(root.root, "trace.log");
+    const modelB = "openai/gpt-5.4";
+    const runs: Record<"first" | "second" | "third", string[]> = { first: [], second: [], third: [] };
+    let phase: "first" | "second" | "third" = "first";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes('"name":"subagent"')) {
+        return fakeGatewayFinalText("FULL_UPDATE_CHILD_DONE");
+      }
+      runs[phase].push(body);
+      if (phase === "first" && runs.first.length === 1) {
+        return fakeGatewayToolCall("full_update_spawn", "subagent", {
+          request: {
+            action: "message",
+            agent: "worker",
+            instructions: "Hold helper context.",
+            message: "Reply FULL_UPDATE_CHILD_DONE.",
+            report: "never",
+          },
+        });
+      }
+      return fakeGatewayFinalText(`FULL_UPDATE_${phase.toUpperCase()}`);
+    }, {
+      classifierDecision: "clear",
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use"] },
+        { id: modelB, type: "language", tags: ["tool-use"] },
+      ],
+    });
+    const rawLatestUser = (body: string) => contentText(
+      gatewayRequest(body).prompt.filter((message) => message.role === "user").at(-1)?.content ?? "",
+    );
+    const extractUpdate = (text: string) => {
+      const match = text.match(/<fx-context-update>[\s\S]*?<\/fx-context-update>/);
+      expect(match, `expected <fx-context-update> in:\n${text}`).not.toBeNull();
+      return match![0];
+    };
+    try {
+      const env = fixtureEnv(root, gateway, tracePath);
+      const first = await runFx(["ask", "--json", "--auto", "Seed session."], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(first.code, first.stderr).toBe(0);
+      const sessionId = parseAskJson(first.stdout).session_id;
+
+      phase = "second";
+      const second = await runFx(
+        ["ask", "--json", "--auto", "--model", modelB, "--resume", sessionId, "Switch model."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(second.code, second.stderr).toBe(0);
+      expect(runs.second).toHaveLength(1);
+      const modelUpdate = extractUpdate(rawLatestUser(runs.second[0]!));
+      expect(modelUpdate).toContain("<fx-turn-context>");
+      expect(modelUpdate).toContain("</fx-turn-context>");
+      expect(modelUpdate).toContain("fx_version:");
+      expect(modelUpdate).toContain("workspace_root:");
+      expect(modelUpdate).toContain("operating_system:");
+      expect(modelUpdate).toContain(`model: ${modelB}`);
+      expect(modelUpdate).toContain("Runtime context: permission mode is auto.");
+      expect(modelUpdate).toContain("- worker: idle");
+
+      phase = "third";
+      const third = await runFx(
+        ["ask", "--json", "--full-access", "--model", modelB, "--resume", sessionId, "Switch permission mode."],
+        { cwd: root.workspace, env, timeoutMs: 20_000 },
+      );
+      expect(third.code, third.stderr).toBe(0);
+      expect(runs.third).toHaveLength(1);
+      const modeUpdate = extractUpdate(rawLatestUser(runs.third[0]!));
+      expect(modeUpdate).toContain("<fx-turn-context>");
+      expect(modeUpdate).toContain(`model: ${modelB}`);
+      expect(modeUpdate).toContain("Runtime context: permission mode is full access;");
+      expect(modeUpdate).toContain("- worker: idle");
+      expect(first.stderr + second.stderr + third.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
   // fx is killed after a subagent finished and before main took its report.
   // The resumed session posts the owed report once, and it says the
   // subagent is idle.
