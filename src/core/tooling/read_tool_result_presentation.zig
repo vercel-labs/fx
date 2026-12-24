@@ -478,12 +478,13 @@ pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.O
     // The parse and the unwrapped request stay in the scratch; only the target is copied into `arena`.
     var parsed = (try parseArguments(call.arguments)) orelse return null;
     defer parsed.deinit();
-    const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
-    const record = namedCall(call.tool, args) orelse return null;
+    const scratch = parsed.arena.allocator();
+    const args = (try tool_args.unwrapRequest(scratch, parsed.value.object)) orelse return null;
+    const record = (try namedCall(scratch, call.tool, args)) orelse return null;
     return .{ .kind = record.kind, .target = try arena.dupe(u8, record.target) };
 }
 
-fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
+fn namedCall(scratch: Allocator, tool: []const u8, args: std.json.ObjectMap) Allocator.Error!?types.OpenedRecord {
     if (types.isMcpToolName(tool)) return withTarget(.mcp, tool);
     if (toolbox.isCall(tool)) {
         const run = tool_args.optionalStringArg(args, "run") orelse return null;
@@ -491,7 +492,7 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
         // A built-in tool the toolbox ran is named as a direct call of it.
         const inner = args.get("arguments") orelse return null;
         if (inner != .object or toolbox.isCall(run)) return null;
-        return namedCall(run, inner.object);
+        return namedCall(scratch, run, inner.object);
     }
     const naming = namingArgument(tool) orelse return null;
     if (std.mem.eql(u8, tool, "shell")) {
@@ -499,6 +500,10 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
         // one before it runs (src/tools/shell/shell.zig elideKnownNullFields).
         if (!tool_args.shellActionIsRun(args)) return null;
         return withTarget(naming.kind, tool_args.nullablePlaceholderStringArg(args, naming.field) orelse return null);
+    }
+    if (tool_presentation.isWebSearchName(tool)) {
+        const query = (try tool_presentation.webSearchQueryText(scratch, args)) orelse return null;
+        return withTarget(naming.kind, query);
     }
     return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
 }
@@ -586,6 +591,10 @@ test "a reopened record names a provider's web search by its query, as the searc
             try std.testing.expectEqualStrings("zig 0.17", record.target);
         }
     }
+    const multi_head = "T5 google_search: zig 0.17\n" ++ call_head ++ "{\"queries\":[\"zig 0.17\",\"zig releases\"]}\n\nResult:\n";
+    const multi_record = (try openedRecord(arena, multi_head)) orelse return error.TestExpectedRecord;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.search, multi_record.kind);
+    try std.testing.expectEqualStrings("zig 0.17, zig releases", multi_record.target);
 }
 
 fn expectPresentation(arguments_json: []const u8, action_label: []const u8, completed_action_label: []const u8, label_arg_default: []const u8) !void {

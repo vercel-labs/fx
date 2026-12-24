@@ -6114,6 +6114,7 @@ test "provider executed result reports one observed request only for search alia
         "exa_search",
         "parallel_search",
         "perplexity_search",
+        "google_search",
     };
     for (aliases) |name| {
         const result = providerExecutedResult(.{

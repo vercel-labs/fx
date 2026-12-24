@@ -361,8 +361,8 @@ pub const ProvisionalToolStatuses = struct {
             }
             if (tooling_presentation.isProviderSearchAlias(tool_name)) {
                 if (arguments_json) |json| {
-                    const query = if (parsed_args) |args|
-                        tool_args.optionalStringArg(args, "query")
+                    const query: ?[]const u8 = if (parsed_args) |args|
+                        try tooling_presentation.webSearchQueryText(scratch.allocator(), args)
                     else
                         tooling_presentation.streamedLabelValue(.query, json);
                     break :resolve query orelse self.trackedLabel(tool_id);

@@ -1506,4 +1506,126 @@ describe("Google provider (Gemini API key)", () => {
     }
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
+
+  function googleSearchStepEvents(callIndex: number, id: string, queries: string[]): SseEvent[] {
+    return [
+      ["step.start", { event_type: "step.start", index: callIndex, step: { type: "google_search_call", id, search_type: "web_search" } }],
+      ["step.delta", { event_type: "step.delta", index: callIndex, delta: { type: "google_search_call", arguments: { queries }, signature: "sig-call" } }],
+      ["step.stop", { event_type: "step.stop", index: callIndex }],
+      ["step.start", { event_type: "step.start", index: callIndex + 1, step: { type: "google_search_result", call_id: id } }],
+      ["step.delta", { event_type: "step.delta", index: callIndex + 1, delta: { type: "google_search_result", result: [{ search_suggestions: "<style>.chip{}</style>" }], signature: "sig-result" } }],
+      ["step.stop", { event_type: "step.stop", index: callIndex + 1 }],
+    ];
+  }
+
+  test("advertises google_search, streams search queries on stderr, and replays cleanly on resume", async () => {
+    const f = createGeminiFixture((_req, index) => {
+      if (index === 0) {
+        return sseResponse([
+          ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_gs_1", status: "in_progress", object: "interaction", model: MODEL } }],
+          ["step.start", { event_type: "step.start", index: 0, step: { type: "thought" } }],
+          ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "thought_summary", content: { type: "text", text: "Searching for release." } } }],
+          ["step.stop", { event_type: "step.stop", index: 0 }],
+          ...googleSearchStepEvents(1, "call_gs_1", ["zig latest release", "ziglang download"]),
+          ["step.start", { event_type: "step.start", index: 3, step: { type: "thought" } }],
+          ["step.delta", { event_type: "step.delta", index: 3, delta: { type: "thought_signature", signature: "sig-thought-2" } }],
+          ["step.stop", { event_type: "step.stop", index: 3 }],
+          ["step.start", { event_type: "step.start", index: 4, step: { type: "model_output" } }],
+          ["step.delta", { event_type: "step.delta", index: 4, delta: { type: "text", text: "Zig 0.17.1 is the latest release." } }],
+          ["step.stop", { event_type: "step.stop", index: 4 }],
+          ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_gs_1", status: "completed", usage: { total_input_tokens: 20, total_output_tokens: 12 } } }],
+          ["done", "[DONE]"],
+        ]);
+      }
+      return textTurnResponse("Zig 0.17.0 came right before it.", { interactionId: "int_gs_2" });
+    });
+
+    const first = await runFx(
+      ["ask", "--provider", "google", "--json", "What is the latest Zig release?"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(first.code).toBe(0);
+    expect(first.stderr).toContain("Searching zig latest release, ziglang download");
+    const saved = JSON.parse(first.stdout);
+    expect(saved.final_output).toBe("Zig 0.17.1 is the latest release.");
+    expect(saved.tool_calls).toHaveLength(0);
+    expect(f.requests[0]!.body.tools.some((tool: any) => tool.type === "google_search")).toBe(true);
+
+    const resumed = await runFx(
+      ["ask", "--provider", "google", "--resume", saved.session_id, "What came right before it?"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(resumed.code).toBe(0);
+    expect(resumed.stdout).toContain("Zig 0.17.0 came right before it.");
+    expect(f.requests).toHaveLength(2);
+    const resumedInput = f.requests[1]!.body.input;
+    expect(resumedInput.filter((step: any) => step.type === "thought" && step.signature === "sig-thought-2")).toHaveLength(1);
+    expect(resumedInput.map((step: any) => step.type)).toEqual([
+      "user_input",
+      "thought",
+      "thought",
+      "model_output",
+      "user_input",
+    ]);
+  }, TIMEOUT);
+
+  test("mixes google_search with a local read_file call in one turn without replaying google_search as a function call", async () => {
+    const f = createGeminiFixture((_req, index) => {
+      if (index === 0) {
+        return sseResponse([
+          ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_mix_1", status: "in_progress", object: "interaction", model: MODEL } }],
+          ...googleSearchStepEvents(0, "call_gs_mix", ["zig latest"]),
+          ["step.start", { event_type: "step.start", index: 2, step: { type: "thought" } }],
+          ["step.delta", { event_type: "step.delta", index: 2, delta: { type: "thought_signature", signature: "sig-mix-1" } }],
+          ["step.stop", { event_type: "step.stop", index: 2 }],
+          ["step.start", { event_type: "step.start", index: 3, step: { type: "function_call", id: "call_read_mix", name: "read_file", arguments: {} } }],
+          ["step.delta", { event_type: "step.delta", index: 3, delta: { type: "arguments_delta", arguments: JSON.stringify({ path: "note.txt" }) } }],
+          ["step.stop", { event_type: "step.stop", index: 3 }],
+          ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_mix_1", status: "requires_action", usage: { total_input_tokens: 18, total_output_tokens: 9 } } }],
+          ["done", "[DONE]"],
+        ]);
+      }
+      return textTurnResponse("Mixed search and file ok.", { interactionId: "int_mix_2" });
+    });
+    writeFileSync(join(f.workspace, "note.txt"), "local-note-value\n");
+
+    const res = await runFx(
+      ["ask", "--provider", "google", "--no-save", "--json", "Search and read note.txt"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(res.code).toBe(0);
+    expect(res.stderr).toContain("Searching zig latest");
+    const json = JSON.parse(res.stdout);
+    expect(json.final_output).toBe("Mixed search and file ok.");
+    expect(json.tool_calls).toHaveLength(1);
+    expect(json.tool_calls[0].name).toBe("read_file");
+    expect(f.requests).toHaveLength(2);
+
+    const step2Input = f.requests[1]!.body.input;
+    expect(step2Input.map((step: any) => step.type)).toEqual(["user_input", "thought", "function_call", "function_result"]);
+    expect(step2Input[2].name).toBe("read_file");
+    expect(step2Input[3].name).toBe("read_file");
+  }, TIMEOUT);
+
+  test("omits google_search when FX_WEB_SEARCH_BACKEND=none or permission denies web_search", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("NO_SEARCH_OK"));
+
+    const disabledEnv = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Answer without search"],
+      { cwd: f.workspace, env: { ...f.env, FX_WEB_SEARCH_BACKEND: "none" }, timeoutMs: TIMEOUT },
+    );
+    expect(disabledEnv.code).toBe(0);
+    expect(f.requests[0]!.body.tools.some((tool: any) => tool.type === "google_search")).toBe(false);
+
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({
+      provider: "google",
+      permission: { web_search: "deny" },
+    }));
+    const deniedRule = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Answer with deny rule"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(deniedRule.code).toBe(0);
+    expect(f.requests[1]!.body.tools.some((tool: any) => tool.type === "google_search")).toBe(false);
+  }, TIMEOUT);
 });

@@ -2960,18 +2960,37 @@ const WebSearchSubject = struct {
     site: ?[]const u8,
 };
 
+fn joinedQueryArray(scratch: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (json_depth.exceeds(raw)) return "";
+    const queries = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    for (queries) |item| {
+        const trimmed = std.mem.trim(u8, item, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(scratch, ", ");
+        try out.appendSlice(scratch, trimmed);
+    }
+    return out.items;
+}
+
 /// The subject of a call, in `scratch`. Null for a call that is not a web
 /// search or has no arguments. It reads the query and the sites in one scan.
 fn webSearchSubject(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?WebSearchSubject {
     if (!tooling_presentation.isWebSearchName(record.tool_name)) return null;
     const json = record.arguments_json orelse return null;
     const site_argument = tooling_presentation.webSearchSiteArgument(record.tool_name);
-    const both = [_][]const u8{ web_search_query_argument, site_argument orelse "" };
-    const keys = if (site_argument != null) both[0..] else both[0..1];
-    var values: [both.len]?JsonField = @splat(null);
+    const fields = [_][]const u8{ web_search_query_argument, "queries", site_argument orelse "" };
+    const keys = if (site_argument != null) fields[0..] else fields[0..2];
+    var values: [fields.len]?JsonField = @splat(null);
     jsonFields(scratch, json, keys, values[0..keys.len]);
     const query: []const u8 = if (values[0]) |field| switch (field) {
         .string => |text| text,
+        else => "",
+    } else if (values[1]) |field| switch (field) {
+        .array => |raw| try joinedQueryArray(scratch, raw),
         else => "",
     } else "";
     var query_words: std.ArrayList([]const u8) = .empty;
@@ -2980,7 +2999,7 @@ fn webSearchSubject(scratch: std.mem.Allocator, record: *const ToolDetailRecord)
         const word = try unquotedSearchWord(scratch, token);
         if (word.len > 0) try query_words.append(scratch, word);
     }
-    var sites = try filterSearchSites(scratch, values[1]);
+    var sites = try filterSearchSites(scratch, values[2]);
     if (sites.len == 0) if (try querySearchSite(scratch, query_words.items)) |site| {
         const one = try scratch.alloc(SearchSite, 1);
         one[0] = site;
@@ -4854,6 +4873,14 @@ test "a single web search names the site it was kept to, or the web, and its que
         // so their searches read as searches of the web.
         .{ .call = webSearchCallForTest(1, "perplexity_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
         .{ .call = webSearchCallForTest(1, "parallel_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
+        .{
+            .call = .{
+                .entry = .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched zig 0.17 release notes, zig changelog\n", .class = .tool_status } },
+                .detail = .{ .entry_id = 1, .tool_name = @constCast("google_search"), .activity_kind = .read, .arguments_json = @constCast("{\"queries\":[\"zig 0.17 release notes\",\"zig changelog\"]}"), .outcome = .completed },
+            },
+            .cols = 120,
+            .row = "● Searched the web for zig 0.17 release notes, zig changelog",
+        },
     };
     for (cases) |case| try expectSearchRowsForTest(alloc, &.{case.call}, case.cols, case.row);
 }
