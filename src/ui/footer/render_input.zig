@@ -542,6 +542,7 @@ pub const RenderContext = struct {
     now_ms: i64 = 0,
     model_query_active: bool = false,
     copy_query_active: bool = false,
+    copy_picker_previews: []const []const u8 = &.{},
     model_picker_stage: picker_state.ModelPickerStage = .model,
     model_completions_loading: bool = false,
     model_completions_failed: bool = false,

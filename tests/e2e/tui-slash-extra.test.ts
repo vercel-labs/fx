@@ -987,7 +987,7 @@ describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
 
 describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard host", () => {
   test(
-    "/copy picker lists session targets, filters, completes, and survives resize",
+    "/copy picker shows one reply at a time and copies exact bytes",
     async () => {
       if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
       const home = createIsolatedTestHome();
@@ -998,12 +998,13 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
       writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
       chmodSync(clipboardPath, 0o755);
+      const table = "| A | B | C |\n| - | - | - |\n| 1 | 2 | 3 |\n";
+      const quote = "> Once upon a time...\n> the end\n";
       const replies = [
         "Ancient reply\n```\nextinctzzzz\n```",
         "Command reply\n```sh\nfind . -name ...\n```",
-        "Table reply\n| A | B | C |\n| - | - | - |\n| 1 | 2 | 3 |\n",
-        "Newer reply\n```\nnewer code\n```\n> Once upon a time...\n> the end\n\n" +
-          Array.from({ length: 40 }, (_, i) => `\`\`\`\nitem_${i}\n\`\`\`\n`).join("\n"),
+        `Table reply\n${table}`,
+        `Newer reply\n\`\`\`\nnewer code\n\`\`\`\n${quote}`,
       ];
       let request = 0;
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(replies[request++]));
@@ -1025,56 +1026,78 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
           height: 28,
         });
         await session.waitForComposer(10_000);
-        await session.sendText("/copy");
-        await session.waitForText("No assistant reply to copy.", 5_000);
-        await session.waitForComposer(10_000);
-        for (const [i, marker] of ["Ancient reply", "Command reply", "Table reply", "item_39"].entries()) {
-          await session.sendText(`reply ${i}`);
-          await session.waitForText(marker, 10_000);
-          await session.waitForComposer(10_000);
-        }
-
         await session.sendLiteral("/copy");
-        await session.waitForText("all", 5_000);
-        await session.resizeWindow(70, 20);
-        await session.waitForText("all", 5_000);
-        await session.sendLiteral(" code_newer");
-        await session.waitForText("code_newer_code", 5_000);
-        await session.sendKeys("Tab");
-        await session.waitForText("/copy code_newer_code", 5_000);
+        await session.waitForText("No assistant reply to copy.", 5_000);
+        expect(existsSync(capturePath)).toBe(false);
         await session.sendKeys("Enter");
-        await session.waitForText("Copied to clipboard.", 5_000);
-        expect(readFileSync(capturePath, "utf8")).toBe("newer code\n");
-
-        // Up wraps to the final target, past all 40 code blocks in the newest reply.
-        rmSync(capturePath);
-        await session.sendLiteral("/copy ");
-        await session.sendKeys("Up");
-        await session.waitForText("cmd_find_name", 5_000);
-        await session.sendKeys("Tab");
-        await session.waitForText("/copy cmd_find_name", 5_000);
-        await session.sendKeys("Enter");
-        await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === "find . -name ...\n", 5_000);
-        expect(readFileSync(capturePath, "utf8")).toBe("find . -name ...\n");
-
-        for (const [query, target, text] of [
-          ["table_a", "table_a_b_c", "| A | B | C |\n| - | - | - |\n| 1 | 2 | 3 |\n"],
-          ["quote_once", "quote_once_upon_a_time", "> Once upon a time...\n> the end\n"],
-          ["code_item_39", "code_item_39", "item_39\n"],
-        ]) {
-          rmSync(capturePath);
-          await session.sendLiteral(`/copy ${query}`);
-          await session.waitForText(target, 5_000);
-          await session.sendKeys("Tab");
-          await session.waitForText(`/copy ${target}`, 5_000);
-          await session.sendKeys("Enter");
-          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
-          expect(readFileSync(capturePath, "utf8")).toBe(text);
+        await session.waitForComposer(10_000);
+        for (const [i, marker] of ["Ancient reply", "Command reply", "Table reply", "Once upon a time"].entries()) {
+          await session.sendText(`reply ${i}`);
+          await session.waitForReplyAndTurnEnd(marker, 10_000);
         }
 
-        await session.sendLiteral("/copy code_extinctzzzz");
-        await session.waitForText("no matching copy targets", 5_000);
+        const pickerRows = (pane: string) => {
+          const lines = pane.split("\n");
+          const composer = lines.findLastIndex((line) => isComposerLine(line) && line.includes("/copy"));
+          if (composer < 0) return "";
+          const end = lines.findIndex((line, i) => i > composer + 1 && /^─+/.test(line));
+          return lines.slice(composer + 2, end < 0 ? undefined : end).join("\n");
+        };
+        const waitForCopy = async (text: string) => {
+          await session!.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
+          await session!.waitForComposer(5_000);
+        };
+        await session.sendLiteral("/copy");
+        const latest = await session.waitForText("Message 1 entire reply", 5_000);
+        expect(pickerRows(latest)).toMatch(/^Message 1 entire reply\n {2}Paragraph 1: Newer reply\n {2}Code block: newer code/);
+        expect(pickerRows(latest)).not.toMatch(/code_newer_code|Tab to switch/);
+        await session.sendKeys("Up");
+        await session.sendKeys("Tab");
+        await session.sendKeys("Enter");
+        await waitForCopy(replies[3]);
+
+        await session.sendLiteral("/copy ");
+        await session.waitForText("Message 1 entire reply", 5_000);
+        for (let i = 0; i < 4; i++) await session.sendKeys("Down");
+        const previous = await session.waitForPane((pane) => pickerRows(pane).includes("Message 2 entire reply"), 5_000);
+        expect(pickerRows(previous)).toMatch(/Quote:[^\n]*\n\s*\nMessage 2 entire reply/);
+        await session.resizeWindow(45, 16);
+        await session.waitForText("Message 2 entire reply", 5_000);
+        await session.sendKeys("Enter");
+        await waitForCopy(replies[2]);
+
+        for (const [moves, expected] of [
+          [3, quote],
+          [6, table],
+          [11, "find . -name ...\n"],
+        ] as const) {
+          await session.sendLiteral("/copy ");
+          await session.waitForText("Message 1 entire reply", 5_000);
+          for (let i = 0; i < moves; i++) await session.sendKeys("Down");
+          if (moves === 6) {
+            const pane = await session.waitForPane((pane) => pickerRows(pane).includes("Table: A, B, C / 1, 2, 3"), 5_000);
+            expect(pickerRows(pane)).toContain("  Table: A, B, C / 1, 2, 3");
+          }
+          if (moves === 11) {
+            const pane = await session.waitForText("Message 3 entire reply", 5_000);
+            expect(pickerRows(pane)).toMatch(/Code block: sh: find \./);
+            expect(pickerRows(pane)).not.toMatch(/Message 4|extinctzzzz/);
+          }
+          await session.sendKeys("Enter");
+          await waitForCopy(expected);
+        }
+
+        await session.sendLiteral("/copy ");
+        await session.waitForText("Message 1 entire reply", 5_000);
         await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("Message 1 entire reply"), 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe("find . -name ...\n");
+        await session.sendKeys("Enter");
+        await waitForCopy(replies[3]);
+        rmSync(capturePath);
+        await session.sendText("/copy all");
+        await waitForCopy(replies[3]);
+        expect(request).toBe(replies.length);
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -1338,7 +1361,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         ]) {
           if (existsSync(capturePath)) rmSync(capturePath);
           await session.sendText(`/copy ${target}`);
-          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
           expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
         }
         expect(session.isAlive()).toBe(true);
@@ -1467,10 +1490,10 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendText("second question");
         await session.waitForPane(() => request >= 2, 10_000);
         await session.sendLiteral("/copy ");
-        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
+        await session.waitForPane((pane) => pane.split("\n").some((line) => /Paragraph 1.*first reply text/.test(line)), 5_000);
         await session.sendKeys("Down");
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
+        await session.waitForPane((pane) => !pane.split("\n").some((line) => /Paragraph 1.*first reply text/.test(line)), 5_000);
         release();
         await session.waitForReplyAndTurnEnd(replies[1], 10_000);
         await session.sendKeys("Enter");
@@ -1481,9 +1504,9 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendText("third question");
         await session.waitForPane(() => request >= 3, 10_000);
         await session.sendLiteral("/copy  ");
-        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_newest_reply_text"), 5_000);
+        await session.waitForPane((pane) => pane.split("\n").some((line) => /Paragraph 1.*newest reply text/.test(line)), 5_000);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_newest_reply_text"), 5_000);
+        await session.waitForPane((pane) => !pane.split("\n").some((line) => /Paragraph 1.*newest reply text/.test(line)), 5_000);
         releaseThird();
         await session.waitForReplyAndTurnEnd(replies[2], 10_000);
         await session.sendKeys("Enter");
@@ -1552,22 +1575,19 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         }
         await session.sendText("reply later");
         await session.waitForPane(() => request >= 4, 10_000);
-        await session.sendLiteral("/copy code_same_2");
-        await session.waitForPane((pane) => pane.split("code_same_2").length >= 3, 5_000);
-        await session.sendKeys("Tab");
-        await session.waitForText("/copy code_same_2", 5_000);
+        await session.sendLiteral("/copy ");
+        await session.waitForText("Message 1 entire reply", 5_000);
+        for (const key of ["Down", "Down", "Down"]) await session.sendKeys(key);
+        await session.waitForText("Message 2", 5_000);
         release();
         const stale = "copy targets changed or unavailable; edit to refresh";
         await session.waitForText(stale, 10_000);
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.includes(stale), 5_000);
         await session.sendKeys("Enter");
         await session.waitForText(stale, 5_000);
         expect(readFileSync(capturePath, "utf8")).toBe("unchanged");
         await session.sendKeys("BSpace");
-        await session.sendLiteral("2");
-        await session.waitForPane((pane) => !pane.includes(stale) && pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy code_same_2") === true, 5_000);
-        await session.sendKeys("Enter");
+        await session.waitForText("Message 1 entire reply", 5_000);
+        for (const key of ["Down", "Down", "Down", "Enter"]) await session.sendKeys(key);
         await session.waitForPane(() => readFileSync(capturePath, "utf8") === "same\nnew_value\n", 5_000);
         expect(readFileSync(capturePath, "utf8")).toBe("same\nnew_value\n");
         expect(session.isAlive()).toBe(true);
@@ -1635,7 +1655,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         ]) {
           rmSync(capturePath, { force: true });
           await session.sendLiteral(`/copy ${target}`);
-          await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === target), 5_000);
+          await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.endsWith(`/copy ${target}`) ?? false, 5_000);
           await session.sendKeys("Enter");
           await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
           expect(readFileSync(capturePath, "utf8")).toBe(text);
@@ -1702,7 +1722,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         ]) {
           rmSync(capturePath, { force: true });
           await session.sendLiteral(`/copy ${target}`);
-          await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === target), 5_000);
+          await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.endsWith(`/copy ${target}`) ?? false, 5_000);
           await session.sendKeys("Enter");
           await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
           expect(readFileSync(capturePath, "utf8")).toBe(text);

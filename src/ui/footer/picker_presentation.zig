@@ -927,6 +927,15 @@ pub noinline fn composePickerOptionRow(
     return composePickerOptionRowAnnotated(alloc, kind, start_col, item, "", 0, selected, width);
 }
 
+pub const copy_reply_headers = [picker_state.max_copy_replies][]const u8{ "Message 1 entire reply", "Message 2 entire reply", "Message 3 entire reply" };
+
+pub const copy_picker_hints: []const []const u8 = &.{
+    "↑↓ navigate     enter copy     esc close",
+    "↑↓ move  enter copy  esc close",
+    "enter copy  esc close",
+    "enter esc",
+};
+
 const picker_annotation_separator = " · ";
 
 /// The widest visible label among the rows that have an annotation. The caller
@@ -975,8 +984,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     else
         display_width.visibleWidth(picker_annotation_separator) + display_width.visibleWidth(annotation);
     const padded_label_width = @max(item_width, label_column_width);
-    const show_annotation = annotation_width > 0 and
-        available >= padded_label_width + annotation_width;
+    const show_annotation = annotation_width > 0 and available >= padded_label_width + annotation_width;
     const label_clip_width = if (show_annotation) item_width else available;
 
     try row.appendSlice(alloc, base_style);
@@ -990,6 +998,49 @@ pub noinline fn composePickerOptionRowAnnotated(
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
+}
+
+pub fn composeCopyPickerRow(alloc: Allocator, kind: picker_state.CopySections.RowKind, label: []const u8, preview: []const u8, selected: bool, width: u16) !std.ArrayList(u8) {
+    const piece_indent = "  ";
+    const separator = ": ";
+    if (kind == .gap or width == 0) return .empty;
+
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const indent = if (kind == .piece) @min(width, piece_indent.len) else 0;
+    const available = width - indent;
+    try row.appendSlice(alloc, piece_indent[0..indent]);
+    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    const label_width = row_text.terminalSafeSingleLineWidth(label);
+    try row_text.appendTerminalSafeClipped(alloc, &row, label, available);
+    const prefix_width = label_width + separator.len;
+    if (preview.len > 0 and available > prefix_width) {
+        try row.appendSlice(alloc, separator);
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, preview, available - prefix_width);
+    }
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+test "copy picker highlights label and preview together while clipping and escaping preview text" {
+    const alloc = std.testing.allocator;
+    const preview = "界e\u{0301} \x1b[2J paragraph opening text";
+    for ([_]u16{ 21, 40, 100 }) |width| {
+        var row = try composeCopyPickerRow(alloc, .piece, "Paragraph 1", preview, true, width);
+        defer row.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+        var grid = try vt_emulator.Grid.init(alloc, width, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try grid.rowTextTrimmed(1, &text);
+        try std.testing.expect(std.mem.startsWith(u8, text.items, "  Paragraph 1: 界e\u{0301}"));
+        try std.testing.expectEqual(width < 100, std.mem.endsWith(u8, text.items, "…"));
+        try std.testing.expectEqual(width == 100, std.mem.endsWith(u8, text.items, "opening text"));
+        try std.testing.expectEqual(grid.cellAt(1, 3).?.style, grid.cellAt(1, 16).?.style);
+        try std.testing.expectEqual(grid.cellAt(1, 3).?.style, grid.cellAt(1, 14).?.style);
+    }
 }
 
 pub noinline fn composePickerDetailRow(
@@ -1097,7 +1148,7 @@ pub fn composePickerStatusRowWithProvider(
             .effort => "no matching effort",
             .fast => "no matching mode",
         },
-        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "no matching copy targets",
+        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "No assistant reply to copy.",
         .provider_stage => switch (provider_stage) {
             .provider => "no matching providers",
             .method => "no matching sign-in methods",

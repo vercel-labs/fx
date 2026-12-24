@@ -997,13 +997,16 @@ pub fn composeFooterFrame(
             }
         } else if (input.picker_items.len > 0) {
             const selected = input.picker_selection_index % input.picker_items.len;
+            var row = rows.picker_start;
             const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.picker_items.len, selected, input.picker_rows);
             const window = picker_presentation.edgeScrollPickerWindowFromStart(input.picker_items.len, window_start, input.picker_rows);
-            var row = rows.picker_start;
-            const label_column_width = picker_presentation.annotatedLabelColumnWidth(input.picker_items, input.picker_annotations);
+            const label_column_width = if (input.picker_kind == .copy_stage) 0 else picker_presentation.annotatedLabelColumnWidth(input.picker_items, input.picker_annotations);
             for (input.picker_items[window.start..window.end], window.start..) |item, i| {
                 const annotation = if (i < input.picker_annotations.len) input.picker_annotations[i] else "";
-                var picker_row = try picker_presentation.composePickerOptionRowAnnotated(alloc, input.picker_kind, input.picker_start_col, item, annotation, label_column_width, i == selected, shell.layout.cols);
+                var picker_row = if (input.picker_kind == .copy_stage)
+                    try picker_presentation.composeCopyPickerRow(alloc, ctx.input.picker.copy_sections.rowKind(i), item, annotation, i == selected, shell.layout.cols)
+                else
+                    try picker_presentation.composePickerOptionRowAnnotated(alloc, input.picker_kind, input.picker_start_col, item, annotation, label_column_width, i == selected, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
                 row += 1;
             }
@@ -1066,6 +1069,8 @@ pub fn composeFooterFrame(
             ctx.ctrl_c_pending,
             monitor_menu_presentation.hintVariants(ctx.monitor_menu),
         )
+    else if (input.show_picker and input.picker_kind == .copy_stage and input.picker_items.len > 0)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, picker_presentation.copy_picker_hints)
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)

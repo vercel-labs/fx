@@ -1594,6 +1594,14 @@ pub fn SubmitRuntime(comptime App: type) type {
             return null;
         }
 
+        pub fn finishCopyPicker(app: *App, agent: *AppAgent, max_prompt_history: usize) !void {
+            const copy = &app.input_runtime.picker.draft;
+            const copied_latest = copy.copy_completion_index == 0;
+            try clearComposerKeepingImagePrefix(app, agent, null);
+            if (copied_latest) recordAcceptedSlashCommandHistory(app, max_prompt_history, "/copy");
+            app.shell.render_requests.request(.footer);
+        }
+
         fn submitSlashCommand(
             app: *App,
             agent: *AppAgent,
