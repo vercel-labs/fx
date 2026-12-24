@@ -14,6 +14,7 @@ import {
   unauthorized,
   writeFxLogin,
 } from "./fx-login-fakes";
+import { signInKeyedFxLogin, signOutKeyedFxLogin } from "./fx-login-store";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -1126,6 +1127,191 @@ test("fx ask never sends the title with the login another fx signed in to anothe
   expect(run.title).toContain("refactor the renderer loop");
 }, 45_000);
 
+function seedSameTeamAccount(
+  home: string,
+  issuer: string,
+  accessToken: string,
+  accountId: string,
+): string {
+  return signInKeyedFxLogin(home, {
+    issuer,
+    client_id: "test-client",
+    access_token: accessToken,
+    refresh_token: `${accessToken}-refresh`,
+    expires_at_ms: Date.now() + 60 * 60 * 1000,
+    scope: "openid offline_access use:ai-gateway",
+    token_type: "Bearer",
+    team_id: "team_shared",
+    team_slug: "team-shared-slug",
+    account_id: accountId,
+  });
+}
+
+function replaceSameTeamAccount(
+  home: string,
+  issuer: string,
+  previousKey: string,
+  accessToken: string,
+  accountId: string,
+): void {
+  seedSameTeamAccount(home, issuer, accessToken, accountId);
+  signOutKeyedFxLogin(home, previousKey);
+}
+
+function sameTeamLoginEnv(
+  root: FixtureRoot,
+  gateway: { baseUrl: string; chatUrl: string },
+  issuer: { issuerUrl: string },
+  tracePath: string,
+) {
+  return {
+    ...loginEnv(root, gateway, issuer),
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "session",
+  };
+}
+
+test("fx ask never sends the title with another account's login on the same team after switching before send", async () => {
+  const fixture = createIsolatedReasoningFixture();
+  const root: FixtureRoot = { root: fixture.home, home: fixture.home, workspace: fixture.workspace };
+  const tracePath = join(fixture.home, "trace.log");
+  const modelsArrived = createDeferred<void>();
+  const releaseModels = createDeferred<void>();
+  const titleArrived = createDeferred<CapturedGatewayCall>();
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  let issuer: ReturnType<typeof startFakeIssuer> | undefined;
+  let gateway: ReturnType<typeof startReasoningGateway> | undefined;
+  try {
+    issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuerUrl = issuer.issuerUrl;
+    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    gateway = startReasoningGateway();
+    let titlesBeforeRelease = 0;
+    const record = gateway.reset({
+      modelsResponse: async () => {
+        modelsArrived.resolve();
+        await releaseModels.promise;
+        return Response.json(payload);
+      },
+      onTitle: (call) => {
+        titleArrived.resolve(call);
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      },
+      onMain: async () => {
+        await waitUntil(
+          () => traceHas(tracePath, "event=title_generation_done"),
+          "the title task to finish before the main answer",
+        );
+        return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      },
+    });
+    const askPromise = runFx(["ask", FIRST_PROMPT], {
+      cwd: fixture.workspace,
+      env: sameTeamLoginEnv(root, gateway, issuer, tracePath),
+      timeoutMs: 30_000,
+    });
+    let earlyExit: Awaited<typeof askPromise> | undefined;
+    try {
+      const gate = await Promise.race([
+        modelsArrived.promise.then(() => "models" as const),
+        askPromise.then((early) => ({ early })),
+      ]);
+      if (gate !== "models") {
+        earlyExit = gate.early;
+      } else {
+        titlesBeforeRelease = record.titleCalls.length;
+        replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+      }
+    } finally {
+      releaseModels.resolve();
+    }
+    const result = earlyExit ?? await askPromise;
+    expect(
+      earlyExit,
+      earlyExit ? `fx ask exited before requesting /models (code=${earlyExit.code}): ${earlyExit.stderr}` : undefined,
+    ).toBeUndefined();
+    expect(result.timedOut).toBe(false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(record.unexpected).toEqual([]);
+    expect(titlesBeforeRelease).toBe(0);
+    const titleCall = await waitWithTimeout(titleArrived.promise, 500);
+    expect(titleCall, "title request missing").toBeDefined();
+    expect(record.titleCalls).toHaveLength(1);
+    expectModelsBefore(record, 200, titleCall!.seq, "pre-send switch title");
+    expect(record.titleCalls.map((call) => call.authorization)).toEqual(["Bearer tok-acct-a"]);
+    expect(titleCall!.model).toBe(TITLE_MODEL);
+    expect(titleCall!.body.reasoning).toBe("none");
+    expect(issuer.refreshes).toHaveLength(0);
+    expect(storedFxLoginToken(fixture.home)).toBe("tok-acct-b");
+    expect(lastTitle(root, endedLogLines)).toBe(GENERATED_TITLE);
+  } finally {
+    releaseModels.resolve();
+    gateway?.stop();
+    issuer?.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+}, 45_000);
+
+test("fx ask never sends the title with another account's login on the same team after a 401", async () => {
+  const fixture = createIsolatedReasoningFixture();
+  const root: FixtureRoot = { root: fixture.home, home: fixture.home, workspace: fixture.workspace };
+  const tracePath = join(fixture.home, "trace.log");
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  let issuer: ReturnType<typeof startFakeIssuer> | undefined;
+  let gateway: ReturnType<typeof startReasoningGateway> | undefined;
+  try {
+    issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuerUrl = issuer.issuerUrl;
+    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    gateway = startReasoningGateway();
+    let titleAttempts = 0;
+    const record = gateway.reset({
+      modelsResponse: () => Response.json(payload),
+      onTitle: () => {
+        titleAttempts += 1;
+        if (titleAttempts === 1) {
+          replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+          return unauthorized();
+        }
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      },
+      onMain: async () => {
+        await waitUntil(
+          () => traceHas(tracePath, "event=title_generation_done"),
+          "the title task to finish before the main answer",
+        );
+        return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      },
+    });
+    const result = await runFx(["ask", FIRST_PROMPT], {
+      cwd: fixture.workspace,
+      env: sameTeamLoginEnv(root, gateway, issuer, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.timedOut).toBe(false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(record.unexpected).toEqual([]);
+    expect(record.titleCalls).toHaveLength(1);
+    expect(record.titleCalls.map((call) => call.authorization)).toEqual(["Bearer tok-acct-a"]);
+    expect(issuer.refreshes).toHaveLength(0);
+    expect(storedFxLoginToken(fixture.home)).toBe("tok-acct-b");
+    expect(lastTitle(root, endedLogLines)).toContain("refactor the renderer loop");
+  } finally {
+    gateway?.stop();
+    issuer?.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+}, 45_000);
+
 test("fx ask does not send the title again when the gateway refuses it with 403", async () => {
   const forbidden = () => Response.json({ error: { message: "Model not allowed", type: "permission_error" } }, { status: 403 });
   const run = await askWithLogin("login-403", (home) => [() => {
@@ -1343,6 +1529,7 @@ type CapturedGatewayCall = {
   seq: number;
   method: string;
   path: string;
+  authorization: string | null;
   specVersion: string | null;
   model: string | null;
   body: Record<string, unknown>;
@@ -1358,7 +1545,7 @@ type ReasoningModelSpec = {
 };
 
 type ReasoningTurnHandlers = {
-  modelsResponse: () => Response;
+  modelsResponse: () => Response | Promise<Response>;
   creditsResponse?: () => Response;
   onMain: (call: CapturedGatewayCall, mainIndex: number) => Response | Promise<Response>;
   onTitle?: (call: CapturedGatewayCall) => Response | Promise<Response>;
@@ -1487,7 +1674,7 @@ function startReasoningGateway() {
         const currentSeq = ++seq;
         const path = new URL(req.url).pathname;
         if (req.method === "GET" && (path === "/coding-agent/v1/models" || path === "/v1/models")) {
-          const response = activeHandlers.modelsResponse();
+          const response = await activeHandlers.modelsResponse();
           activeRecord.modelsEvents.push({ seq: currentSeq, path, status: response.status });
           return response;
         }
@@ -1506,6 +1693,7 @@ function startReasoningGateway() {
             seq: currentSeq,
             method: req.method,
             path,
+            authorization: req.headers.get("authorization"),
             specVersion: req.headers.get("ai-language-model-specification-version"),
             model: req.headers.get("ai-language-model-id"),
             body: parsed as Record<string, unknown>,

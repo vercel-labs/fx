@@ -2331,3 +2331,84 @@ test "fuzz reasoningFor across catalog JSON payloads, model IDs, and providers" 
         }
     }
 }
+
+test "Task isolates captured account token from caller mutation and same-team other-account stored login" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+
+    const Recorder = struct {
+        sends: usize = 0,
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn copy(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.sends += 1;
+            self.token_len = copy(&self.token_buf, request.credential.secret());
+            self.account_len = copy(&self.account_buf, request.credential.accountId());
+            self.team_len = copy(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = .unauthorized } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var recorder: Recorder = .{};
+    const task = blk: {
+        const key_buf = try alloc.dupe(u8, "tok-acct-a");
+        defer alloc.free(key_buf);
+        const acct_buf = try alloc.dupe(u8, "acct-a");
+        defer alloc.free(acct_buf);
+        const team_buf = try alloc.dupe(u8, "team-shared");
+        defer alloc.free(team_buf);
+        const created = try Task.create(.{
+            .session_id = "session-acct-iso",
+            .model = "test/title",
+            .prompt_excerpt = "fix the renderer",
+            .api_key = key_buf,
+            .account_id = acct_buf,
+            .gateway_team = team_buf,
+            .credential_source = .fx_login,
+            .reads_shared_sign_in = true,
+            .stream_provider = .{ .context = &recorder, .stream_fn = Recorder.stream },
+        });
+        // Overwrite caller storage with Account B before releasing it.
+        @memcpy(key_buf, "tok-acct-b");
+        @memcpy(acct_buf, "acct-b");
+        @memcpy(team_buf, "team-other0");
+        break :blk created;
+    };
+    defer task.destroy();
+
+    const acct_b_json =
+        "{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"tok-acct-b\",\"refresh_token\":\"refresh\"," ++
+        "\"expires_at_ms\":4102444800000,\"scope\":\"openid offline_access\"," ++
+        "\"token_type\":\"Bearer\",\"team_id\":\"team-shared\",\"account_id\":\"acct-b\"}";
+    try oauth_session.seedLoginForTest(alloc, null, acct_b_json);
+
+    try task.spawn();
+    task.join();
+    try std.testing.expectEqual(@as(usize, 1), recorder.sends);
+    try std.testing.expectEqualStrings("tok-acct-a", recorder.token_buf[0..recorder.token_len]);
+    try std.testing.expectEqualStrings("acct-a", recorder.account_buf[0..recorder.account_len]);
+    try std.testing.expectEqualStrings("team-shared", recorder.team_buf[0..recorder.team_len]);
+    try std.testing.expectEqual(Task.Status.unavailable, task.status);
+    try std.testing.expectEqual(FailureReason.provider_failure, task.failure_reason.?);
+    try std.testing.expectEqualStrings("unauthorized", task.failure_detail);
+}
