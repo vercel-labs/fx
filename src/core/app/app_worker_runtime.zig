@@ -2919,7 +2919,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn observeModelCallServedBy(app: *App, record: types.ModelCallRecord) void {
             if (comptime !@hasField(App, "model_cache")) return;
-            if (record.outcome != .completed or !record.purpose.affectsServedBy()) return;
+            if (record.outcome != .completed or !record.purpose.affectsServedModel()) return;
             if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
         }
 

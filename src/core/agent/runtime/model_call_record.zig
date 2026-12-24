@@ -302,9 +302,6 @@ test "ModelCallPurpose.vision does not affect served model and ofResult records 
     try std.testing.expect(types.ModelCallPurpose.turn.affectsServedModel());
     try std.testing.expect(types.ModelCallPurpose.compaction.affectsServedModel());
     try std.testing.expect(!types.ModelCallPurpose.vision.affectsServedModel());
-    try std.testing.expect(types.ModelCallPurpose.turn.affectsServedBy());
-    try std.testing.expect(types.ModelCallPurpose.compaction.affectsServedBy());
-    try std.testing.expect(!types.ModelCallPurpose.vision.affectsServedBy());
 
     const usd = try session_usage.parseDecimal("0.005");
     var completed: agent_stream_provider.Result = .{ .completed = .{ .completion = .{

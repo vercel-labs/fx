@@ -2171,13 +2171,6 @@ pub const ModelCallPurpose = enum {
             .vision => false,
         };
     }
-
-    pub fn affectsServedBy(self: ModelCallPurpose) bool {
-        return switch (self) {
-            .turn, .compaction => true,
-            .vision => false,
-        };
-    }
 };
 
 /// How a model call ended.
