@@ -2124,6 +2124,34 @@ const App = struct {
         return std.mem.startsWith(u8, "200~", tail);
     }
 
+    fn isBracketedPasteOpenerOrPrefix(bytes: []const u8) bool {
+        if (bytes.len == 0) return false;
+        var pos: usize = 0;
+        while (pos < bytes.len) : (pos += 1) {
+            if (bytes[pos] != 0x1b and bytes[pos] != 0x9b) continue;
+            const slice = bytes[pos..];
+            if (isBracketedPasteOpener(slice) or isBracketedPastePrefix(slice)) return true;
+        }
+        return false;
+    }
+
+    fn bracketedPasteRemainingOpener(bytes: []const u8) []const u8 {
+        var pos: usize = bytes.len;
+        while (pos > 0) {
+            pos -= 1;
+            if (bytes[pos] != 0x1b and bytes[pos] != 0x9b) continue;
+            const slice = bytes[pos..];
+            if (isBracketedPasteOpener(slice)) return "";
+            if (isBracketedPastePrefix(slice)) {
+                var i: usize = if (slice[0] == 0x9b) 1 else if (slice.len >= 2 and slice[1] == '[') 2 else return "[200~";
+                while (i < slice.len and slice[i] == '0') : (i += 1) {}
+                const tail = slice[i..];
+                if (std.mem.startsWith(u8, "200~", tail)) return "200~"[tail.len..];
+            }
+        }
+        return "";
+    }
+
     fn leaveProbeDrainTimeoutMs(self: *const App) i64 {
         const rtt_ms = self.terminal_input_runtime.native_clear_probe.lastRttMs() orelse return leave_probe_drain_min_ms;
         return @min(leave_probe_drain_max_ms, @max(leave_probe_drain_min_ms, rtt_ms *| 2));
@@ -2143,7 +2171,7 @@ const App = struct {
         }
         if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
             switch (self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs())) {
-                .saw_paste => self.drainBracketedPasteBeforeExit(),
+                .saw_paste => |paste_bytes| self.drainBracketedPasteBeforeExit(paste_bytes.slice()),
                 .clean, .timed_out, .saw_non_probe => {},
             }
         }
@@ -2152,12 +2180,16 @@ const App = struct {
     /// Consumes delayed bracketed-paste chunks until `\x1b[201~` (or `\x9b201~`)
     /// while raw mode is still active on an exit path, preventing multiline
     /// paste bytes from reaching the parent shell after `disableRawMode()`.
-    fn drainBracketedPasteBeforeExit(self: *App) void {
+    /// If `opener_bytes` was only a prefix (e.g. `\x1b[2` from a `.private`
+    /// resize probe), confirms the remaining opener bytes (`00~`) first so an
+    /// unrelated key such as `\x1b[2~` returns immediately.
+    fn drainBracketedPasteBeforeExit(self: *App, opener_bytes: []const u8) void {
         if (comptime host_target.is_wasm) return;
         if (!self.terminal.raw_enabled) return;
         const start_ms = io_mod.milliTimestamp();
         const total_deadline_ms = io_mod.addMillis(start_ms, exit_paste_drain_total_ms);
         var idle_deadline_ms = io_mod.addMillis(start_ms, exit_paste_drain_idle_ms);
+        var remaining_opener = bracketedPasteRemainingOpener(opener_bytes);
         var end_match_stage: u8 = 0; // 0=idle, 1=ESC, 2=CSI, 3=2, 4=20, 5=201
         var dropped: usize = 0;
         while (true) {
@@ -2178,6 +2210,12 @@ const App = struct {
             dropped += 1;
             idle_deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), exit_paste_drain_idle_ms);
             const b = byte[0];
+            if (remaining_opener.len > 0) {
+                if (remaining_opener[0] == '2' and b == '0') continue;
+                if (b != remaining_opener[0]) break;
+                remaining_opener = remaining_opener[1..];
+                continue;
+            }
             end_match_stage = switch (end_match_stage) {
                 0 => if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
                 1 => if (b == '[') 2 else if (b == 0x1b) 1 else if (b == 0x9b) 2 else 0,
@@ -2260,7 +2298,7 @@ const App = struct {
             switch (self.feedCursorProbeByte(byte[0])) {
                 .pending, .position, .late_response => {},
                 .forward => |forwarded| {
-                    if (isBracketedPasteOpener(forwarded.slice())) {
+                    if (isBracketedPasteOpenerOrPrefix(forwarded.slice())) {
                         return .{ .saw_paste = forwarded };
                     }
                     dropped_non_probe += forwarded.slice().len;
@@ -9875,6 +9913,19 @@ test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT 
     try std.testing.expect(prefix_outcome == .saw_paste);
     try std.testing.expectEqualStrings("\x1b[20", prefix_outcome.saw_paste.slice());
     app.resumeNativeClearProbeAfterJobControl();
+
+    // Private resize probe rejecting `\x1b[200~` at `'2'` forwards prefix `\x1b[2`,
+    // which must also return `.saw_paste` so suspend cancels and preserves paste framing.
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    try app.terminal_input_runtime.terminal_cursor_probe.beginOrQueueWithTimeout(.private, io_mod.milliTimestamp(), 50);
+    const priv_paste = "\x1b[200~echo PRIV_PWN\n\x1b[201~";
+    try std.testing.expectEqual(@as(isize, priv_paste.len), std.c.write(stdin_pipe[1], priv_paste.ptr, priv_paste.len));
+    const priv_outcome = app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(priv_outcome == .saw_paste);
+    try std.testing.expectEqualStrings("\x1b[2", priv_outcome.saw_paste.slice());
+    app.resumeNativeClearProbeAfterJobControl();
+    _ = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
 
     // Exit release path drains bracketed paste chunks through `\x1b[201~`.
     app.terminal_input_runtime.native_clear_probe.finishLateResponse();
