@@ -219,6 +219,18 @@ def make_manifest(
     size_ev = dataclasses.asdict(model.size_gate(len(binary), ceiling))
     startup = [make_measurement_dict(f"startup-{name}", phase="startup") for name, _ in qualify.STARTUP_COMMANDS]
     heavy = [make_measurement_dict(w.name, phase="heavy_workloads") for plan in qualify.BENCHMARK_PLANS for w in plan.workloads]
+    interactive = [
+        make_measurement_dict(name, phase="interactive_workloads")
+        for name in rg.FAST_INTERACTIVE_WORKLOADS
+    ]
+    interactive_aa = {
+        name: {
+            "samples": rg.FAST_FIRST_FRAME_RUNS if name in ("ff-bare", "ff-pop") else rg.FAST_ASK_ROUNDS,
+            "p50_change": 0.0,
+            "p95_change": 0.0,
+        }
+        for name in rg.FAST_INTERACTIVE_WORKLOADS
+    }
     scenario_results = [{"name": s, "status": "passed"} for s in _REAL_TRAINING_SCENARIOS]
     evidence: dict[str, object] = {
         "identity": {
@@ -253,6 +265,8 @@ def make_manifest(
         },
         "startup": startup,
         "heavy_workloads": heavy,
+        "interactive_workloads": interactive,
+        "aa_noise": {"interactive": interactive_aa},
     }
     if extra_evidence:
         evidence.update(extra_evidence)
@@ -1362,8 +1376,8 @@ class FastReleaseGuardTests(unittest.TestCase):
         )
         assert_rejected(
             lambda m: m["evidence"]["aa_noise"]["interactive"]["ask-streaming-tools"].__setitem__("samples", 1),
-            "minimum 10",
-            "aa-ask-below-10",
+            "minimum 30",
+            "aa-ask-below-30",
         )
         # A16/A19/A20: partial differential, empty results, or failing scenario inside results
         assert_rejected(
@@ -1556,6 +1570,216 @@ class FastReleaseGuardTests(unittest.TestCase):
             rc = rg.main(["check-archive", "--archive", str(intel_tar)])
         self.assertEqual(0, rc)
         self.assertIn("unconstrained by v0.0.21 ratchet", buf_intel.getvalue())
+
+    def test_ask_rounds_is_30_and_p95_does_not_equal_max(self) -> None:
+        self.assertEqual(30, rg.FAST_ASK_ROUNDS)
+        self.assertEqual(30, qualify.INTERACTIVE_ASK_ROUNDS)
+        # With 30 samples, one extreme outlier at rank 30 must not set p95 to max().
+        ctrl = [0.010] * 30
+        cand_with_one_outlier = [0.010] * 29 + [0.100]
+        comp = qualify.compare_samples(
+            ctrl,
+            cand_with_one_outlier,
+            minimum_samples=qualify.INTERACTIVE_ASK_ROUNDS,
+            maximum_regression=qualify.MAXIMUM_REGRESSION,
+        )
+        self.assertLess(comp.candidate_p95, max(cand_with_one_outlier))
+        self.assertTrue(comp.passed)
+
+    def test_full_mode_rejects_missing_aa_noise_or_fast_release_flag(self) -> None:
+        binary = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx-full-check"
+        bpath.write_bytes(binary)
+        mpath = self.root / "manifest-full-check.json"
+
+        m_no_aa = make_manifest(target="aarch64-linux", binary=binary, corpus_sha=self.corpus_sha, eligible=True)
+        m_no_aa["evidence"].pop("aa_noise")  # type: ignore[union-attr]
+        mpath.write_text(json.dumps(m_no_aa), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "evidence.aa_noise.interactive is missing"):
+            rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode="full",
+            )
+
+        m_fast_flag = make_manifest(target="aarch64-linux", binary=binary, corpus_sha=self.corpus_sha, eligible=True)
+        m_fast_flag["fast_release"] = True
+        mpath.write_text(json.dumps(m_fast_flag), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "must not set fast_release=true"):
+            rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode="full",
+            )
+
+    def test_interactive_gate_failure_prints_and_saves_aa_noise_unmocked(self) -> None:
+        import contextlib as _contextlib
+        import subprocess as _subprocess
+
+        # 1. Run real unmocked qualify.measure_interactive_workloads against real
+        #    executable stubs (planted slow candidate) using a real stub bun runner.
+        ctrl = self.root / "ctrl-ask.sh"
+        cand = self.root / "cand-ask-slow.sh"
+        ctrl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cand.write_text("#!/bin/sh\nsleep 0.03\nexit 0\n", encoding="utf-8")
+        ctrl.chmod(0o755)
+        cand.chmod(0o755)
+        fake_bun = self.root / "real-bun-stub.sh"
+        # Executes the binary passed as the 3rd arg (`bun run ./script <binary>`).
+        fake_bun.write_text('#!/bin/sh\nexec "$3"\n', encoding="utf-8")
+        fake_bun.chmod(0o755)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        inter_dir = self.root / "unmocked-interactive-fail"
+        with _contextlib.redirect_stdout(stdout_buf), _contextlib.redirect_stderr(stderr_buf):
+            results, aa_noise = qualify.measure_interactive_workloads(
+                repo_root=REPO_ROOT,
+                control_binary=ctrl,
+                candidate_binary=cand,
+                output_dir=inter_dir,
+                bun=fake_bun,
+                workload_names=("ask-file-search-edits",),
+                ask_rounds=4,
+                ask_warmup=0,
+                retry_speed_failures=False,
+            )
+        self.assertEqual(1, len(results))
+        self.assertFalse(results[0].passed)
+        self.assertIn("ask-file-search-edits", aa_noise)
+        self.assertEqual(4, aa_noise["ask-file-search-edits"]["samples"])
+        # Job log must print aa_noise even on failure.
+        combined_log = stdout_buf.getvalue() + stderr_buf.getvalue()
+        self.assertIn("aa_noise(n=4):", combined_log)
+        self.assertIn("passed=False", combined_log)
+        # Saved evidence JSON must preserve aa_noise on disk even on failure.
+        saved = json.loads((inter_dir / "interactive-evidence.json").read_text(encoding="utf-8"))
+        self.assertIn("ask-file-search-edits", saved["aa_noise"])
+        self.assertFalse(saved["measurements"][0]["passed"])
+
+        # 2. Prove fast_verify saves failed manifest.json WITH full aa_noise AND
+        #    prints aa_noise to stderr before raising ReleaseGuardError (and does
+        #    not stage candidate/fx).
+        train_dir = self.root / "train-inter-fail"
+        (train_dir / "candidate").mkdir(parents=True)
+        (train_dir / "control" / "bin").mkdir(parents=True)
+        binary = make_binary("x86_64-linux", 4096)
+        control_bytes = make_binary("x86_64-linux", 6144)
+        (train_dir / "candidate" / "fx").write_bytes(binary)
+        (train_dir / "candidate" / "fx").chmod(0o755)
+        (train_dir / "control" / "bin" / "fx").write_bytes(control_bytes)
+        (train_dir / "control" / "bin" / "fx").chmod(0o755)
+        supplements = self._make_supplements()
+        for plan in qualify.BENCHMARK_PLANS:
+            h_ctrl = train_dir / "heavy" / plan.selector / "external-control" / plan.profile_module
+            h_cand = train_dir / "heavy" / plan.selector / "candidate" / plan.profile_module
+            h_ctrl.parent.mkdir(parents=True, exist_ok=True)
+            h_cand.parent.mkdir(parents=True, exist_ok=True)
+            h_ctrl.write_bytes(b"bench-ctrl-" + plan.selector.encode())
+            h_cand.write_bytes(b"bench-cand-" + plan.selector.encode())
+            h_ctrl.chmod(0o755)
+            h_cand.chmod(0o755)
+            supplements[plan.selector]["control_sha256"] = rg.model.sha256_file(h_ctrl)  # type: ignore[index]
+            supplements[plan.selector]["candidate_sha256"] = rg.model.sha256_file(h_cand)  # type: ignore[index]
+        fake_hf = self.root / "fake-hf-inter-fail"
+        fake_hf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_hf.chmod(0o755)
+        real_corpus = rg.pgso_corpus.load_corpus(rg.DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        train_manifest = make_manifest(target="x86_64-linux", binary=binary, corpus_sha=real_corpus.manifest_sha256, eligible=False)
+        train_manifest["command"] = "train"
+        train_manifest["stage"] = "train-complete"
+        ev = train_manifest["evidence"]
+        assert isinstance(ev, dict)
+        for k in ("startup", "heavy_workloads", "interactive_workloads", "aa_noise", "corpus"):
+            ev.pop(k, None)
+        ev["artifacts"]["control"] = {"sha256": hashlib.sha256(control_bytes).hexdigest(), "size_bytes": len(control_bytes)}  # type: ignore[index]
+        ev["profile"]["supplements"] = supplements  # type: ignore[index]
+        ev["training_corpus"] = {
+            "passed": len(real_corpus.scenarios),
+            "failed": 0,
+            "skipped": 0,
+            "results": [{"name": s.name, "status": "passed"} for s in real_corpus.scenarios],
+        }
+        (train_dir / "manifest.json").write_text(json.dumps(train_manifest), encoding="utf-8")
+
+        fake_diff = rg.pgso_differential.DifferentialResult(
+            status="passed",
+            passed=len(real_corpus.scenarios),
+            failed=0,
+            results=tuple(
+                rg.pgso_differential.ScenarioDiffResult(
+                    name=s.name, status="passed", control_elapsed_seconds=0.1, candidate_elapsed_seconds=0.1, mismatches=(), error=None
+                )
+                for s in real_corpus.scenarios
+            ),
+        )
+        fake_startup = tuple(
+            qualify.MeasurementResult(
+                name=f"startup-{n}", argv=(), requested_samples=qualify.TAIL_SAMPLES,
+                control_samples=(0.01,) * qualify.TAIL_SAMPLES, candidate_samples=(0.01,) * qualify.TAIL_SAMPLES,
+                control_failures=0, candidate_failures=0, errors=(),
+                comparison=qualify.compare_samples([0.01] * qualify.TAIL_SAMPLES, [0.01] * qualify.TAIL_SAMPLES, minimum_samples=qualify.TAIL_SAMPLES),
+                passed=True,
+            )
+            for n, _ in qualify.STARTUP_COMMANDS
+        )
+        fake_heavy = tuple(
+            qualify.MeasurementResult(
+                name=w.name, argv=(), requested_samples=qualify.heavy_workload_samples(w.name),
+                control_samples=(0.01,) * qualify.heavy_workload_samples(w.name),
+                candidate_samples=(0.01,) * qualify.heavy_workload_samples(w.name),
+                control_failures=0, candidate_failures=0, errors=(),
+                comparison=qualify.compare_samples(
+                    [0.01] * qualify.heavy_workload_samples(w.name),
+                    [0.01] * qualify.heavy_workload_samples(w.name),
+                    minimum_samples=qualify.heavy_workload_samples(w.name),
+                    maximum_regression=p.maximum_regression,
+                ),
+                passed=True,
+            )
+            for p in qualify.BENCHMARK_PLANS for w in p.workloads
+        )
+        failed_interactive = self._make_interactive_results(passed=False)
+        fake_aa = self._make_aa_noise()
+        out_fail = self.root / "fast-evidence-inter-fail"
+        fv_stderr = io.StringIO()
+        with (
+            _contextlib.redirect_stderr(fv_stderr),
+            mock.patch.object(rg.child_process, "run", side_effect=lambda argv, **kw: _subprocess.CompletedProcess(argv, 0, f"{VERSION}\n" if argv[1] == "--version" else "Usage: fx\n", "")),
+            mock.patch.object(rg.check_stable, "check_commands"),
+            mock.patch.object(rg.pgso_differential, "run_differential_corpus", return_value=fake_diff),
+            mock.patch.object(rg.qualify, "measure_startup", return_value=fake_startup),
+            mock.patch.object(rg, "_measure_fast_startup_aa", return_value=fake_aa["startup"]),
+            mock.patch.object(rg.qualify, "measure_heavy_workloads", return_value=fake_heavy),
+            mock.patch.object(rg, "_measure_fast_heavy_aa", return_value=fake_aa["heavy_workloads"]),
+            mock.patch.object(rg, "_measure_fast_interactive", return_value=(failed_interactive, fake_aa["interactive"])),
+            self.assertRaisesRegex(rg.ReleaseGuardError, "interactive qualification failed.*aa_noise"),
+        ):
+            rg.fast_verify(
+                train_dir=train_dir,
+                output_dir=out_fail,
+                target="x86_64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=rg.DEFAULT_CORPUS,
+                hyperfine=fake_hf,
+            )
+        self.assertIn("[pgso] aa_noise interactive/ff-pop", fv_stderr.getvalue())
+        self.assertFalse((out_fail / "candidate" / "fx").exists())
+        saved_manifest = json.loads((out_fail / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual("failed", saved_manifest["status"])
+        self.assertFalse(saved_manifest["eligible"])
+        self.assertIn("interactive", saved_manifest["evidence"]["aa_noise"])
+        self.assertIn("startup", saved_manifest["evidence"]["aa_noise"])
+        self.assertIn("heavy_workloads", saved_manifest["evidence"]["aa_noise"])
 
     def test_planted_slow_candidate_fails_fast_speed_gate_after_retry(self) -> None:
         # Plant a real slow candidate (+40ms sleep) against a fast control on the

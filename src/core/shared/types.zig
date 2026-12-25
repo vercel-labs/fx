@@ -4575,6 +4575,16 @@ pub const PermissionRuleSet = struct {
         freePermissionRuleSlice(alloc, self.rules);
         self.* = .{};
     }
+
+    pub fn eql(self: PermissionRuleSet, other: PermissionRuleSet) bool {
+        if (self.rules.len != other.rules.len) return false;
+        for (self.rules, other.rules) |a, b| {
+            if (a.action != b.action) return false;
+            if (!std.mem.eql(u8, a.permission, b.permission)) return false;
+            if (!std.mem.eql(u8, a.pattern, b.pattern)) return false;
+        }
+        return true;
+    }
 };
 
 pub const ToolActivityKind = enum {
@@ -6234,6 +6244,30 @@ test "Permission helpers duplicate and free grants rules and rule sets" {
     var empty_ruleset = PermissionRuleSet{};
     empty_ruleset.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), empty_ruleset.rules.len);
+}
+
+test "PermissionRuleSet.eql compares rules in order" {
+    const r_edit_deny = PermissionRule{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .deny };
+    const r_bash_allow = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow };
+    const r_bash_ask = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .ask };
+    const r_bash_other = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo no"), .action = .allow };
+    const r_read_allow = PermissionRule{ .permission = @constCast("read"), .pattern = @constCast("echo ok"), .action = .allow };
+
+    var a_items = [_]PermissionRule{ r_edit_deny, r_bash_allow };
+    var b_items = [_]PermissionRule{ r_edit_deny, r_bash_allow };
+    var reordered = [_]PermissionRule{ r_bash_allow, r_edit_deny };
+    var shorter = [_]PermissionRule{r_edit_deny};
+    var diff_action = [_]PermissionRule{ r_edit_deny, r_bash_ask };
+    var diff_pattern = [_]PermissionRule{ r_edit_deny, r_bash_other };
+    var diff_perm = [_]PermissionRule{ r_edit_deny, r_read_allow };
+
+    try std.testing.expect((PermissionRuleSet{}).eql(.{}));
+    try std.testing.expect((PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &b_items }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &reordered }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &shorter }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_action }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_pattern }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_perm }));
 }
 
 test "public types remain constructible" {
