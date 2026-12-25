@@ -5857,32 +5857,21 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         res, out = self.run_pass("compress-cold-rodata", src)
         self.assertEqual(0, res.returncode, res.stderr)
         summary = json.loads(res.stdout)
-        self.assertEqual(2, summary["items"], summary)
-        self.assertEqual(1, summary["guard_calls"], summary)
-        self.assertEqual(2, summary["skipped_sink_auto_reachable"], summary)
+        self.assertEqual(0, summary["items"], summary)
+        self.assertEqual(0, summary["guard_calls"], summary)
+        self.assertEqual(4, summary["skipped_sink_auto_reachable"], summary)
 
         cleaned = self.cleaned_ir(out)
-        self.assertNotIn("@s_normal_4 =", cleaned)
-        self.assertNotIn("@s_normal_0 =", cleaned)
+        self.assertIn("@s_normal_4 =", cleaned)
+        self.assertIn("@s_normal_0 =", cleaned)
         self.assertIn("@s_sig_4 =", cleaned)
         self.assertIn("@s_shared =", cleaned)
 
         orig_sink = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(", 1)[1].split("\n}\n", 1)[0]
         self.assertNotIn("pgso.ensure_cold_rodata", orig_sink)
-        disp_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("call void @pgso.ensure_cold_rodata.0()", disp_body)
-        sig_body = cleaned.split("define internal void @on_sig(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_raw(", sig_body)
-        self.assertNotIn("@core.shared.debug_trace.emitPackedLog4(", sig_body)
-        w4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", w4_body)
-        self.assertIn("i1 true)", w4_body)
-        raw4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4.pgso_raw(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", raw4_body)
-        self.assertIn("i1 false)", raw4_body)
-        w0_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog0(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("@core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", w0_body)
-        self.assertIn("i1 true)", w0_body)
+        self.assertNotIn("pgso_dispatch", cleaned)
+        self.assertNotIn("pgso_raw", cleaned)
+        self.assertNotIn("pgso_impl", cleaned)
 
     def test_debug_trace_sink_split_refuses_address_taken_sink(self) -> None:
         ir = (
@@ -5914,6 +5903,55 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         cleaned = self.cleaned_ir(out)
         self.assertIn("@s_normal =", cleaned)
         self.assertNotIn("pgso_dispatch", cleaned)
+
+    def test_auto_reachable_debug_trace_sink_does_not_leave_outlined_wrapper_unguarded(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_outlined", "outlined_wrapper_packed_log_tmpl")
+            + self._compressible_cstr("s_sig_4", "signal_wrapper_packed_log_tmpl")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @outlined_trace_helper(ptr %t) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call fastcc void @outlined_trace_helper(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog4(ptr %t, i8 zeroext %flag, i64 %a, i64 %b, i64 %c) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i8 zeroext 1, i64 1, i64 2, i64 3)\n"
+            + "  ret void\n}\n"
+            + "define void @normal_caller() {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_outlined)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_outlined, i8 zeroext 1, i64 4, i64 5, i64 6)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @normal_caller()\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split_v04_08_09", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        cleaned = self.cleaned_ir(out)
+        # V04-08: an auto-reachable sink must never compress templates read through
+        # a wrapper that reaches the sink via an outlined helper without an ensure guard.
+        self.assertEqual(0, summary["items"], summary)
+        self.assertIn("@s_outlined =", cleaned)
+        self.assertNotIn("pgso_dispatch", cleaned)
+        self.assertNotIn("pgso_impl", cleaned)
+        # V04-09: call-site ABI attributes (zeroext) on debug-trace wrappers must stay intact.
+        self.assertNotIn("pgso_raw", cleaned)
+        self.assertIn(
+            "call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_outlined, i8 zeroext 1,",
+            cleaned,
+        )
 
     def test_cold_rodata_alignment_and_const_ptr_addend_soundness(self) -> None:
         import ctypes as C

@@ -5169,13 +5169,10 @@ def compress_cold_rodata(
     protected |= auto_reachable
     protected = _propagate_outlined_protected(llvm, fn_map, protected)
 
+    # Keep debug-trace sink splitting disabled so auto-reachable trace sinks
+    # stay unsplit and templates stay uncompressed when a sink is reachable
+    # from crash, signal, fork, or inflate paths.
     sink_split_plans: dict[str, tuple[dict[str, list], list[str]]] = {}
-    for sink_name in sorted(_DEBUG_TRACE_SINK_WRAPPERS):
-        if sink_name in auto_reachable and sink_name in fn_map:
-            llvm.bind_debug_trace_split()
-            plan = _plan_debug_trace_sink_split(llvm, mod, sink_name, fn_map, all_auto_roots, auto_reachable)
-            if plan is not None:
-                sink_split_plans[sink_name] = plan
 
     listed_used = _listed_as_used(llvm, mod)
     candidates: list[dict] = []
