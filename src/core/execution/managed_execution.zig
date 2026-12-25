@@ -210,6 +210,7 @@ pub const OutputGap = struct {
     head_len: usize,
     tail_start: usize,
     tail_starts_line: bool,
+    omitted_bytes: u64 = 0,
 };
 
 pub const Snapshot = struct {
@@ -871,6 +872,7 @@ const Entry = struct {
             .head_len = head.len,
             .tail_start = bytes.len - tail.len,
             .tail_starts_line = self.output_tail_starts_line and tail.len == kept_tail.len,
+            .omitted_bytes = omitted,
         } };
     }
 
@@ -2273,8 +2275,7 @@ pub const Runtime = struct {
                 .output_delta = output_delta.bytes,
                 .output_gap = output_delta.gap,
                 .monitor_result = monitor_result,
-                .output_truncated = entry.output_truncated or
-                    if (metadata) |value| value.truncated else false,
+                .output_truncated = entry.output_truncated,
                 .output_incomplete = entry.output_incomplete or
                     if (metadata) |value| value.output_incomplete else false,
                 .prior_output_truncated = entry.ever_output_truncated,
@@ -4599,6 +4600,82 @@ test "command output over the limit keeps its head and newest tail for any chunk
     }
 }
 
+test "terminal snapshot with empty delta after prior overflow clears output_truncated while keeping prior_output_truncated" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const burst_len: usize = 201;
+    const Progress = struct {
+        seen: std.atomic.Value(usize) = .init(0),
+        burst: std.Io.Event = .unset,
+
+        fn onChunk(
+            raw: *anyopaque,
+            _: ?@import("../shared/types.zig").ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            chunk: []const u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.seen.fetchAdd(chunk.len, .acq_rel) + chunk.len >= burst_len) {
+                self.burst.set(io_mod.getIo());
+            }
+        }
+    };
+    var progress: Progress = .{};
+
+    var input = StartCapturedInput{
+        .execution_id = "empty-stop-after-overflow",
+        .command = "mkfifo gate && dd if=/dev/zero bs=200 count=1 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; }",
+        .cwd = cwd,
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 64,
+        .timeout_ms = state_wait_ms,
+        .command_artifact_dir = null,
+        .output_chunk_ctx = &progress,
+        .on_output_chunk = Progress.onChunk,
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try progress.burst.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } });
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+
+    var mid = try runtime.wait(alloc, input.execution_id, 0, null);
+    defer mid.deinit(alloc);
+    const started_kept: u64 = if (started.snapshot.output_gap) |g|
+        @as(u64, g.head_len) + @as(u64, started.snapshot.output_delta.len - g.tail_start)
+    else
+        started.snapshot.output_delta.len;
+    const mid_kept: u64 = if (mid.snapshot.output_gap) |g|
+        @as(u64, g.head_len) + @as(u64, mid.snapshot.output_delta.len - g.tail_start)
+    else
+        mid.snapshot.output_delta.len;
+    const total_omitted = (if (started.snapshot.output_gap) |g| g.omitted_bytes else 0) +
+        (if (mid.snapshot.output_gap) |g| g.omitted_bytes else 0);
+    try std.testing.expectEqual(@as(u64, burst_len), started_kept + mid_kept + total_omitted);
+    try std.testing.expect(total_omitted > 0);
+    try runtime.commitDelivery(mid.snapshot.execution_id, mid.reservation_id);
+
+    var stopped = try runtime.stop(alloc, input.execution_id, false);
+    defer stopped.deinit(alloc);
+    try std.testing.expectEqualStrings("", stopped.snapshot.output_delta);
+    try std.testing.expectEqual(false, stopped.snapshot.output_truncated);
+    try std.testing.expectEqual(true, stopped.snapshot.prior_output_truncated);
+    try std.testing.expectEqual(true, stopped.snapshot.output_file != null);
+    try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+}
+
 test "monitor output gap distinguishes a whole tail line from a clipped line for every chunk size" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
@@ -5203,6 +5280,7 @@ test "startCaptured retains tombstone when worker exits between prepareSnapshot 
 
 test "active quiet crossing is deferred until the first idle wait and fires once" {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return;
+    const testing_fifo = @import("../shared/testing_fifo.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5210,8 +5288,10 @@ test "active quiet crossing is deferred until the first idle wait and fires once
     defer alloc.free(tmp_path);
     const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go-idle" });
     defer alloc.free(go_path);
-    const idled_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "idled" });
-    defer alloc.free(idled_path);
+    const fifo_z = try std.Io.Dir.path.joinZ(alloc, &.{ tmp_path, "idle-fifo" });
+    defer alloc.free(fifo_z);
+    const fifo_path: []const u8 = fifo_z;
+    try testing_fifo.makeFifo(fifo_z);
 
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
@@ -5222,9 +5302,11 @@ test "active quiet crossing is deferred until the first idle wait and fires once
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
 
+    // Block directly inside sh on a FIFO read (no exec/ld.so after signalling idle)
+    // so opening the FIFO write end non-blocking proves sh has exited its busy loop.
     const command = try alloc.print(
-        "sh -c 'while [ ! -f \"{s}\" ]; do :; done; : > \"{s}\"; exec sleep 30'",
-        .{ go_path, idled_path },
+        "sh -c 'while [ ! -f \"{s}\" ]; do :; done; read _ < \"{s}\"'",
+        .{ go_path, fifo_path },
     );
     defer alloc.free(command);
 
@@ -5269,22 +5351,47 @@ test "active quiet crossing is deferred until the first idle wait and fires once
     try std.testing.expect(still_busy.snapshot.quiet_activity.cpu);
     try std.testing.expect(!still_busy.snapshot.quiet_crossed);
 
-    // Tell the command to stop burning CPU and wait until it signals idled.
+    // Tell the command to stop burning CPU and wait until sh opens the FIFO for reading.
     const zio = io_mod.getIo();
     {
         var file = try tmp.dir.createFile(zio, "go-idle", .{});
         file.close(zio);
     }
     const deadline_ms = io_mod.awakeMilliTimestamp() + state_wait_ms;
+    var fifo_write_fd: std.posix.fd_t = -1;
+    defer if (fifo_write_fd >= 0) {
+        _ = std.c.close(fifo_write_fd);
+    };
     while (true) {
-        if (tmp.dir.access(zio, "idled", .{})) |_| break else |_| {
-            // Marker file not created yet; keep waiting until deadline.
+        const fd = std.c.open(fifo_z, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
+        if (fd >= 0) {
+            fifo_write_fd = fd;
+            break;
         }
         try std.testing.expect(io_mod.awakeMilliTimestamp() < deadline_ms);
         if (runtime.acquireEntry(execution_id)) |entry| {
             defer runtime.releaseEntry(entry);
             entry.waitForWorkerOrPoll(zio, 10);
         }
+    }
+    // Wait for one unchanged activity sample across 30 ms (>1 Linux USER_HZ=100 tick)
+    // so any final tick from exiting the busy loop lands before idle_first samples its baseline.
+    var previous_activity: ?process_tree.ActivitySample = null;
+    while (true) {
+        if (runtime.acquireEntry(execution_id)) |entry| {
+            defer runtime.releaseEntry(entry);
+            entry.mutex.lockUncancelable(zio);
+            const sample = entry.sampleProcessActivityLocked();
+            entry.mutex.unlock(zio);
+            if (sample) |current| {
+                if (previous_activity) |prev| {
+                    if (current.cpu_time == prev.cpu_time and current.write_bytes == prev.write_bytes) break;
+                }
+                previous_activity = current;
+            }
+            entry.waitForWorkerOrPoll(zio, 30);
+        }
+        try std.testing.expect(io_mod.awakeMilliTimestamp() < deadline_ms);
     }
 
     // First idle wait fires quiet_crossed once (and sees inactive process tree).

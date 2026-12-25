@@ -4830,6 +4830,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             const copy = try state.alloc.dupe(u8, text);
             errdefer state.alloc.free(copy);
             try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = diagnostic.isWarning() });
+        } else if (diagnostic.reportAtStartup() and diagnostic.isVisibleWarning()) {
+            const copy = try config_runtime.allocDiagnosticLine(state.alloc, diagnostic);
+            errdefer state.alloc.free(copy);
+            try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = true });
         }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
@@ -5715,7 +5719,7 @@ fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Cr
     );
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
-    if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    if (state.capability_resolver.holdsCatalogFor(provider, input.access, .any)) return;
     watch.start();
     defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
@@ -5726,7 +5730,7 @@ fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Cr
 /// loaded for another provider or access, such as a saved chat's, does not
 /// answer for the server's model.
 fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provider) bool {
-    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access);
+    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access, .any);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after

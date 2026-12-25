@@ -53,6 +53,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  nonRepeatingText,
   tokenPassServedRouting,
   tokenPassUsedUpRouting,
 } from "./tmux-helpers";
@@ -7273,7 +7274,7 @@ describe("cli: resumed token calibration", () => {
       // The reply is about 153 KB of words, which fx estimates at about one
       // token per 3.6 bytes. The fake reports one input token per 16 request
       // bytes, so the measured count is far below the raw estimate.
-      const reply = "calibration words ".repeat(8_500);
+      const reply = nonRepeatingText("calibration words ".length * 8_500, 0, "calibration words ");
       const gateway = startDynamicFakeGateway(
         (body) =>
           fakeGatewaySse([
@@ -7328,7 +7329,7 @@ describe("cli: resumed token calibration", () => {
 
   // About 238 KB of words, which fx estimates at about 66,000 tokens. Sent
   // without usage, so the turn after it starts uncalibrated.
-  const longReply = "alpha beta gamma ".repeat(14_000);
+  const longReply = nonRepeatingText("alpha beta gamma ".length * 14_000, 0, "alpha beta gamma ");
   const refused = () =>
     new Response(JSON.stringify({ error: { message: "request refused", type: "invalid_request_error" } }), {
       status: 400,
@@ -15151,7 +15152,7 @@ describe("cli: ask success", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-cache-free-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
-      const unrelatedReply = `unrelated saved turn ${"x".repeat(64 * 1024)}`;
+      const unrelatedReply = `unrelated saved turn ${nonRepeatingText(64 * 1024)}`;
       const gateway = startFakeGateway([
         fakeGatewayFinalText(unrelatedReply),
         fakeGatewayFinalText("first saved turn"),

@@ -33,6 +33,7 @@ from scripts.pgso.macos import (
 )
 from scripts.pgso.pipeline import (
     BENCHMARK_USE_FLAGS,
+    FX_AARCH64_CODEGEN_FLAGS,
     FX_CODEGEN_FLAGS,
     GENERATION_FLAGS,
     IR_OUTLINER_FLAGS,
@@ -47,6 +48,7 @@ from scripts.pgso.pipeline import (
     _outline_excluding_dropped_outputs,
     _outline_without_folded_constants,
     apply_profile,
+    build_control_and_bitcode,
     cleanup_outlined_ir_argv,
     candidate_object_argv,
     emit_bitcode,
@@ -639,22 +641,22 @@ print('{{}}')""",
         stdout_before: str = "",
         stderr_before: str = "",
     ) -> pathlib.Path:
-        """`zig build pgso-ir --verbose` installs an optimized, wrapped module
-        and prints `stdout_before` and `stderr_before`, then its compile; that
-        compile run again writes `rerun_output` to its `--verbose-llvm-bc`
-        path."""
+        """`zig build pgso-ir --verbose` checks the no-emit twin, writes its
+        cache manifest, and prints `stdout_before` and `stderr_before`, then
+        its compile; that compile run again writes `rerun_output` to its
+        `--verbose-llvm-bc` path."""
         return self.write_executable(
             "bitcode-zig",
             f"""import pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'build':
-    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
-    (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
-    (prefix / 'pgso' / 'fx.bc').write_bytes(b'\\xde\\xc0\\x17\\x0boptimized')
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-v1')
     sys.stdout.write({stdout_before!r})
     sys.stderr.write({stderr_before!r})
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Osafe -Mroot=src/main.zig -femit-llvm-bc --name fx --listen=-\\n')
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Osafe -Mroot=src/main.zig -fno-emit-bin --name fx --listen=-\\n')
 else:
     out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
     pathlib.Path(out).write_bytes({rerun_output!r})""",
@@ -688,6 +690,54 @@ else:
         )
         self.assertFalse(self.paths.bitcode.with_name("fx.bc.staged").exists())
         emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+
+    def test_build_control_and_bitcode_emits_both_in_one_compile_pass(self) -> None:
+        actions = self.root / "combined-actions"
+        zig = self.write_executable(
+            "combined-zig",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open('a') as stream:
+    stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'build':
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'hash-v1')
+    sys.stderr.write(
+        'info(verbose): ' + sys.argv[0]
+        + ' build-exe -Osafe -Mroot=src/main.zig -fno-emit-bin'
+        + ' --cache-dir ' + str(cache) + ' --name fx --listen=-\\n'
+    )
+else:
+    bin_out = [a for a in sys.argv if a.startswith('-femit-bin=')][0].split('=', 1)[1]
+    bc_out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
+    pathlib.Path(bin_out).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(bin_out).write_bytes(b'control-bin')
+    pathlib.Path(bc_out).write_bytes(b'BC\\xc0\\xdeunoptimized')""",
+        )
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=zig,
+            ir_size=self.write_ir_size(actions),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+
+        control, digest = build_control_and_bitcode(toolchain, self.spec, self.paths)
+
+        self.assertEqual(self.paths.control_binary, control)
+        self.assertEqual(b"control-bin", control.read_bytes())
+        self.assertEqual(b"BC\xc0\xdestaged", self.paths.bitcode.read_bytes())
+        self.assertEqual(sha256_file(self.paths.bitcode), digest)
+        lines = actions.read_text().splitlines()
+        self.assertEqual(3, len(lines))
+        self.assertTrue(lines[0].startswith("zig build pgso-ir "))
+        self.assertIn(f"-femit-bin={self.paths.control_binary}", lines[1])
+        self.assertIn(f"--verbose-llvm-bc={self.paths.bitcode}", lines[1])
+        self.assertIn(f"--cache-dir {self.paths.control_cache}", lines[1])
+        self.assertNotIn("-fno-emit-bin", lines[1])
+        # Second emit_bitcode reuses the cached unoptimized bitcode without running zig build-exe again.
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+        compiles = [line for line in actions.read_text().splitlines() if line.startswith("zig build-exe ")]
+        self.assertEqual(1, len(compiles))
 
     @staticmethod
     def interrupted_move(moved):
@@ -847,10 +897,13 @@ else:
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'build':
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-v1')
     prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
     (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
     (prefix / 'pgso' / 'fx.bc').write_bytes(b'BC\\xc0\\xdeoptimized')
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -femit-llvm-bc --listen=-\\n')""",
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -fno-emit-bin --listen=-\\n')""",
             ),
             ir_size=self.write_ir_size(actions),
         )
@@ -889,8 +942,8 @@ if sys.argv[1] == 'build':
 
     def write_unreproducible_zig(self, actions: pathlib.Path, *, new_result_each_build: bool = False) -> pathlib.Path:
         """Like Zig 0.17.1: the printed compile writes different bytes on every
-        run. `pgso-ir` installs the same optimized module each time, as on a
-        cache hit, unless `new_result_each_build` is set."""
+        run. `pgso-ir` keeps the same cache manifest each time, as on a cache
+        hit, unless `new_result_each_build` is set."""
         counter = self.root / "build-counter"
         return self.write_executable(
             "unreproducible-zig",
@@ -901,11 +954,11 @@ if sys.argv[1] == 'build':
     count = pathlib.Path({str(counter)!r})
     n = int(count.read_text()) + 1 if count.exists() else 1
     count.write_text(str(n))
-    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
-    (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
     result = str(n) if {new_result_each_build!r} else 'cached'
-    (prefix / 'pgso' / 'fx.bc').write_bytes(b'\\xde\\xc0\\x17\\x0boptimized' + result.encode())
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Mroot=src/main.zig -femit-llvm-bc --listen=-\\n')
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-' + result.encode())
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Mroot=src/main.zig -fno-emit-bin --listen=-\\n')
 else:
     out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
     pathlib.Path(out).write_bytes(b'BC\\xc0\\xde' + os.urandom(16))""",
@@ -1474,10 +1527,105 @@ print('{{}}')""",
             str(self.paths.global_cache),
             zig_build_env(self.paths)["ZIG_GLOBAL_CACHE_DIR"],
         )
+
+    def test_build_instrumented_splits_bitcode_and_compiles_shards_in_parallel(self) -> None:
+        from scripts.pgso.pipeline import build_instrumented
+
+        opt = self.write_executable(
+            "split-inst-opt",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'BC\\xc0\\xdeinst')""",
+        )
+        llvm_split = self.write_executable(
+            "split-inst-split",
+            """import pathlib, sys
+n = int([a for a in sys.argv if a.startswith('-j=')][0].split('=', 1)[1])
+prefix = sys.argv[sys.argv.index('-o') + 1]
+for i in range(n):
+    pathlib.Path(f'{prefix}{i}').write_bytes(f'shard-{i}'.encode())""",
+        )
+        llc = self.write_executable(
+            "split-inst-llc",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_bytes(b'obj:' + pathlib.Path(sys.argv[-3]).read_bytes())""",
+        )
+        linked_objects: list[tuple[pathlib.Path, ...]] = []
+
+        def fake_link(_tc, paths, _control, *, objects=None):
+            linked_objects.append(tuple(objects or ()))
+            paths.instrumented_binary.write_bytes(b"inst-bin")
+
+        platform = types.SimpleNamespace(link_instrumented=fake_link)
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            opt=opt,
+            llc=llc,
+            llvm_split=llvm_split,
+            platform=platform,
+        )
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
+        raw = self.paths.raw_profiles / "help-1.profraw"
+        raw.write_bytes(b"raw")
+
+        with mock.patch("scripts.pgso.pipeline.collect_instrumented_profile", return_value=(raw,)):
+            generated = build_instrumented(toolchain, self.paths, {}, llc_shards=4)
+
+        self.assertEqual((raw,), generated)
+        self.assertEqual(1, len(linked_objects))
+        self.assertEqual(4, len(linked_objects[0]))
+        self.assertEqual(
+            [f"fx.{i}.o" for i in range(4)],
+            [obj.name for obj in linked_objects[0]],
+        )
+        self.assertTrue(all(obj.read_bytes() == f"obj:shard-{i}".encode() for i, obj in enumerate(linked_objects[0])))
         # NO_COLOR wins over CLICOLOR_FORCE, so the commands `emit_bitcode`
         # reads come without color.
         with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
             self.assertEqual("1", zig_build_env(self.paths)["NO_COLOR"])
+
+    def test_pipeline_paths_can_share_external_zig_global_cache(self) -> None:
+        shared_global = self.root / "shared-global-cache"
+        bench_paths = PipelinePaths.create(
+            self.root / "bench-shared",
+            selector="file_index",
+            global_cache=shared_global,
+        )
+        self.assertEqual(shared_global.resolve(), bench_paths.global_cache)
+        self.assertTrue(bench_paths.global_cache.is_dir())
+        self.assertEqual(
+            str(shared_global.resolve()),
+            zig_build_env(bench_paths)["ZIG_GLOBAL_CACHE_DIR"],
+        )
+        reopened = PipelinePaths.open(
+            bench_paths.root,
+            selector="file_index",
+            global_cache=shared_global,
+        )
+        self.assertEqual(shared_global.resolve(), reopened.global_cache)
+
+    def test_pipeline_paths_bad_external_global_cache_leaves_output_retryable(self) -> None:
+        bad_cache = self.root / "not-a-directory"
+        bad_cache.write_text("file", encoding="utf-8")
+        good_cache = self.root / "good-global-cache"
+
+        # Case 1: output directory does not exist yet.
+        fresh_out = self.root / "retry-fresh"
+        with self.assertRaises(PgsoError):
+            PipelinePaths.create(fresh_out, selector="file_index", global_cache=bad_cache)
+        self.assertFalse(fresh_out.exists())
+        created = PipelinePaths.create(fresh_out, selector="file_index", global_cache=good_cache)
+        self.assertEqual(good_cache.resolve(), created.global_cache)
+
+        # Case 2: output directory already exists and is empty.
+        empty_out = self.root / "retry-empty"
+        empty_out.mkdir()
+        with self.assertRaises(PgsoError):
+            PipelinePaths.create(empty_out, selector="file_index", global_cache=bad_cache / "child")
+        self.assertEqual([], list(empty_out.iterdir()))
+        created_empty = PipelinePaths.create(empty_out, selector="file_index", global_cache=good_cache)
+        self.assertEqual(good_cache.resolve(), created_empty.global_cache)
 
     def test_benchmark_artifacts_use_their_existing_build_owners_and_names(self) -> None:
         cases = (
@@ -1566,10 +1714,80 @@ print('{{}}')""",
             ),
             candidate,
         )
-        for flag in FX_CODEGEN_FLAGS:
+        for flag in (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS):
             self.assertIn(flag, candidate_object)
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
+
+    def test_candidate_object_flags_are_target_specific(self) -> None:
+        from scripts.pgso import linux
+
+        self.assertEqual(("-aarch64-min-jump-table-entries=10",), FX_AARCH64_CODEGEN_FLAGS)
+        bench_paths = PipelinePaths.create(self.root / "target-bench", selector="file_index")
+        for target, plat in (("aarch64-macos", macos), ("aarch64-linux", linux.ARM64)):
+            with self.subTest(target=target):
+                tc = self.replace_toolchain(target=target, platform=plat)
+                self.assertIn("-aarch64-min-jump-table-entries=10", candidate_object_argv(tc, self.paths))
+                self.assertNotIn("-aarch64-min-jump-table-entries=10", candidate_object_argv(tc, bench_paths))
+                self.assertIn(
+                    "-aarch64-min-jump-table-entries=10",
+                    candidate_object_argv(tc, bench_paths, production_flags=True),
+                )
+
+        x86_tc = self.replace_toolchain(target="x86_64-linux", platform=linux.X86_64)
+        for argv in (
+            candidate_object_argv(x86_tc, self.paths),
+            candidate_object_argv(x86_tc, bench_paths),
+            candidate_object_argv(x86_tc, bench_paths, production_flags=True),
+        ):
+            self.assertNotIn("-aarch64-min-jump-table-entries=10", argv)
+
+    def test_emit_candidate_object_forwards_jump_table_flag_to_outliner_suffix_asm(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import emit_candidate_object
+
+        for target, plat, triple in (
+            ("aarch64-macos", macos, "aarch64-apple-macosx15.0.0"),
+            ("aarch64-linux", linux.ARM64, "aarch64-unknown-linux-musl"),
+        ):
+            with self.subTest(target=target):
+                run_paths = PipelinePaths.create(self.root / f"osfx-jt-{target}")
+                run_paths.profile_use_bitcode.write_bytes(b"bc")
+                run_paths.profile_use_ir.write_text(f'target triple = "{triple}"\n', encoding="utf-8")
+                tc = self.replace_toolchain(
+                    target=target,
+                    platform=plat,
+                    llvm_mc=self.root / "fake-llvm-mc",
+                )
+                seen_asm_argv: list[tuple[str, ...]] = []
+                rewrite_calls: list[tuple[pathlib.Path, pathlib.Path]] = []
+
+                def fake_run(argv, **kwargs):
+                    out_path = pathlib.Path(argv[-1])
+                    if "-filetype=asm" in argv:
+                        seen_asm_argv.append(tuple(argv))
+                        out_path.write_text(".text\n", encoding="utf-8")
+                    else:
+                        out_path.write_bytes(b"obj")
+                    return types.SimpleNamespace(stdout="", stderr="")
+
+                def fake_rewrite(raw_asm, rewritten_asm, **kwargs):
+                    rewrite_calls.append((raw_asm, rewritten_asm))
+                    rewritten_asm.write_text(".text\n", encoding="utf-8")
+                    return {"rewritten_helpers": 1, "expected_cold_symbols": []}
+
+                with (
+                    mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+                    mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=fake_rewrite),
+                    mock.patch("scripts.pgso.outliner_suffix.verify_macho_cold_symbols"),
+                ):
+                    emit_candidate_object(tc, run_paths, enable_outliner_suffix=True)
+
+                self.assertEqual(1, len(seen_asm_argv))
+                self.assertIn("-filetype=asm", seen_asm_argv[0])
+                self.assertIn("-aarch64-min-jump-table-entries=10", seen_asm_argv[0])
+                self.assertEqual(1, len(rewrite_calls))
+                self.assertTrue(run_paths.profile_use_object.exists())
 
     def candidate_tools(self):
         actions = self.root / "candidate-actions.txt"
@@ -1677,6 +1895,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-aarch64-min-jump-table-entries=10 "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe-stub cc -c -target aarch64-macos -O2 "
@@ -1962,7 +2181,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
 
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_POST_PREP_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_POST_PREP_FLAGS, (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS)),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"
@@ -2115,6 +2334,7 @@ output.write_bytes(b'merged profile')""",
         self.assertEqual(b"merged profile", self.paths.merged_profile.read_bytes())
         self.assertFalse(any(raw.exists() for raw in raw_profiles))
         merge_log = json.loads((self.paths.logs / "merge-clean.json").read_text())
+        self.assertIn("--num-threads=1", merge_log["argv"])
         self.assertIn(TEMPORAL_PROFILE_TRACE_RESERVOIR_FLAG, merge_log["argv"])
 
     def test_startup_profile_keeps_the_raw_profiles_for_the_shared_merge(self) -> None:

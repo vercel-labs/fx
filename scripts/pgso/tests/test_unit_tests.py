@@ -15,6 +15,7 @@ from unittest import mock
 from scripts.pgso import linux, macos, unit_tests
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
+    FX_AARCH64_CODEGEN_FLAGS,
     FX_CODEGEN_FLAGS,
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -140,6 +141,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
                 "-filetype=obj",
                 "-O=2",
                 *FX_CODEGEN_FLAGS,
+                *FX_AARCH64_CODEGEN_FLAGS,
                 *linux.candidate_object_flags(PipelinePaths.create(self.root / "fx")),
                 "-relocation-model=pic",
                 str(self.paths.profile_use_bitcode),

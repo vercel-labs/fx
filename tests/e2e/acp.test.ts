@@ -67,6 +67,7 @@ import {
   localCreditsEnv,
   tokenPassCatalog,
   tokenPassServedRouting,
+  nonRepeatingText,
   tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
@@ -7296,7 +7297,8 @@ describe("acp: model-independent", () => {
       ]);
       // About 30,000 estimated tokens: past 20 percent of the model's input,
       // well short of the default 80 percent.
-      const large = "ACP_LARGE_REPLY\n" + "historical reference line, not new completed work.\n".repeat(2_400);
+      const refLine = "historical reference line, not new completed work.\n";
+      const large = "ACP_LARGE_REPLY\n" + nonRepeatingText(refLine.length * 2_400, 0, refLine);
       for (const percent of [undefined, "20"]) {
         const root = createIsolatedRoot("fx-acp-compact-percent-");
         const gateway = startFakeGateway([reply(large), reply("ACP_AFTER_REPLY")], {
@@ -9361,7 +9363,7 @@ describe("acp: model-independent", () => {
           return text("SECOND_REPORT_DONE_7K");
         }
         // The user's turn ends with a reply far past the compaction point.
-        if (acpHasCurrentToolResult(body, "send_b_7k")) return text(`USER_TURN_DONE_7K ${"detail ".repeat(30_000)}`);
+        if (acpHasCurrentToolResult(body, "send_b_7k")) return text(`USER_TURN_DONE_7K ${nonRepeatingText("detail ".length * 30_000, 0, "detail ")}`);
         if (acpHasCurrentToolResult(body, "send_a_7k")) {
           return fakeGatewayToolCall("send_b_7k", "subagent", {
             request: { action: "message", agent: "helper-b", message: "Helper B task: read the license." },
@@ -30269,6 +30271,162 @@ test(
   TIMEOUT * 2,
 );
 
+test(
+  "ACP mid-turn subagent roster update omits turn context and static boilerplate",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-roster-update-compact-");
+    const heldChild = deferred<void>();
+    const mainBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        await heldChild.promise;
+        return finalText("ACP_ROSTER_CHILD_DONE");
+      }
+      mainBodies.push(body);
+      if (mainBodies.length === 1) {
+        return fakeGatewayToolCall("acp_roster_spawn", "subagent", {
+          request: {
+            action: "message",
+            agent: "helper",
+            instructions: "Inspect the cache helper.",
+            message: "Reply ACP_ROSTER_CHILD_DONE.",
+          },
+        });
+      }
+      if (mainBodies.length === 2) {
+        // The step-2 request body is already built and sent before this handler
+        // runs, so releasing the child here guarantees helper was working when
+        // the tool-result update was appended.
+        heldChild.resolve();
+        return finalText("ACP_ROSTER_MAIN_DONE");
+      }
+      if (acpLatestUserIsReport(body)) return finalText("ACP_ROSTER_REPORT_DONE");
+      return finalText("ACP_ROSTER_UNEXPECTED");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const assertCompactRosterUpdate = (text: string, expectedRow: string) => {
+      const match = text.match(/<fx-context-update>[\s\S]*?<\/fx-context-update>/);
+      expect(match, `expected <fx-context-update> in:\n${text}`).not.toBeNull();
+      const block = match![0];
+      expect(block).toContain(expectedRow);
+      expect(block).not.toContain("<fx-turn-context>");
+      expect(block).not.toContain("fx_version:");
+      expect(block).not.toContain("workspace_root:");
+      expect(block).not.toContain("operating_system:");
+      expect(block).not.toContain("Runtime context: permission mode is ");
+      expect(block).not.toContain("Manage them with judgment, as a lead manages a team");
+    };
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: fakeGatewayEnv(root, gateway),
+      });
+      await startAutoSession(client, true);
+      const result = await runPrompt(client, "Spawn helper for roster check.", TIMEOUT);
+      expect(result.promptResult.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(result)).toContain("ACP_ROSTER_REPORT_DONE");
+      expect(mainBodies).toHaveLength(3);
+
+      expect(acpInstructions(mainBodies[1]!)).toBe(acpInstructions(mainBodies[0]!));
+      expect(acpInstructions(mainBodies[2]!)).toBe(acpInstructions(mainBodies[0]!));
+
+      const step2ToolResult = acpToolResultText(mainBodies[1]!, "acp_roster_spawn");
+      expect(parseToolResultJson(step2ToolResult)).toMatchObject({ ok: true });
+      assertCompactRosterUpdate(step2ToolResult, "- helper: working");
+
+      const reportUser = acpContentText(
+        acpGatewayRequest(mainBodies[2]!).prompt.filter((message) => message.role === "user").at(-1)?.content,
+      );
+      assertCompactRosterUpdate(reportUser, "- helper: idle");
+      expect(client.stderr).toBe("");
+    } finally {
+      heldChild.resolve();
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "ACP model switch while a subagent is idle still emits full context update with turn context",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-roster-model-switch-");
+    const modelB = "openai/gpt-5.4";
+    const mainBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes('"name":"subagent"')) return finalText("ACP_CTRL_CHILD_DONE");
+      mainBodies.push(body);
+      if (mainBodies.length === 1) {
+        return fakeGatewayToolCall("acp_ctrl_spawn", "subagent", {
+          request: {
+            action: "message",
+            agent: "helper",
+            instructions: "Hold helper context.",
+            message: "Reply ACP_CTRL_CHILD_DONE.",
+          },
+        });
+      }
+      if (mainBodies.length === 2) return finalText("ACP_CTRL_MAIN_1");
+      if (acpLatestUserIsReport(body)) return finalText("ACP_CTRL_REPORT_1");
+      return finalText("ACP_CTRL_MAIN_2");
+    }, {
+      classifierDecision: "clear",
+      models: [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        { id: modelB, type: "language", tags: ["tool-use"] },
+      ],
+    });
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: fakeGatewayEnv(root, gateway),
+      });
+      await startAutoSession(client, true);
+      const first = await runPrompt(client, "Start helper for model switch check.", TIMEOUT);
+      expect(first.promptResult.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(first)).toContain("ACP_CTRL_REPORT_1");
+
+      const switched = await client.request("session/set_config_option", {
+        configId: "model",
+        value: modelB,
+      }, 9201) as any;
+      expect(switched.result.configOptions.find((option: any) => option.id === "model")?.currentValue).toBe(modelB);
+
+      const second = await runPrompt(client, "Continue on the new model.", TIMEOUT);
+      expect(second.promptResult.result.stopReason).toBe("end_turn");
+      expect(mainBodies).toHaveLength(4);
+      expect(acpInstructions(mainBodies[3]!)).toBe(acpInstructions(mainBodies[0]!));
+
+      const latestUser = acpContentText(
+        acpGatewayRequest(mainBodies[3]!).prompt.filter((message) => message.role === "user").at(-1)?.content,
+      );
+      const match = latestUser.match(/<fx-context-update>[\s\S]*?<\/fx-context-update>/);
+      expect(match, `expected <fx-context-update> in:\n${latestUser}`).not.toBeNull();
+      const block = match![0];
+      expect(block).toContain("<fx-turn-context>");
+      expect(block).toContain("</fx-turn-context>");
+      expect(block).toContain("fx_version:");
+      expect(block).toContain("workspace_root:");
+      expect(block).toContain("operating_system:");
+      expect(block).toContain(`model: ${modelB}`);
+      expect(block).toContain("Runtime context: permission mode is auto.");
+      expect(block).toContain("- helper: idle");
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
 function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -31921,6 +32079,66 @@ test(
   },
   TIMEOUT,
 );
+
+for (const clear of [true, false]) {
+  test(
+    `ACP Google leaves an image out of later turns only after a refusal that names it (${clear ? "named" : "unclear"})`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-google-image-");
+      const sent: boolean[] = [];
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (request.method === "GET") return new Response("list down", { status: 500 });
+          const body = await request.text();
+          if (body.includes("Generate a short title")) return geminiText("gemini-3.5-flash-lite", "int_title", "Image chat");
+          const image = body.includes('"type":"image"');
+          sent.push(image);
+          if (!image) return geminiText("gemini-4-hydrogen", `int_${sent.length}`, `IMAGE_TURN_${sent.length}`);
+          const message = clear ? "Image input modality is not enabled for this model." : "Request contains an invalid argument.";
+          return Response.json({ error: { code: "invalid_request", message } }, { status: 400 });
+        },
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          args: ["acp", "--provider", "google", "--model", "gemini-4-hydrogen"],
+          env: {
+            HOME: root.home,
+            GEMINI_API_KEY: "AIza-acp-image-test",
+            FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${google.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_E2E_DISABLE_DOTENV: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+          },
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        const data = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")).toString("base64");
+        const first = await client.request("session/prompt", {
+          sessionId: created.result.sessionId,
+          prompt: [{ type: "text", text: "What is this?" }, { type: "image", data, mimeType: "image/png" }],
+        }, 3) as any;
+        expect(first.result.stopReason).toBe("end_turn");
+        expect(sent).toEqual([true, false]);
+        const second = await runPrompt(client, "And now?", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        // A named refusal keeps the image out; an unclear one tries it again.
+        expect(sent.slice(2)).toEqual(clear ? [false] : [true, false]);
+      } finally {
+        await client?.close();
+        google.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
 
 test(
   "ACP Google direct provider switch preserves saved alias and rejects models absent from live catalog",

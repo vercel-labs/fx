@@ -1155,8 +1155,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     {"id": "behavior-03", "scenarios": "direct-version"},
                 ],
                 "measure": [
-                    {"id": "measure-01", "startup": "help", "heavy": ""},
-                    {"id": "measure-02", "startup": "", "heavy": "file-index-100k"},
+                    {"id": "measure-01", "startup": "help", "heavy": "", "interactive": "ff-bare"},
+                    {"id": "measure-02", "startup": "", "heavy": "file-index-100k", "interactive": ""},
                 ],
             }
 
@@ -1319,7 +1319,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                             return 1
                         startup = argv_list[argv_list.index("--startup") + 1]
                         heavy = argv_list[argv_list.index("--heavy") + 1]
-                        for kind, items in (("startup", startup), ("heavy", heavy)):
+                        interactive = argv_list[argv_list.index("--interactive") + 1] if "--interactive" in argv_list else ""
+                        for kind, items in (("startup", startup), ("heavy", heavy), ("interactive", interactive)):
                             if not items:
                                 continue
                             for item in items.split(","):
@@ -1346,7 +1347,10 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     record("aggregate", env)
                     agg_out = pathlib.Path(argv_list[argv_list.index("--output-dir") + 1])
                     cand_dir = pathlib.Path(argv_list[argv_list.index("--candidate-dir") + 1])
-                    proofs = [pathlib.Path(argv_list[argv_list.index(flag) + 1]) for flag in ("--startup-dir", "--heavy-dir")]
+                    proofs = [
+                        pathlib.Path(argv_list[argv_list.index(flag) + 1])
+                        for flag in ("--startup-dir", "--heavy-dir", "--interactive-dir")
+                    ]
                     eligible = all(distributed.measurements_eligible(distributed._load_documents(folder)) for folder in proofs)
                     cand_bytes = (cand_dir / "candidate" / "fx").read_bytes()
                     cand_sha = make_binary(agg_out / "candidate" / "fx", cand_bytes)
@@ -1519,7 +1523,11 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp).resolve()
             incoming = root / "incoming"
-            for group, kind, item in (("measure-01", "startup", "help"), ("measure-02", "heavy", "file-index-100k")):
+            for group, kind, item in (
+                ("measure-01", "startup", "help"),
+                ("measure-01", "interactive", "ff-bare"),
+                ("measure-02", "heavy", "file-index-100k"),
+            ):
                 name = "startup-help" if kind == "startup" else item
                 identity = {"source_sha": FAKE_SHA, "target": "x86_64-linux", "update_channel": "stable"}
                 digest = hashlib.sha256(b"cand-v1").hexdigest()
@@ -1538,7 +1546,7 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual(1, counts["aggregate"])
             self.assertNotIn("measure-01", order)
             self.assertNotIn("measure-02", order)
-            self.assertEqual(2, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
+            self.assertEqual(3, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
             with mock.patch.object(distributed, "measurements_eligible", return_value=True):
                 with self.assertRaisesRegex(PgsoError, "imported measurements must produce an ineligible diagnostic manifest"):
                     self._run_mocked_qualification(root, retry=True, measurements_dir=incoming)
