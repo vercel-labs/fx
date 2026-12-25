@@ -14672,7 +14672,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(failed).not.toBeNull();
       expect(failed!.outcome).toBe("failed");
       expect(String(failed!.output)).toContain("HTTP 401");
-      expect(failed!.next).toBe("flaky is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.");
+      expect(failed!.next).toBe("flaky is idle now and keeps this conversation. Summarize the overall state of all your subagents for the user, including any failures or recoveries, then decide whether to keep, close, or ask about each.");
       expect(parseAskJson(run.stdout).output).toContain("IDLE_FAILURE_OBSERVED");
       expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
     } finally {
