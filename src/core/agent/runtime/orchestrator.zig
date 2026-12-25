@@ -14521,6 +14521,7 @@ const StepExitScope = struct {
     request_recovery: ?*runtime_request_recovery.RequestRecovery = null,
     stream_result: ?*runtime_gateway_step.StreamResult = null,
     stream_result_set: ?*bool = null,
+    attempt_arena: ?*std.heap.ArenaAllocator = null,
     preparation_batch: ?*tool_preparation.ReadyCallBatch = null,
     settled_vision_ids: ?*std.ArrayList(usize) = null,
     /// Set when steering joins the step and the loop runs it again: the
@@ -14528,6 +14529,7 @@ const StepExitScope = struct {
     step_continues: ?*const bool = null,
 
     noinline fn release(self: *const StepExitScope) void {
+        if (self.attempt_arena) |attempt| mem_utils.deinit_arena(attempt.*);
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
         if (self.stream_result_set) |set| {
@@ -15298,7 +15300,7 @@ fn processQueuedPromptLoop(
 
         var pending_root_model_wait_gen: u64 = 0;
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
-        defer mem_utils.deinit_arena(attempt_arena_state);
+        step_scope.attempt_arena = &attempt_arena_state;
         attempt: while (true) {
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
