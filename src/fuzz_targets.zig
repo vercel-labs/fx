@@ -102,6 +102,7 @@ test {
     _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
+    _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/permissions/control_file_targets.zig");

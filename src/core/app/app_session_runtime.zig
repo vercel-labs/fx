@@ -6439,7 +6439,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2 == null) return error.SessionPersistenceUnavailable;
         }
 
-        pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
+        pub fn suspendToJobControl(app: *App, footer_rows: u16, keep_input: bool) !void {
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
@@ -6449,13 +6449,14 @@ pub fn Runtime(comptime App: type) type {
                 &app.terminal_input_runtime.terminal_launch_cursor
             else
                 null;
-            return app_lifecycle.suspendToJobControl(
+            return app_lifecycle.suspendToJobControlWithInput(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
                 resume_cursor,
+                keep_input,
             );
         }
 

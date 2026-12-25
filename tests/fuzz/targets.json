@@ -163,6 +163,12 @@
       "iterations": 1500000
     },
     {
+      "name": "startup_settings",
+      "module": "fx",
+      "test": "fuzz startup settings preservation",
+      "iterations": 100000
+    },
+    {
       "name": "token_pass_memory",
       "module": "fx",
       "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes",
@@ -191,6 +197,12 @@
       "module": "fx",
       "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files",
       "iterations": 60000
+    },
+    {
+      "name": "mcp_server_name_and_menu_dispatch",
+      "module": "fx",
+      "test": "MCP server names and menu dispatch reject empty or leading-dash names and never re-parse menu targets on fuzzed bytes",
+      "iterations": 200000
     },
     {
       "name": "fx_login_replace_rejected",
@@ -1711,10 +1723,10 @@
       "iterations": 20000
     },
     {
-      "name": "startup_settings",
+      "name": "shell_action_repair",
       "module": "fx",
-      "test": "fuzz startup settings preservation",
-      "iterations": 100000
+      "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
