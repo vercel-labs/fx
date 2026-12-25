@@ -333,7 +333,7 @@ fn writeRouteRecoveryBody(
 }
 
 /// Identifies a shown route recovery status without its countdown text or
-/// free-form diagnostic, so 1 s countdown ticks do not spam `/trace` (R3.8, R4.8).
+/// free-form diagnostic, so 1 s countdown ticks do not spam `/trace` (RULES D9, RULES S3).
 const RouteRecoveryStatusKey = struct {
     kind: types.RouteRecoveryStatus.Kind,
     attempt: usize,

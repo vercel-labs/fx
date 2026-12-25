@@ -3529,7 +3529,7 @@ pub fn Runtime(comptime App: type) type {
         /// Milliseconds until `collectDraft` has work to do, or null when the
         /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
         /// polls with a 0 ms timeout when no save can start, such as while a
-        /// secret entry holds the composer or after a move fails (R3.9).
+        /// secret entry holds the composer or after a move fails (RULES D7).
         pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
             if (comptime !keepsDrafts()) return null;
             const agent = &app.main_agent;
@@ -7802,7 +7802,7 @@ pub fn Runtime(comptime App: type) type {
         /// step's prose onto `interrupted.assistant` carry that prose twice: on
         /// the last `tool_step` and again on `interrupted.assistant` before the
         /// cancelled call. Skip the duplicate on resume without rewriting the
-        /// saved log (R3.5).
+        /// saved log (RULES H2).
         fn isDuplicatedInterruptedStepAssistant(
             entry: types.InterruptedHistoryTurn,
             final_calls: full_transcript_metadata.StepCalls,
@@ -7874,7 +7874,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Recovers the active cancelled command row for pre-fix multi-call
-        /// sessions (R3.5) where `finishPendingCancelledCalls` overwrote
+        /// sessions (RULES H2) where `finishPendingCancelledCalls` overwrote
         /// `pending_cancelled_command`, causing the active command's
         /// `cancelled_command` item to be omitted even though queued siblings
         /// were saved as `tool_running`.
@@ -15784,7 +15784,7 @@ test "pending cancelled sibling commands do not overwrite active cancelled comma
     try std.testing.expect(history[0].interrupted.cancelled_command != null);
 }
 
-test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (R3.5)" {
+test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (RULES H2)" {
     const alloc = std.testing.allocator;
     const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
     const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
@@ -15841,7 +15841,7 @@ test "replay renders cancelled sibling calls in call order for new and pre-fix m
         }
     }
 
-    // 2. Pre-fix R3.5 multi-call log: cancelled_command was lost to sibling overwrite,
+    // 2. Pre-fix RULES H2 multi-call log: cancelled_command was lost to sibling overwrite,
     //    yet c1, c2, r1 all recover cleanly in call order while ask_user_question stays hidden.
     {
         var app = try TestApp.init(alloc, "/workspace");
@@ -22370,7 +22370,7 @@ test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy 
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
 }
 
-test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (R3.5)" {
+test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (RULES H2)" {
     const ToolStep = std.meta.Elem(@FieldType(types.ExecutionMemory, "tool_steps"));
     const ModelCall = std.meta.Elem(@FieldType(types.ExecutionMemory, "model_calls"));
     const c3: types.ToolCall = .{

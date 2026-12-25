@@ -25,7 +25,7 @@ pub const EventLoopCallbacks = struct {
     owed_output_handle: ?*const fn (*anyopaque) ?std.posix.fd_t = null,
     /// Returns true once a close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`)
     /// has claimed the end of fx so the loop exits immediately to run normal
-    /// exit presentation before the closer re-raises the signal (R1.8).
+    /// exit presentation before the closer re-raises the signal (RULES A4).
     close_signal_pending: ?*const fn () bool = null,
 };
 
@@ -67,7 +67,7 @@ fn handleCollectedByte(callbacks: EventLoopCallbacks, should_exit: *const bool, 
 /// (settling delivery boundaries and stopping immediately on exit). Called both
 /// before entering the direct-read loop and after each direct read completes so
 /// bytes captured synchronously during key dispatch (such as a resume cursor
-/// query) always precede any unread suffix still queued in the terminal (R1.8).
+/// query) always precede any unread suffix still queued in the terminal (RULES A4).
 fn drainCollectedBytes(
     callbacks: EventLoopCallbacks,
     should_exit: *const bool,

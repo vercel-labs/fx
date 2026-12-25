@@ -1,7 +1,7 @@
 -------------------------- MODULE RepetitionBreaker --------------------------
 (***************************************************************************)
 (* Streaming repetition and 64 MiB stream-cap retry policy for one fx turn *)
-(* (src/core/agent/runtime/orchestrator.zig, RULES.md R3.3, R3.7, R7.2).   *)
+(* (src/core/agent/runtime/orchestrator.zig, RULES.md D5, RULES D8, RULES V1).   *)
 (*                                                                         *)
 (* When a stream aborts with GatewayStreamRepetition or                    *)
 (* GatewayStreamTooLarge, fx discards the partial output, never retries at *)

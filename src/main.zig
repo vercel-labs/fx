@@ -1558,7 +1558,7 @@ const App = struct {
         // Before taking owed notices and handing the terminal back, write any
         // transcript rows still owed to the primary screen/scrollback (for
         // example Ctrl+D directly from Ctrl+O after text streamed while it was
-        // open, UI-7.1, R1.8). Running before `owed_notices.take()` lets any
+        // open, UI-7.1, RULES A4). Running before `owed_notices.take()` lets any
         // committed frame mark its notices painted so shutdown never prints
         // them a second time.
         if (self.holdsTerminal() and upgrade == null) {
@@ -2049,7 +2049,7 @@ const App = struct {
                 // fx's normal paste decoder and cancelling the suspend keeps
                 // raw-mode terminal ownership across all delayed paste chunks
                 // until `\x1b[201~`, so multiline pasted text can never execute
-                // unbracketed in the parent shell (`RULES.md` R4.1).
+                // unbracketed in the parent shell (`RULES.md` S1).
                 debug_trace.logf(
                     "native_clear",
                     "event=suspend_cancelled_for_paste bytes={d}",
@@ -2260,7 +2260,7 @@ const App = struct {
 
     /// Consumes any in-flight cursor-probe reply while raw mode is still active
     /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
-    /// after `SIGTSTP` or process exit (`RULES.md` R1.6, R2.1, R3.8). Reads one
+    /// after `SIGTSTP` or process exit (`RULES.md` D7, RULES H3, RULES D9). Reads one
     /// byte at a time so draining stops on the reply's final byte without eating
     /// trailing shell type-ahead. If a bracketed-paste opener (`\x1b[200~`) or
     /// its prefix arrives, returns `.saw_paste` with those bytes so suspend can
@@ -2447,7 +2447,7 @@ const App = struct {
     /// erases only transient UI above the footer (preserving completed
     /// conversation and shell lines above fx), restores terminal modes and
     /// termios, prints the resume handoff once, and signals `closerMain` to
-    /// re-raise the winning signal (`RULES.md` R1.8, R3.3, R3.8, UI-7.1).
+    /// re-raise the winning signal (`RULES.md` A4, RULES D5, RULES D9, UI-7.1).
     pub fn presentCloseSignalExit(self: *App) void {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
@@ -4799,7 +4799,7 @@ const App = struct {
         // Never probe before the first frame commits, during provisional launch,
         // while resumed/paced history catch-up is pending (a CPR reply on stdin
         // would cause catch-up frames to yield on `input_yield`), or while terminal
-        // output is blocked or owes bytes (`RULES.md` R1.8, R2.1).
+        // output is blocked or owes bytes (`RULES.md` A4, RULES H3).
         if (!self.shell.has_committed_frame or
             self.shell.provisional_launch != null or
             self.shell.historyCatchupPending() or
@@ -4807,7 +4807,7 @@ const App = struct {
         {
             return false;
         }
-        // Never issue cursor probes while a decision or auth surface owns input (R1.8, R4.1).
+        // Never issue cursor probes while a decision or auth surface owns input (RULES A4, RULES S1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return false;
         if (self.input_runtime.paste.active() or
             // A stalled paste's late rest is dropped, so it types nothing.
@@ -4956,7 +4956,7 @@ const App = struct {
     }
 
     /// Starts a non-blocking external-clear cursor check ahead of the key's
-    /// frame without holding the keystroke or any following input (`RULES.md` R2.1).
+    /// frame without holding the keystroke or any following input (`RULES.md` H3).
     /// Covers both printable and non-printable keys (such as Enter, Backspace,
     /// and Ctrl+O navigation), DEC focus-in (`\x1b[I`), and active `Ctrl+O`
     /// alternate screens under Variant 3's FIFO-0 policy.
@@ -5151,7 +5151,7 @@ const App = struct {
         if (RenderAppRuntime.themeWritesHeld(self)) return;
         // Defer terminal queries that elicit control-string replies (OSC 11)
         // while a decision or auth surface is visible; `theme_dirty` coalesces
-        // updates and sends once when the surface closes (R1.8, R4.1).
+        // updates and sends once when the surface closes (RULES A4, RULES S1).
         if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
@@ -5218,7 +5218,7 @@ const App = struct {
         // Drain any bytes the launch probe held before the DA1 fence now so
         // they stay in wire order ahead of bytes that follow the fence in the
         // same terminal read (such as a bracketed paste). Preserve per-byte
-        // reply-hold provenance (`RULES.md` R4.1): on decision/auth surfaces
+        // reply-hold provenance (`RULES.md` S1): on decision/auth surfaces
         // (and for any multi-byte or C1 fragment on any surface), held bytes
         // stay untrusted; a lone user `0x1b` on a non-decision surface (e.g.
         // `Alt+B` in the composer) keeps normal chord handling.
@@ -5935,7 +5935,7 @@ const App = struct {
     fn handleCursorDeferredInputByte(self: *App, byte: u8) !void {
         // Every byte deferred by `terminal_cursor_probe` was previously held
         // as a partial CPR candidate; mark replay provenance so raw bytes can
-        // never authorize a decision or auth surface (`RULES.md` R4.1).
+        // never authorize a decision or auth surface (`RULES.md` S1).
         const decoder = &self.terminal_input_runtime.terminal_action_decoder;
         const prev = decoder.receiving_private_cursor_probe_deferred;
         decoder.receiving_private_cursor_probe_deferred = self.terminal_input_runtime.terminal_cursor_probe.protocol == .private;
@@ -6178,7 +6178,7 @@ const App = struct {
         self.noteOwnBackground();
         // If an abandoned control string persisted from composer focus, adopt
         // it into fail-closed orphan discard before handling this byte on a
-        // decision or auth surface (`RULES.md` R4.1).
+        // decision or auth surface (`RULES.md` S1).
         InputAppRuntime.adoptAbandonedControlString(self, now_ms);
         const decision_focused = InputAppRuntime.decisionSurfaceFocusedForThemeMonitor(self);
         switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
@@ -9227,7 +9227,7 @@ test "native clear probes enforce FIFO 0 without waiting or queueing behind an i
     app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
     app.shell.footer_viewport.cursor = .{ .row = 14, .col = 4 };
 
-    // Variant 3 FIFO 0 (`RULES.md` R1.8, R2.1): key 2 dispatches immediately without waiting,
+    // Variant 3 FIFO 0 (`RULES.md` A4, RULES H3): key 2 dispatches immediately without waiting,
     // and never queues a 2nd probe behind probe 1 while probe 1 is still in flight.
     try app.handleAfterLaunchCursorByte('b');
     try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
@@ -10122,7 +10122,7 @@ test "split CPR inside digits that times out never approves a visible approval p
     // Single-owner abandoned-tail handling keeps `ESC[1` inside `cursor_probe`
     // (never leaving a dangling partial CSI in `terminal_action_decoder`) and
     // consumes the late `;1R` + `\x1b[1;2R` pair so neither the composer nor
-    // the focused approval prompt receives a leaked digit (`RULES.md` R1.8, R4.1).
+    // the focused approval prompt receives a leaked digit (`RULES.md` A4, RULES S1).
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
     for (";1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
     try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
@@ -10426,7 +10426,7 @@ test "timed-out native-clear CPR non-paste prefix invalidated by Ctrl+C or non-r
                     // Fresh Ctrl+C must cancel/deny the approval immediately
                     // (matching main) AND latch the sticky guard so even a
                     // subsequent Enter before the prompt closes can never
-                    // submit `decision=once` (`RULES.md` R4.1).
+                    // submit `decision=once` (`RULES.md` S1).
                     try app.handleAfterLaunchCursorByte(0x03);
                     try App.loopSettleInputDeliveryEpoch(&app);
                     try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
@@ -10599,7 +10599,7 @@ test "single-read CPR on open approval never latches guard while read-gap CPR th
     }
 
     // 2. Read-gap CPR that absorbs a user digit and still looks canonical (`ESC[1` + user '9' + `;1R` == row 19):
-    //    must still latch the sticky guard and block Enter (`RULES.md` R4.1).
+    //    must still latch the sticky guard and block Enter (`RULES.md` S1).
     {
         var trace_log = try ExitDropTrace.start(alloc, "input,permission");
         defer trace_log.deinit(alloc);
@@ -10724,7 +10724,7 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
             // 2. Another 30+ ms passes: with `paste_marker_no_idle_timeout`,
             //    `ESC[` is a valid bracketed-paste start prefix so it stays pending
             //    on a focused decision surface instead of quiet-expiring into raw
-            //    keys (R4.1). Consequently, late `21;1R` / `201;1R` complete the
+            //    keys (RULES S1). Consequently, late `21;1R` / `201;1R` complete the
             //    CSI cleanly as `.ignore` with zero approvals or answers.
             try InputAppRuntime.routeQuietTerminalAction(
                 &app,
@@ -11564,7 +11564,7 @@ test "protocol-bound decision CPR fence blocks dribbled split bytes and split do
                 },
                 .question => {
                     // `split:bytes` dribbled through `orphan_csi`, so per
-                    // `RULES.md` R4.1 (pinned by "orphan CSI and orphan control
+                    // `RULES.md` S1 (pinned by "orphan CSI and orphan control
                     // string discards latch dropped-input guard") the sticky
                     // `decision_dropped_input_guard` survives DA1 completion
                     // until explicit trusted arrow navigation clears it.
@@ -12166,7 +12166,7 @@ test "active paste reply: settled session preserves literal CPR pair OSC11 DA1 a
 
     // Settled session: zero queries outstanding. Pasting a terminal-log fixture
     // containing literal CPR pair, OSC 11 (ST and BEL), DA1, and DEC-2031 must
-    // preserve every non-ESC character verbatim (`RULES.md` R3.8).
+    // preserve every non-ESC character verbatim (`RULES.md` D9).
     for ("\x1b[200~BEGIN \x1b[6;1R\x1b[6;2R \x1b]11;rgb:0000/0000/0000\x1b\\ \x1b]11;rgb:ffff/ffff/ffff\x07 \x1b[?62;22c \x1b[?997;1n END\x1b[201~") |byte| {
         try App.loopHandleByte(&app, byte);
     }
@@ -12315,7 +12315,7 @@ test "launch cursor fence draining held CPR bytes on an open approval or questio
                 .lone_esc_before_da1_then_quiet, .esc_before_da1_then_cpr_tail => {
                     // Fail-safe cancel: lone ESC closes the decision surface without
                     // approving, and any following `[21;1R` tail is absorbed without
-                    // leaking into the composer (`RULES.md` R4.1, R3.8).
+                    // leaking into the composer (`RULES.md` S1, RULES D9).
                     switch (surface) {
                         .command_approval, .file_approval => try std.testing.expect(!app.main_agent.approval_prompt.isActive()),
                         .question => try std.testing.expect(!app.main_agent.question_prompt.isActive()),
@@ -13475,7 +13475,7 @@ test "untrusted Esc followed by digits Enter or held CPR tail never approves and
                         );
                     }
                     if (shape == .post_cancel_tail_21) {
-                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` R3.8).
+                        // Bare digits not preceded by `[` pass through as real typing (`RULES.md` D9).
                         try std.testing.expectEqualStrings("21;1R", app.input_runtime.edit_state.input.items);
                     } else {
                         // Exact `[row;colR` tail arriving within 400 ms is absorbed whole.
@@ -18494,7 +18494,7 @@ test "streaming prose commit never blanks previously drawn tail rows between fra
     try runStreamingProseFlashCheck(true);
     // With eager pending-line flushing (`PendingLineLookahead`, covered by
     // `tiny terminal scrollback: pending top-level line flushes as soon as open
-    // line rules out setext and definition`, RULES.md R7.1), plain prose commits
+    // line rules out setext and definition`, RULES.md V2), plain prose commits
     // the finished line on the first non-setext byte of the next line before the
     // next line draws as a second tail row, so no drawn row vanishes on either path.
     // Atomic `text_and_tail` pairing remains directly covered by
@@ -31814,7 +31814,7 @@ fn expectGiveBackKeepsSkillHighlight(menu: DraftAsideMenu, exit: DraftAsideExit)
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
     // A catalog fetched just now for this access, so opening a model picker
-    // starts no live fetch: a unit test has no network (R7.3).
+    // starts no live fetch: a unit test has no network (RULES V6).
     app.model_cache.state = .ready;
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
@@ -31847,7 +31847,7 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.deinit();
             // A catalog fetched just now for this access, so Ctrl+P and model
-            // pickers start no live fetch whose open job outlives `App` (R7.3).
+            // pickers start no live fetch whose open job outlives `App` (RULES V6).
             app.model_cache.state = .ready;
             app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
             app.model_cache.last_attempt_ms = model_catalog.clockMs();

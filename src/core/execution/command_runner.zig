@@ -2427,7 +2427,7 @@ fn createCommandArtifactInPrivateChild(
     var parent = try std.Io.Dir.openDirAbsolute(zio, parent_path, .{ .iterate = true });
     defer parent.close(zio);
     errdefer if (remove_empty_dir_on_err) {
-        // Best-effort removal of the newly created nonce dir after closing `verified` (R3.1).
+        // Best-effort removal of the newly created nonce dir after closing `verified` (RULES S6).
         parent.deleteDir(zio, leaf) catch {};
     };
     var verified = try io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, leaf);

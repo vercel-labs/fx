@@ -656,7 +656,7 @@ const AcpContext = struct {
     /// boundary drains trailing matching `.report` continuations via
     /// `server.takeQueuedReportContinuations`. Leaving trailing reports in the
     /// queue until step 0 consumes them ensures pre-step-0 cancel, error, or
-    /// OOM never drops them or emits premature updates/hooks (`RULES.md` R3.8).
+    /// OOM never drops them or emits premature updates/hooks (`RULES.md` D9).
     pending_report_batch_author: ?types.MessageAuthor = null,
 
     /// What this turn reads of the session's model route.
@@ -6135,7 +6135,7 @@ fn runReportTurns(
         job.resumed = .{};
         // Leave trailing matching `.report` continuations queued until step 0's
         // first `.model` boundary drains them as intact frames so pre-step-0
-        // cancel, error, or OOM never drops them (`RULES.md` R3.8) while
+        // cancel, error, or OOM never drops them (`RULES.md` D9) while
         // `job.turn_id` stays 0.
         ctx.pending_report_batch_author = if (lead.prompt.mail == .report) lead.prompt.author else null;
         defer ctx.pending_report_batch_author = null;

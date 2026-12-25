@@ -72,7 +72,7 @@ CI runs every file on each PR, split into 12 parts, each file in its own process
 - Never copy your shell's environment into fx, such as `{ ...process.env }`. The helpers refuse it.
 - Never use your own tmux server. Run tmux only through `tmux-helpers.ts`. When tmux is missing, skip the terminal check with `test.skipIf(!tmuxAvailable())`; do not fail it.
 - Never put a check in a subfolder. CI runs only the `*.test.ts` files at the root of `tests/e2e/`.
-- Never play sound. Keep `FX_SOUND=0`.
+- Never play sound. Keep `FX_SOUND=0`. On macOS, run named files only: never run the full E2E suite, the TUI glob, `notifications.test.ts`, or `tui-command-permissions.test.ts` locally, because tests in those files can enable sound despite `FX_SOUND=0` and overload the machine. Leave them to Linux CI.
 - Never put personal data in fixtures. Use `/Users/example/` for home paths, and no credentials; `scripts/check-public-surface.sh` rejects them.
 - Never change, skip, or loosen a scenario or an existing check to make it pass (RULES M2). If one seems wrong, stop and ask.
 

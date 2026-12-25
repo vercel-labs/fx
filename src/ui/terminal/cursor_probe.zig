@@ -25,7 +25,7 @@ const max_deferred_bytes = max_response_bytes + max_candidate_bytes;
 const max_forward_bytes = max_deferred_bytes + 1;
 const max_outstanding_probes: u8 = 8;
 pub const response_idle_timeout_ms: i64 = 100;
-/// Non-blocking external-clear probes never hold input or frames (`RULES.md` R2.1),
+/// Non-blocking external-clear probes never hold input or frames (`RULES.md` H3),
 /// so they wait 400 ms of silence to keep external-clear detection alive across
 /// 120-300 ms SSH links and split CPR reads without leaking fragments.
 pub const native_clear_idle_timeout_ms: i64 = 400;
@@ -33,18 +33,18 @@ const min_resumed_late_window_ms: i64 = 50;
 /// Late-discard window used ONLY after a partial CSI introducer or col-1 half
 /// was already observed before timeout, so slow links with 1000–2000 ms chunk
 /// gaps still discard the late CPR tail cleanly without affecting silent
-/// terminals (`RULES.md` R1.8, R3.8).
+/// terminals (`RULES.md` A4, RULES D9).
 const late_csi_discard_timeout_ms: i64 = 2_500;
 
 pub const ForwardBytes = struct {
     storage: [max_forward_bytes]u8 = undefined,
     len: u8 = 0,
     /// Leading bytes in `storage[0..len]` that were held as a partial CPR
-    /// candidate or orphaned late CPR tail before release (`RULES.md` R4.1).
+    /// candidate or orphaned late CPR tail before release (`RULES.md` S1).
     held_prefix_len: u8 = 0,
     /// Leading bytes in `storage[0..len]` that were held across a read
     /// delivery boundary before a rejecting byte triggered forwarding
-    /// (`RULES.md` R3.8, R4.1).
+    /// (`RULES.md` D9, RULES S1).
     gap_prefix_len: u8 = 0,
     held_across_gap: bool = false,
 
@@ -89,11 +89,11 @@ pub const Parser = struct {
     discarding_count: u8 = 0,
     /// Set when a probe timed out while holding a partial candidate so trailing
     /// CPR-tail bytes arriving during `.discarding_late` carry replay provenance
-    /// and can never authorize a decision or auth surface (`RULES.md` R4.1).
+    /// and can never authorize a decision or auth surface (`RULES.md` S1).
     /// Monotonic count of cursor probes started by this parser (`begin` or
     /// `beginOrQueueWithTimeout`) so the decision CPR drain fence knows
     /// whether any native-clear or resize cursor probe ran since the last
-    /// completed fence (`RULES.md` R4.1).
+    /// completed fence (`RULES.md` S1).
     probes_started: u64 = 0,
     abandoned_tail: [max_candidate_bytes]u8 = undefined,
     abandoned_tail_len: u8 = 0,
@@ -104,14 +104,14 @@ pub const Parser = struct {
     late_extensions_remaining: u8 = 0,
     /// Set whenever a CPR (or abandoned CPR tail) completes or mismatches across
     /// a read delivery boundary so focused decision surfaces latch their sticky
-    /// dropped-input guard (`RULES.md` R4.1).
+    /// dropped-input guard (`RULES.md` S1).
     completed_across_gap: bool = false,
     /// Set when `abandoned_tail` consumes a grammar-verified CPR completion whose
     /// ambiguous paste-start prefix had already been handed to
     /// `terminal_action_decoder`, so the decoder can clear that stale prefix.
     consumed_deferred_prefix: bool = false,
     /// Updated by the host before `feed` so focused decision/auth surfaces never
-    /// pass interleaved bytes around an unfinished probe candidate (`RULES.md` R4.1).
+    /// pass interleaved bytes around an unfinished probe candidate (`RULES.md` S1).
     decision_surface_active: bool = false,
     /// True for interactive runtime probes (`beginOrQueueWithTimeout`) so
     /// user typing interleaved mid-split-CPR passes through cleanly without
@@ -120,7 +120,7 @@ pub const Parser = struct {
     /// Remaining continuation bytes expected for an in-progress multi-byte
     /// UTF-8 character so UTF-8 bytes in `0x80..0x9F` (such as `0x9B` in
     /// `国` `E5 9B BD` or `ě` `C4 9B`) pass straight through instead of being
-    /// treated as an 8-bit C1 CSI introducer (`RULES.md` R3.8).
+    /// treated as an 8-bit C1 CSI introducer (`RULES.md` D9).
     utf8_continuations_remaining: u8 = 0,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
@@ -209,7 +209,7 @@ pub const Parser = struct {
     }
 
     /// Whether this parser is actively waiting for or discarding a late private
-    /// DECXCPR (`CSI ? row ; col R`) reply (`RULES.md` R4.1).
+    /// DECXCPR (`CSI ? row ; col R`) reply (`RULES.md` S1).
     pub fn expectsPrivateResponse(self: *const Parser) bool {
         return self.protocol == .private and (self.mode == .waiting or self.mode == .discarding_late);
     }
@@ -254,7 +254,7 @@ pub const Parser = struct {
                 // Non-blocking external-clear probes (`.ansi_tagged`) only
                 // refresh while a multi-byte CPR prefix or col-1/col-2 pair is
                 // actively arriving, so ordinary user typing on a silent
-                // terminal cannot keep a probe alive indefinitely (`RULES.md` R2.1).
+                // terminal cannot keep a probe alive indefinitely (`RULES.md` H3).
                 if (self.protocol == .private or self.candidate_len > 1 or self.pending_response_len > 0) {
                     self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
                 }
@@ -360,7 +360,7 @@ pub const Parser = struct {
 
     /// Refreshes the late-response discard window after a job-control resume so
     /// an unread pre-suspend CPR reply waiting in the PTY buffer is discarded
-    /// safely instead of leaking bytes into user input (`RULES.md` R2.1).
+    /// safely instead of leaking bytes into user input (`RULES.md` H3).
     /// A terminal with a known answer time keeps the window only that long, as
     /// an external clear stays unseen while it is open. A half-read reply keeps
     /// the full window, so its held bytes never take the next typed key.
@@ -388,7 +388,7 @@ pub const Parser = struct {
     /// `ESC [ 200 ~` (`ESC [`, `ESC [ 2`, `ESC [ 20`, or `ESC [ 200`).
     /// Ambiguous paste-start prefixes must be handed to `terminal_action_decoder`
     /// at probe timeout so `holdsPasteStartMarkerDigits` and `LateMarker`
-    /// preserve paste framing across arbitrary gaps (`RULES.md` R1.8, R3.8, R4.1).
+    /// preserve paste framing across arbitrary gaps (`RULES.md` A4, RULES D9, RULES S1).
     fn isPasteStartMarkerPrefix(bytes: []const u8) bool {
         const marker = "\x1b[200~";
         return bytes.len >= 2 and bytes.len < marker.len and std.mem.startsWith(u8, marker, bytes);
@@ -404,15 +404,15 @@ pub const Parser = struct {
             self.abandoned_tail_len = self.candidate_len;
             self.abandoned_tail_prefix_len = self.candidate_len;
             // Any prefix retained across the 400 ms probe timeout was by
-            // definition held across a timing gap (`RULES.md` R4.1).
+            // definition held across a timing gap (`RULES.md` S1).
             self.abandoned_tail_held_across_gap = true;
             // Ambiguous paste-start prefixes (`ESC[`, `ESC[2`, `ESC[20`,
             // `ESC[200`) ALWAYS defer to `terminal_action_decoder` so its
-            // `LateMarker` framing owner stays intact (`RULES.md` R4.1),
+            // `LateMarker` framing owner stays intact (`RULES.md` S1),
             // while `abandoned_tail` keeps a read-only grammar shadow to consume
             // slow CPR tails (`k=2..5`, up to 2000 ms gaps). Non-paste CPR
             // prefixes stay solely in `abandoned_tail` until verified or
-            // deferred at late-window expiry (`RULES.md` R1.8, R3.8).
+            // deferred at late-window expiry (`RULES.md` A4, RULES D9).
             if (self.protocol == .ansi_tagged and !isPasteStartMarkerPrefix(cand)) {
                 self.abandoned_tail_prefix_len = 0;
                 self.candidate_len = 0;
@@ -432,7 +432,7 @@ pub const Parser = struct {
 
     /// Hands any un-deferred abandoned prefix bytes to `deferred` when the late
     /// window expires without ever seeing a grammar-verified CPR completion, so
-    /// non-CPR sequences are never silently discarded (`RULES.md` R3.8).
+    /// non-CPR sequences are never silently discarded (`RULES.md` D9).
     fn deferAbandonedTailBytes(self: *Parser) void {
         if (self.abandoned_tail_len <= self.abandoned_tail_prefix_len) return;
         if (self.deferred_start != self.deferred_len or self.pending_response_len > 0 or self.candidate_len > 0) return;
@@ -582,7 +582,7 @@ pub const Parser = struct {
         // bytes (never re-emit the already-deferred prefix). Preserve read-gap
         // evidence via `completed_across_gap` before clearing so decision
         // surfaces latch their sticky guard even when the replay decodes to
-        // `.ignore` without `discarded.all` (`RULES.md` R4.1). Keep fresh
+        // `.ignore` without `discarded.all` (`RULES.md` S1). Keep fresh
         // Ctrl+C (`0x03`) trusted (matching `main`'s immediate Deny/cancel)
         // and keep deferred paste-start completions (`~`) trusted so
         // `terminal_action_decoder` opens bracketed paste cleanly.
@@ -765,7 +765,7 @@ pub const Parser = struct {
             // (for example, an orphaned col-2 report after a >400 ms gap on an
             // 8-bit C1 `0x9B` or 7-bit `ESC [` terminal) is terminal reply
             // output, never a user keystroke: release every byte untrusted
-            // (`RULES.md` R4.1).
+            // (`RULES.md` S1).
             const across_gap = self.candidate_held_across_gap;
             if (across_gap) self.completed_across_gap = true;
             var forwarded = ForwardBytes{};
@@ -851,7 +851,7 @@ pub const Parser = struct {
         // arrows `ESC [ B`, Home/End/PgDn, Kitty keys, `ESC [ 200 ~`, real
         // user `Esc` before CPR's `ESC`, or a fresh plain byte like `\r`).
         // Buffered 8-bit C1 (`0x9B`) candidates are never parsed as CSI by
-        // `terminal_action_decoder` and are always released untrusted (R4.1).
+        // `terminal_action_decoder` and are always released untrusted (RULES S1).
         const is_c1_csi_candidate = bytes.len > 0 and bytes[0] == 0x9b;
         forwarded.held_prefix_len = if (is_c1_csi_candidate)
             forwarded.len
@@ -1007,7 +1007,7 @@ fn csiParameterStart(bytes: []const u8) ?usize {
 }
 
 /// Whether `bytes` is a complete, tagged private DECXCPR reply (`col` 1 or 2)
-/// emitted in response to `CSI ? 6 n` (`RULES.md` R1.8, R4.1).
+/// emitted in response to `CSI ? 6 n` (`RULES.md` A4, RULES S1).
 pub fn isTaggedPrivateResponse(bytes: []const u8) bool {
     return switch (classifyPrivateCandidate(bytes)) {
         .complete => |position| position.col == first_tag_column or
@@ -1022,7 +1022,7 @@ fn isTaggedColumnPrefix(col_part: []const u8) bool {
 
 /// Whether `bytes` is an incomplete prefix of a tagged private DECXCPR reply
 /// (`ESC [ ? <digits> [; [1|2]]`), restricting post-`;` digits to tag columns 1
-/// and 2 (`RULES.md` R1.8, R4.1).
+/// and 2 (`RULES.md` A4, RULES S1).
 pub fn isTaggedPrivateResponsePrefix(bytes: []const u8) bool {
     if (bytes.len < 3 or bytes[0] != 0x1b or bytes[1] != '[' or bytes[2] != '?') return false;
     if (classifyPrivateCandidate(bytes) != .prefix) return false;
@@ -1584,7 +1584,7 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
     // 3. An unanswered probe with a held ANSI CSI fragment keeps it solely in
     //    `abandoned_tail` at 400 ms (never leaking a dangling half-CSI into
     //    `terminal_action_decoder`) and consumes the grammar-verified orphaned
-    //    CPR tail (`1R`) plus late col-2 without leaking bytes (`RULES.md` R1.8).
+    //    CPR tail (`1R`) plus late col-2 without leaking bytes (`RULES.md` A4).
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
     for ("\x1b[14;") |byte| try std.testing.expect(probe.feed(byte) == .pending);
     probe.noteInputActivity(3_010);

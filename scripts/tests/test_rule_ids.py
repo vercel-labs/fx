@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts import rule_ids
+from scripts import clean_git, rule_ids
 
 TABLE = {"R1.1": "A3", "R1.7": "A3", "R2.1": "H3", "R2.4": "D6", "R4.1": "S1", "R4.9": "W9", "R6.4": "dropped", "R8.4": "REL1"}
 
@@ -53,6 +53,39 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(self.rewrite("# (R4.9, R6.4). The patterns\n"), "# (RULES W9). The patterns\n")
         self.assertEqual(self.rewrite("(R6.4)\n"), "\n")
 
+    def test_dropping_a_name_at_line_end_keeps_the_newline(self) -> None:
+        self.assertEqual(self.rewrite("see R6.4,\nnext line\n"), "see \nnext line\n")
+        self.assertEqual(self.rewrite("see (R6.4)\nnext line\n"), "see\nnext line\n")
+
+    def test_unrelated_repeated_short_names_stay_on_a_rewritten_line(self) -> None:
+        self.assertEqual(
+            self.rewrite("seeds A3, A3 and (R2.1)\n"),
+            "seeds A3, A3 and (RULES H3)\n",
+        )
+
+    def test_split_line_after_rules_md_does_not_repeat_rules(self) -> None:
+        self.assertEqual(
+            self.rewrite("// one writer (RULES.md\n// R2.4) stays.\n"),
+            "// one writer (RULES.md\n// D6) stays.\n",
+        )
+        self.assertEqual(
+            self.rewrite("/// kept (`RULES.md`\n/// R2.4).\n"),
+            "/// kept (`RULES.md`\n/// D6).\n",
+        )
+
+    def test_many_old_names_on_one_line_rewrite_cleanly(self) -> None:
+        count = 4000
+        line = " ".join(["R2.1"] * count) + "\n"
+        expected = " ".join(["RULES H3"] * count) + "\n"
+        self.assertEqual(self.rewrite(line), expected)
+
+    def test_cited_before_checks_only_immediate_prefix(self) -> None:
+        self.assertTrue(rule_ids.cited_before("RULES.md R2.4", 9))
+        self.assertTrue(rule_ids.cited_before("`RULES.md` R2.4", 11))
+        self.assertTrue(rule_ids.cited_before("RULES R2.4", 6))
+        self.assertFalse(rule_ids.cited_before("RULESR2.4", 5))
+        self.assertFalse(rule_ids.cited_before("see R2.4", 4))
+
     def test_a_longer_name_is_not_a_shorter_one(self) -> None:
         self.assertEqual(self.rewrite("R4.10 and R4.1\n"), "R4.10 and RULES S1\n")
 
@@ -80,8 +113,9 @@ class RepositoryTests(unittest.TestCase):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        env = clean_git.clean_git_environment()
+        subprocess.run(clean_git.git_command(root, "init", "-q"), env=env, check=True)
+        subprocess.run(clean_git.git_command(root, "add", "-A"), env=env, check=True)
         return root
 
     def test_check_names_each_old_name_with_its_new_one(self) -> None:
@@ -103,6 +137,13 @@ class RepositoryTests(unittest.TestCase):
         root = self.repository({"src/a.md": b"// waits (R2.1)\n", "untouched.md": b"none here\n"})
         self.assertEqual(rule_ids.rewrite(root, TABLE), ["src/a.md"])
         self.assertEqual((root / "src/a.md").read_text(), "// waits (RULES H3)\n")
+        self.assertEqual(rule_ids.check(root, TABLE), [])
+
+    def test_non_utf8_files_agree_between_rewrite_and_check(self) -> None:
+        raw = b"\xff raw R2.1\n"
+        root = self.repository({"fixtures/raw.bin": raw})
+        self.assertEqual(rule_ids.rewrite(root, TABLE), [])
+        self.assertEqual((root / "fixtures/raw.bin").read_bytes(), raw)
         self.assertEqual(rule_ids.check(root, TABLE), [])
 
 

@@ -85,7 +85,7 @@ const ModeReport = enum {
 
     /// True when the report proves DEC mode 5522 is not active (`Ps = 2` reset
     /// or `Ps = 0` not recognized) so unsolicited OSC 5522 paste events cannot
-    /// be generated after this point (R4.1).
+    /// be generated after this point (RULES S1).
     pub fn confirmsDisabled(self: ModeReport) bool {
         return self == .reset or self == .unrecognized;
     }
@@ -471,7 +471,7 @@ pub const Reader = struct {
     packet_invalid: bool = false,
     /// Set when an open OSC 5522 packet is aborted mid-body by an unexpected
     /// ESC byte (`escape_inside_packet`) so a focused decision/auth surface can
-    /// enter orphan OSC discard for any remaining tail bytes (R4.1).
+    /// enter orphan OSC discard for any remaining tail bytes (RULES S1).
     abandoned_osc: bool = false,
     resync_dropped_bytes: usize = 0,
     outcome: ?Outcome = null,

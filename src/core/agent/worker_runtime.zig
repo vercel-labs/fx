@@ -330,10 +330,10 @@ pub const PromptDelivery = union(enum) {
 };
 
 /// Maximum trailing `.continuation` prompts absorbed into a starting turn
-/// (`RULES.md` R3.7).
+/// (`RULES.md` D8).
 pub const max_absorbed_continuations: usize = 32;
 /// Maximum combined prompt bytes of trailing `.continuation` prompts absorbed
-/// into a starting turn (`RULES.md` R3.7).
+/// into a starting turn (`RULES.md` D8).
 pub const max_absorbed_bytes: usize = 256 * 1024;
 
 pub const SteeringBoundaryKind = enum {
@@ -2500,7 +2500,7 @@ pub const WorkerRuntime = struct {
     /// combined prompt bytes fit within `max_bytes` into `out_alloc` as
     /// `SteeringMessage` items. Pops them into `popped_out[0..messages.len]`
     /// only after every copy succeeds so allocation failure leaves the queue
-    /// untouched (`RULES.md` R3.8). The caller owns each popped prompt
+    /// untouched (`RULES.md` D9). The caller owns each popped prompt
     /// (`freeQueuedPrompt(prompt_alloc, ...)`) and the returned slice
     /// (`freeSteeringMessages(out_alloc, ...)`).
     pub fn takeMatchingContinuations(
@@ -4301,7 +4301,7 @@ pub const WorkerRuntime = struct {
     /// (`tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn) so none
     /// passes it. When `bounded` is true (mail deliveries and headless turns),
     /// also stops at `max_absorbed_continuations` or `max_absorbed_bytes`
-    /// (`RULES.md` R3.7); interactive user continuations (`mail == .none`) are
+    /// (`RULES.md` D8); interactive user continuations (`mail == .none`) are
     /// already bounded by `submission_state.held_prompt_cap` (64). Matching
     /// `lead_author` stops at `prompt.author != lead_author` because
     /// `session_adapter.zig` `takenReportData` omits `author == .child` on
@@ -4668,7 +4668,7 @@ pub const WorkerRuntime = struct {
 
     /// As `snapshotState`, but never waits: null when another thread holds the
     /// worker lock, so a crash report can say so instead of blocking (`RULES.md`
-    /// RULES D10).
+    /// D10).
     pub fn trySnapshotState(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,

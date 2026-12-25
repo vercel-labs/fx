@@ -20726,7 +20726,7 @@ test "closing Ctrl+O after job-control resume while streaming writes every line 
         // Ctrl+Z and stays readable above `SHELL_DURING_SUSPEND`, while
         // `STREAM_LINE_02..40` stream after resume and land below it so every
         // line appears once in order across scrollback and view (`RULES.md`
-        // R1.8; pinned by "job-control suspend and resume in a short session
+        // A4; pinned by "job-control suspend and resume in a short session
         // keeps rows readable without duplicating them").
         var found: usize = 0;
         for (all.items, 0..) |row, idx| {

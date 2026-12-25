@@ -154,7 +154,7 @@ const guidance_folders = [_][]const u8{"skills"};
 /// `skills`. These are not control files: the agent may change them, and no person is asked for that alone.
 /// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
 /// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
-/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
+/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` S1).
 /// `absolute` resolved as `pathing.resolveAbsoluteCreateTargetPath` resolves a target, with the part that exists
 /// written as the file system stores it (`io.onDiskPathAlloc`), so two spellings of one of fx's folders, such as
 /// through a firmlink or in another Unicode form, resolve to the same text. Every control place resolves this way, and

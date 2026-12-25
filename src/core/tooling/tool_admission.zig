@@ -1226,7 +1226,7 @@ fn shellInputReceiver(
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
         debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={s}", .{ call.id, session_id, @errorName(err) });
         // Captured commands never write a terminal record; distinguish them
-        // from missing or corrupt TTY records, which stay fail-closed below (R4.2).
+        // from missing or corrupt TTY records, which stay fail-closed below (RULES S1).
         if (err == error.TerminalRecordNotFound and context.managed_runtime.backendFor(session_id) == .captured) {
             return if (context.managed_runtime.stateFor(session_id)) |state| switch (state) {
                 .running => error.ShellInputNotTty,
@@ -1721,7 +1721,7 @@ fn nonAllowAutoReviewOutcome(
 /// so the model can switch to smaller targeted `edit_file` calls without asking
 /// the user. Returns null for every other tool, newly created files, non-diff
 /// incomplete evidence, and targets requiring read disclosure (avoiding a
-/// diff-size oracle on read-denied files, `RULES.md` R4.2).
+/// diff-size oracle on read-denied files, `RULES.md` S1).
 fn oversizedWriteFileDiffExplanation(
     arena: Allocator,
     call: ToolCall,
@@ -2481,7 +2481,7 @@ pub fn monitorStartReadmissionOutcome(
     const mode: PermissionMode = if (input.permission_mode == .yolo) .yolo else .ask;
     var outcome = try requestPermissionOutcome(unattended, arena, call, mode, &.{});
     if (outcome.decision == .policy_denied or outcome.tool_failure != null) return outcome;
-    // R4.2: the approved action is the monitor, which runs until it ends. A
+    // RULES S1: the approved action is the monitor, which runs until it ends. A
     // reopen or Resume of the exact saved definition, in the same session,
     // workspace and placement, is not a new action, so the approval its start
     // got covers it. Only a deny rule or a changed placement holds it.
@@ -4487,7 +4487,7 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
 /// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
 /// length-prefixed key field so raw shell command text can never collide with
 /// monitor keys, while plain captured runs keep the
-/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
+/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` H2).
 fn commandStateMode(
     arena: Allocator,
     command: command_admission.CommandContext,
@@ -4524,7 +4524,7 @@ pub fn commandStateKeyForContext(
 /// the command in every profile, with any shell, captured or in a terminal
 /// (`PreparedPermissionStateAction.deny_key`). Null when the run's key never
 /// named a profile or shell. A rule under this key cannot tell which profile,
-/// shell, or mode it was given for, so only its deny decides (`RULES.md` R3.5).
+/// shell, or mode it was given for, so only its deny decides (`RULES.md` H2).
 fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
     return switch (command.environment) {
         .clean, .user => blk: {
@@ -16921,7 +16921,7 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
 
-    // R3.5: an old plain-run saved key ("foreground", the command text alone)
+    // RULES H2: an old plain-run saved key ("foreground", the command text alone)
     // cannot say which shell profile it was saved for, so it no longer equals
     // the profiled key: its allow approves nothing, and its deny still
     // refuses the plain run.
@@ -17488,7 +17488,7 @@ test "monitor readmission exact scheduled command, stream, reminder, configured 
         .{ .call = sched_call, .mode = .ask, .rules = configured_rules, .source = .configured_rule, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .yolo, .source = .yolo, .kind = .scheduled, .every = "5m" },
         // The approval a monitor got when it started covers its restart, so
-        // ask and auto mode need no rule and call no reviewer (R4.2).
+        // ask and auto mode need no rule and call no reviewer (RULES S1).
         .{ .call = sched_call, .mode = .ask, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .auto, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = stream_call, .mode = .auto, .source = .monitor_start, .kind = .stream, .every = null },
@@ -18672,7 +18672,7 @@ test "shell input admission returns non-TTY error for running captured sessions 
     corrupt_entry.deinit(alloc);
     try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, running_call));
 
-    // Session IDs are rendered through terminalSafe (R4.6).
+    // Session IDs are rendered through terminalSafe (RULES S8).
     const ansi_call: ToolCall = .{ .id = "ansi", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"\\u001b[31mcap\\u001b[0m\",\"chars\":\"x\\n\"}" };
     const ansi_text = try shellInputNotTtyText(arena, ansi_call);
     try std.testing.expect(std.mem.findScalar(u8, ansi_text, 0x1b) == null);
@@ -18832,7 +18832,7 @@ test "oversized write_file overwrite diff returns actionable advice without prom
     try std.testing.expect(!unavailableReviewAsks(parent_inp, parent_held));
     try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
 
-    // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, R4.2).
+    // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, RULES S1).
     var deny_read = [_]types.PermissionRule{.{
         .permission = @constCast("read"),
         .pattern = @constCast("*"),

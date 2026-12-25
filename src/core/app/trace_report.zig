@@ -3377,7 +3377,7 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
 /// A copy of `agent`'s session approvals for the report, since a subagent's
 /// worker can add one while the report is built. It copies them only while
 /// the authority lock is free, so a trace never waits on it (`RULES.md`
-/// RULES H3, RULES D10). Null means they are unavailable.
+/// H3, RULES D10). Null means they are unavailable.
 fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator) !?[]types.PermissionGrant {
     return app_permission_runtime.Runtime(@TypeOf(app.*)).tryCopyGrants(app, agent, arena);
 }

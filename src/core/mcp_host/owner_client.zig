@@ -861,7 +861,7 @@ fn wakeEvent(context: *anyopaque) void {
 
 /// Waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
 /// `closed` under `client.mutex` before calling `wake`, and we reset `woken`
-/// before calling `isClosed`, so a wake can never be lost (RULES.md R7.3).
+/// before calling `isClosed`, so a wake can never be lost (RULES.md V6).
 fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
     while (true) {

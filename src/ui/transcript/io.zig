@@ -539,7 +539,7 @@ fn logOwedBytesDropped(shell: anytype, reason: []const u8) void {
 /// Drains any bytes owed to the terminal (or clears a transient `would_block`
 /// state) by polling for `POLLOUT` until `deadline_ms` on `awakeMilliTimestamp`.
 /// Returns `true` once the terminal can accept the next frame, or `false` if
-/// the terminal hung up, failed, or stayed full past `deadline_ms` (R2.5).
+/// the terminal hung up, failed, or stayed full past `deadline_ms` (RULES P2).
 pub fn drainOwedBytesUntil(shell: anytype, metrics: *Metrics, deadline_ms: i64) bool {
     return drainOwedBytesUntilWithClock(shell, metrics, deadline_ms, io_mod.awakeMilliTimestamp);
 }
@@ -636,7 +636,7 @@ pub fn terminalHasRoom(shell: anytype) bool {
     return false;
 }
 
-/// Non-mutating readiness check for optional terminal probes (`RULES.md` R2.1):
+/// Non-mutating readiness check for optional terminal probes (`RULES.md` H3):
 /// returns false when bytes are already owed, output is blocked, or a
 /// non-blocking stdout fd would block right now, without mutating
 /// `terminal_owed.would_block` so the frame write path itself observes and

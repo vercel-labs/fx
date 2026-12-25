@@ -1222,7 +1222,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (action) {
                 // Bracketed-paste framing, no-op ignore, and fail-safe cancel
                 // (`.escape` / Kitty `Ctrl+C`) stay allowed on decision and
-                // auth surfaces (`RULES.md` R4.1, R3.8): a lone `ESC` held by
+                // auth surfaces (`RULES.md` S1, RULES D9): a lone `ESC` held by
                 // an in-flight cursor probe or fence and released on timeout
                 // cancels/denies rather than being swallowed, while any later
                 // CPR tail (`[6;1R`) is absorbed by `LateMarker.origin_untrusted`
@@ -1347,7 +1347,7 @@ pub fn Runtime(comptime App: type) type {
                             // control string (`BEL`/`CAN`/`SUB`), or bare C1 on
                             // a decision surface latches the sticky dropped-input
                             // guard so a following Enter cannot affirm an
-                            // unchanged default selection (`RULES.md` R4.1, R3.8).
+                            // unchanged default selection (`RULES.md` S1, RULES D9).
                             // Cleared ONLY on explicit trusted arrow navigation
                             // or surface closure, never on DA1 completion.
                             app.terminal_input_runtime.decision_dropped_input_guard = true;
@@ -1383,7 +1383,7 @@ pub fn Runtime(comptime App: type) type {
                         {
                             // Only arm the bounded exact-grammar composer drain
                             // when a cursor probe or CPR fence reply is actually
-                            // outstanding (`RULES.md` R3.8, R4.1).
+                            // outstanding (`RULES.md` D9, RULES S1).
                             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
                             if (monitor.cprFencePending() or
                                 app.terminal_input_runtime.terminal_cursor_probe.interceptsInput())
@@ -1444,7 +1444,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether a focused decision or auth surface is currently active so
         /// `cursor_probe` fails closed and never passes interleaved bytes
-        /// around an unfinished probe candidate (`RULES.md` R1.8, R4.1).
+        /// around an unfinished probe candidate (`RULES.md` A4, RULES S1).
         pub fn decisionOrAuthSurfaceActiveForCursorProbe(app: *App) bool {
             const screen_agent = agents.screenAgentOf(app);
             if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) return true;
@@ -1456,7 +1456,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Latches the sticky dropped-input guard when a split CPR reply
         /// completes across a read delivery boundary while a decision or auth
-        /// surface is focused (`RULES.md` R4.1, R3.8), so an interleaved Deny
+        /// surface is focused (`RULES.md` S1, RULES D9), so an interleaved Deny
         /// digit swallowed into the split CPR can never let a following Enter
         /// approve the default choice.
         pub fn latchDecisionGuardForHeldCpr(app: *App) void {
@@ -1472,7 +1472,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Protocol-bound CPR drain fence on a focused decision or auth
-        /// surface (`RULES.md` R4.1). True whenever earlier cursor probes could
+        /// surface (`RULES.md` S1). True whenever earlier cursor probes could
         /// still have unread replies in flight: the surface's DA1 fence frame
         /// has not yet committed, the DA1 reply has not yet reached the target
         /// ledger position, the DA1 ledger is unknown, or a cursor probe is
@@ -1487,7 +1487,7 @@ pub fn Runtime(comptime App: type) type {
             // WASI (`fx-term.wasm`) never emits a DA1 fence (`pendingPasteEventsTransition`
             // returns `.none`), so holding a DA1 CPR fence there would permanently
             // block permission/question digits and Esc; WASI relies on per-byte
-            // `from_reply_hold` + `orphan_csi` (`RULES.md` R1.8, R4.1).
+            // `from_reply_hold` + `orphan_csi` (`RULES.md` A4, RULES S1).
             if (comptime builtin.target.os.tag == .wasi) return false;
             if (!orphanControlStringSurfaceActive(app, agent)) return false;
             const rt = &app.terminal_input_runtime;
@@ -1507,7 +1507,7 @@ pub fn Runtime(comptime App: type) type {
         /// 2. An fx control-string query (OSC 11 / clipboard / image) is in flight.
         /// Once the DA1 fence reply arrives (or under tmux / permanently disabled
         /// 5522 with no outstanding fx query), new legacy `Alt+]`/`Alt+P`/etc.
-        /// behave identically to `main` (R1.8, R4.1).
+        /// behave identically to `main` (RULES A4, RULES S1).
         fn strictControlStringWindowActive(app: *App, agent: *AppAgent) bool {
             return strictControlStringWindowActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
         }
@@ -1530,10 +1530,10 @@ pub fn Runtime(comptime App: type) type {
         /// `theme_monitor` or `clipboard_protocol.Reader` abandoned an
         /// unterminated control-string candidate (idle timeout,
         /// `escape_inside_reply`, `broken_reply`, or `escape_inside_packet`)
-        /// while a decision or auth surface is visible (R1.8, R4.1).
+        /// while a decision or auth surface is visible (RULES A4, RULES S1).
         pub fn adoptAbandonedControlString(app: *App, now: i64) void {
             // Preserve unterminated control-string and private-CSI provenance
-            // across composer-to-decision transitions (`RULES.md` R4.1): never
+            // across composer-to-decision transitions (`RULES.md` S1): never
             // consume the handoff while no decision/auth surface is visible.
             if (!decisionOrAuthSurfaceVisible(app)) return;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
@@ -1572,7 +1572,7 @@ pub fn Runtime(comptime App: type) type {
         /// whenever any reply-hold stage releases a disproved/held prefix
         /// (`held_prefix_len > 0`) while a decision/auth surface is focused,
         /// permanently latch `decision_dropped_input_guard` BEFORE the fresh
-        /// disproving byte (such as `Enter`) routes (`RULES.md` R3.8, R4.1).
+        /// disproving byte (such as `Enter`) routes (`RULES.md` D9, RULES S1).
         pub fn noteReplyHoldPrefixReleased(app: *App, held_prefix_len: u8) void {
             if (held_prefix_len == 0) return;
             if (!decisionSurfaceFocusedForThemeMonitor(app)) return;
@@ -1585,7 +1585,7 @@ pub fn Runtime(comptime App: type) type {
         /// OSC 11 hold, dribble rejoin, or post-cap tail filter while a
         /// decision or auth surface is focused, latching the affirmative
         /// decision guard and showing the recovery hint so a following Enter
-        /// cannot affirm an unchanged default selection (`RULES.md` R3.8, R4.1).
+        /// cannot affirm an unchanged default selection (`RULES.md` D9, RULES S1).
         pub fn noteThemeMonitorHeldDecisionInput(app: *App) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const clean_completed = monitor.takeOsc11CleanReplyCompleted();
@@ -1619,7 +1619,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Reconciles DEC mode 5522 desired suppression state and orphan
         /// control-string ownership with decision/auth surface visibility
-        /// (R1.8, R4.1). The actual `?5522l` / `?5522h` wire bytes commit
+        /// (RULES A4, RULES S1). The actual `?5522l` / `?5522h` wire bytes commit
         /// atomically with the frame via `terminal_diff.composeWireFrame`.
         pub fn syncDecisionPasteEvents(app: *App) void {
             syncDecisionPasteEventsWithTmux(app, io_mod.getenv("TMUX"));
@@ -1639,7 +1639,7 @@ pub fn Runtime(comptime App: type) type {
                     io_mod.milliTimestamp();
                 // Adopt any unterminated control string abandoned while the
                 // composer had focus before the decision surface receives input
-                // (`RULES.md` R4.1).
+                // (`RULES.md` S1).
                 adoptAbandonedControlString(app, now_ms);
                 if (strictControlStringWindowActiveWithTmux(app, agent, tmux)) {
                     if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
@@ -1650,7 +1650,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             } else {
                 // Closing the decision/auth surface ends any active fence and
-                // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
+                // orphan discard so normal composer typing resumes cleanly (RULES S1, RULES D9).
                 // Preserve any still-unterminated orphan CSI or control-string
                 // provenance back onto `theme_monitor` before clearing the
                 // decoder's surface-scoped orphan state so a later approval
@@ -2444,7 +2444,7 @@ pub fn Runtime(comptime App: type) type {
 
             // Replayed bytes from an unclosed or malformed control string
             // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never affirm an auth picker
-            // or any decision/confirmation prompt (R4.1, R3.8); cancel-direction
+            // or any decision/confirmation prompt (RULES S1, RULES D9); cancel-direction
             // `Ctrl+C` (`0x03`, after `dropLatePasteEvent` already filtered
             // stalled paste bytes) stays fail-safe.
             if (raw.from_control_string_replay and byte != 0x03) {
@@ -2929,7 +2929,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether a decision or auth surface (approval, question, wait card,
         /// or auth/team picker, including their amend/freeform fields) owns
         /// input, so an unclosed control-string introducer enters orphan
-        /// discard instead of flushing as an Alt key (R4.1).
+        /// discard instead of flushing as an Alt key (RULES S1).
         fn orphanControlStringSurfaceActive(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (comptime runtime_profile.allows(App, .native_auth)) {
@@ -2945,7 +2945,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether any decision, approval, question, or confirmation surface
         /// currently owns raw bytes, so replayed control-string bytes must be
-        /// dropped rather than answering it (R4.1).
+        /// dropped rather than answering it (RULES S1).
         fn decisionSurfaceActiveForReplayGuard(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (agent.question_prompt.isActive()) return true;
@@ -2964,7 +2964,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether any surface where raw Enter or single-key input commits or
         /// mutates state currently owns input, so a split bracketed-paste
-        /// start marker never quiet-expires into raw typing (R4.1).
+        /// start marker never quiet-expires into raw typing (RULES S1).
         /// Covers decision/auth surfaces, inline `/provider` and `/model`
         /// column pickers, `/settings` (including its Model row / inline model
         /// list), `/model`, `/effort`, `/help`, `/resume` (`/sessions`),
@@ -16111,7 +16111,7 @@ test "the busy row, the folder question, and /fork's question trace the kind of 
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
 }
 
-test "session picker enter with no selection traces reason and notifies while loading (R3.8)" {
+test "session picker enter with no selection traces reason and notifies while loading (RULES D9)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16134,7 +16134,7 @@ test "session picker enter with no selection traces reason and notifies while lo
         try feedRoutingBytes(&app, "\r");
         try std.testing.expect(picker.active);
         try std.testing.expect(picker.enter_while_loading);
-        // Derived from picker state, not a fixed status-note timer (R3.8).
+        // Derived from picker state, not a fixed status-note timer (RULES D9).
         try std.testing.expectEqual(notes_before, app.notice_write_count);
         // Esc clears the picker and its loading-enter state immediately.
         try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);

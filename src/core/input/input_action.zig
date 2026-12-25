@@ -116,7 +116,7 @@ pub const RawTerminalInput = struct {
     /// True when this byte was replayed from an unclosed/malformed control
     /// string (`OSC`/`DCS`/`APC`/`PM`/`SOS`) or an untrusted upstream probe
     /// give-back rather than a direct user keystroke. Decision prompts, auth
-    /// pickers, and question prompts must ignore it (R4.1).
+    /// pickers, and question prompts must ignore it (RULES S1).
     from_control_string_replay: bool = false,
 };
 
@@ -131,7 +131,7 @@ const DecodedTerminalAction = struct {
     /// True when any byte that contributed to this action carried untrusted
     /// replay provenance (unclosed control string or cursor-probe give-back).
     /// Decision and auth surfaces drop untrusted actions except safe escape
-    /// and bracketed-paste framing (`RULES.md` R4.1).
+    /// and bracketed-paste framing (`RULES.md` S1).
     from_control_string_replay: bool = false,
 };
 
@@ -143,7 +143,7 @@ pub const TerminalInputEvent = union(enum) {
 };
 
 /// Quiet wait before a standalone bare Escape (`0x1b`) flushes as `.escape`
-/// instead of pairing with a following byte as a legacy Alt/Meta key (R1.8).
+/// instead of pairing with a following byte as a legacy Alt/Meta key (RULES A4).
 pub const escape_timeout_ms: i64 = 30;
 
 /// Core-owned facts sampled before UI advances its terminal decoder.
@@ -155,33 +155,33 @@ pub const TerminalDecodeContext = struct {
     /// When true (decision or auth surface focused), an unclosed control-string
     /// introducer (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`) transitions to
     /// orphan-control-string discard instead of flushing as an Alt key and
-    /// exposing stalled protocol tails as raw input (R4.1).
+    /// exposing stalled protocol tails as raw input (RULES S1).
     orphan_control_string: bool = false,
     /// True whenever any decision or auth surface is focused (independent of
     /// the DA1 fence window): bare 8-bit C1 controls outside UTF-8 (`0x9B`
     /// CSI, C1 control-string introducers, etc.) enter orphan discard instead
-    /// of exposing raw digits as approval/question shortcuts (`RULES.md` R4.1).
+    /// of exposing raw digits as approval/question shortcuts (`RULES.md` S1).
     decision_surface_focused: bool = false,
     /// Session's canonical DA1 reply learned outside decision/auth surfaces
     /// (e.g. `\x1b[?62;22c`), used to reject noncanonical single-read DA1
-    /// replies on focused decision surfaces (`RULES.md` R3.8, R4.1).
+    /// replies on focused decision surfaces (`RULES.md` D9, RULES S1).
     canonical_da1: []const u8 = "",
     /// Protocol-bound CPR drain fence: true on a focused decision/auth surface
     /// while earlier cursor probes could still have unread replies in flight
     /// (DA1 fence frame pending, DA1 reply not yet at ledger target, or ledger
     /// unknown). Any raw byte that can belong to a CPR (`[`, `0-9`, `;`, `?`,
     /// `R`, bare `0x9B`) or a timed-out bare `ESC` is marked untrusted until
-    /// the fence clears, regardless of dribble timing (`RULES.md` R4.1).
+    /// the fence clears, regardless of dribble timing (`RULES.md` S1).
     cpr_fence_active: bool = false,
     /// Per-byte provenance bit: true when this byte was released from an
     /// expected-reply hold (`theme_monitor`, `cursor_probe`) or an internal
     /// decoder give-back buffer rather than received directly as trusted user
-    /// input (`RULES.md` R1.8, R4.1).
+    /// input (`RULES.md` A4, RULES S1).
     from_reply_hold: bool = false,
     /// When true (decision or auth surface focused), a partial bracketed-paste
     /// start marker (`ESC [`, `ESC [ 2`, `ESC [ 20`, `ESC [ 200`, or a `LateMarker`
     /// after `ESC`) never quiet-expires into raw typing; it ends only on a
-    /// non-matching byte, Esc, or Ctrl+C (R4.1).
+    /// non-matching byte, Esc, or Ctrl+C (RULES S1).
     paste_marker_no_idle_timeout: bool = false,
     /// Bare-Escape expiry timeout in ms when evaluating an incoming byte against
     /// a held lone `0x1b` (`stage == 1`). When null, incoming bytes do not expire
@@ -206,7 +206,7 @@ pub const TerminalInputIngress = struct {
     replay_byte_after_routing: ?u8 = null,
     /// Provenance bit for `replay_byte_after_routing`: true when that queued
     /// byte carried untrusted replay provenance and must keep it on recursive
-    /// decode (`RULES.md` R4.1).
+    /// decode (`RULES.md` S1).
     replay_byte_untrusted: bool = false,
     /// Original wire arrival timestamp (ms) for `replay_byte_after_routing`,
     /// preserved when a buffered second Escape is replayed after the first expires.

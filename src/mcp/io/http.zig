@@ -355,7 +355,7 @@ pub const Client = struct {
     const Dropped = struct { ended: bool = false, fetched: bool = false };
 
     /// Closes request `key`'s stream, if it is still open, and wipes any
-    /// queued items it already posted (`RULES.md` R4.8). Nothing more comes
+    /// queued items it already posted (`RULES.md` S3). Nothing more comes
     /// for it.
     pub fn cancel(c: *Client, key: u64) void {
         _ = c.cancelTracked(key);
@@ -1074,7 +1074,7 @@ const server_wait_ms = 500;
 const poll_step_ms = 20;
 
 /// Blocks until the enclosing test cancels this server task, keeping a
-/// connection open without a fixed-duration sleep (RULES.md R7.3).
+/// connection open without a fixed-duration sleep (RULES.md V6).
 fn waitUntilCanceled() Io.Cancelable!void {
     var never: std.Io.Event = .unset;
     return never.wait(testing.io);

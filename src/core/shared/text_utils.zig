@@ -494,7 +494,7 @@ pub fn encodeTerminalSafeInline(
 /// Like `encodeTerminalSafe`, except raw `\n`, `\r`, and `\t` stay literal so
 /// multi-line tool output remains readable while NUL, other C0 controls, ESC,
 /// DEL, C1 controls, non-printing/BIDI code points, and invalid UTF-8 still
-/// become the exact escapes `terminalSafeToken` writes (R4.6, R6.5).
+/// become the exact escapes `terminalSafeToken` writes (RULES S8, RULES A7).
 /// Caller owns `EncodedText.bytes`.
 pub fn encodeTerminalSafePreservingWhitespace(
     alloc: std.mem.Allocator,
@@ -4022,7 +4022,7 @@ pub fn hostHoldsKey(host: []const u8) bool {
 /// key-bearing segment starting at byte 0 or immediately after a common
 /// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
 /// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
-/// one place (R1.8, R4.8).
+/// one place (RULES A4, RULES S3).
 pub fn textHoldsDelimitedKey(value: []const u8) bool {
     if (value.len == 0) return false;
     if (hasSecretTokenCutShort(value)) return true;
@@ -4067,7 +4067,7 @@ fn copyRedacted(out: []u8) []const u8 {
 /// Sanitizes an edge/request ID header (such as `x-vercel-id`) for `/trace`
 /// using a strict printable-ASCII token allowlist (`[A-Za-z0-9:._-]`, at most
 /// 4096 bytes) and checking the full value for embedded secrets *before*
-/// truncating to `out.len` (R1.8, R4.8). Any whitespace, ASCII/C1 control
+/// truncating to `out.len` (RULES A4, RULES S3). Any whitespace, ASCII/C1 control
 /// byte, ANSI escape, non-ASCII byte (including `U+00A0` and `U+200B`),
 /// punctuation outside `:._-`, or secret-shaped value fails closed to
 /// `[redacted]`.

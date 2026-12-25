@@ -2532,7 +2532,7 @@ test "a work without the admission fields writes its spawn line as before" {
 /// child from before it was saved or one whose profile did not fit. A block
 /// from the retired `mod` source returns `error.InvalidState` so the child is
 /// left out instead of dropping its saved restrictions and reloading a
-/// same-named profile from another source (R4.2, R4.3). Any other block fx
+/// same-named profile from another source (RULES S1, RULES S7). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.

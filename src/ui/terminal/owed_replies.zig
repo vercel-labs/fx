@@ -189,7 +189,7 @@ pub const Owed = struct {
 
 /// Allocation-free filter for late terminal protocol replies arriving
 /// mid-bracketed-paste while an exact query of that kind is still outstanding
-/// and unexpired (`RULES.md` R1.8, R3.8).
+/// and unexpired (`RULES.md` A4, RULES D9).
 ///
 /// Only acts for reply kinds explicitly permitted in `AllowedReplies` (driven by
 /// `theme_monitor`'s live outstanding query deadlines):
@@ -203,7 +203,7 @@ pub const Owed = struct {
 ///
 /// When `allowed.any()` is false (settled session or expired deadlines), every
 /// byte passes through untouched so pasted terminal logs and fixtures remain
-/// byte-exact (`RULES.md` R3.8).
+/// byte-exact (`RULES.md` D9).
 pub const PasteReplyFilter = struct {
     const osc11_rgb_prefix = "\x1b]11;rgb:";
     const dark_scheme_report = "\x1b[?997;1n";

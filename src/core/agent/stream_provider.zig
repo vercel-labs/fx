@@ -58,7 +58,7 @@ pub const Event = union(enum) {
         /// separate wire start event (standalone AI Gateway `tool-call` or
         /// Chat Completions tool deltas).
         early_request: bool = false,
-        /// Wire-reported provider execution flag, or null when omitted by the adapter (`RULES.md` R3.3).
+        /// Wire-reported provider execution flag, or null when omitted by the adapter (`RULES.md` D5).
         provider_executed: ?bool = null,
     },
     tool_input_delta: []const u8,

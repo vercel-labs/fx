@@ -66,11 +66,11 @@ pub const Place = struct {
 
 /// The lock that serializes draft reads and writes in a draft folder: kept for
 /// the lifetime of `.new_session` (shared across windows) and scoped to active
-/// disk I/O with a bounded worker-thread wait for `.saved_session` (R3.6, R2.1).
+/// disk I/O with a bounded worker-thread wait for `.saved_session` (RULES D2, RULES H3).
 const lock_name = "draft.lock";
 const saved_session_lock_wait_ms: u64 = 5_000;
 /// Upper bound on synchronous `draft.lock` waits during process exit so exit
-/// stays inside `closer.exitHandoverMs()`'s reserve (R2.5).
+/// stays inside `closer.exitHandoverMs()`'s reserve (RULES P2).
 const exit_lock_wait_ms: u64 = 250;
 
 fn exitLockWaitMs(handover_ms: ?i64, now_awake_ms: i64) u64 {
@@ -89,7 +89,7 @@ pub const Task = struct {
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(false),
     /// Set on shutdown or `settleForExit` so a `.saved_session` lock wait exits
-    /// promptly instead of stalling exit for `saved_session_lock_wait_ms` (R2.5).
+    /// promptly instead of stalling exit for `saved_session_lock_wait_ms` (RULES P2).
     cancel_lock: std.atomic.Value(bool) = .init(false),
     /// Set once an ended owner handed the running task off (`handed_off`).
     hand_off: hand_off.HandOff = undefined,
@@ -263,7 +263,7 @@ fn acquireSavedSessionLock(
 ) !io_mod.TimedAdvisoryLock {
     // Try once non-blockingly first: an uncontended open/save that races with
     // exit cancellation still completes without waiting, while a contended
-    // lock respects `cancel_lock` and `wait_ms` (R2.5).
+    // lock respects `cancel_lock` and `wait_ms` (RULES P2).
     return io_mod.acquireTimedAdvisoryLock(dir, lock_name, 0) catch |err| switch (err) {
         error.LockBusy => if (wait_ms == 0)
             return error.LockBusy
@@ -599,7 +599,7 @@ pub const DraftSaver = struct {
     }
 
     /// Cancels any in-flight `.saved_session` lock wait so shutdown never stalls
-    /// on a contended `draft.lock` (R2.5).
+    /// on a contended `draft.lock` (RULES P2).
     pub fn requestStop(self: *DraftSaver) void {
         if (self.task) |task| task.cancel_lock.store(true, .release);
     }
@@ -627,7 +627,7 @@ pub const DraftSaver = struct {
 
     /// Same as `flushForExit`, additionally clamping any `.saved_session` lock
     /// wait to the remaining time before `handover_ms` on the awake clock (and
-    /// never more than `exit_lock_wait_ms`, R2.5).
+    /// never more than `exit_lock_wait_ms`, RULES P2).
     pub fn flushForExitBefore(
         self: *DraftSaver,
         text: ?[]const u8,
@@ -725,7 +725,7 @@ pub const DraftSaver = struct {
     /// For an owner that ends on the input loop (`closeFirstInstance`):
     /// finishes an ended task without waiting, or detaches a still-running
     /// task so the caller can hand it to `HandedOffTasks` and `deinit` never
-    /// awaits on the input loop (R2.1, R3.9).
+    /// awaits on the input loop (RULES H3, RULES D7).
     pub fn takeRunningTaskForHandOff(self: *DraftSaver) ?*Task {
         const task = self.task orelse return null;
         if (task.done.load(.acquire)) {
@@ -772,7 +772,7 @@ pub const DraftSaver = struct {
         const task = try Task.create(self.alloc, job, max_bytes, now_ms);
         // Move the folder lock into the save task before spawning so handing it
         // off on close keeps `draft.lock` held until the write finishes and
-        // `Task.destroy` releases it (R3.6); `finish` returns it on normal completion.
+        // `Task.destroy` releases it (RULES D2); `finish` returns it on normal completion.
         if (job == .save) task.lock = self.lock;
         task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
             if (job == .save) task.lock = null;
@@ -1498,7 +1498,7 @@ test "takeRunningTaskForHandOff finishes an already-ended task without waiting a
     try expectDraft("updated draft", place);
 }
 
-test "flushForExit finishes within the exit handover budget when saved-session draft.lock is held (R2.5, R3.8)" {
+test "flushForExit finishes within the exit handover budget when saved-session draft.lock is held (RULES P2, RULES D9)" {
     var root = try TestRoot.init();
     defer root.deinit();
     const folder = try root.sessionFolder("session");
@@ -1539,7 +1539,7 @@ test "flushForExit finishes within the exit handover budget when saved-session d
     try testing.expectEqual(exit_lock_wait_ms, exitLockWaitMs(5_000, 1_000));
     try testing.expectEqual(exit_lock_wait_ms, exitLockWaitMs(null, 1_000));
 
-    // Dropping the exit draft must log a content-free trace naming bytes and reason (R3.8).
+    // Dropping the exit draft must log a content-free trace naming bytes and reason (RULES D9).
     debug_trace.shutdown();
     const trace = try root.tmp.dir.readFileAlloc(testing.io, "draft-exit.trace", testing.allocator, .limited(64 * 1024));
     defer testing.allocator.free(trace);
@@ -1547,7 +1547,7 @@ test "flushForExit finishes within the exit handover budget when saved-session d
     try testing.expect(std.mem.find(u8, trace, "last typed words") == null);
 }
 
-test "settleForExit cancels an in-flight saved-session lock wait promptly on exit (R2.5)" {
+test "settleForExit cancels an in-flight saved-session lock wait promptly on exit (RULES P2)" {
     if (comptime builtin.single_threaded or builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
     var root = try TestRoot.init();
     defer root.deinit();

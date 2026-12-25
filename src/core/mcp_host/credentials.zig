@@ -615,7 +615,7 @@ const Doc = struct {
         // The workspace is a folder's path, which need not be UTF-8 and then
         // is saved as an array of numbers, so it reads from either. Orphaned
         // `mod_name` entries written by earlier dev builds are dropped rather
-        // than loaded as profile credentials (RULES.md R4.8).
+        // than loaded as profile credentials (RULES.md S3).
         const Saved = struct {
             version: u32,
             servers: []const struct { name: json_decode.Text, url: json_decode.Text, workspace: ?[]const u8 = null, mod_name: ?json_decode.Text = null, credential: json_decode.Text },

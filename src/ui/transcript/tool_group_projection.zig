@@ -414,7 +414,7 @@ fn commandProcessTimedOut(record: *const ToolDetailRecord) bool {
 }
 
 /// Single canonical outcome classification for every tool call in a group
-/// (R1.8): header counts, marks, and row failure predicates read from here so
+/// (RULES A4): header counts, marks, and row failure predicates read from here so
 /// timeouts and failures never disagree or double-count across tool kinds.
 const CallDisposition = enum {
     pending,
@@ -1835,7 +1835,7 @@ const StoryTally = struct {
     deferred: usize = 0,
     /// Failed rows across all tool kinds (excluding timeouts, which count in
     /// `timed_out_rows`). Single source of truth for the header `✗` mark and
-    /// `· N failed` count (R1.8).
+    /// `· N failed` count (RULES A4).
     failed_rows: usize = 0,
     /// Timed-out rows in the group (mutually exclusive with `failed_rows`).
     timed_out_rows: usize = 0,
@@ -10865,7 +10865,7 @@ fn knownLabelPrefix(phrase: []const u8) ?usize {
 /// syntax colored, else the phrase terminal-safe. The phrase is core's status
 /// line, which can hold a model's words, such as a search's query, so a C1
 /// control or another byte the terminal acts on shows as its escape (RULES.md
-/// RULES S8). Code that reads the phrase, to match a label or a command, reads it
+/// S8). Code that reads the phrase, to match a label or a command, reads it
 /// as core wrote it.
 fn shownStatusPhrase(
     scratch: std.mem.Allocator,
@@ -11774,7 +11774,7 @@ fn statusDetail(
 }
 
 /// Single canonical group-boundary predicate for both live and resumed
-/// transcripts (R1.8): any visible non-tool entry (including assistant prose,
+/// transcripts (RULES A4): any visible non-tool entry (including assistant prose,
 /// tables, code blocks, thematic rules, questions, user turns, compact-visible
 /// notices) or turn end/cancel breaks a tool group (UI-4.10).
 fn breaksToolGroup(entry: TranscriptEntry) bool {

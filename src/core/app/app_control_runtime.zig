@@ -1103,7 +1103,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.control.enabled()) return;
             // Wait until any resumed stopped turn has consumed its waiting
             // inbox answer (`continueStoppedTurn` -> `takeResumedAskAnswer`)
-            // before polling `inbox/` as live commands (R1.8).
+            // before polling `inbox/` as live commands (RULES A4).
             if (comptime @hasField(@TypeOf(app.main_agent), "session_persistence")) {
                 if (app.main_agent.session_persistence.pending_request_resume != null) return;
             }

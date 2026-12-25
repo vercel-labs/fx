@@ -838,7 +838,7 @@ pub const Writer = struct {
                 continue;
             }
             // An `.open` file of another instance is a dead run's leftover. A session has one live writer (RULES.md
-            // RULES D2), so no live writer still writes or seals it, and eviction may count and remove it like a sealed one.
+            // D2), so no live writer still writes or seals it, and eviction may count and remove it like a sealed one.
             const name = try self.gpa.dupe(u8, entry.name);
             errdefer self.gpa.free(name);
             try listing.candidates.append(self.gpa, .{

@@ -1311,7 +1311,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (start_args_json) |args_json| {
                 if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                    // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` R4.2).
+                    // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` S1).
                     var state = agent.session.snapshotPermissionState(app.alloc) catch
                         return "could not check saved permission rules";
                     defer state.deinit(app.alloc);
@@ -1338,7 +1338,7 @@ pub fn Runtime(comptime App: type) type {
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
                 if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {
-                    // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` R4.2).
+                    // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` S1).
                     const target = permissions.commandTarget(app.alloc, fp.resolved_cwd, command) catch
                         return "could not check permission rules";
                     defer mem_utils.free(app.alloc, target);
@@ -1352,7 +1352,7 @@ pub fn Runtime(comptime App: type) type {
                     ) catch return "could not check permission rules";
                     if (decision == .deny) return "permission rule now denies this monitor";
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` R4.2).
+                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` S1).
                         var state = agent.session.snapshotPermissionState(app.alloc) catch
                             return "could not check saved permission rules";
                         defer state.deinit(app.alloc);

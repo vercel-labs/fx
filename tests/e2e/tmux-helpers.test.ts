@@ -266,7 +266,7 @@ tmuxTest("killLiveTmuxSessions skips kill-session for ended sessions on an empty
 
 // SIGTERM and SIGINT do not fire Node/Bun's "exit" event, so kept-alive shared
 // servers must re-arm exit-empty on those signals and preserve the default
-// signal termination when no other listener handles the signal (R3.9).
+// signal termination when no other listener handles the signal (RULES D7).
 tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tmux server", async () => {
   const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
   const runChild = async (socketName: string, extraAfterCreate: string, signal: "SIGTERM" | "SIGINT") => {
@@ -402,7 +402,7 @@ tmuxTest("shared tmux server keeps REPO_ROOT as its cwd after a session's temp w
 
 // A process.once SIGTERM handler registered before the first shared
 // TmuxSession.create must keep the process alive when it handles the signal
-// without exiting, run once, and still stop the idle kept-alive server (R3.9).
+// without exiting, run once, and still stop the idle kept-alive server (RULES D7).
 tmuxTest("a process.once SIGTERM handler registered before TmuxSession.create stays alive and stops the idle server", async () => {
   const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
   const socketName = `fx-sig-once-before-${process.pid}-${Date.now().toString(36)}`;

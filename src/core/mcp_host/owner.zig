@@ -598,9 +598,9 @@ const Owner = struct {
         defer if (replaced) |old| o.gpa.free(old);
         conn.mutex.lockUncancelable(o.io);
         // Coalesce identical queued `tools_stale` frames so a burst never grows
-        // the queue past one entry per `(conn, key)` (RULES.md R3.7). Scan
+        // the queue past one entry per `(conn, key)` (RULES.md D8). Scan
         // backward and move any earlier match to the tail so the invalidation
-        // never stays ordered before an intervening `tools` frame (R5.3).
+        // never stays ordered before an intervening `tools` frame (RULES A6).
         if (!conn.closed and std.mem.eql(u8, what, "tools_stale")) {
             var i = conn.queue.items.len;
             while (i > 0) {
@@ -1015,7 +1015,7 @@ fn serveInternal(
         signal_wake_fd.store(wake_pipe[1], .seq_cst);
         if (signal_stop.load(.seq_cst)) _ = std.c.write(wake_pipe[1], &ready_byte, 1);
     }
-    // LIFO: clear `signal_wake_fd` before closing `wake_pipe` (RULES.md R3.9).
+    // LIFO: clear `signal_wake_fd` before closing `wake_pipe` (RULES.md D7).
     defer if (signal_stdout) signal_wake_fd.store(-1, .seq_cst);
     // A socket file an owner that was killed left behind; often there is none.
     std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};

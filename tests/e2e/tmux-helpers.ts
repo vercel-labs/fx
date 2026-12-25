@@ -1166,7 +1166,7 @@ const liveSessions = new Set<TmuxSession>();
 // Shared servers where TmuxSession.create disabled `exit-empty` so ending the
 // last session never tears down the server out from under the next new-session.
 // Re-armed in killLiveTmuxSessions, on process exit, and on SIGINT/SIGTERM so
-// no idle server outlives the process (R3.9).
+// no idle server outlives the process (RULES D7).
 const keepAliveServers = new Set<string>();
 const TERMINATION_SIGNALS = ["SIGINT", "SIGTERM"] as const;
 type TerminationSignal = (typeof TERMINATION_SIGNALS)[number];

@@ -116,7 +116,7 @@ pub const SessionPicker = struct {
     selection_failure: ?session_catalog.ResumeFailure = null,
     /// Enter arrived before a selectable session row loaded; clears when the
     /// list is ready, fails, or closes so the hint row explains why Enter did
-    /// not open a session without a fixed timer (R3.8).
+    /// not open a session without a fixed timer (RULES D9).
     enter_while_loading: bool = false,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
@@ -3197,7 +3197,7 @@ pub const Persistence = struct {
         // Only the main conversation keeps a draft. At exit `flushDraftForExit`
         // already ended its task; on `/close` of the first instance this runs on
         // the input loop, so a draft task still in flight goes to `handed_off`
-        // instead of awaiting here (R2.1, R3.9).
+        // instead of awaiting here (RULES H3, RULES D7).
         self.held_inputs.deinit(self.draft.alloc);
         if (self.draft.takeRunningTaskForHandOff()) |task| {
             handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
@@ -4981,7 +4981,7 @@ test "ending Persistence on the input loop while a draft open task still runs ha
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
-test "a handed-off draft save task keeps draft.lock until it ends so another window cannot collide (R3.6)" {
+test "a handed-off draft save task keeps draft.lock until it ends so another window cannot collide (RULES D2)" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -5122,7 +5122,7 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
     }
 }
 
-test "resuming a saved session right after /close before reap restores the draft and saves later drafts (R3.4, R3.8)" {
+test "resuming a saved session right after /close before reap restores the draft and saves later drafts (RULES H1, RULES D9)" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -5318,7 +5318,7 @@ test "a new title request drops the running one at once, and that request goes o
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
-test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (R3.8)" {
+test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (RULES D9)" {
     const alloc = std.testing.allocator;
     const catalog_alloc = std.heap.c_allocator;
     var cache: SessionPickerCatalogCache = .{};
@@ -5378,7 +5378,7 @@ test "title generation cancel drops an already-done turn 1 task, keeps attempted
     titles.markFirstTurnCompleted();
     titles.cancelForTurn();
     try std.testing.expect(!second.isCancelled());
-    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md R3.9).
+    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md D7).
     titles.requestStop();
     try std.testing.expect(second.isCancelled());
 }

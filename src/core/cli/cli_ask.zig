@@ -2840,7 +2840,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            // Overlap `/models` with `/credits` on cold startup (RULES.md R2.2).
+            // Overlap `/models` with `/credits` on cold startup (RULES.md P1).
             startCatalogLoad(&ctx);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and

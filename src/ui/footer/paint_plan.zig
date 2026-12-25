@@ -1118,7 +1118,7 @@ pub fn composeFooterFrame(
     defer hint_row.deinit(alloc);
     frame.danger_status_visible = danger_status_visible;
     // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits,
-    // unless `status_note_replaces_hint` is set (e.g. while orphan control-string discard is ignoring plain keys, R3.8).
+    // unless `status_note_replaces_hint` is set (e.g. while orphan control-string discard is ignoring plain keys, RULES D9).
     const keep_hint_row = (approval_active and !ctx.status_note_replaces_hint) or ctx.ctrl_c_pending;
     if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
@@ -1585,7 +1585,7 @@ test "transcript viewer footer shows the status note beside its keys" {
     );
 
     // Resizing an approval surface from 80 to 60 columns while orphan discard
-    // is active keeps the full recovery hint visible on every redraw (R3.8).
+    // is active keeps the full recovery hint visible on every redraw (RULES D9).
     const hint_text = "Ignoring terminal data. Press an arrow key to continue.";
     const approval_request = @import("../../core/permissions/permission_request.zig").PermissionRequest{
         .id = 1,
@@ -2793,7 +2793,7 @@ test "footer paint plan composes a 2000-model menu search under budget" {
     }
 }
 
-test "session picker loading-enter hint fits 40 to 120 cols and clears as soon as the list is ready (R3.8)" {
+test "session picker loading-enter hint fits 40 to 120 cols and clears as soon as the list is ready (RULES D9)" {
     const alloc = std.testing.allocator;
     const display_width = @import("../../core/shared/display_width.zig");
     const SessionSummary = std.meta.Elem(@FieldType(render_input.SessionMenuProjection, "summaries"));

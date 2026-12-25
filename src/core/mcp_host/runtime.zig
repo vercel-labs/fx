@@ -1156,7 +1156,7 @@ pub const Runtime = struct {
         }
         // Only the owner ends a posted request, so a caller cancel or a
         // mid-batch `post` failure must still await every posted request and
-        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md D7).
         var canceled = false;
         const cancel_poll_ms: u32 = 100;
         while (true) {
@@ -4801,7 +4801,7 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
     owner.serve(io, gpa, home, stop, owner.test_client_version) catch {};
 }
 
-/// Whether `event` is set within `ms` on `testing.io` (RULES.md R7.3).
+/// Whether `event` is set within `ms` on `testing.io` (RULES.md V6).
 fn eventSetWithin(event: *std.Io.Event, ms: u32) bool {
     event.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch return false;
     return true;

@@ -22221,7 +22221,7 @@ test "streaming repetition breaker: does not flush held imitated prefix and pres
     }
 
     // A provider-executed tool arriving after `own_reply.cut` still marks the attempt
-    // uncertain when a repetition cut follows, so retry uses `toolChoice: none` (RULES.md R3.3).
+    // uncertain when a repetition cut follows, so retry uses `toolChoice: none` (RULES.md D5).
     {
         var prov_call = toolCall("p_after_im", "code_execution", "{\"code\":\"1\"}");
         prov_call.provenance = .provider_executed;
@@ -22834,7 +22834,7 @@ test "interrupted provider search parity across cancel, retry, steering, handoff
         }
     }
 
-    // 2. Round-trip saved session (including pre-fix R3.5 log without tool_call) matches live with zero synthesis.
+    // 2. Round-trip saved session (including pre-fix RULES H2 log without tool_call) matches live with zero synthesis.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

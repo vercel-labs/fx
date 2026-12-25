@@ -4102,7 +4102,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Cancels and advances the warming epoch on the first instance (when
         /// open) and every child agent (subagents and launched instances)
-        /// without freeing any warmer (`RULES.md` R1.8, R2.1).
+        /// without freeing any warmer (`RULES.md` A4, RULES H3).
         pub fn cancelAllCacheWarmers(app: *App, why: []const u8) void {
             if (comptime !agents.hasAgentField(App, "session")) return;
             if (comptime @hasField(App, "main_agent") and @hasDecl(@FieldType(@FieldType(App, "main_agent"), "session"), "invalidateCacheWarming")) {
@@ -4483,7 +4483,7 @@ pub fn Runtime(comptime App: type) type {
         /// What `child`'s trace row says it is doing. It reads the worker in
         /// one try of the worker lock, and says `unavailable` while another
         /// thread holds it, so a trace never waits on a worker (`RULES.md`
-        /// RULES H3, RULES D10).
+        /// H3, RULES D10).
         fn traceState(app: *App, child: *ChildAgent, alloc: Allocator) ![]const u8 {
             const worker = (try child.agent.worker.trySnapshotState(alloc)) orelse return "unavailable";
             defer worker.deinit(alloc);

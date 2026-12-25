@@ -169,7 +169,7 @@ var host_finish: std.atomic.Value(?Finish) = .init(null);
 /// Async-signal-safe callback that wakes the interactive event loop when a
 /// close signal arrives so the loop can run the single normal exit presentation
 /// owner (leave alt screen with Kitty pop, erase transient UI only, print
-/// resume hint) before `closerMain` re-raises the signal (R1.8, UI-7.1).
+/// resume hint) before `closerMain` re-raises the signal (RULES A4, UI-7.1).
 var loop_wake_fn: std.atomic.Value(?*const fn () void) = .init(null);
 const pres_none: u32 = 0;
 const pres_armed: u32 = 1;
@@ -177,7 +177,7 @@ const pres_done: u32 = 2;
 var presentation_state: std.atomic.Value(u32) = .init(pres_none);
 /// Short bounded wait for the main event loop's exit presentation after
 /// `saveAndStop()`, clamped by the exit budget so a hung main thread falls back
-/// to the minimal async-signal-safe restore within `ExitWithinBudget` (R2.5).
+/// to the minimal async-signal-safe restore within `ExitWithinBudget` (RULES P2).
 const signal_presentation_wait_ms: i64 = 250;
 
 /// Set by `start` on the host's main thread, and read only there.
@@ -237,7 +237,7 @@ pub fn closeTaken() bool {
 
 /// Whether a close signal (`SIGTERM`, `SIGHUP`, or outside `SIGINT`) has
 /// claimed the end of fx. Async-signal-safe and lock-free so the interactive
-/// event loop can check it on wake and run normal exit presentation (R1.8).
+/// event loop can check it on wake and run normal exit presentation (RULES A4).
 pub fn closeSignalPending() bool {
     const claim = end_claim.load(.seq_cst);
     return claim > open and claim != deadline_cut and claim != close_taken;
@@ -617,7 +617,7 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
         // the single normal exit presentation owner (leave alt screen with
         // Kitty pop, erase transient UI only, print resume hint) before
         // re-raising `sig`. If the loop is hung or absent, falls back to
-        // `finish(sig)` cleanly within `ExitWithinBudget` (R1.8, R2.5).
+        // `finish(sig)` cleanly within `ExitWithinBudget` (RULES A4, RULES P2).
         waitForLoopPresentation();
     }
     finish(sig);

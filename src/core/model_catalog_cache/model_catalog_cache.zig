@@ -25,7 +25,7 @@ const format_version: u32 = 1;
 pub const default_ttl_ms: i64 = 24 * std.time.ms_per_hour;
 /// Copies whose `mtime` is further ahead of the wall clock than this are ignored.
 const max_future_skew_ms: i64 = 60_000;
-/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md R3.7).
+/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md D8).
 const max_cached_catalogs: usize = 64;
 
 pub const ReadError = error{InvalidCopy};

@@ -864,7 +864,7 @@ pub const Session = struct {
         };
         if (known == null) if (s.stat(dir, &hash)) |_| {
             // The temp copy is discarded unpublished; close without counting it
-            // as an unsynced durable write, then the defer deletes it (R3.1).
+            // as an unsynced durable write, then the defer deletes it (RULES S6).
             s.closeDerived(file);
             file_open = false;
             return hash;

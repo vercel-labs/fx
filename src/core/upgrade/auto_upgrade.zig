@@ -363,7 +363,7 @@ pub const AutoUpgrade = struct {
         if (helpers.cancelRequested(&self.should_stop)) return;
         // Run steady-state update checks in a short-lived owned subprocess while
         // the current binary is still on disk, so DNS/TLS/keychain pages are
-        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` R3.9, R6.3).
+        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` D7, RULES A7).
         var target = (if (!staged.installed and !@import("builtin").is_test)
             helpers.fetchTargetInSubprocess(alloc, self.selected_channel, self.transferControl())
         else

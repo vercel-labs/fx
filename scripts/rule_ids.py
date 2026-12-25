@@ -28,7 +28,7 @@ import pathlib
 import re
 import sys
 
-from scripts import child_process
+from scripts import child_process, clean_git
 from scripts.zig_imports import display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -40,12 +40,14 @@ OLD_NAME = re.compile(r"(?<![\w.])R\d+\.\d+(?!\d)")
 NEW_NAME = r"(?:[A-Z]{1,3}\d+)"
 ROW = re.compile(r"^\|\s*(R\d+\.\d+)\s*\|.*\|\s*([^|]+?)\s*\|\s*$")
 NEW_CELL = re.compile(rf"^({NEW_NAME}|{DROPPED})\b")
-CITED_BEFORE = re.compile(r"(?:RULES\.md`?|RULES)\s+$")
+LEADING_COMMENT = re.compile(r"^[ \t]*(?:(?:///?|#|/\*|\*)[ \t]*)?$")
 # A name after a comma that is not an old rule name, such as the design
 # decision in `(R2.4, D108)`. The list then gets a semicolon, `(RULES D6; D108)`,
 # so D108 does not read as a rule.
 OTHER_NAME_AFTER = re.compile(r",\s*(?!R\d+\.\d+(?!\d))[A-Z]{1,3}\d+(?![\w.])")
-REPEAT = re.compile(rf"\b({NEW_NAME})\s*(?:,\s*and|,|and)\s*(?:RULES\s+)?\1\b")
+REPEAT = re.compile(
+    rf"((?:RULES\.md`?|RULES)[ \t]+({NEW_NAME}))[ \t]*(?:,[ \t]*and|,|and)[ \t]*(?:RULES\.md`?|RULES)[ \t]+\2\b"
+)
 
 
 class TableError(Exception):
@@ -75,23 +77,41 @@ def drop(text: str, old: str) -> str:
     """`text` without the old name `old`, and without the comma or the
     parentheses that only held it."""
     name = re.escape(old)
-    cite = rf"(?:RULES\.md\s+|`RULES\.md`\s+)?{name}(?!\d)"
-    for pattern in (rf"\s*\(\s*{cite}\s*\)", rf",\s*{cite}", rf"{cite}\s*,\s*", cite):
+    cite = rf"(?:RULES\.md[ \t]+|`RULES\.md`[ \t]+)?{name}(?!\d)"
+    for pattern in (rf"[ \t]*\([ \t]*{cite}[ \t]*\)", rf",[ \t]*{cite}", rf"{cite}[ \t]*,[ \t]*", cite):
         text = re.sub(pattern, "", text)
     return text
 
 
-def rewrite_line(line: str, table: dict[str, str]) -> str:
+def cited_before(line: str, start: int) -> bool:
+    """True when `RULES`, `RULES.md`, or `` `RULES.md` `` sits right before `start`."""
+    end = start
+    while end > 0 and line[end - 1].isspace():
+        end -= 1
+    if end == start:
+        return False
+    return line.endswith(("RULES.md", "RULES.md`", "RULES"), 0, end)
+
+
+def rewrite_line(line: str, table: dict[str, str], *, prev_ended_with_rules_md: bool = False) -> str:
     """`line` with every old name in `table` replaced by its new name."""
     for old, new in table.items():
         if new == DROPPED:
             line = drop(line, old)
 
+    first = True
+
     def replace(match: re.Match[str]) -> str:
+        nonlocal first
+        is_first = first
+        first = False
         new = table.get(match.group(0))
         if new is None:
             return match.group(0)
-        if not CITED_BEFORE.search(line, 0, match.start()):
+        already_cited = cited_before(line, match.start()) or (
+            is_first and prev_ended_with_rules_md and LEADING_COMMENT.match(line, 0, match.start()) is not None
+        )
+        if not already_cited:
             new = f"RULES {new}"
         if OTHER_NAME_AFTER.match(line, match.end()):
             new += ";"
@@ -110,12 +130,33 @@ def rewrite_text(text: str, table: dict[str, str]) -> str:
     """`text` with every old name in `table` replaced. Only lines that name an
     old rule change, so text elsewhere that happens to repeat a name stays."""
     lines = text.splitlines(keepends=True)
-    return "".join(rewrite_line(line, table) if OLD_NAME.search(line) else line for line in lines)
+    out = []
+    prev_ended_with_rules_md = False
+    for line in lines:
+        if OLD_NAME.search(line):
+            out.append(rewrite_line(line, table, prev_ended_with_rules_md=prev_ended_with_rules_md))
+        else:
+            out.append(line)
+        prev_ended_with_rules_md = line.rstrip().endswith(("RULES.md", "RULES.md`"))
+    return "".join(out)
+
+
+def read_utf8(path: pathlib.Path) -> str | None:
+    """The UTF-8 text of `path`, or None when its bytes are not valid UTF-8."""
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def tracked_text_files(root: pathlib.Path) -> list[pathlib.Path]:
     """The files git tracks under `root`, without binary files and the exempt ones."""
-    listing = child_process.run(["git", "ls-files", "-z"], cwd=root, check=True, timeout_s=60).stdout
+    listing = child_process.run(
+        clean_git.git_command(root, "ls-files", "-z"),
+        env=clean_git.clean_git_environment(),
+        check=True,
+        timeout_s=60,
+    ).stdout
     paths = []
     for name in listing.decode("utf-8").split("\0"):
         if not name or name in EXEMPT:
@@ -133,7 +174,9 @@ def check(root: pathlib.Path, table: dict[str, str]) -> list[str]:
     """One problem for each old name that a tracked text file still has."""
     problems = []
     for path in tracked_text_files(root):
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = read_utf8(path)
+        if text is None:
+            continue
         for number, line in enumerate(text.splitlines(), start=1):
             for match in OLD_NAME.finditer(line):
                 old = match.group(0)
@@ -152,12 +195,8 @@ def rewrite(root: pathlib.Path, table: dict[str, str]) -> list[str]:
     """Rewrite every tracked text file that names an old rule. Returns the changed paths."""
     changed = []
     for path in tracked_text_files(root):
-        raw = path.read_bytes()
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if not OLD_NAME.search(text):
+        text = read_utf8(path)
+        if text is None or not OLD_NAME.search(text):
             continue
         new_text = rewrite_text(text, table)
         if new_text != text:

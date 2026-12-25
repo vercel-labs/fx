@@ -680,7 +680,7 @@ const gateway_transfer_buffer_bytes: usize = 256 * 1024;
 const provider_failure_detail_max_bytes = types.provider_failure_detail_max_bytes;
 // Covers a 4 MiB string at worst-case JSON escaping plus SSE framing.
 const max_sse_event_line_bytes: usize = 32 * 1024 * 1024;
-/// Aggregate wire byte cap for one AI Gateway SSE stream (`RULES.md` R3.7).
+/// Aggregate wire byte cap for one AI Gateway SSE stream (`RULES.md` D8).
 const max_sse_aggregate_bytes: usize = 64 * 1024 * 1024;
 const e2e_gateway_chat_url_env = "FX_TEST_GATEWAY_CHAT_URL";
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
@@ -3513,7 +3513,7 @@ fn streamGatewayCompletionCoreWithOptions(
             // joining `cancel_watcher` so the peer stops streaming right away.
             if (req.connection) |conn| {
                 conn.closing = true;
-                // Best-effort peer close; `opened.deinit()` still closes the fd (R3.1).
+                // Best-effort peer close; `opened.deinit()` still closes the fd (RULES S6).
                 conn.stream_writer.stream.shutdown(io_mod.getIo(), .both) catch {};
             }
             if (err == error.GatewayStreamRepetition) {

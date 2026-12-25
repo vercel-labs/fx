@@ -1018,7 +1018,7 @@ fn isCombining(codepoint: u21) bool {
 /// DerivedGeneralCategory.txt (such as soft hyphen U+00AD, Arabic format
 /// controls, Mongolian vowel separator U+180E, and bidi/tag controls).
 /// One owner shared by display width (where every Cf except U+00AD takes zero
-/// cells) and link-address validation (`RULES.md` R1.8).
+/// cells) and link-address validation (`RULES.md` A4).
 pub fn isFormatCodepoint(codepoint: u21) bool {
     return switch (codepoint) {
         0x00ad,

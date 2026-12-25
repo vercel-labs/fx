@@ -181,7 +181,7 @@ const max_open_cycle_bytes_default: u64 = 20 * 1024 * 1024;
 
 /// Hard ceiling on raw log bytes `oversizedCycleCut` scans while skipping
 /// discarded `tool_running` / `assistant_running` progress entries, preventing
-/// unbounded decode/OOM on a hostile log (R3.7). If reached before any
+/// unbounded decode/OOM on a hostile log (RULES D8). If reached before any
 /// qualifying turn boundary, the cycle returns an empty cut (`from = null`) so
 /// callers emit the cut notice and skip replaying the oversized tail.
 const max_open_cycle_raw_scan_bytes_default: u64 = 128 * 1024 * 1024;
@@ -4087,7 +4087,7 @@ pub const Session = struct {
         // on no end of a turn that did not complete lands, whatever the turn.
         self.closing = true;
         // Best-effort flush before `_exit`, which skips `closeLocked`, so
-        // unsynced in-turn `set.usage` survives power loss (D126, R3.1).
+        // unsynced in-turn `set.usage` survives power loss (D126, RULES S6).
         defer if (self.turn_open) self.syncWritten() catch {};
         if (!self.turn_open or self.turn_stale or self.turn_closing_marked) return false;
         // The cancel's mark is no end of the turn, so `admit` lets it through.
@@ -5650,7 +5650,7 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
         kept.* = next.*;
-        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D126, R3.1).
+        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D126, RULES S6).
         if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
@@ -5668,7 +5668,7 @@ pub const Session = struct {
         const value = try std.json.Stringify.valueAlloc(sa, total, .{});
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
-        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D126, R3.1).
+        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D126, RULES S6).
         if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
@@ -6776,7 +6776,7 @@ const Source = struct {
         // One backward pass with `historyPageStart`'s rule: a turn start
         // qualifies once the line before it ends a turn. Running-progress lines
         // inside a `.turn_completed` turn are discarded on replay, so they do
-        // not count toward `bound`, while `raw_bound` still caps the scan (R3.7).
+        // not count toward `bound`, while `raw_bound` still caps the scan (RULES D8).
         var candidate: ?Session.PageTurn = null;
         var newest: ?Session.PageTurn = null;
         var oldest_inside: ?Session.PageTurn = null;
@@ -9830,7 +9830,7 @@ fn answerRunning(
 /// transcript replay renders their cancelled rows in call order beside
 /// `tool_call` so resume matches live, while model history ignores them so no
 /// fake tool results are sent to a provider. Works on both new sessions and
-/// pre-fix session logs (R3.5).
+/// pre-fix session logs (RULES H2).
 fn collectCancelledPendingCalls(
     alloc: Allocator,
     turn: *types.InterruptedHistoryTurn,
@@ -10474,7 +10474,7 @@ const running_assistant_type = "assistant_running";
 /// Marker `{}` inside an open turn that clears earlier `tool_running` and
 /// `assistant_running` items of a discarded attempt without closing the turn
 /// or changing the v2 event schema. Older releases skip unknown items
-/// (`pieceKind`), keeping the log readable (`RULES.md` R3.4, R3.5).
+/// (`pieceKind`), keeping the log readable (`RULES.md` H1, RULES H2).
 const running_discarded_type = "tool_running_discarded";
 
 fn discardRunningItem(src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
@@ -23786,7 +23786,7 @@ test "a command cancelled before it printed anything keeps its row on resume (D1
     try testing.expect(restored.history[2].interrupted.cancelled_command == null);
 }
 
-test "mid-step cancel restores queued sibling calls on resume and fork without adding fake model tool results (R3.5)" {
+test "mid-step cancel restores queued sibling calls on resume and fork without adding fake model tool results (RULES H2)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -23811,7 +23811,7 @@ test "mid-step cancel restores queued sibling calls on resume and fork without a
     } }, lang);
 
     // Second turn: one sibling completed, second cancelled, third never ran (P2),
-    // committed without `cancelled_command` to exercise pre-fix R3.5 log replay.
+    // committed without `cancelled_command` to exercise pre-fix RULES H2 log replay.
     const d1: types.ToolCall = .{ .id = "d1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}" };
     const d2: types.ToolCall = .{ .id = "d2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
     const d3: types.ToolCall = .{ .id = "d3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
@@ -23861,7 +23861,7 @@ test "mid-step cancel restores queued sibling calls on resume and fork without a
     try testing.expectEqualStrings("c2", t0.cancelled_pending_calls[0].id);
     try testing.expectEqualStrings("c3", t0.cancelled_pending_calls[1].id);
 
-    // Turn 1 (P2 pre-fix R3.5): completed d1, active d2, pending [d3].
+    // Turn 1 (P2 pre-fix RULES H2): completed d1, active d2, pending [d3].
     const t1 = restored.history[1].interrupted;
     try testing.expectEqual(@as(usize, 1), t1.execution.tool_steps.len);
     try testing.expectEqualStrings("d1", t1.execution.tool_steps[0].tool_calls[0].id);

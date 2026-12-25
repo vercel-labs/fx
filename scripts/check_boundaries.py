@@ -974,7 +974,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "src/core/hosts/js_host_journal.zig",
             ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
-            "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md W4). "
+            "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md A4). "
             "Call the sink:",
             (),
             "",
@@ -984,7 +984,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             SESSION_LOG_NAMES,
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no host "
             "import declared here, and no pick of the store by the build target, which the sink's case types make "
-            "once (RULES.md W4). Call the sink:",
+            "once (RULES.md A4). Call the sink:",
             # Every pattern is code: a string that names one is text.
             view="code",
             outside_tests=True,
@@ -994,7 +994,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
             "over the sink, no @field of its session log's case, `v2`, and no @field that picks the store by the "
-            "build target (RULES.md W4). Call the sink:",
+            "build target (RULES.md A4). Call the sink:",
             # The store picks the Scan above finds as names, named by a string.
             fields=("v2", "durable_sessions", "has_v2_session_store"),
             switch_on=("sink",),
@@ -1002,7 +1002,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         TargetPickScan(
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no function "
-            "picks the build target beside store work, which the sink's case types pick once (RULES.md W4). Call "
+            "picks the build target beside store work, which the sink's case types pick once (RULES.md A4). Call "
             "the sink:",
             # host_target.is_wasm, a wasm architecture check such as
             # builtin.target.cpu.arch.isWasm() or .wasm32, and the session

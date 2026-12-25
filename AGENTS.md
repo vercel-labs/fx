@@ -6,7 +6,6 @@ Read `RULES.md` first. It wins over this file, every other guide, and every skil
 
 - `RULES.md`: identity, priority order, hard lines, and rules with their checks.
 - `src/AGENTS.md`: the shape of the code, the code rules with examples, and the folders that save state. Read it before you change code.
-- `.fx/skills/code/SKILL.md`: how every code change is made, from the request to the merge.
 - `tests/AGENTS.md`: which kind of test proves what. `tests/tla/`, `tests/e2e/`, and `tests/fuzz/` each say how to write one.
 - `docs/reference.md`: how-to details from the old guide: Zig helpers, module owners, settings, permissions, releasing, docs, render bugs.
 
@@ -21,7 +20,7 @@ Read `RULES.md` first. It wins over this file, every other guide, and every skil
 | One E2E file | `cd tests/e2e && bun install && FX_SOUND=0 bun test <file>.test.ts` |
 | A TLA+ model | `sh tests/tla/<area>/check.sh` |
 
-Use this checkout's `./zig-out/bin/fx`, never an installed fx. Use the Zig version pinned in `.github/workflows/ci.yml`.
+Use this checkout's `./zig-out/bin/fx`, never an installed fx. Use the Zig version pinned in `.github/workflows/pr.yml`.
 
 ## Before you finish
 

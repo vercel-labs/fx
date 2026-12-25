@@ -335,12 +335,12 @@ const WatchdogState = struct {
                     else
                         "<unknown>";
                     const msg = std.mem.print(&msg_buf, "\nTIMEOUT ({d}s): {s}\n", .{ seconds, name }) catch "\nTIMEOUT\n";
-                    // Dropped on purpose: stderr write failure cannot be reported right before timeout exit 124 (RULES R3.1).
+                    // Dropped on purpose: stderr write failure cannot be reported right before timeout exit 124 (RULES S6).
                     Io.File.stderr().writeStreamingAll(io, msg) catch {};
                     std.process.exit(124);
                 }
             }
-            // Dropped on purpose: a failed or canceled sleep rechecks `stop` and the clock (RULES R3.1).
+            // Dropped on purpose: a failed or canceled sleep rechecks `stop` and the clock (RULES S6).
             io.sleep(.fromMilliseconds(100), .awake) catch {};
         }
     }

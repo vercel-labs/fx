@@ -3653,7 +3653,7 @@ const SubagentApprovalCheck = struct {
         // `requestPermissionOutcome` allows a name it has no contract for as
         // its not-registered default, and the child's own admission runs the
         // action, so allowing it would grant what main never saw (RULES.md
-        // RULES S7). An MCP tool main does not advertise is such a name, since
+        // S7). An MCP tool main does not advertise is such a name, since
         // the child's profile may select servers main never did.
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))

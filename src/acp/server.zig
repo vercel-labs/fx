@@ -1450,7 +1450,7 @@ pub const QueuedReport = struct {
 
 /// Fixed-capacity batch of trailing queued ACP reports returned by
 /// `takeQueuedReportContinuations` without heap allocation, so popping after
-/// copying can never fail mid-batch (`RULES.md` R3.8).
+/// copying can never fail mid-batch (`RULES.md` D9).
 pub const QueuedReportBatch = struct {
     items: [worker_runtime.max_absorbed_continuations]QueuedReport = undefined,
     len: usize = 0,
@@ -1494,7 +1494,7 @@ pub fn takeQueuedReport(state: *ServerState) ?QueuedReport {
 /// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
 /// Queued `.message` entries never coalesce with `.report` entries so each
 /// message keeps its own ACP turn. An allocation failure in `arena` leaves both
-/// the worker queue and `report_calls` untouched (`RULES.md` R3.8).
+/// the worker queue and `report_calls` untouched (`RULES.md` D9).
 pub fn takeQueuedReportContinuations(
     state: *ServerState,
     arena: Allocator,

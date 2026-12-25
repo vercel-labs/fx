@@ -500,7 +500,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
                     // Workspace, global, and nested AGENTS.md files still load; only
                     // the launch-ancestor walk stops at HOME. Reporting `from="."`
                     // misleads models into treating root or global rules as omitted,
-                    // so keep this topology note trace-only (R6.4).
+                    // so keep this topology note trace-only.
                     logBoundedOmission(.home_outside_workspace, options.workspace_root);
                 }
             }

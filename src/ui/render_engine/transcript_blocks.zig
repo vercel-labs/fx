@@ -327,7 +327,7 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
 pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
     return switch (entry) {
         .semantic_notice => |notice| !notice.inline_hidden and notice.visibility == .compact_and_full,
-        // Normal (compact) view never draws tool output or diff bodies (UI-4.3, UI-4.5, R1.8);
+        // Normal (compact) view never draws tool output or diff bodies (UI-4.3, UI-4.5, RULES A4);
         // both belong exclusively to Ctrl+O (`full_transcript_screen.zig`).
         .raw_bytes => |raw| !raw.inline_hidden and raw.class != .command_output and raw.class != .diff_block,
         inline else => |payload| !payload.inline_hidden,

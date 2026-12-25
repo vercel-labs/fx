@@ -162,7 +162,7 @@ pub const StartupState = struct {
     /// Interactive startup wrote `theme_background_query_with_fence` without
     /// blocking so `terminal_theme_monitor` owns its asynchronous reply.
     /// True when startup's launch theme background probe failed/partially wrote
-    /// its DA1 fence query so the interactive DA1 ledger starts unknown (R4.1).
+    /// its DA1 fence query so the interactive DA1 ledger starts unknown (RULES S1).
     theme_background_probe_write_uncertain: bool = false,
     theme_background_probe_asked: bool = false,
     theme: ?[]const u8 = null,

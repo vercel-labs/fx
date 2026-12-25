@@ -112,11 +112,11 @@ A folder that writes to disk is one of 3 kinds:
 
 | Kind | Examples | A change there |
 |---|---|---|
-| fx's saved state | sessions, settings, logins, MCP logins, mods | is tagged "durability", and runs the full durability tests |
+| fx's saved state | sessions, settings, logins, MCP logins | is tagged "durability", and runs the full durability tests |
 | the user's files | the file tools, shell command effects | is tagged "durability"; the user's file is always the whole old or the whole new version |
 | temp or cache | images, the indexer | no tag; it must be safe to delete at any time |
 
-`scripts/durability_folders.json` lists every folder that may write to disk, with its kind. CI reads it: a disk write in a folder not on the list fails, and a PR that touches a "state" or "user files" folder gets the durability tag. The list may only shrink, as code moves into the store and the host. Adding a folder needs a maintainer's OK (RULES M2).
+`scripts/durability_folders.json` (planned) will list every folder that may write to disk, with its kind, so CI can reject disk writes outside the list and tag PRs that touch a "state" or "user files" folder for durability tests. The list may only shrink, as code moves into the store and the host. Adding a folder needs a maintainer's OK (RULES M2).
 
 ## Never
 

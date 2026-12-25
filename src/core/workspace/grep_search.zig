@@ -16,7 +16,7 @@ pub const output_cap: usize = 200;
 pub const collection_cap: usize = 2000;
 
 /// Maximum number of unique matching files collected before `files_with_matches`
-/// stops scanning (`RULES.md` R3.7).
+/// stops scanning (`RULES.md` D8).
 pub const file_collection_cap: usize = collection_cap;
 
 /// Bytes read from a file at a time. A line up to this long is matched in
