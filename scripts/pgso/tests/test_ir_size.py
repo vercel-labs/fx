@@ -5535,6 +5535,206 @@ class CompressColdRodataTests(LlvmCase):
             body = cleaned.split(f"define internal void {fn_name}(", 1)[1].split("\n}\n", 1)[0]
             self.assertNotIn("pgso.ensure_cold_rodata", body, fn_name)
 
+    def test_traces_alloca_memcopy_nonzero_field_offset(self) -> None:
+        s_mc, _ = self._compressible_str("s_alloca_mc_off8", "alloca_memcpy_offset8_sig_handler")
+        s_mm, _ = self._compressible_str("s_alloca_mm_off8", "alloca_memmove_offset8_sig_handler")
+        s_sib, _ = self._compressible_str("s_alloca_sib", "alloca_offset16_unrelated_sibling")
+        s_cold, _ = self._compressible_str("s_alloca_cold", "normal_cold_after_alloca_offsets")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_mc
+            + s_mm
+            + s_sib
+            + s_cold
+            + "@const_alloca_mc = internal constant { i64, ptr, ptr } { i64 0, ptr @sig_alloca_mc_off8, ptr @unrelated_alloca_sibling }, align 8\n"
+            + "@const_alloca_mm = internal constant { i64, ptr, ptr } { i64 0, ptr @sig_alloca_mm_off8, ptr null }, align 8\n"
+            + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n"
+            + "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_alloca_mc_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_alloca_mc_off8)\n  ret void\n}\n"
+            + "define internal void @sig_alloca_mm_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_alloca_mm_off8)\n  ret void\n}\n"
+            + "define internal void @unrelated_alloca_sibling(i32 %sig) minsize {\n  call void @sink(ptr @s_alloca_sib)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_alloca_cold)\n  ret void\n}\n"
+            + "define internal void @install_from_alloca_offsets() minsize {\n"
+            + "  %slot1 = alloca { i64, ptr, ptr }, align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %slot1, ptr align 8 @const_alloca_mc, i64 24, i1 false)\n"
+            + "  %p1 = getelementptr inbounds { i64, ptr, ptr }, ptr %slot1, i32 0, i32 1\n"
+            + "  %h1 = load ptr, ptr %p1, align 8\n"
+            + "  %r1 = call ptr @signal(i32 15, ptr %h1)\n"
+            + "  %slot2 = alloca { i64, ptr, ptr }, align 8\n"
+            + "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %slot2, ptr align 8 @const_alloca_mm, i64 24, i1 false)\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr }, ptr %slot2, i32 0, i32 1\n"
+            + "  %h2 = load ptr, ptr %p2, align 8\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %h2)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @install_from_alloca_offsets()\n"
+            + "  call void @unrelated_alloca_sibling(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("alloca_memcopy_nonzero_offset", ir)
+        memops_res, memops_bc = self.run_pass(
+            "cold-memops",
+            source,
+            extra_args=("--fixed-helpers", "--min-helper-uses", "1"),
+        )
+        self.assertEqual(0, memops_res.returncode, memops_res.stderr)
+        memops_ir = self.cleaned_ir(memops_bc)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memcpy_24(ptr %slot1, ptr @const_alloca_mc)", memops_ir)
+        self.assertIn("call ptr @memmove(ptr %slot2, ptr @const_alloca_mm, i64 24)", memops_ir)
+
+        for label, bc in (("raw", source), ("after_cold_memops", memops_bc)):
+            with self.subTest(phase=label):
+                res, out = self.run_pass("compress-cold-rodata", bc)
+                self.assertEqual(0, res.returncode, res.stderr)
+                summary = json.loads(res.stdout)
+                self.assertEqual(2, summary["excluded_auto_signal"], summary)
+                self.assertEqual(2, summary["items"], summary)
+                cleaned = self.cleaned_ir(out)
+                self.assertIn("@s_alloca_mc_off8 =", cleaned)
+                self.assertIn("@s_alloca_mm_off8 =", cleaned)
+                self.assertNotIn("@s_alloca_sib =", cleaned)
+                self.assertNotIn("@s_alloca_cold =", cleaned)
+                for fn_name in ("@sig_alloca_mc_off8", "@sig_alloca_mm_off8"):
+                    body = cleaned.split(f"define internal void {fn_name}(", 1)[1].split("\n}\n", 1)[0]
+                    self.assertNotIn("pgso.ensure_cold_rodata", body, fn_name)
+
+    def test_traces_nonconstant_aggregate_store_to_writable_global_offset(self) -> None:
+        s_h, _ = self._compressible_str("s_agg_off8", "nonconst_agg_store_offset8_sig_handler")
+        s_sib, _ = self._compressible_str("s_agg_sib", "nonconst_agg_store_offset16_sibling")
+        s_cold, _ = self._compressible_str("s_agg_cold", "normal_cold_after_nonconst_agg_store")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_h
+            + s_sib
+            + s_cold
+            + "@const_agg_src = internal constant { i64, ptr, ptr } { i64 0, ptr @sig_nonconst_agg_off8, ptr @unrelated_agg_sibling }, align 8\n"
+            + "@writable_agg_global = internal global { i64, ptr, ptr } zeroinitializer, align 8\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_nonconst_agg_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_agg_off8)\n  ret void\n}\n"
+            + "define internal void @unrelated_agg_sibling(i32 %sig) minsize {\n  call void @sink(ptr @s_agg_sib)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_agg_cold)\n  ret void\n}\n"
+            + "define internal void @publish_nonconst_agg() minsize {\n"
+            + "  %agg = load { i64, ptr, ptr }, ptr @const_agg_src, align 8\n"
+            + "  store { i64, ptr, ptr } %agg, ptr @writable_agg_global, align 8\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_from_agg_global() minsize {\n"
+            + "  %p = getelementptr inbounds { i64, ptr, ptr }, ptr @writable_agg_global, i32 0, i32 1\n"
+            + "  %h = load ptr, ptr %p, align 8\n"
+            + "  %r = call ptr @signal(i32 15, ptr %h)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @publish_nonconst_agg()\n"
+            + "  call void @install_from_agg_global()\n"
+            + "  call void @unrelated_agg_sibling(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("nonconst_agg_store_global_offset", ir)
+        res, out = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["excluded_auto_signal"], summary)
+        self.assertEqual(2, summary["items"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@s_agg_off8 =", cleaned)
+        self.assertNotIn("@s_agg_sib =", cleaned)
+        self.assertNotIn("@s_agg_cold =", cleaned)
+        body = cleaned.split("define internal void @sig_nonconst_agg_off8(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("pgso.ensure_cold_rodata", body)
+
+    def test_traces_memcopy_to_writable_global_nonzero_field_offset(self) -> None:
+        s_mc, _ = self._compressible_str("s_g_mc_off8", "global_memcpy_const_len_offset8_handler")
+        s_hlp, _ = self._compressible_str("s_g_hlp_off8", "global_fixed_helper_offset8_handler")
+        s_dyn, _ = self._compressible_str("s_g_dyn_off8", "global_memmove_dyn_len_offset8_handler")
+        s_sib, _ = self._compressible_str("s_g_sib", "global_memcpy_offset16_unrelated_sibling")
+        s_short, _ = self._compressible_str("s_g_short", "global_short_memcpy_not_covering_offset8")
+        s_cold, _ = self._compressible_str("s_g_cold", "normal_cold_after_global_memcopy_offsets")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_mc
+            + s_hlp
+            + s_dyn
+            + s_sib
+            + s_short
+            + s_cold
+            + "@const_g_mc = internal constant { i64, ptr, ptr } { i64 0, ptr @sig_g_mc_off8, ptr @unrelated_g_sibling }, align 8\n"
+            + "@const_g_hlp = internal constant { i64, ptr, ptr } { i64 0, ptr @sig_g_hlp_off8, ptr null }, align 8\n"
+            + "@const_g_dyn = internal constant { i64, ptr } { i64 0, ptr @sig_g_dyn_off8 }, align 8\n"
+            + "@const_g_short = internal constant { ptr, ptr } { ptr @unrelated_g_short, ptr @unrelated_g_short }, align 8\n"
+            + "@g_mc = internal global { i64, ptr, ptr } zeroinitializer, align 8\n"
+            + "@g_hlp = internal global { i64, ptr, ptr } zeroinitializer, align 8\n"
+            + "@g_dyn = internal global { i64, ptr } zeroinitializer, align 8\n"
+            + "@g_short = internal global { ptr, ptr } zeroinitializer, align 8\n"
+            + "declare ptr @memcpy(ptr, ptr, i64)\n"
+            + "declare ptr @memmove(ptr, ptr, i64)\n"
+            + "declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64, i1)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal preserve_allcc void @__pgso_cold_memcpy_24(ptr %dst, ptr %src) noinline nounwind {\n"
+            + "  call void @llvm.memcpy.inline.p0.p0.i64(ptr align 1 %dst, ptr align 1 %src, i64 24, i1 false)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @sig_g_mc_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_g_mc_off8)\n  ret void\n}\n"
+            + "define internal void @sig_g_hlp_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_g_hlp_off8)\n  ret void\n}\n"
+            + "define internal void @sig_g_dyn_off8(i32 %sig) minsize {\n  call void @sink(ptr @s_g_dyn_off8)\n  ret void\n}\n"
+            + "define internal void @unrelated_g_sibling(i32 %sig) minsize {\n  call void @sink(ptr @s_g_sib)\n  ret void\n}\n"
+            + "define internal void @unrelated_g_short(i32 %sig) minsize {\n  call void @sink(ptr @s_g_short)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_g_cold)\n  ret void\n}\n"
+            + "define internal void @publish_global_memcopies(i64 %dyn_len) minsize {\n"
+            + "  %c1 = call ptr @memcpy(ptr @g_mc, ptr @const_g_mc, i64 24) nobuiltin\n"
+            + "  call preserve_allcc void @__pgso_cold_memcpy_24(ptr @g_hlp, ptr @const_g_hlp)\n"
+            + "  %c3 = call ptr @memmove(ptr @g_dyn, ptr @const_g_dyn, i64 %dyn_len) nobuiltin\n"
+            + "  %c4 = call ptr @memcpy(ptr @g_short, ptr @const_g_short, i64 8) nobuiltin\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_global_memcopy_offsets() minsize {\n"
+            + "  %p1 = getelementptr inbounds { i64, ptr, ptr }, ptr @g_mc, i32 0, i32 1\n"
+            + "  %h1 = load ptr, ptr %p1, align 8\n"
+            + "  %r1 = call ptr @signal(i32 15, ptr %h1)\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr }, ptr @g_hlp, i32 0, i32 1\n"
+            + "  %h2 = load ptr, ptr %p2, align 8\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %h2)\n"
+            + "  %p3 = getelementptr inbounds { i64, ptr }, ptr @g_dyn, i32 0, i32 1\n"
+            + "  %h3 = load ptr, ptr %p3, align 8\n"
+            + "  %r3 = call ptr @signal(i32 3, ptr %h3)\n"
+            + "  %p4 = getelementptr inbounds { ptr, ptr }, ptr @g_short, i32 0, i32 1\n"
+            + "  %h4 = load ptr, ptr %p4, align 8\n"
+            + "  %r4 = call ptr @signal(i32 1, ptr %h4)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main(i64 %dyn_len) {\n"
+            + "  call void @publish_global_memcopies(i64 %dyn_len)\n"
+            + "  call void @install_global_memcopy_offsets()\n"
+            + "  call void @unrelated_g_sibling(i32 0)\n"
+            + "  call void @unrelated_g_short(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("global_memcopy_nonzero_offset", ir)
+        res, out = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(3, summary["excluded_auto_signal"], summary)
+        self.assertEqual(3, summary["items"], summary)
+        cleaned = self.cleaned_ir(out)
+        for kept in ("@s_g_mc_off8 =", "@s_g_hlp_off8 =", "@s_g_dyn_off8 ="):
+            self.assertIn(kept, cleaned)
+        for compressed in ("@s_g_sib =", "@s_g_short =", "@s_g_cold ="):
+            self.assertNotIn(compressed, cleaned)
+        for fn_name in ("@sig_g_mc_off8", "@sig_g_hlp_off8", "@sig_g_dyn_off8"):
+            body = cleaned.split(f"define internal void {fn_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata", body, fn_name)
+
     def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
         s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
         s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")

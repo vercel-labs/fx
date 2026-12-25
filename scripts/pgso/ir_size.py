@@ -3703,6 +3703,18 @@ def _is_memcopy_callee(name: str) -> bool:
     )
 
 
+def _memcopy_const_bytes(llvm: Llvm, inst, callee_name: str) -> int | None:
+    prefix = f"{COLD_MEMOP_HELPER_PREFIX}memcpy_"
+    if callee_name.startswith(prefix):
+        suffix = callee_name[len(prefix) :]
+        return int(suffix) if suffix.isdigit() else None
+    if llvm.NumArgOperands(inst) >= 3:
+        length = llvm.GetOperand(inst, 2)
+        if length and llvm.IsAConstantInt(length) and llvm.IntWidth(llvm.TypeOf(length)) <= 64:
+            return int(llvm.ConstZExt(length))
+    return None
+
+
 def _is_valid_handler_fn(llvm: Llvm, fn, allowed_params: tuple[int, ...]) -> bool:
     if not fn or not llvm.IsAFunction(fn) or llvm.IsDeclaration(fn):
         return False
@@ -3887,39 +3899,39 @@ def _detect_cold_rodata_auto_exclusions(
         if target:
             inflate_roots.add(llvm.name(target))
 
-    fn_stores_cache: dict[int, dict[int, list]] = {}
+    fn_stores_cache: dict[int, dict[int, list[tuple[int | None, int | None, object]]]] = {}
 
-    def get_stores(fn_obj) -> dict[int, list]:
+    def get_stores(fn_obj) -> dict[int, list[tuple[int | None, int | None, object]]]:
         cached = fn_stores_cache.get(fn_obj)
         if cached is not None:
             return cached
-        stores: dict[int, list] = collections.defaultdict(list)
+        stores: dict[int, list[tuple[int | None, int | None, object]]] = collections.defaultdict(list)
         for inst in _instructions(llvm, fn_obj):
             if llvm.IsAStoreInst(inst):
-                dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 1))
+                dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 1))
                 if dst:
-                    stores[dst].append(llvm.GetOperand(inst, 0))
+                    sv = llvm.GetOperand(inst, 0)
+                    stores[dst].append((dst_off, int(llvm.ABISize(td, llvm.TypeOf(sv))), sv))
             elif llvm.InstOpcode(inst) == ATOMIC_RMW:
                 if llvm.GetAtomicRMWBinOp(inst) == ATOMIC_RMW_XCHG:
-                    dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
+                    dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 0))
                     if dst:
-                        stores[dst].append(llvm.GetOperand(inst, 1))
+                        sv = llvm.GetOperand(inst, 1)
+                        stores[dst].append((dst_off, int(llvm.ABISize(td, llvm.TypeOf(sv))), sv))
             elif llvm.InstOpcode(inst) == ATOMIC_CMP_XCHG:
-                dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
+                dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 0))
                 if dst:
-                    stores[dst].append(llvm.GetOperand(inst, 2))
+                    sv = llvm.GetOperand(inst, 2)
+                    stores[dst].append((dst_off, int(llvm.ABISize(td, llvm.TypeOf(sv))), sv))
             elif llvm.IsACallInst(inst) or llvm.IsAInvoke(inst):
                 callee = llvm.CalledValue(inst)
-                if (
-                    callee
-                    and llvm.IsAFunction(callee)
-                    and _is_memcopy_callee(llvm.name(callee))
-                    and llvm.NumArgOperands(inst) >= 2
-                ):
-                    dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
-                    src = llvm.GetOperand(inst, 1)
-                    if dst and src:
-                        stores[dst].append(src)
+                if callee and llvm.IsAFunction(callee) and llvm.NumArgOperands(inst) >= 2:
+                    cname = llvm.name(callee)
+                    if _is_memcopy_callee(cname):
+                        dst, dst_off = _resolve_ptr_base_and_offset(llvm, td, llvm.GetOperand(inst, 0))
+                        src = llvm.GetOperand(inst, 1)
+                        if dst and src:
+                            stores[dst].append((dst_off, _memcopy_const_bytes(llvm, inst, cname), src))
         fn_stores_cache[fn_obj] = stores
         return stores
 
@@ -3949,18 +3961,24 @@ def _detect_cold_rodata_auto_exclusions(
                         if llvm.GetOperand(u, 1) == cur_val:
                             stored_val = llvm.GetOperand(u, 0)
                             if matches_offset:
-                                trace_handler_ptrs(stored_val, u_fn, allowed_params, out, seen, cur_depth + 1)
+                                next_off = None if (target_offset is None or cur_offset is None) else 0
+                                trace_handler_ptrs(
+                                    stored_val, u_fn, allowed_params, out, seen, cur_depth + 1, next_off
+                                )
                             elif (
                                 target_offset is not None
                                 and cur_offset is not None
                                 and cur_offset < target_offset < cur_offset + int(llvm.ABISize(td, llvm.TypeOf(stored_val)))
                             ):
+                                rel_offset = target_offset - cur_offset
                                 if llvm.IsConstant(stored_val):
                                     _collect_fn_ptrs_in_const_at_offset(
-                                        llvm, td, stored_val, target_offset - cur_offset, allowed_params, out
+                                        llvm, td, stored_val, rel_offset, allowed_params, out
                                     )
                                 else:
-                                    trace_handler_ptrs(stored_val, u_fn, allowed_params, out, seen, cur_depth + 1)
+                                    trace_handler_ptrs(
+                                        stored_val, u_fn, allowed_params, out, seen, cur_depth + 1, rel_offset
+                                    )
                     elif u_op == ATOMIC_RMW:
                         if (
                             matches_offset
@@ -3974,14 +3992,36 @@ def _detect_cold_rodata_auto_exclusions(
                     elif llvm.IsACallInst(u) or llvm.IsAInvoke(u):
                         callee = llvm.CalledValue(u)
                         if (
-                            matches_offset
-                            and callee
+                            callee
                             and llvm.IsAFunction(callee)
-                            and _is_memcopy_callee(llvm.name(callee))
                             and llvm.NumArgOperands(u) >= 2
                             and llvm.GetOperand(u, 0) == cur_val
                         ):
-                            trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1)
+                            cname = llvm.name(callee)
+                            if _is_memcopy_callee(cname):
+                                if matches_offset:
+                                    next_off = None if (target_offset is None or cur_offset is None) else 0
+                                    trace_handler_ptrs(
+                                        llvm.GetOperand(u, 1),
+                                        u_fn,
+                                        allowed_params,
+                                        out,
+                                        seen,
+                                        cur_depth + 1,
+                                        next_off,
+                                    )
+                                elif target_offset is not None and cur_offset is not None and cur_offset < target_offset:
+                                    copy_len = _memcopy_const_bytes(llvm, u, cname)
+                                    if copy_len is None or target_offset < cur_offset + copy_len:
+                                        trace_handler_ptrs(
+                                            llvm.GetOperand(u, 1),
+                                            u_fn,
+                                            allowed_params,
+                                            out,
+                                            seen,
+                                            cur_depth + 1,
+                                            target_offset - cur_offset,
+                                        )
                     elif u_op == GET_ELEMENT_PTR and llvm.GetOperand(u, 0) == cur_val:
                         step = _gep_const_byte_offset(llvm, td, u)
                         next_offset = None if (cur_offset is None or step is None) else cur_offset + step
@@ -4029,7 +4069,10 @@ def _detect_cold_rodata_auto_exclusions(
                 trace_global_atomic_writes(val, total_offset, allowed_params, out, seen, depth + 1)
             return
         if llvm.IsConstant(val):
-            _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
+            if total_offset:
+                _collect_fn_ptrs_in_const_at_offset(llvm, td, val, total_offset, allowed_params, out)
+            else:
+                _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
             return
         if llvm.IsASelectInst(val):
             trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1, total_offset)
@@ -4041,11 +4084,22 @@ def _detect_cold_rodata_auto_exclusions(
             return
         if llvm.IsAInstruction(val):
             if llvm.IsAAllocaInst(val):
-                for sv in get_stores(fn_obj).get(val, ()):
-                    trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1)
+                for dst_offset, write_size, sv in get_stores(fn_obj).get(val, ()):
+                    if total_offset is None or dst_offset is None:
+                        trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, None)
+                    elif dst_offset == total_offset:
+                        trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, 0)
+                    elif dst_offset < total_offset:
+                        if write_size is None or total_offset < dst_offset + write_size:
+                            trace_handler_ptrs(
+                                sv, fn_obj, allowed_params, out, seen, depth + 1, total_offset - dst_offset
+                            )
+                    elif total_offset == 0:
+                        trace_handler_ptrs(sv, fn_obj, allowed_params, out, seen, depth + 1, 0)
                 return
             if llvm.IsALoadInst(val):
-                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
+                next_off = 0 if llvm.TypeKind(llvm.TypeOf(val)) == POINTER else total_offset
+                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
             op = llvm.InstOpcode(val)
             if op == ATOMIC_RMW:
