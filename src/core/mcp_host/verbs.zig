@@ -2608,7 +2608,8 @@ fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
     var has_option = false;
     var tokens = std.mem.tokenizeAny(u8, arg_query, " \t\r\n");
     while (tokens.next()) |token| {
-        if (token[0] == '-') {
+        const first = std.mem.trimStart(u8, token, "'\"\\");
+        if (first.len > 0 and first[0] == '-') {
             has_option = true;
             break;
         }

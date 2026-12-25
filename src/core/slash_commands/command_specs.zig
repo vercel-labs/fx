@@ -1863,7 +1863,8 @@ const RuntimeArgMatches = struct {
 fn hasOptionToken(text: []const u8) bool {
     var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
     while (tokens.next()) |token| {
-        if (token[0] == '-') return true;
+        const first = std.mem.trimStart(u8, token, "'\"\\");
+        if (first.len > 0 and first[0] == '-') return true;
     }
     return false;
 }
@@ -3362,6 +3363,11 @@ test "/mcp runtime argument completion stops on any leading-dash token" {
         "--all",
         "--global",
         "'--' --all",
+        "'--' '--all'",
+        "\"--\" \"--all\"",
+        "'--all'",
+        "\"--all\"",
+        "\\--all",
         "all -h",
     };
     var buf: [128]u8 = undefined;
@@ -3393,7 +3399,7 @@ test "/mcp runtime argument completion returns no match for seeded queries with 
     registry.argument_groups = .{ &mcp, &.{}, &.{} };
 
     const verbs = [_][]const u8{ "approve", "reject", "remove", "login", "logout", "show" };
-    const alphabet = "- \t\r\nabcdefghijlmnoprstuvwxy'\"012";
+    const alphabet = "- \t\r\nabcdefghijlmnoprstuvwxy'\"\\012";
     const injected = [_][]const u8{ "-", "--", "-h", "--help", "--all", "--global", "--no-browser" };
 
     var prng = std.Random.DefaultPrng.init(0x5eed4b19);
@@ -3419,7 +3425,8 @@ test "/mcp runtime argument completion returns no match for seeded queries with 
         var expected_option = false;
         var it = std.mem.tokenizeAny(u8, arg_query, " \t\r\n");
         while (it.next()) |tok| {
-            if (tok[0] == '-') {
+            const first = std.mem.trimStart(u8, tok, "'\"\\");
+            if (first.len > 0 and first[0] == '-') {
                 expected_option = true;
                 break;
             }
