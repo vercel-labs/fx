@@ -211,6 +211,12 @@
       "iterations": 20000
     },
     {
+      "name": "fx_login_failure_no_fallback",
+      "module": "fx",
+      "test": "fx_login_failure_no_fallback: failed fx login never falls back to stored_key across fuzzed errors, modes, and preferences",
+      "iterations": 20000
+    },
+    {
       "name": "subscription_replace_rejected",
       "module": "fx",
       "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines",
@@ -953,6 +959,12 @@
       "module": "fx",
       "test": "the flag parser keeps its laws on fuzzed command lines",
       "iterations": 1200000
+    },
+    {
+      "name": "cli_config_authority",
+      "module": "fx",
+      "test": "cli_config_authority: change and parseOverride never accept an authority key for fx's own agent on fuzzed bytes",
+      "iterations": 400000
     },
     {
       "name": "ask_questions_text",
@@ -1775,6 +1787,12 @@
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
       "iterations": 200000
+    },
+    {
+      "name": "terminal_checkpoint_restore",
+      "module": "fx",
+      "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
+      "iterations": 100000
     }
   ]
 }

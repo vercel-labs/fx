@@ -738,6 +738,20 @@
       },
       "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
     },
+    "fuzz:cli_config_authority": {
+      "covers": [
+        "src/core/cli/cli_config.zig",
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cli_config_authority/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cli_config_authority"
+      },
+      "why": "Fuzz target cli_config_authority covering src/core/cli/cli_config.zig."
+    },
     "fuzz:cli_flags": {
       "covers": [
         "src/core/cli/cli_flags.zig"
@@ -1231,6 +1245,19 @@
         "zig-test": "fuzzy_match"
       },
       "why": "Fuzz target fuzzy_match covering src/core/shared/fuzzy_match.zig."
+    },
+    "fuzz:fx_login_failure_no_fallback": {
+      "covers": [
+        "src/core/auth/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fx_login_failure_no_fallback/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fx_login_failure_no_fallback"
+      },
+      "why": "Fuzz target fx_login_failure_no_fallback covering src/core/auth/credentials.zig."
     },
     "fuzz:fx_login_replace_rejected": {
       "covers": [
