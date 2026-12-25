@@ -5038,7 +5038,10 @@ fn matchesPasswordField(rule: RuleAt) ?SecretSpan {
     const at = key_end + seg.unitAt(key_end).len;
     if (at >= seg.end or !isLineSpace(seg.unitAt(at).byte)) return null;
     const value_at = seg.skipLineSpace(at);
-    const line_start = rule.line_start orelse return null;
+    const line_start = rule.line_start orelse {
+        if (quoteAt(seg, value_at) == null) return null;
+        return valueSpan(seg, value_at, null, "password_field", false);
+    };
     const open = openQuoteAt(seg, line_start, rule.at);
     const indent = seg.indentEnd(if (open) |quote| quote.begin else line_start);
     if (indent > rule.at) return null;
