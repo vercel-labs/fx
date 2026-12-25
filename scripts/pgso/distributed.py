@@ -33,6 +33,7 @@ from scripts.pgso.model import (
     copy_executable,
     copy_file,
     copy_notes,
+    entry_present,
     hash_and_size,
     is_scenario_name,
     make_folder,
@@ -49,6 +50,7 @@ from scripts.pgso.model import (
 from scripts.pgso.ir_cold_pre_minsize import (
     append_github_step_summary,
     format_cold_pre_minsize_summary_markdown,
+    profiled_function_names,
     summarize_cold_pre_minsize_evidence,
 )
 from scripts.pgso.pipeline import (
@@ -1965,11 +1967,18 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
             startup_scenarios,
             benchmark_profiles=benchmark_profiles,
         )
+    production_proftext = paths.logs / "production.proftext"
+    no_merge_kwargs: dict[str, object] = (
+        {"allowed_functions": profiled_function_names(read_text(production_proftext, "production text profile"))}
+        if entry_present(production_proftext)
+        else {}
+    )
     no_merge_functions = collect_no_merge_functions(
         toolchain,
         paths,
         benchmark_profiles=benchmark_profiles,
         startup_scenarios=startup_exclude_scenarios,
+        **no_merge_kwargs,
     )
     cold_rodata_exclude = collect_cold_rodata_exclude_functions(
         toolchain,
@@ -2161,7 +2170,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
 
 
 def run_differential_shard(arguments: argparse.Namespace) -> pathlib.Path:
-    """Run all corpus training scenarios differentially on control vs candidate."""
+    """Run corpus training and verification scenarios differentially on control vs candidate."""
     output = _fresh_directory(arguments.output_dir)
     log_dir = output / "driver-logs"
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
@@ -2169,6 +2178,7 @@ def run_differential_shard(arguments: argparse.Namespace) -> pathlib.Path:
         arguments.candidate_dir,
         corpus,
         log_dir,
+        require_relinked_benchmarks=False,
     )
     control_hash = read_sha256(candidate_paths.control_binary, "control binary")
     bun = _require_version(
@@ -2545,10 +2555,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         raise PgsoError("aggregate requires --differential-dir or --behavior-dir")
     if diff_dir is not None:
         control_hash = read_sha256(candidate_paths.control_binary, "control binary")
-        expected_diff_names = tuple(
-            item.name
-            for item in (corpus.candidate_scenarios if behavior_dir is None else corpus.scenarios)
-        )
+        expected_diff_names = tuple(item.name for item in corpus.candidate_scenarios)
         differential_evidence = aggregate_differential_manifest(
             _load_documents(diff_dir),
             expected_names=expected_diff_names,

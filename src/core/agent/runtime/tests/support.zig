@@ -241,6 +241,7 @@ pub const FakeCompletion = struct {
     /// Confirmed price receipt kept on `attempt_evidence.stopped_receipt` when
     /// `stream_error_after_chunks` ends the stream.
     stopped_receipt: ?session_usage.Receipt = null,
+    repetition_fingerprint: ?[32]u8 = null,
     /// Set while this request is on the wire, before its answer, as when
     /// the user signs in during a resend.
     set_before_answer: ?*std.atomic.Value(bool) = null,
@@ -489,11 +490,12 @@ pub const FakeGateway = struct {
         if (completion.cancel_after_chunks) request.cancel_flag.store(true, .seq_cst);
         if (completion.stream_error_after_chunks) |err| {
             if (completion.stopped_receipt) |receipt| request.attempt_evidence.stopped_receipt = receipt;
+            request.attempt_evidence.repetition_fingerprint = completion.repetition_fingerprint;
             recordNetworkFailureEvidence(request, err);
             return err;
         }
         for (completion.streamed_tool_starts) |call| {
-            request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name } });
+            request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name, .provider_executed = call.provenance == .provider_executed } });
         }
         for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
         for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });
@@ -1027,6 +1029,8 @@ pub const FakeAgentRuntimeDeps = struct {
     record_save_count: usize = 0,
     record_saves_at_hold: usize = 0,
     checkpoints_at_hold: usize = 0,
+    /// Optional hook invoked for each `appendSessionLogPiece` call after it is accepted.
+    on_turn_piece: ?*const fn (progress: runtime_deps.TurnProgress) anyerror!void = null,
     /// Returned by every session writer check; null confirms the writer.
     session_writer_error: ?anyerror = null,
     session_writer_checks: usize = 0,
@@ -1649,6 +1653,7 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.SessionCommitFailed;
         }
         self.session_log_pieces += 1;
+        if (self.on_turn_piece) |hook| try hook(progress);
         self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;

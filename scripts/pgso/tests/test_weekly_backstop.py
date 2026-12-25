@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import pathlib
 import tempfile
 import unittest
+import zipfile
 
 from scripts.pgso import weekly_backstop
+from scripts.pgso.model import PgsoError
 from scripts.tests.workflow_text import workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -72,6 +75,54 @@ class WeeklyBackstopResolveTests(unittest.TestCase):
                 "aarch64-macos": 13,
             },
         )
+
+    def test_resolve_dry_run_uses_manifest_source_sha_instead_of_head_sha(self) -> None:
+        head_sha = "a" * 40
+        green_sha = "b" * 40
+
+        def make_zip(payload: dict[str, object]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                archive.writestr("manifest.json", json.dumps(payload))
+            return buf.getvalue()
+
+        manifest_zip = make_zip({"evidence": {"identity": {"source_sha": green_sha}}})
+        artifacts = [
+            {"id": 21, "name": f"pgso-linux-arm64-candidate-{head_sha}-attempt-1", "expired": False},
+            {"id": 22, "name": f"pgso-linux-x86_64-candidate-{head_sha}-attempt-1", "expired": False},
+            {"id": 23, "name": f"pgso-candidate-{head_sha}-attempt-1", "expired": False},
+        ]
+
+        def fake_gh(args: list[str] | tuple[str, ...], _stdin: str | None) -> str:
+            path = args[1]
+            if path.endswith("/runs/500"):
+                return json.dumps(
+                    {"id": 500, "conclusion": "success", "head_sha": head_sha, "html_url": "https://example/runs/500"}
+                )
+            if "/runs/500/artifacts" in path:
+                return json.dumps({"artifacts": artifacts})
+            raise AssertionError(f"unexpected gh call: {args!r}")
+
+        def fake_gh_bytes(args: list[str] | tuple[str, ...]) -> bytes:
+            self.assertEqual("api", args[0])
+            self.assertTrue(args[1].endswith("/zip"))
+            return manifest_zip
+
+        chosen = weekly_backstop.resolve_dry_run(
+            "vercel-labs/fx", run_id=500, gh=fake_gh, gh_bytes=fake_gh_bytes
+        )
+        self.assertEqual(green_sha, chosen["source_sha"])
+        self.assertEqual(head_sha, chosen["head_sha"])
+
+        # Mismatched source_sha across targets fails closed.
+        other_zip = make_zip({"evidence": {"identity": {"source_sha": "c" * 40}}})
+        with self.assertRaisesRegex(PgsoError, "built different commits"):
+            weekly_backstop.resolve_dry_run(
+                "vercel-labs/fx",
+                run_id=500,
+                gh=fake_gh,
+                gh_bytes=lambda args: other_zip if "/22/" in args[1] else manifest_zip,
+            )
 
 
 class WeeklyBackstopVerdictTests(unittest.TestCase):
