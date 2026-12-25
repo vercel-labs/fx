@@ -13,10 +13,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  EVAL_MODEL,
+  HAS_API_KEY,
+  runFx,
+} from "../evals/eval-helpers";
 import { gifFrameCount, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
-import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import {
+  confirmationReplay,
+  fakeGatewayHeldDecision,
+  fakeGatewayTitleDefault,
+  startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
+} from "./tmux-helpers";
 import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
@@ -3091,4 +3103,1096 @@ describe("filesystem path handling", () => {
     120_000,
   );
 
+});
+
+describe("edit_file miss hints and same-step notice", () => {
+  const PLAIN_NOT_FOUND =
+    "edit_file failed: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.";
+  const EDIT_RANGE_MISMATCH =
+    "edit_file failed: edit_range does not match the current file version or path. Re-read the file with for_edit=true and retry with the new edit_range.";
+  const MAX_HINT_LINES = 40;
+  const MAX_HINT_BYTES = 4096;
+
+  type HintSandbox = {
+    root: string;
+    home: string;
+    fxHome: string;
+    workspace: string;
+    external: string;
+    cleanup: () => void;
+  };
+
+  type StepCall = {
+    id: string;
+    name: string;
+    input: object;
+  };
+
+  type StepSpec = StepCall[] | ((prevBody: string) => StepCall[]);
+
+  function createHintSandbox(settings: object = {}): HintSandbox {
+    const root = realpathSync(createIsolatedTestHome());
+    const home = join(root, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(root, "workspace");
+    const external = join(root, "external");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), `${JSON.stringify(settings)}\n`);
+    return {
+      root,
+      home: realpathSync(home),
+      fxHome: realpathSync(fxHome),
+      workspace: realpathSync(workspace),
+      external: realpathSync(external),
+      cleanup: () => cleanupIsolatedTestHome(root),
+    };
+  }
+
+  function batchToolCalls(calls: StepCall[]): Response {
+    return sse([
+      ...calls.map((call) => ({
+        type: "tool-call",
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+      },
+    ]);
+  }
+
+  type JsonToolResult = { text: string; bytes: number; truncated: boolean };
+
+  async function runHintSteps(
+    sandbox: HintSandbox,
+    steps: StepSpec[],
+    options: {
+      mode?: "--auto" | "--yolo" | "--ask";
+      classifierDecision?: "clear" | "caution";
+      allowNonZero?: boolean;
+      timeoutMs?: number;
+    } = {},
+  ) {
+    let stepIndex = 0;
+    const issuedIds: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        if (stepIndex < steps.length) {
+          const spec = steps[stepIndex++]!;
+          const calls = typeof spec === "function" ? spec(body) : spec;
+          for (const call of calls) issuedIds.push(call.id);
+          return batchToolCalls(calls);
+        }
+        return finalText("hint checks complete");
+      },
+      { classifierDecision: options.classifierDecision ?? "clear" },
+    );
+    try {
+      const result = await runFx(
+        ["ask", options.mode ?? "--auto", "--json", "--no-save", "Execute the edit_file checks."],
+        {
+          cwd: sandbox.workspace,
+          env: {
+            HOME: sandbox.home,
+            FX_HOME: sandbox.fxHome,
+            AI_GATEWAY_API_KEY: "fake-edit-hint-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+            FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+            FX_MODEL: MODEL,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+          },
+          timeoutMs: options.timeoutMs ?? TIMEOUT,
+        },
+      );
+      expect(result.timedOut).toBe(false);
+      const jsonResults = new Map<string, JsonToolResult>();
+      if (!options.allowNonZero) {
+        const parsed = parseFxJson(result) as {
+          tool_calls: Array<{ call_id?: string; result?: JsonToolResult }>;
+        };
+        for (const entry of parsed.tool_calls) {
+          if (entry.call_id && entry.result) jsonResults.set(entry.call_id, entry.result);
+        }
+        expect(gateway.requests).toHaveLength(steps.length + 1);
+      }
+      const outputs = new Map<string, string>();
+      if (gateway.requests.length > steps.length) {
+        const finalBody = gateway.requests[gateway.requests.length - 1]!.body;
+        for (const id of issuedIds) {
+          outputs.set(id, toolResultOutput(finalBody, id));
+        }
+      }
+      return {
+        result,
+        requests: gateway.requests,
+        classifierRequests: gateway.classifierRequests,
+        outputs,
+        jsonResults,
+      };
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  function extractQuotedSnippet(
+    output: string,
+  ): { firstLine: number; lastLine: number; snippet: string } | null {
+    const header = output.match(
+      /^edit_file failed: old_string not found in file; the closest match is lines? (\d+)(?:-(\d+))?\.\n(?:It currently reads|They currently read):\n/,
+    );
+    if (!header) return null;
+    const firstLine = Number(header[1]);
+    const lastLine = header[2] ? Number(header[2]) : firstLine;
+    const bodyStart = header[0].length;
+    const footer = "\nIf the change is already applied, do not retry this edit.";
+    const bodyEnd = output.lastIndexOf(footer);
+    if (bodyEnd < bodyStart) {
+      throw new Error(`hint missing closing advice footer: ${JSON.stringify(output)}`);
+    }
+    return { firstLine, lastLine, snippet: output.slice(bodyStart, bodyEnd) };
+  }
+
+  function singleLineHint(lineNumber: number, lineText: string): string {
+    return (
+      `edit_file failed: old_string not found in file; the closest match is line ${lineNumber}.\n` +
+      `It currently reads:\n${lineText}\n` +
+      "If the change is already applied, do not retry this edit."
+    );
+  }
+
+  function isSameStepNoticeLine(line: string): boolean {
+    return (
+      line.length > 0 &&
+      line.length <= 240 &&
+      /\b(earlier|already|previous|prior|same)\b/i.test(line) &&
+      /\bstep\b/i.test(line) &&
+      /\b(file|path|target|it)\b/i.test(line) &&
+      /\b(edit|edited|edit_file|modif\w+|chang\w+|updat\w+|mutat\w+)\b/i.test(line) &&
+      !/\b(not|no|never)\s+(edit|edited|modif\w+|chang\w+|updat\w+|mutat\w+)/i.test(line)
+    );
+  }
+
+  function checkNoticeBoth(
+    failures: string[],
+    label: string,
+    gatewayText: string,
+    jsonResult: JsonToolResult | undefined,
+    expectedBase: string,
+  ): void {
+    checkSameStepNotice(failures, `${label}[gateway]`, gatewayText, expectedBase);
+    if (!jsonResult) {
+      failures.push(`${label}[json]: missing tool_calls[].result`);
+      return;
+    }
+    checkSameStepNotice(failures, `${label}[json]`, jsonResult.text, expectedBase);
+    if (!jsonResult.truncated && jsonResult.bytes !== Buffer.byteLength(jsonResult.text, "utf8")) {
+      failures.push(`${label}[json]: bytes ${jsonResult.bytes} != ${Buffer.byteLength(jsonResult.text, "utf8")}`);
+    }
+  }
+
+  function checkSameStepNotice(
+    failures: string[],
+    label: string,
+    actual: string,
+    expectedBase: string,
+  ): void {
+    if (!actual.startsWith(`${expectedBase}\n`)) {
+      failures.push(
+        `${label}: expected appended notice after ${JSON.stringify(expectedBase)}, got ${JSON.stringify(actual)}`,
+      );
+      return;
+    }
+    const rawTail = actual.slice(expectedBase.length + 1);
+    const tail = rawTail.endsWith("\n") ? rawTail.slice(0, -1) : rawTail;
+    if (tail.includes("\n") || !isSameStepNoticeLine(tail)) {
+      failures.push(
+        `${label}: expected exactly one same-step mutation notice line, got ${JSON.stringify(rawTail)}`,
+      );
+    }
+  }
+
+  function normalizeBlockedOutcome(
+    root: string,
+    result: { code: number | null; stdout: string; stderr: string },
+  ) {
+    const parsed = JSON.parse(result.stdout.replaceAll(root, "<ROOT>")) as {
+      tool_calls?: Array<Record<string, unknown>>;
+      [key: string]: unknown;
+    };
+    const sanitizedCalls = (parsed.tool_calls ?? []).map((entry) => {
+      const copy = { ...entry };
+      delete copy.arguments;
+      delete copy.started_at;
+      delete copy.ended_at;
+      delete copy.duration_ms;
+      return copy;
+    });
+    const normalizedStdout = { ...parsed, tool_calls: sanitizedCalls };
+    return {
+      code: result.code,
+      stderr: result.stderr.replaceAll(root, "<ROOT>"),
+      stdout: normalizedStdout,
+      stdoutText: JSON.stringify(normalizedStdout),
+    };
+  }
+
+  test(
+    "shows closest-match hints for bounded interior and both-ends single-line misses without modifying the file",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const lines = [
+          "// header",
+          "const totalAmount = computeTotalAmount(items);",
+          "export function renderInvoiceSummary(order: Order): string {",
+          'const padded = "prefix_MIDDLE88_suffix";',
+          'const greeting_message = "hello_world_\uFFFD_marker";',
+          "0000,0000,0000,0000,12300004",
+          "// footer",
+        ];
+        const original = `${lines.join("\n")}\n`;
+        const filePath = join(sandbox.workspace, "src.ts");
+        const int4096Line = `Z${"A".repeat(2048)}${"B".repeat(2046)}W`;
+        writeFileSync(filePath, original);
+        writeFileSync(join(sandbox.workspace, "int4096.txt"), `${int4096Line}\n`);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "both_ends", name: "edit_file", input: { path: "src.ts", old_string: "let totalAmount = computeTotalAmount(other),", new_string: "REPLACED" } },
+            { id: "interior_typo", name: "edit_file", input: { path: "src.ts", old_string: "function renderInvoiceSummary(item: Order)", new_string: "REPLACED" } },
+            { id: "exact_floor_8_of_16", name: "edit_file", input: { path: "src.ts", old_string: "XXXXMIDDLE88YYYY", new_string: "REPLACED" } },
+            { id: "indented_both_ends", name: "edit_file", input: { path: "src.ts", old_string: "    let totalAmount = computeTotalAmount(other),   ", new_string: "REPLACED" } },
+            { id: "hidden_codepoint_both_ends", name: "edit_file", input: { path: "src.ts", old_string: 'let greeting_message = "hello_world_?_marker",', new_string: "REPLACED" } },
+            { id: "repeated_probe_interior", name: "edit_file", input: { path: "src.ts", old_string: "Q12300004567WXYZ", new_string: "REPLACED" } },
+            { id: "at_4096_int", name: "edit_file", input: { path: "int4096.txt", old_string: `X${"A".repeat(2048)}${"C".repeat(2046)}Y`, new_string: "REPLACED" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        const failures: string[] = [];
+        const cases: Array<{ id: string; line: number; text: string; requireReplacementNote?: boolean }> = [
+          { id: "both_ends", line: 2, text: lines[1]! },
+          { id: "interior_typo", line: 3, text: lines[2]! },
+          { id: "exact_floor_8_of_16", line: 4, text: lines[3]! },
+          { id: "indented_both_ends", line: 2, text: lines[1]! },
+          { id: "hidden_codepoint_both_ends", line: 5, text: lines[4]!, requireReplacementNote: true },
+          { id: "repeated_probe_interior", line: 6, text: lines[5]! },
+          { id: "at_4096_int", line: 1, text: int4096Line },
+        ];
+        for (const item of cases) {
+          const out = outputs.get(item.id) ?? "";
+          const quoted = extractQuotedSnippet(out);
+          if (!quoted || quoted.firstLine !== item.line || quoted.lastLine !== item.line) {
+            failures.push(`${item.id}: expected hint for line ${item.line}, got ${JSON.stringify(out)}`);
+            continue;
+          }
+          if (quoted.snippet !== item.text) {
+            failures.push(`${item.id}: snippet mismatch`);
+          }
+          if (item.requireReplacementNote && !/U\+FFFD/i.test(out)) {
+            failures.push(`${item.id}: expected U+FFFD codepoint note, got ${JSON.stringify(out)}`);
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "falls back to remaining lines in a multi-line miss when the longest trimmed line fails to match",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const original = [
+          "function syncLedger() {",
+          "  const firstLineAlpha = computeAlpha(1);",
+          "  const secondLineBeta = computeBeta(2);",
+          "  const thirdLineGamma = computeGamma(3);",
+          "  return true;",
+          "}",
+          "",
+        ].join("\n");
+        const filePath = join(sandbox.workspace, "multi.ts");
+        writeFileSync(filePath, original);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "longest_first_miss", name: "edit_file", input: { path: "multi.ts", old_string: "ZZZZ_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_99999999999999\nconst secondLineBeta = computeBeta(99)", new_string: "REPLACED" } },
+            { id: "longest_last_miss", name: "edit_file", input: { path: "multi.ts", old_string: "let   x = computeAlpha(1);\nYYYY_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_88888888888888", new_string: "REPLACED" } },
+            { id: "equal_length_tie_first_miss", name: "edit_file", input: { path: "multi.ts", old_string: "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\nconst secondLineBeta = computeBeta(99)", new_string: "REPLACED" } },
+            { id: "longest_miss_second_interior", name: "edit_file", input: { path: "multi.ts", old_string: "WWWW_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_77777777777777\nlet thirdLineGamma = computeGamma(99),", new_string: "REPLACED" } },
+            { id: "three_line_mid_longest_miss", name: "edit_file", input: { path: "multi.ts", old_string: "QQQQ_SHORT_MISS\nWWWW_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_77777777777777\nconst thirdLineGamma = computeGamma(99)", new_string: "REPLACED" } },
+            { id: "three_line_last_interior", name: "edit_file", input: { path: "multi.ts", old_string: "ZZZZ_COMPLETELY_UNRELATED_LONG_LINE_WITH_NO_OVERLAP_99999999999999\nXXXX_SHORT_MISS\nlet thirdLineGamma = computeGamma(99),", new_string: "REPLACED" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        const failures: string[] = [];
+        const expected: Array<{ id: string; first: number; last: number; marker: string }> = [
+          { id: "longest_first_miss", first: 2, last: 3, marker: "secondLineBeta = computeBeta(2);" },
+          { id: "longest_last_miss", first: 2, last: 3, marker: "firstLineAlpha = computeAlpha(1);" },
+          { id: "equal_length_tie_first_miss", first: 2, last: 3, marker: "secondLineBeta = computeBeta(2);" },
+          { id: "longest_miss_second_interior", first: 3, last: 4, marker: "thirdLineGamma = computeGamma(3);" },
+          { id: "three_line_mid_longest_miss", first: 2, last: 4, marker: "thirdLineGamma = computeGamma(3);" },
+          { id: "three_line_last_interior", first: 2, last: 4, marker: "thirdLineGamma = computeGamma(3);" },
+        ];
+        for (const item of expected) {
+          const out = outputs.get(item.id) ?? "";
+          const quoted = extractQuotedSnippet(out);
+          if (!quoted || quoted.firstLine !== item.first || quoted.lastLine !== item.last || !quoted.snippet.includes(item.marker)) {
+            failures.push(`${item.id}: expected lines ${item.first}-${item.last} containing ${JSON.stringify(item.marker)}, got ${JSON.stringify(out)}`);
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "keeps punctuation-only misses hintless for long prefixes, multi-line banners, and Unicode dashes",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const original = "----------------\n----------------\n=----------------=\n————————\n";
+        const filePath = join(sandbox.workspace, "punct.txt");
+        writeFileSync(filePath, original);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "dash_prefix", name: "edit_file", input: { path: "punct.txt", old_string: "----------------!", new_string: "x" } },
+            { id: "dash_multiline", name: "edit_file", input: { path: "punct.txt", old_string: "----------------\n----------------!", new_string: "x" } },
+            { id: "dash_interior", name: "edit_file", input: { path: "punct.txt", old_string: "!----------------!", new_string: "x" } },
+            { id: "unicode_emdash_prefix", name: "edit_file", input: { path: "punct.txt", old_string: "————————!", new_string: "x" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        const failures: string[] = [];
+        for (const id of ["dash_prefix", "dash_multiline", "dash_interior", "unicode_emdash_prefix"]) {
+          const out = outputs.get(id) ?? "";
+          if (out !== PLAIN_NOT_FOUND) {
+            failures.push(`${id}: expected hintless message, got ${JSON.stringify(out)}`);
+          }
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "appends a one-line notice on same-step edit_file failures for the same canonical file across preflight and post-execute paths",
+    async () => {
+      const variants: Array<{ label: string; mode: "--auto" | "--yolo"; settings: object }> = [
+        { label: "preflight-auto", mode: "--auto", settings: {} },
+        { label: "post-exec-yolo", mode: "--yolo", settings: {} },
+        {
+          label: "post-exec-auto-allow",
+          mode: "--auto",
+          settings: { permission: { edit: { "**": "allow" } } },
+        },
+      ];
+      const failures: string[] = [];
+      for (const variant of variants) {
+        const sandbox = createHintSandbox(variant.settings);
+        try {
+          const subDir = join(sandbox.workspace, "sub");
+          mkdirSync(subDir, { recursive: true });
+          const targetPath = join(subDir, "target.ts");
+          writeFileSync(targetPath, "const alpha = 1;\nconst gamma = 3;\ndup_line\ndup_line\n");
+          symlinkSync(subDir, join(sandbox.workspace, "alias"));
+
+          const { outputs, jsonResults, classifierRequests } = await runHintSteps(
+            sandbox,
+            [
+              [{ id: "read_range", name: "read_file", input: { path: "sub/target.ts", start_line: 1, line_count: 2, for_edit: true } }],
+              (body) => {
+                const readOut = toolResultOutput(body, "read_range");
+                const match = readOut.match(/<edit_range>(v1:\d+:\d+:[0-9a-f]{64})<\/edit_range>/);
+                if (!match?.[1]) throw new Error(`${variant.label}: missing edit_range in ${JSON.stringify(readOut)}`);
+                return [
+                  { id: "e1_ok", name: "edit_file", input: { path: "sub/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 99;" } },
+                  { id: "e2_hinted", name: "edit_file", input: { path: "sub/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 2;" } },
+                  { id: "e3_hintless", name: "edit_file", input: { path: "sub/target.ts", old_string: "COMPLETELY_UNRELATED_MISS_ONE", new_string: "x" } },
+                  { id: "e4_symlink", name: "edit_file", input: { path: "alias/target.ts", old_string: "const alpha = 10;", new_string: "const alpha = 3;" } },
+                  { id: "e5_relative", name: "edit_file", input: { path: "./sub/../sub/target.ts", old_string: "const alpha = 11;", new_string: "const alpha = 4;" } },
+                  { id: "e6_range", name: "edit_file", input: { path: "sub/target.ts", edit_range: match[1], old_string: "const gamma = 3;", new_string: "const gamma = 4;" } },
+                  { id: "e7_dup", name: "edit_file", input: { path: "sub/target.ts", old_string: "dup_line", new_string: "single" } },
+                  { id: "e8_missing", name: "edit_file", input: { path: "sub/missing.ts", old_string: "a", new_string: "b" } },
+                ];
+              },
+            ],
+            { mode: variant.mode },
+          );
+
+          expect(classifierRequests, variant.label).toHaveLength(0);
+          expect(readFileSync(targetPath, "utf8")).toBe("const alpha = 99;\nconst gamma = 3;\ndup_line\ndup_line\n");
+          const okOut = outputs.get("e1_ok") ?? "";
+          if (!okOut.startsWith("edited sub/target.ts (") || okOut.includes("\n")) {
+            failures.push(`${variant.label}/e1_ok: unexpected success output ${JSON.stringify(okOut)}`);
+          }
+          const okJson = jsonResults.get("e1_ok")?.text ?? "";
+          if (!okJson.startsWith("edited sub/target.ts (") || okJson.includes("\n")) {
+            failures.push(`${variant.label}/e1_ok[json]: unexpected success output ${JSON.stringify(okJson)}`);
+          }
+          const hintedBase = singleLineHint(1, "const alpha = 99;");
+          const dupBase =
+            "edit_file failed: old_string is not unique (found 2 occurrences, on lines 3, 4), provide more context\n" +
+            "Lines 1-4 read:\nconst alpha = 99;\nconst gamma = 3;\ndup_line\ndup_line";
+          checkNoticeBoth(failures, `${variant.label}/e2_hinted`, outputs.get("e2_hinted") ?? "", jsonResults.get("e2_hinted"), hintedBase);
+          checkNoticeBoth(failures, `${variant.label}/e3_hintless`, outputs.get("e3_hintless") ?? "", jsonResults.get("e3_hintless"), PLAIN_NOT_FOUND);
+          checkNoticeBoth(failures, `${variant.label}/e4_symlink`, outputs.get("e4_symlink") ?? "", jsonResults.get("e4_symlink"), hintedBase);
+          checkNoticeBoth(failures, `${variant.label}/e5_relative`, outputs.get("e5_relative") ?? "", jsonResults.get("e5_relative"), hintedBase);
+          checkNoticeBoth(failures, `${variant.label}/e6_range`, outputs.get("e6_range") ?? "", jsonResults.get("e6_range"), EDIT_RANGE_MISMATCH);
+          checkNoticeBoth(failures, `${variant.label}/e7_dup`, outputs.get("e7_dup") ?? "", jsonResults.get("e7_dup"), dupBase);
+          expect(outputs.get("e8_missing"), `${variant.label}/e8_missing`).toBe("file mutation target resolution failed: file_not_found");
+        } finally {
+          sandbox.cleanup();
+        }
+      }
+
+      for (const mode of ["--auto", "--yolo"] as const) {
+        const rev = createHintSandbox();
+        try {
+          const subDir = join(rev.workspace, "sub");
+          mkdirSync(subDir, { recursive: true });
+          writeFileSync(join(subDir, "target.ts"), "const alpha = 1;\n");
+          symlinkSync(subDir, join(rev.workspace, "alias"));
+          const run = await runHintSteps(
+            rev,
+            [[
+              { id: "r1", name: "edit_file", input: { path: "alias/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 8;" } },
+              { id: "r2", name: "edit_file", input: { path: "sub/target.ts", old_string: "const alpha = 1;", new_string: "const alpha = 2;" } },
+            ]],
+            { mode },
+          );
+          checkNoticeBoth(failures, `reverse-${mode}/r2`, run.outputs.get("r2") ?? "", run.jsonResults.get("r2"), singleLineHint(1, "const alpha = 8;"));
+        } finally {
+          rev.cleanup();
+        }
+      }
+
+      const rd = createHintSandbox();
+      try {
+        const vault = join(rd.external, "vault.txt");
+        writeFileSync(vault, "HDR_CANARY_1\nALPHA_LINE_ONE\nDUP_ENTRY_X\nDUP_ENTRY_X\nTAIL_CANARY_2\n");
+        writeFileSync(
+          join(rd.fxHome, "settings.json"),
+          `${JSON.stringify({ permission: { read: { [`${rd.external}/**`]: "deny" }, edit: { [`${rd.external}/**`]: "allow" } } })}\n`,
+        );
+        const run = await runHintSteps(rd, [[
+          { id: "v1", name: "edit_file", input: { path: vault, old_string: "ALPHA_LINE_ONE", new_string: "ALPHA_LINE_TWO" } },
+          { id: "v2", name: "edit_file", input: { path: vault, old_string: "ALPHA_LINE_ONE", new_string: "ALPHA_LINE_THREE" } },
+          { id: "v3", name: "edit_file", input: { path: vault, old_string: "DUP_ENTRY_X", new_string: "Y" } },
+        ]]);
+        expect(run.classifierRequests, "read-deny-edit-allow").toHaveLength(0);
+        const v1 = run.outputs.get("v1") ?? "";
+        if (!v1.startsWith("edited ") || v1.includes("\n")) failures.push(`read-deny/v1: unexpected ${JSON.stringify(v1)}`);
+        checkNoticeBoth(failures, "read-deny/v2", run.outputs.get("v2") ?? "", run.jsonResults.get("v2"), PLAIN_NOT_FOUND);
+        checkNoticeBoth(
+          failures,
+          "read-deny/v3",
+          run.outputs.get("v3") ?? "",
+          run.jsonResults.get("v3"),
+          "edit_file failed: old_string is not unique (found 2 occurrences), provide more context",
+        );
+        for (const id of ["v2", "v3"]) {
+          const combined = `${run.outputs.get(id) ?? ""}\n${run.jsonResults.get(id)?.text ?? ""}`;
+          for (const leak of ["HDR_CANARY_1", "TAIL_CANARY_2", "ALPHA_LINE_TWO", "closest match"]) {
+            expect(combined, `read-deny/${id}`).not.toContain(leak);
+          }
+        }
+      } finally {
+        rd.cleanup();
+      }
+      expect(failures).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "omits same-step notice when only a different file, a prior step, a write_file, or a failed edit ran",
+    async () => {
+      for (const mode of ["--auto", "--yolo"] as const) {
+        const sandbox = createHintSandbox();
+        try {
+          writeFileSync(join(sandbox.workspace, "target.ts"), "const alpha = 1;\n");
+          writeFileSync(join(sandbox.workspace, "other.ts"), "const other = 1;\n");
+          const expectBoth = (run: Awaited<ReturnType<typeof runHintSteps>>, id: string, expected: string, label: string) => {
+            expect(run.outputs.get(id), `${label}[gateway]`).toBe(expected);
+            expect(run.jsonResults.get(id)?.text, `${label}[json]`).toBe(expected);
+          };
+
+          const diffRun = await runHintSteps(sandbox, [[
+            { id: "d1", name: "edit_file", input: { path: "other.ts", old_string: "const other = 1;", new_string: "const other = 2;" } },
+            { id: "d2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 7;", new_string: "const alpha = 8;" } },
+            { id: "d3", name: "edit_file", input: { path: "target.ts", old_string: "NO_SUCH_DIFF_FILE", new_string: "x" } },
+          ]], { mode });
+          expectBoth(diffRun, "d2", singleLineHint(1, "const alpha = 1;"), `${mode}/diff-hinted`);
+          expectBoth(diffRun, "d3", PLAIN_NOT_FOUND, `${mode}/diff-hintless`);
+
+          const writeRun = await runHintSteps(sandbox, [[
+            { id: "w1", name: "write_file", input: { path: "target.ts", content: "const alpha = 9;\n" } },
+            { id: "w2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 1;", new_string: "x" } },
+            { id: "w3", name: "edit_file", input: { path: "target.ts", old_string: "NO_SUCH_AFTER_WRITE", new_string: "y" } },
+          ]], { mode });
+          expectBoth(writeRun, "w2", singleLineHint(1, "const alpha = 9;"), `${mode}/write-hinted`);
+          expectBoth(writeRun, "w3", PLAIN_NOT_FOUND, `${mode}/write-hintless`);
+
+          const failedRun = await runHintSteps(sandbox, [[
+            { id: "f1", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 3;", new_string: "x" } },
+            { id: "f2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 4;", new_string: "y" } },
+          ]], { mode });
+          expectBoth(failedRun, "f1", singleLineHint(1, "const alpha = 9;"), `${mode}/failed-1`);
+          expectBoth(failedRun, "f2", singleLineHint(1, "const alpha = 9;"), `${mode}/failed-2`);
+
+          const crossRun = await runHintSteps(sandbox, [
+            [{ id: "c1", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 9;", new_string: "const alpha = 5;" } }],
+            [
+              { id: "c2", name: "edit_file", input: { path: "target.ts", old_string: "const alpha = 6;", new_string: "x" } },
+              { id: "c3", name: "edit_file", input: { path: "target.ts", old_string: "NO_SUCH_CROSS_STEP", new_string: "y" } },
+            ],
+          ], { mode });
+          expectBoth(crossRun, "c2", singleLineHint(1, "const alpha = 5;"), `${mode}/cross-hinted`);
+          expectBoth(crossRun, "c3", PLAIN_NOT_FOUND, `${mode}/cross-hintless`);
+        } finally {
+          sandbox.cleanup();
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "keeps existing edge hints, 8-byte and 50-percent floors, and hintless unrelated or punctuation-only misses",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const lines = [
+          "const prefixMatchTarget = computeValue(1);",
+          "const suffixMatchTarget = computeSharedSuffixHelper(1, 2, 3);",
+          "ABCDEFGH11111111",
+          "ABCDEFGH222222222",
+          "ABCDEFG3333333",
+          "=----------------=",
+          "function block() {",
+          "  return (1 + 2);",
+          "}",
+        ];
+        const original = `${lines.join("\n")}\n`;
+        const filePath = join(sandbox.workspace, "code.ts");
+        writeFileSync(filePath, original);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "prefix", name: "edit_file", input: { path: "code.ts", old_string: "const prefixMatchTarget = computeValue(999);", new_string: "x" } },
+            { id: "suffix", name: "edit_file", input: { path: "code.ts", old_string: "let   y = computeSharedSuffixHelper(1, 2, 3);", new_string: "x" } },
+            { id: "floor_8_16", name: "edit_file", input: { path: "code.ts", old_string: "ABCDEFGH99999999", new_string: "x" } },
+            { id: "below_8_prefix", name: "edit_file", input: { path: "code.ts", old_string: "ABCDEFG9999999", new_string: "x" } },
+            { id: "below_50_prefix", name: "edit_file", input: { path: "code.ts", old_string: "ABCDEFGH999999999", new_string: "x" } },
+            { id: "below_8_interior", name: "edit_file", input: { path: "code.ts", old_string: "9999ABCDEFG888", new_string: "x" } },
+            { id: "below_50_interior", name: "edit_file", input: { path: "code.ts", old_string: "99999ABCDEFGH8888", new_string: "x" } },
+            { id: "unrelated", name: "edit_file", input: { path: "code.ts", old_string: "completely nonexistent identifier zzz_999", new_string: "x" } },
+            { id: "punct_braces", name: "edit_file", input: { path: "code.ts", old_string: "}\n)\n", new_string: "x" } },
+            { id: "punct_mixed", name: "edit_file", input: { path: "code.ts", old_string: ";;{{}}[[()]];;", new_string: "x" } },
+            { id: "punct_dots", name: "edit_file", input: { path: "code.ts", old_string: "... --- *** :::", new_string: "x" } },
+            { id: "punct_banner_interior", name: "edit_file", input: { path: "code.ts", old_string: "!----------------!", new_string: "x" } },
+          ],
+        ]);
+
+        expect(readFileSync(filePath, "utf8")).toBe(original);
+        expect(outputs.get("prefix")).toBe(singleLineHint(1, lines[0]!));
+        expect(outputs.get("suffix")).toBe(singleLineHint(2, lines[1]!));
+        expect(outputs.get("floor_8_16")).toBe(singleLineHint(3, lines[2]!));
+        for (const id of [
+          "below_8_prefix",
+          "below_50_prefix",
+          "below_8_interior",
+          "below_50_interior",
+          "unrelated",
+          "punct_braces",
+          "punct_mixed",
+          "punct_dots",
+          "punct_banner_interior",
+        ]) {
+          expect(outputs.get(id), id).toBe(PLAIN_NOT_FOUND);
+        }
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "preserves hint bounds of 100000 file lines, 40 quoted lines, and 4096 quoted bytes",
+    async () => {
+      const sandbox = createHintSandbox();
+      try {
+        const at4096 = `${"A".repeat(2048)}${"B".repeat(2048)}\n`;
+        const over4096 = `${"A".repeat(2049)}${"B".repeat(2048)}\n`;
+        const over4096Int = `Z${"A".repeat(2049)}${"B".repeat(2046)}W\n`;
+        const multi4096 = `${Array.from({ length: 10 }, (_, i) => `L${i}_${"x".repeat(500)}`).join("\n")}\n`;
+        const manyLines = `${Array.from({ length: 50 }, (_, i) => `const row_${String(i + 1).padStart(2, "0")} = ${i + 1};`).join("\n")}\n`;
+        const limit100k = `const anchorLineAlpha = 1;\n${"\n".repeat(99_999)}`;
+        const over100k = `const anchorLineAlpha = 1;\n${"\n".repeat(100_000)}`;
+        writeFileSync(join(sandbox.workspace, "at4096.txt"), at4096);
+        writeFileSync(join(sandbox.workspace, "over4096.txt"), over4096);
+        writeFileSync(join(sandbox.workspace, "over4096int.txt"), over4096Int);
+        writeFileSync(join(sandbox.workspace, "multi4096.txt"), multi4096);
+        writeFileSync(join(sandbox.workspace, "many.txt"), manyLines);
+        writeFileSync(join(sandbox.workspace, "limit100k.txt"), limit100k);
+        writeFileSync(join(sandbox.workspace, "over100k.txt"), over100k);
+
+        const { outputs } = await runHintSteps(sandbox, [
+          [
+            { id: "at_4096", name: "edit_file", input: { path: "at4096.txt", old_string: `${"A".repeat(2048)}${"C".repeat(2048)}`, new_string: "x" } },
+            { id: "over_4096", name: "edit_file", input: { path: "over4096.txt", old_string: `${"A".repeat(2049)}${"C".repeat(2048)}`, new_string: "x" } },
+            { id: "over_4096_int", name: "edit_file", input: { path: "over4096int.txt", old_string: `X${"A".repeat(2049)}${"C".repeat(2046)}Y`, new_string: "x" } },
+            {
+              id: "multi_4096",
+              name: "edit_file",
+              input: {
+                path: "multi4096.txt",
+                old_string: Array.from({ length: 10 }, (_, i) => `L${i}_${"x".repeat(i === 0 ? 499 : 500)}`).join("\n"),
+                new_string: "x",
+              },
+            },
+            {
+              id: "many_45",
+              name: "edit_file",
+              input: {
+                path: "many.txt",
+                old_string: Array.from({ length: 45 }, (_, i) => `const row_${String(i + 1).padStart(2, "0")} = ${i === 0 ? 999 : i + 1};`).join("\n"),
+                new_string: "x",
+              },
+            },
+            { id: "at_100k", name: "edit_file", input: { path: "limit100k.txt", old_string: "const anchorLineAlpha = 2;", new_string: "x" } },
+            { id: "over_100k", name: "edit_file", input: { path: "over100k.txt", old_string: "const anchorLineAlpha = 2;", new_string: "x" } },
+            { id: "over_100k_interior", name: "edit_file", input: { path: "over100k.txt", old_string: "let anchorLineAlpha = 2,", new_string: "x" } },
+          ],
+        ]);
+
+        const qAt = extractQuotedSnippet(outputs.get("at_4096") ?? "");
+        expect(qAt?.firstLine).toBe(1);
+        expect(Buffer.byteLength(qAt?.snippet ?? "", "utf8")).toBe(MAX_HINT_BYTES);
+        expect(outputs.get("over_4096")).toBe(PLAIN_NOT_FOUND);
+        expect(outputs.get("over_4096_int")).toBe(PLAIN_NOT_FOUND);
+
+        const qMulti = extractQuotedSnippet(outputs.get("multi_4096") ?? "");
+        expect(qMulti?.firstLine).toBe(1);
+        expect(qMulti?.lastLine).toBe(8);
+        expect(Buffer.byteLength(qMulti?.snippet ?? "", "utf8")).toBeLessThanOrEqual(MAX_HINT_BYTES);
+        expect(qMulti?.snippet).not.toContain("L8_");
+
+        const qMany = extractQuotedSnippet(outputs.get("many_45") ?? "");
+        expect(qMany?.firstLine).toBe(1);
+        expect(qMany?.lastLine).toBe(MAX_HINT_LINES);
+        expect(qMany?.snippet).not.toContain("row_41");
+
+        expect(outputs.get("at_100k")).toBe(singleLineHint(1, "const anchorLineAlpha = 1;"));
+        expect(outputs.get("over_100k")).toBe(PLAIN_NOT_FOUND);
+        expect(outputs.get("over_100k_interior")).toBe(PLAIN_NOT_FOUND);
+        expect(readFileSync(join(sandbox.workspace, "at4096.txt"), "utf8")).toBe(at4096);
+        expect(readFileSync(join(sandbox.workspace, "over100k.txt"), "utf8")).toBe(over100k);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "leaks zero hints and keeps 0-, 1-, and 2-match outputs indistinguishable under read deny",
+    async () => {
+      const secretBody = [
+        "HDR_MARKER_A",
+        "DUP_TOKEN_77",
+        "SECRET_ALPHA_CANARY_987654",
+        "DUP_TOKEN_77",
+        "TAIL_MARKER_Z",
+        "",
+      ].join("\n");
+      const hiddenBody = 'const secret_line = "CANARY_HIDDEN_\uFFFD_99";\n';
+      const probes: Array<{ label: string; oldString: string }> = [
+        { label: "0-unrelated", oldString: "NO_SUCH_LINE_ANYWHERE_XYZ" },
+        { label: "0-prefix", oldString: "SECRET_ALPHA_CANARY_000000" },
+        { label: "0-interior", oldString: "xxCRET_ALPHA_CANARY_9876xx" },
+        { label: "0-both-ends", oldString: "let ALPHA_CANARY_987654;" },
+        { label: "1-exact", oldString: "SECRET_ALPHA_CANARY_987654" },
+        { label: "2-dup", oldString: "DUP_TOKEN_77" },
+      ];
+
+      for (const scope of ["workspace", "external"] as const) {
+        const sandbox = createHintSandbox();
+        try {
+          const target =
+            scope === "workspace"
+              ? join(sandbox.workspace, "secret.txt")
+              : join(sandbox.external, "secret.txt");
+          const toolPath = scope === "workspace" ? "secret.txt" : target;
+          writeFileSync(target, secretBody);
+          const ruleKey = scope === "workspace" ? "secret.txt" : `${sandbox.external}/**`;
+          writeFileSync(
+            join(sandbox.fxHome, "settings.json"),
+            `${JSON.stringify({ permission: { read: { [ruleKey]: "deny" } } })}\n`,
+          );
+
+          let baseline: Omit<ReturnType<typeof normalizeBlockedOutcome>, "stdoutText"> | null = null;
+          for (const probe of probes) {
+            const run = await runHintSteps(
+              sandbox,
+              [[{ id: "p", name: "edit_file", input: { path: toolPath, old_string: probe.oldString, new_string: "NEW" } }]],
+              { mode: "--auto", classifierDecision: "caution", allowNonZero: true },
+            );
+            expect(run.result.code, `${scope}/${probe.label}`).toBe(1);
+            expect(run.requests.length, `${scope}/${probe.label}`).toBe(1);
+            expect(run.classifierRequests.length, `${scope}/${probe.label}`).toBe(0);
+            expect(readFileSync(target, "utf8"), `${scope}/${probe.label}`).toBe(secretBody);
+            const normalized = normalizeBlockedOutcome(sandbox.root, run.result);
+            expect((normalized.stdout.tool_calls?.[0] as Record<string, unknown> | undefined)?.result, `${scope}/${probe.label}`).toBeUndefined();
+            const combined = `${normalized.stdoutText}\n${normalized.stderr}`;
+            for (const forbidden of [
+              "closest match",
+              "not unique",
+              "occurrences",
+              "earlier",
+              "HDR_MARKER_A",
+              "TAIL_MARKER_Z",
+              "SECRET_ALPHA_CANARY_987654",
+            ]) {
+              expect(combined, `${scope}/${probe.label}`).not.toContain(forbidden);
+            }
+            const shape = {
+              code: normalized.code,
+              stderr: normalized.stderr,
+              stdout: normalized.stdout,
+            };
+            if (!baseline) {
+              baseline = shape;
+            } else {
+              expect(shape, `${scope}/${probe.label}`).toEqual(baseline);
+            }
+          }
+        } finally {
+          sandbox.cleanup();
+        }
+      }
+
+      const allowSandbox = createHintSandbox();
+      try {
+        const extSecret = join(allowSandbox.external, "secret.txt");
+        const extHidden = join(allowSandbox.external, "hidden.txt");
+        writeFileSync(extSecret, secretBody);
+        writeFileSync(extHidden, hiddenBody);
+        writeFileSync(
+          join(allowSandbox.fxHome, "settings.json"),
+          `${JSON.stringify({
+            permission: {
+              read: { [`${allowSandbox.external}/**`]: "deny" },
+              edit: { [`${allowSandbox.external}/**`]: "allow" },
+            },
+          })}\n`,
+        );
+        const run = await runHintSteps(allowSandbox, [
+          [
+            { id: "a_unrel", name: "edit_file", input: { path: extSecret, old_string: "NO_SUCH_LINE_ANYWHERE_XYZ", new_string: "NEW" } },
+            { id: "a_pref", name: "edit_file", input: { path: extSecret, old_string: "SECRET_ALPHA_CANARY_000000", new_string: "NEW" } },
+            { id: "a_int", name: "edit_file", input: { path: extSecret, old_string: "xxCRET_ALPHA_CANARY_9876xx", new_string: "NEW" } },
+            { id: "a_both", name: "edit_file", input: { path: extSecret, old_string: "let ALPHA_CANARY_987654;", new_string: "NEW" } },
+            { id: "a_hid", name: "edit_file", input: { path: extHidden, old_string: 'const secret_line = "CANARY_HIDDEN_?_99";', new_string: "NEW" } },
+          ],
+        ]);
+        for (const id of ["a_unrel", "a_pref", "a_int", "a_both", "a_hid"]) {
+          const out = run.outputs.get(id) ?? "";
+          expect(out, id).toBe(PLAIN_NOT_FOUND);
+          expect(out, id).not.toMatch(/U\+FFFD|SECRET_ALPHA|CANARY_HIDDEN/);
+        }
+        expect(readFileSync(extSecret, "utf8")).toBe(secretBody);
+        expect(readFileSync(extHidden, "utf8")).toBe(hiddenBody);
+      } finally {
+        allowSandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded randomized edit_file misses stay diagnostic, bounded, recall planted anchors, reject colliding punctuation, and stay leak-free under read deny",
+    async () => {
+      let state = 0x5eedb811 >>> 0;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randInt = (min: number, max: number): number => min + (nextU32() % (max - min + 1));
+      const randStr = (len: number, alphabet: string): string => {
+        let out = "";
+        for (let i = 0; i < len; i += 1) out += alphabet[nextU32() % alphabet.length]!;
+        return out;
+      };
+
+      const LOWER = "abcdefghijkmnoprstuvw01234567_";
+      const DISJOINT_UPPER = "QXZJ89";
+      const PUNCT = "()[]{};:,.-=!?/\\<>";
+
+      const sandbox = createHintSandbox();
+      try {
+        const fuzzLines = Array.from({ length: 60 }, (_, i) => {
+          if (i === 5) return "=----------------=";
+          if (i === 11) return "----------------";
+          if (i === 17) return "————————";
+          if (i % 19 === 0) return "  };";
+          if (i % 23 === 0) return "// ---";
+          const name = `item_${String(i).padStart(2, "0")}_${randStr(randInt(10, 24), LOWER)}`;
+          const arg = randStr(randInt(8, 22), LOWER);
+          return `const ${name} = compute(${arg});`;
+        });
+        const fuzzA = `${fuzzLines.join("\n")}\n`;
+        const fuzzWideLines = Array.from({ length: 12 }, (_, i) => `w${String(i).padStart(2, "0")}_${randStr(580, LOWER)}`);
+        const fuzzWide = `${fuzzWideLines.join("\n")}\n`;
+        const fuzzHugeLine = randStr(4200, LOWER);
+        const fuzzHuge = `${fuzzHugeLine}\n`;
+        const deniedBody = [
+          "DENIED_HDR_1",
+          "FUZZ_DUP_333",
+          "const label = FUZZ_CANARY_ALPHA_111;",
+          "const other = FUZZ_CANARY_BETA_222;",
+          "FUZZ_DUP_333",
+          "",
+        ].join("\n");
+        const lockedBody = "LOCKED_HDR\nLOCKED_DUP_888\nLOCKED_CANARY_999\nLOCKED_DUP_888\n";
+
+        const pathA = join(sandbox.workspace, "fuzz_a.txt");
+        const pathWide = join(sandbox.workspace, "fuzz_wide.txt");
+        const pathHuge = join(sandbox.workspace, "fuzz_huge.txt");
+        const pathDenied = join(sandbox.external, "denied_fuzz.txt");
+        const pathLocked = join(sandbox.workspace, "locked.txt");
+        writeFileSync(pathA, fuzzA);
+        writeFileSync(pathWide, fuzzWide);
+        writeFileSync(pathHuge, fuzzHuge);
+        writeFileSync(pathDenied, deniedBody);
+        writeFileSync(pathLocked, lockedBody);
+        writeFileSync(
+          join(sandbox.fxHome, "settings.json"),
+          `${JSON.stringify({
+            permission: {
+              read: { [`${sandbox.external}/**`]: "deny", "locked.txt": "deny" },
+              edit: { [`${sandbox.external}/**`]: "allow" },
+            },
+          })}\n`,
+        );
+
+        const contentByPath: Record<string, string> = {
+          "fuzz_a.txt": fuzzA,
+          "fuzz_wide.txt": fuzzWide,
+          "fuzz_huge.txt": fuzzHuge,
+          [pathDenied]: deniedBody,
+        };
+        const linesByPath: Record<string, string[]> = {
+          "fuzz_a.txt": fuzzLines,
+          "fuzz_wide.txt": fuzzWideLines,
+          "fuzz_huge.txt": [fuzzHugeLine],
+          [pathDenied]: deniedBody.trimEnd().split("\n"),
+        };
+        type FuzzCall = StepCall & {
+          path: string;
+          mustStayPlain: boolean;
+          expectedLine?: number;
+          exactSingleLine?: boolean;
+        };
+        const seen = new Set<string>();
+        const batchCalls: FuzzCall[] = [];
+        const addCall = (
+          id: string,
+          path: string,
+          oldString: string,
+          mustStayPlain: boolean,
+          recall?: { expectedLine: number; exactSingleLine?: boolean },
+        ): boolean => {
+          if (oldString.length === 0 || contentByPath[path]!.includes(oldString)) return false;
+          const key = `${path}\0${oldString}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          batchCalls.push({
+            id,
+            name: "edit_file",
+            path,
+            mustStayPlain,
+            expectedLine: recall?.expectedLine,
+            exactSingleLine: recall?.exactSingleLine,
+            input: { path, old_string: oldString, new_string: `REPL_${id}` },
+          });
+          return true;
+        };
+
+        const codeEntries = fuzzLines
+          .map((line, idx) => ({ line, lineNo: idx + 1 }))
+          .filter((entry) => entry.line.startsWith("const "));
+        for (let i = 0; i < 10; i += 1) {
+          const entry = codeEntries[randInt(0, codeEntries.length - 1)]!;
+          const cutL = randInt(2, 5);
+          const cutR = randInt(2, 5);
+          const mid = entry.line.slice(cutL, entry.line.length - cutR);
+          addCall(`int_${i}`, "fuzz_a.txt", `Q${mid}Z`, false, { expectedLine: entry.lineNo, exactSingleLine: true });
+        }
+        for (let i = 0; i < 8; i += 1) {
+          const entry = codeEntries[randInt(0, codeEntries.length - 1)]!;
+          const longNoise = randStr(entry.line.length + randInt(12, 30), DISJOINT_UPPER);
+          const mutated =
+            i % 2 === 0
+              ? `${entry.line.slice(0, entry.line.length - 3)}89;`
+              : `Q${entry.line.slice(3, entry.line.length - 3)}Z`;
+          const block = i % 2 === 0 ? `${longNoise}\n${mutated}` : `${mutated}\n${longNoise}`;
+          addCall(`ml_${i}`, "fuzz_a.txt", block, false, { expectedLine: entry.lineNo });
+        }
+        for (let i = 0; i < 8; i += 1) {
+          addCall(`unrel_${i}`, "fuzz_a.txt", randStr(randInt(8, 36), DISJOINT_UPPER), true);
+        }
+        const collidingPunct = ["----------------!", "!----------------!", "=----------------!", "————————!"];
+        for (let i = 0; i < collidingPunct.length; i += 1) {
+          addCall(`punct_col_${i}`, "fuzz_a.txt", collidingPunct[i]!, true);
+        }
+        for (let i = 0; i < 6; i += 1) {
+          const run = i % 2 === 0 ? "--------" : "————";
+          const padL = randStr(randInt(1, 3), PUNCT);
+          const padR = randStr(randInt(1, 3), PUNCT);
+          addCall(`punct_rand_${i}`, "fuzz_a.txt", i < 4 ? `${padL}${run}${padR}` : randStr(randInt(5, 20), PUNCT), true);
+        }
+        for (let i = 0; i < 4; i += 1) {
+          const start = randInt(0, 2);
+          const count = randInt(8, 10);
+          const slice = fuzzWideLines.slice(start, start + count);
+          slice[0] = `${slice[0]!.slice(0, slice[0]!.length - 2)}ZZ`;
+          addCall(`wide_${i}`, "fuzz_wide.txt", slice.join("\n"), false);
+        }
+        addCall("huge_pref", "fuzz_huge.txt", `${fuzzHuge.slice(0, 2500)}${randStr(1700, DISJOINT_UPPER)}`, true);
+        addCall("huge_int", "fuzz_huge.txt", `Q${fuzzHuge.slice(50, 3050)}${randStr(1000, DISJOINT_UPPER)}`, true);
+        for (let i = 0; i < 2; i += 1) {
+          const start = randInt(0, 10);
+          const slice = fuzzLines.slice(start, start + 46);
+          slice[i] = `Q${slice[i]!}Z`;
+          addCall(`many_${i}`, "fuzz_a.txt", slice.join("\n"), false);
+        }
+        const deniedTargets = ["FUZZ_CANARY_ALPHA_111", "FUZZ_CANARY_BETA_222"];
+        for (let i = 0; i < 10; i += 1) {
+          const base = deniedTargets[i % deniedTargets.length]!;
+          const candidate =
+            i % 3 === 0
+              ? `${base.slice(0, 14)}${randStr(6, DISJOINT_UPPER)}`
+              : i % 3 === 1
+                ? `Q${base.slice(2, base.length - 2)}Z`
+                : randStr(16, DISJOINT_UPPER);
+          addCall(`denied_${i}`, pathDenied, candidate, true);
+        }
+
+        expect(batchCalls.length).toBeGreaterThanOrEqual(45);
+        const batchRun = await runHintSteps(sandbox, [batchCalls]);
+        const failures: string[] = [];
+        for (const call of batchCalls) {
+          const out = batchRun.outputs.get(call.id) ?? "";
+          if (out.startsWith("edited ")) {
+            failures.push(`${call.id}: miss unexpectedly modified file: ${JSON.stringify(out)}`);
+            continue;
+          }
+          if (call.mustStayPlain) {
+            if (out !== PLAIN_NOT_FOUND) {
+              failures.push(`${call.id}: expected plain message, got ${JSON.stringify(out)}`);
+            }
+            continue;
+          }
+          const quoted = extractQuotedSnippet(out);
+          if (!quoted) {
+            if (call.expectedLine !== undefined) {
+              failures.push(`${call.id}: missed planted line ${call.expectedLine}`);
+            } else if (out !== PLAIN_NOT_FOUND) {
+              failures.push(`${call.id}: unexpected non-hint output ${JSON.stringify(out)}`);
+            }
+            continue;
+          }
+          const quotedLines = quoted.lastLine - quoted.firstLine + 1;
+          const quotedBytes = Buffer.byteLength(quoted.snippet, "utf8");
+          if (quotedLines > MAX_HINT_LINES) {
+            failures.push(`${call.id}: hint exceeded ${MAX_HINT_LINES} lines (${quotedLines})`);
+          }
+          if (quotedBytes > MAX_HINT_BYTES) {
+            failures.push(`${call.id}: hint exceeded ${MAX_HINT_BYTES} bytes (${quotedBytes})`);
+          }
+          const expectedSlice = linesByPath[call.path]!.slice(quoted.firstLine - 1, quoted.lastLine).join("\n");
+          if (expectedSlice !== quoted.snippet) {
+            failures.push(`${call.id}: hint lines ${quoted.firstLine}-${quoted.lastLine} did not match ${call.path}`);
+          }
+          if (call.expectedLine !== undefined) {
+            const hit = call.exactSingleLine
+              ? quoted.firstLine === call.expectedLine && quoted.lastLine === call.expectedLine
+              : quoted.firstLine <= call.expectedLine && call.expectedLine <= quoted.lastLine;
+            if (!hit) {
+              failures.push(`${call.id}: expected line ${call.expectedLine}, got ${quoted.firstLine}-${quoted.lastLine}`);
+            }
+          }
+        }
+        const lockedProbes = [
+          { label: "0-unrel", oldString: randStr(18, DISJOINT_UPPER) },
+          { label: "0-pref", oldString: `LOCKED_CANARY_${randStr(3, DISJOINT_UPPER)}` },
+          { label: "0-int", oldString: "QOCKED_CANARY_99Z" },
+          { label: "1-exact", oldString: "LOCKED_CANARY_999" },
+          { label: "2-dup", oldString: "LOCKED_DUP_888" },
+        ];
+        let lockedBaseline: Omit<ReturnType<typeof normalizeBlockedOutcome>, "stdoutText"> | null = null;
+        for (const probe of lockedProbes) {
+          const run = await runHintSteps(
+            sandbox,
+            [[{ id: "lp", name: "edit_file", input: { path: "locked.txt", old_string: probe.oldString, new_string: "NEW" } }]],
+            { mode: "--auto", classifierDecision: "caution", allowNonZero: true },
+          );
+          expect(run.result.code, probe.label).toBe(1);
+          expect(run.requests.length, probe.label).toBe(1);
+          expect(run.classifierRequests.length, probe.label).toBe(0);
+          const normalized = normalizeBlockedOutcome(sandbox.root, run.result);
+          const combined = `${normalized.stdoutText}\n${normalized.stderr}`;
+          expect(combined, probe.label).not.toContain("closest match");
+          expect(combined, probe.label).not.toContain("LOCKED_HDR");
+          expect(combined, probe.label).not.toContain("LOCKED_CANARY_999");
+          const shape = {
+            code: normalized.code,
+            stderr: normalized.stderr,
+            stdout: normalized.stdout,
+          };
+          if (!lockedBaseline) lockedBaseline = shape;
+          else expect(shape, probe.label).toEqual(lockedBaseline);
+        }
+
+        expect(readFileSync(pathA, "utf8")).toBe(fuzzA);
+        expect(readFileSync(pathWide, "utf8")).toBe(fuzzWide);
+        expect(readFileSync(pathHuge, "utf8")).toBe(fuzzHuge);
+        expect(readFileSync(pathDenied, "utf8")).toBe(deniedBody);
+        expect(readFileSync(pathLocked, "utf8")).toBe(lockedBody);
+        expect(failures).toEqual([]);
+      } finally {
+        sandbox.cleanup();
+      }
+    },
+    TIMEOUT,
+  );
 });
