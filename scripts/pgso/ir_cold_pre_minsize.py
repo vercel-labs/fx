@@ -571,6 +571,33 @@ def find_newly_exposed_excluded_callees(
     return sorted(exposed)
 
 
+def select_force_cold_reclaim_targets(
+    affected: Iterable[str],
+    *,
+    prep_callees: Mapping[str, Iterable[str]],
+    prep_insns: Mapping[str, int],
+    cold_mark: set[str],
+    force_cold_warned: set[str],
+    callee_hops: int,
+) -> tuple[set[str], set[str]]:
+    """Return `(reclaimed_callees, covered_affected)` for `affected` hot-diff
+    functions whose direct/near callees were locked in `force_cold_warned`.
+    Promotes only callees actually needed by `affected` so hot-diff recovery
+    does not crawl upward into unrelated cold callers."""
+    locked_cold = cold_mark & force_cold_warned
+    if not locked_cold:
+        return set(), set()
+    reclaimed: set[str] = set()
+    covered: set[str] = set()
+    for fn in affected:
+        cone = expand_hash_warning_cone(fn, prep_callees, prep_insns, hops=callee_hops) - {fn}
+        hits = cone & locked_cold
+        if hits:
+            reclaimed |= hits
+            covered.add(fn)
+    return reclaimed, covered
+
+
 def select_hot_diff_unmark_targets(
     missing_hot: Iterable[str],
     extra_hot: Iterable[str],

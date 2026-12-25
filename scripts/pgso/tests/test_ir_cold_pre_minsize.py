@@ -5344,6 +5344,62 @@ elif cmd == "inspect":
         with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
             check_profile_use_stderr(adversarial)
 
+    def test_select_force_cold_reclaim_targets_reclaims_locked_callees_and_promotes_monotonically(
+        self,
+    ) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        callees = {
+            "cold_caller": ["hot_secret_scan"],
+            "hot_secret_scan": ["locked_match_1", "mid_helper"],
+            "mid_helper": ["locked_match_2"],
+            "locked_match_1": ["tiny_leaf"],
+            "locked_match_2": [],
+            "tiny_leaf": [],
+            "unrelated_locked": [],
+        }
+        insns = {k: 100 for k in callees}
+        cold_mark = {"cold_caller", "locked_match_1", "locked_match_2", "tiny_leaf", "unrelated_locked"}
+        force_cold = {"locked_match_1", "locked_match_2", "unrelated_locked"}
+        hot_cone: set[str] = set()
+
+        reclaimed, covered = mod.select_force_cold_reclaim_targets(
+            ["hot_secret_scan"],
+            prep_callees=callees,
+            prep_insns=insns,
+            cold_mark=cold_mark,
+            force_cold_warned=force_cold,
+            callee_hops=3,
+        )
+        self.assertEqual(reclaimed, {"locked_match_1", "locked_match_2"})
+        self.assertEqual(covered, {"hot_secret_scan"})
+        self.assertNotIn("cold_caller", reclaimed)
+        self.assertNotIn("unrelated_locked", reclaimed)
+
+        # Promote reclaimed callees monotonically out of force_cold into hot_cone_pinned.
+        force_cold -= reclaimed
+        hot_cone |= reclaimed
+        cold_mark -= reclaimed
+
+        # If a reclaimed callee warns on the next round, it expands to its own callee
+        # instead of snapping back into force_cold_warned.
+        mod.apply_warning_round_update(
+            {"locked_match_1"},
+            attempt=6,
+            cold_mark=cold_mark,
+            pinned_unmarked=set(),
+            force_cold_warned=force_cold,
+            hot_or_startup={"hot_secret_scan"},
+            k_roots={"hot_secret_scan"},
+            prep_callees=callees,
+            prep_insns=insns,
+            hot_cone_pinned=hot_cone,
+            soft_pinned=set(),
+        )
+        self.assertNotIn("locked_match_1", force_cold)
+        self.assertNotIn("locked_match_1", cold_mark)
+        self.assertNotIn("tiny_leaf", cold_mark)
+
 
 if __name__ == "__main__":
     unittest.main()

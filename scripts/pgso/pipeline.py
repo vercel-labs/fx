@@ -35,6 +35,7 @@ from scripts.pgso.ir_cold_pre_minsize import (
     profile_hot_function_names,
     profiled_function_names,
     require_zero_hash_warnings,
+    select_force_cold_reclaim_targets,
     select_hot_diff_unmark_targets,
 )
 from scripts.pgso.model import (
@@ -2999,17 +3000,36 @@ def _converge_cold_pre_minsize(
             missing_hot = sorted(raw_missing - allowed_missing)
             extra_hot = sorted(raw_extra - allowed_extra)
             if (missing_hot or extra_hot) and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
-                unmark_targets = select_hot_diff_unmark_targets(
-                    missing_hot,
-                    extra_hot,
+                cand_callers_of = invert_call_graph(cand_info["callees"])
+                protected_hot = ctx.k_roots | ctx.profiled_names
+                hot_called_extra = [
+                    fn
+                    for fn in extra_hot
+                    if fn in protected_hot or (cand_callers_of.get(fn, set()) & hot_or_startup)
+                ]
+                callee_hops = min(attempt + 1, 4)
+                reclaimed, covered_affected = select_force_cold_reclaim_targets(
+                    (*hot_called_extra, *missing_hot),
+                    prep_callees=ctx.prep_callees,
+                    prep_insns=ctx.prep_insns,
+                    cold_mark=cold_mark,
+                    force_cold_warned=force_cold_warned,
+                    callee_hops=callee_hops,
+                )
+                if reclaimed:
+                    force_cold_warned -= reclaimed
+                    hot_cone_pinned |= reclaimed
+                unmark_targets = reclaimed | select_hot_diff_unmark_targets(
+                    [fn for fn in missing_hot if fn not in covered_affected],
+                    [fn for fn in extra_hot if fn not in covered_affected],
                     hot_or_startup=hot_or_startup,
-                    protected=ctx.k_roots | ctx.profiled_names,
-                    cand_callers_of=invert_call_graph(cand_info["callees"]),
+                    protected=protected_hot,
+                    cand_callers_of=cand_callers_of,
                     prep_callers_of=ctx.prep_callers_of,
                     prep_callees=ctx.prep_callees,
                     prep_insns=ctx.prep_insns,
                     unmarkable_cold=cold_mark - force_cold_warned,
-                    callee_hops=min(attempt + 1, 4),
+                    callee_hops=callee_hops,
                 )
                 if unmark_targets:
                     previous_cold_mark = frozenset(cold_mark)
