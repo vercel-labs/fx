@@ -948,6 +948,9 @@ pub const WorkerEvent = union(enum) {
     model_call: *const types.ModelCallRecord,
     route_recovery_status: *const types.RouteRecoveryStatus,
     clear_route_recovery_status,
+    /// Terminal HTTP failure for a hosted subagent turn without a slot `turn`
+    /// pointer (user- or child-initiated), delivered FIFO before `turn_finished`.
+    child_failure: *const types.ModelFailureDiagnostic,
     /// The gateway provider that served a request in this turn (display-only,
     /// last value wins). Owned by the event; the consumer frees it.
     provider_resolved: []u8,
@@ -8740,6 +8743,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
         .route_recovery_status => |status| .{ .route_recovery_status = try boxOrFree(alloc, status.*, freeNothing(types.RouteRecoveryStatus)) },
         .clear_route_recovery_status => .clear_route_recovery_status,
+        .child_failure => |diagnostic| .{ .child_failure = try boxOrFree(alloc, diagnostic.*, freeNothing(types.ModelFailureDiagnostic)) },
         .provider_resolved => |slug| .{ .provider_resolved = try alloc.dupe(u8, slug) },
         .api_status_text => |text| .{ .api_status_text = try alloc.dupe(u8, text) },
         .credential_refreshed => |credential| .{
@@ -8815,6 +8819,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .model_call => |record| freeBox(alloc, record, types.freeModelCallRecordStrings),
         .route_recovery_status => |status| alloc.destroy(status),
         .clear_route_recovery_status => {},
+        .child_failure => |diagnostic| alloc.destroy(diagnostic),
         .provider_resolved => |slug| alloc.free(slug),
         .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
@@ -13559,6 +13564,9 @@ test "clear queued prompts preserves events and discard frees event payloads" {
     } }));
     freeWorkerEvent(alloc, .{ .route_recovery_status = try box(alloc, types.RouteRecoveryStatus{ .kind = .waiting, .attempt = 1 }) });
     freeWorkerEvent(alloc, .clear_route_recovery_status);
+    const child_fail = try dupeWorkerEvent(alloc, .{ .child_failure = &types.ModelFailureDiagnostic.init("HTTP 401") });
+    try std.testing.expectEqualStrings("HTTP 401", child_fail.child_failure.view());
+    freeWorkerEvent(alloc, child_fail);
     freeWorkerEvent(alloc, .{ .command_output = .{ .stream = .stdout, .text = try alloc.dupe(u8, "out") } });
     freeWorkerEvent(alloc, .{ .command_output_complete = null });
     freeWorkerEvent(alloc, .{ .command_output_complete = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "1") } });

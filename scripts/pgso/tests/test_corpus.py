@@ -138,6 +138,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-resume.test.ts",
     "tui-resume-open.test.ts",
     "tui-resume-history-fill.test.ts",
+    "tui-shell-history.test.ts",
     "tui-program-resume.test.ts",
     "tui-rex-resume-rule.test.ts",
     "tui-rex-session-rename.test.ts",
@@ -164,7 +165,8 @@ PR_CI_ONLY_E2E_TESTS = (
     "imitated-turn-providers.test.ts",
     "tui-imitated-turn.test.ts",
     "gateway-replay.test.ts",
-    "tui-shell-history.test.ts",
+    "subagent-failure-diagnostics.test.ts",
+    "tui-subagent-failure-diagnostics.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
