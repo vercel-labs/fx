@@ -5295,6 +5295,246 @@ class CompressColdRodataTests(LlvmCase):
                 self.assertIsNotNone(sibling_match, cleaned)
                 self.assertIn("pgso.ensure_cold_rodata", sibling_match.group(1))
 
+    def test_traces_sigaction_handlers_after_cold_memops_and_memmove(self) -> None:
+        s_sig_memcpy, _ = self._compressible_str("s_sig_memcpy", "sigaction_152b_after_cold_memops")
+        s_sig_memmove, _ = self._compressible_str("s_sig_memmove", "sigaction_152b_memmove_handler")
+        s_sig_helper, _ = self._compressible_str("s_sig_helper", "sigaction_32b_fixed_helper_handler")
+        s_normal_cold, _ = self._compressible_str("s_normal_cold", "normal_cold_after_sigaction_copies")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_sig_memcpy
+            + s_sig_memmove
+            + s_sig_helper
+            + s_normal_cold
+            + "@const_act_152 = internal constant { ptr, i64, [17 x i64] } { ptr @my_sig_handler, i64 0, [17 x i64] zeroinitializer }, align 8\n"
+            + "@const_act_mm = internal constant { ptr, i64, [17 x i64] } { ptr @my_memmove_handler, i64 0, [17 x i64] zeroinitializer }, align 8\n"
+            + "@const_act_32 = internal constant { ptr, i64, [2 x i64] } { ptr @my_helper_handler, i64 0, [2 x i64] zeroinitializer }, align 8\n"
+            + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n"
+            + "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
+            + "declare i32 @sigaction(i32, ptr, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @my_sig_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_sig_memcpy)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @my_memmove_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_sig_memmove)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @my_helper_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_sig_helper)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_sigactions() minsize {\n"
+            + "  %act1 = alloca [152 x i8], align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %act1, ptr align 8 @const_act_152, i64 152, i1 false)\n"
+            + "  %r1 = call i32 @sigaction(i32 15, ptr %act1, ptr null)\n"
+            + "  %act2 = alloca [152 x i8], align 8\n"
+            + "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %act2, ptr align 8 @const_act_mm, i64 152, i1 false)\n"
+            + "  %r2 = call i32 @sigaction(i32 2, ptr %act2, ptr null)\n"
+            + "  %act3 = alloca [32 x i8], align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %act3, ptr align 8 @const_act_32, i64 32, i1 false)\n"
+            + "  %r3 = call i32 @sigaction(i32 3, ptr %act3, ptr null)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @normal_cold_fn() minsize {\n"
+            + "  call void @sink(ptr @s_normal_cold)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @install_sigactions()\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("sigaction_memops_and_memmove", ir)
+
+        # Before cold-memops, llvm.memmove.* must also be traced alongside llvm.memcpy.*.
+        with self.subTest(phase="before_cold_memops"):
+            raw_res, raw_out = self.run_pass("compress-cold-rodata", source)
+            self.assertEqual(0, raw_res.returncode, raw_res.stderr)
+            raw_summary = json.loads(raw_res.stdout)
+            self.assertEqual(3, raw_summary["excluded_auto_signal"], raw_summary)
+            self.assertEqual(1, raw_summary["items"], raw_summary)
+            raw_cleaned = self.cleaned_ir(raw_out)
+            for handler_name in ("@my_sig_handler", "@my_memmove_handler", "@my_helper_handler"):
+                body = raw_cleaned.split(f"define internal void {handler_name}(", 1)[1].split("\n}\n", 1)[0]
+                self.assertNotIn("pgso.ensure_cold_rodata", body, handler_name)
+
+        # After cold-memops (--fixed-helpers --min-helper-uses 1):
+        # 152-byte memcpy -> @memcpy nobuiltin, 152-byte memmove -> @memmove nobuiltin,
+        # 32-byte memcpy -> @__pgso_cold_memcpy_32.
+        with self.subTest(phase="after_cold_memops"):
+            memops_res, memops_bc = self.run_pass(
+                "cold-memops",
+                source,
+                extra_args=("--fixed-helpers", "--min-helper-uses", "1"),
+            )
+            self.assertEqual(0, memops_res.returncode, memops_res.stderr)
+            memops_ir = self.cleaned_ir(memops_bc)
+            self.assertIn("call ptr @memcpy(ptr %act1, ptr @const_act_152, i64 152)", memops_ir)
+            self.assertIn("call ptr @memmove(ptr %act2, ptr @const_act_mm, i64 152)", memops_ir)
+            self.assertIn("call preserve_allcc void @__pgso_cold_memcpy_32(ptr %act3, ptr @const_act_32)", memops_ir)
+
+            after_res, after_out = self.run_pass("compress-cold-rodata", memops_bc)
+            self.assertEqual(0, after_res.returncode, after_res.stderr)
+            after_summary = json.loads(after_res.stdout)
+            self.assertEqual(3, after_summary["excluded_auto_signal"], after_summary)
+            self.assertEqual(1, after_summary["items"], after_summary)
+            after_cleaned = self.cleaned_ir(after_out)
+            for kept in ("@s_sig_memcpy =", "@s_sig_memmove =", "@s_sig_helper ="):
+                self.assertIn(kept, after_cleaned)
+            self.assertNotIn("@s_normal_cold =", after_cleaned)
+            for handler_name in ("@my_sig_handler", "@my_memmove_handler", "@my_helper_handler"):
+                body = after_cleaned.split(f"define internal void {handler_name}(", 1)[1].split("\n}\n", 1)[0]
+                self.assertNotIn("pgso.ensure_cold_rodata", body, handler_name)
+
+    def test_traces_plain_and_atomic_store_to_writable_global_handlers(self) -> None:
+        s_plain, _ = self._compressible_str("s_plain", "writable_global_plain_store_handler")
+        s_atomic, _ = self._compressible_str("s_atomic", "writable_global_atomic_store_handler")
+        s_field, _ = self._compressible_str("s_field", "writable_global_gep_store_handler")
+        s_gmemcpy, _ = self._compressible_str("s_gmemcpy", "writable_global_memcpy_sigaction_handler")
+        s_sibling, _ = self._compressible_str("s_sibling", "writable_global_unrelated_sibling_cb")
+        s_cold, _ = self._compressible_str("s_cold", "normal_cold_after_writable_global_stores")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_plain
+            + s_atomic
+            + s_field
+            + s_gmemcpy
+            + s_sibling
+            + s_cold
+            + "@slot_plain = internal global ptr null, align 8\n"
+            + "@slot_atomic = internal global ptr null, align 8\n"
+            + "@merged_plain = internal global { i64, ptr, ptr } zeroinitializer, align 8\n"
+            + "@global_act = internal global { ptr, i64, [17 x i64] } zeroinitializer, align 8\n"
+            + "@const_global_act = internal constant { ptr, i64, [17 x i64] } { ptr @sig_global_memcpy, i64 0, [17 x i64] zeroinitializer }, align 8\n"
+            + "declare ptr @memcpy(ptr, ptr, i64)\n"
+            + "declare i32 @sigaction(i32, ptr, ptr)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_plain_store(i32 %sig) minsize {\n  call void @sink(ptr @s_plain)\n  ret void\n}\n"
+            + "define internal void @sig_atomic_store(i32 %sig) minsize {\n  call void @sink(ptr @s_atomic)\n  ret void\n}\n"
+            + "define internal void @sig_field_store(i32 %sig) minsize {\n  call void @sink(ptr @s_field)\n  ret void\n}\n"
+            + "define internal void @sig_global_memcpy(i32 %sig) minsize {\n  call void @sink(ptr @s_gmemcpy)\n  ret void\n}\n"
+            + "define internal void @unrelated_sibling_store(i32 %sig) minsize {\n  call void @sink(ptr @s_sibling)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_cold)\n  ret void\n}\n"
+            + "define internal void @publish_plain_handlers() minsize {\n"
+            + "  store ptr @sig_plain_store, ptr @slot_plain, align 8\n"
+            + "  store atomic ptr @sig_atomic_store, ptr @slot_atomic release, align 8\n"
+            + "  %p1 = getelementptr inbounds { i64, ptr, ptr }, ptr @merged_plain, i32 0, i32 1\n"
+            + "  store ptr @sig_field_store, ptr %p1, align 8\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr }, ptr @merged_plain, i32 0, i32 2\n"
+            + "  store ptr @unrelated_sibling_store, ptr %p2, align 8\n"
+            + "  %mc = call ptr @memcpy(ptr @global_act, ptr @const_global_act, i64 152) nobuiltin\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_plain_handlers() minsize {\n"
+            + "  %h1 = load ptr, ptr @slot_plain, align 8\n"
+            + "  %r1 = call ptr @signal(i32 15, ptr %h1)\n"
+            + "  %h2 = load atomic ptr, ptr @slot_atomic acquire, align 8\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %h2)\n"
+            + "  %p1 = getelementptr inbounds { i64, ptr, ptr }, ptr @merged_plain, i32 0, i32 1\n"
+            + "  %h3 = load ptr, ptr %p1, align 8\n"
+            + "  %r3 = call ptr @signal(i32 3, ptr %h3)\n"
+            + "  %r4 = call i32 @sigaction(i32 1, ptr @global_act, ptr null)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @publish_plain_handlers()\n"
+            + "  call void @install_plain_handlers()\n"
+            + "  call void @unrelated_sibling_store(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("writable_global_plain_stores", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(4, summary["excluded_auto_signal"], summary)
+        self.assertEqual(2, summary["items"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in ("@s_plain =", "@s_atomic =", "@s_field =", "@s_gmemcpy ="):
+            self.assertIn(kept, cleaned)
+        for compressed in ("@s_sibling =", "@s_cold ="):
+            self.assertNotIn(compressed, cleaned)
+        for handler_name in ("@sig_plain_store", "@sig_atomic_store", "@sig_field_store", "@sig_global_memcpy"):
+            body = cleaned.split(f"define internal void {handler_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata", body, handler_name)
+
+    def test_traces_indirect_fn_ptr_callees_past_depth_one_roots(self) -> None:
+        s_sig_d2, _ = self._compressible_str("s_sig_d2", "signal_helper_depth2_vtable_callee")
+        s_sig_d3, _ = self._compressible_str("s_sig_d3", "signal_helper_depth3_vtable_callee")
+        s_crash_d2, _ = self._compressible_str("s_crash_d2", "crash_helper_depth2_vtable_writer")
+        s_cold, _ = self._compressible_str("s_cold", "normal_cold_unrelated_to_depth_vtables")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_sig_d2
+            + s_sig_d3
+            + s_crash_d2
+            + s_cold
+            + "@sig_depth1_vtable = internal constant { ptr } { ptr @sig_depth2_callee }, align 8\n"
+            + "@sig_depth2_vtable = internal constant { ptr } { ptr @sig_depth3_callee }, align 8\n"
+            + "@crash_depth1_vtable = internal constant { ptr } { ptr @crash_depth2_writer }, align 8\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_depth3_callee() minsize {\n"
+            + "  call void @sink(ptr @s_sig_d3)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @sig_depth2_callee() minsize {\n"
+            + "  call void @sink(ptr @s_sig_d2)\n"
+            + "  %fp = load ptr, ptr @sig_depth2_vtable, align 8\n"
+            + "  call void %fp()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @sig_depth1_helper() minsize {\n"
+            + "  %fp = load ptr, ptr @sig_depth1_vtable, align 8\n"
+            + "  call void %fp()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @sig_root_handler(i32 %sig) minsize {\n"
+            + "  call void @sig_depth1_helper()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @crash_depth2_writer() minsize {\n"
+            + "  call void @sink(ptr @s_crash_d2)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @crash_depth1_helper() minsize {\n"
+            + "  %fp = load ptr, ptr @crash_depth1_vtable, align 8\n"
+            + "  call void %fp()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @core.app.crash_panic.dump() minsize {\n"
+            + "  call void @crash_depth1_helper()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @normal_cold_fn() minsize {\n"
+            + "  call void @sink(ptr @s_cold)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call ptr @signal(i32 15, ptr @sig_root_handler)\n"
+            + "  call void @core.app.crash_panic.dump()\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("indirect_fn_ptrs_past_depth_one", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["items"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in ("@s_sig_d2 =", "@s_sig_d3 =", "@s_crash_d2 ="):
+            self.assertIn(kept, cleaned)
+        self.assertNotIn("@s_cold =", cleaned)
+        for fn_name in ("@sig_depth2_callee", "@sig_depth3_callee", "@crash_depth2_writer"):
+            body = cleaned.split(f"define internal void {fn_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata", body, fn_name)
+
     def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
         s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
         s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")

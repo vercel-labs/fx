@@ -3697,6 +3697,12 @@ def _is_fork_callee(name: str) -> bool:
     return "Io.Threaded.processSpawn" in name or "Io.Threaded.processReplace" in name
 
 
+def _is_memcopy_callee(name: str) -> bool:
+    return name in ("memcpy", "memmove") or name.startswith(
+        ("llvm.memcpy.", "llvm.memmove.", f"{COLD_MEMOP_HELPER_PREFIX}memcpy_")
+    )
+
+
 def _is_valid_handler_fn(llvm: Llvm, fn, allowed_params: tuple[int, ...]) -> bool:
     if not fn or not llvm.IsAFunction(fn) or llvm.IsDeclaration(fn):
         return False
@@ -3907,11 +3913,11 @@ def _detect_cold_rodata_auto_exclusions(
                 if (
                     callee
                     and llvm.IsAFunction(callee)
-                    and llvm.name(callee).startswith("llvm.memcpy.")
+                    and _is_memcopy_callee(llvm.name(callee))
                     and llvm.NumArgOperands(inst) >= 2
                 ):
                     dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
-                    src = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 1))
+                    src = llvm.GetOperand(inst, 1)
                     if dst and src:
                         stores[dst].append(src)
         fn_stores_cache[fn_obj] = stores
@@ -3939,7 +3945,23 @@ def _detect_cold_rodata_auto_exclusions(
                 if llvm.IsAInstruction(u):
                     u_op = llvm.InstOpcode(u)
                     u_fn = llvm.BlockParent(llvm.InstParent(u))
-                    if u_op == ATOMIC_RMW:
+                    if llvm.IsAStoreInst(u):
+                        if llvm.GetOperand(u, 1) == cur_val:
+                            stored_val = llvm.GetOperand(u, 0)
+                            if matches_offset:
+                                trace_handler_ptrs(stored_val, u_fn, allowed_params, out, seen, cur_depth + 1)
+                            elif (
+                                target_offset is not None
+                                and cur_offset is not None
+                                and cur_offset < target_offset < cur_offset + int(llvm.ABISize(td, llvm.TypeOf(stored_val)))
+                            ):
+                                if llvm.IsConstant(stored_val):
+                                    _collect_fn_ptrs_in_const_at_offset(
+                                        llvm, td, stored_val, target_offset - cur_offset, allowed_params, out
+                                    )
+                                else:
+                                    trace_handler_ptrs(stored_val, u_fn, allowed_params, out, seen, cur_depth + 1)
+                    elif u_op == ATOMIC_RMW:
                         if (
                             matches_offset
                             and llvm.GetAtomicRMWBinOp(u) == ATOMIC_RMW_XCHG
@@ -3949,6 +3971,17 @@ def _detect_cold_rodata_auto_exclusions(
                     elif u_op == ATOMIC_CMP_XCHG:
                         if matches_offset and llvm.GetOperand(u, 0) == cur_val:
                             trace_handler_ptrs(llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, cur_depth + 1)
+                    elif llvm.IsACallInst(u) or llvm.IsAInvoke(u):
+                        callee = llvm.CalledValue(u)
+                        if (
+                            matches_offset
+                            and callee
+                            and llvm.IsAFunction(callee)
+                            and _is_memcopy_callee(llvm.name(callee))
+                            and llvm.NumArgOperands(u) >= 2
+                            and llvm.GetOperand(u, 0) == cur_val
+                        ):
+                            trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1)
                     elif u_op == GET_ELEMENT_PTR and llvm.GetOperand(u, 0) == cur_val:
                         step = _gep_const_byte_offset(llvm, td, u)
                         next_offset = None if (cur_offset is None or step is None) else cur_offset + step
@@ -4096,6 +4129,7 @@ def _detect_cold_rodata_auto_exclusions(
 
     all_roots = crash_roots | signal_handlers | fork_roots | inflate_roots
     visited: set[str] = set()
+    seen_const_ops: set[int] = set()
     queue = collections.deque(r for r in all_roots if r in fn_map)
     while queue:
         cur = queue.popleft()
@@ -4110,18 +4144,18 @@ def _detect_cold_rodata_auto_exclusions(
                     if cn not in visited and cn in fn_map:
                         queue.append(cn)
             # Also follow function pointers in referenced constants/vtables
-            # (for example `std.Io.Reader.VTable` in `flate.Decompress` or
-            # `std.Io.Writer.VTable` in `crash_panic`) so indirect vtable
-            # callees of excluded roots can never self-deadlock or fault.
-            if cur in inflate_roots or cur in crash_roots or cur in signal_handlers or cur in fork_roots:
-                found_indirect: set[str] = set()
-                for op_idx in range(llvm.NumOperands(inst)):
-                    op = llvm.GetOperand(inst, op_idx)
-                    if op and (llvm.IsConstant(op) or llvm.IsAGlobalVariable(op)):
-                        collect_any_fn_ptrs(op, found_indirect, set())
-                for cn in found_indirect:
-                    if cn not in visited and cn in fn_map:
-                        queue.append(cn)
+            # across all reachable functions (for example `std.Io.Reader.VTable`
+            # in `flate.Decompress` or `std.Io.Writer.VTable` in `crash_panic`
+            # helpers) so indirect vtable callees can never self-deadlock or fault.
+            found_indirect: set[str] = set()
+            for op_idx in range(llvm.NumOperands(inst)):
+                op = llvm.GetOperand(inst, op_idx)
+                if op and op not in seen_const_ops and (llvm.IsConstant(op) or llvm.IsAGlobalVariable(op)):
+                    seen_const_ops.add(op)
+                    collect_any_fn_ptrs(op, found_indirect, set())
+            for cn in found_indirect:
+                if cn not in visited and cn in fn_map:
+                    queue.append(cn)
     return roots, visited
 
 
