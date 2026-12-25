@@ -270,6 +270,7 @@
     {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
     {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
     {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
+    {"name": "collapsed_paste_slash_command", "module": "fx", "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs", "iterations": 400000},
     {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000},
     {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000},
     {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000},
@@ -283,6 +284,6 @@
     {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
     {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
     {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
-    {"name": "collapsed_paste_slash_command", "module": "fx", "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs", "iterations": 400000}
+    {"name": "shell_validate_cwd", "module": "fx", "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently", "iterations": 20000}
   ]
 }
