@@ -8454,7 +8454,9 @@ fn restoreFixtureDirMode(path: []const u8) void {
         path,
         std.Io.File.Permissions.fromMode(0o755),
         .{},
-    ) catch |err| std.debug.print("restoreFixtureDirMode({s}) failed: {s}\n", .{ path, @errorName(err) });
+    ) catch {
+        // Best-effort cleanup so `tmp.cleanup()` can remove the fixture directory during deinit.
+    };
 }
 
 fn checkCwdClassification(
