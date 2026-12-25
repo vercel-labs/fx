@@ -176,8 +176,10 @@
         "tests/e2e/mcp-auth.test.ts",
         "tests/e2e/mcp-shared.test.ts",
         "tests/e2e/oauth-keychain-migration.test.ts",
+        "tests/e2e/process-alive.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/session-usage-sync.test.ts",
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
@@ -426,6 +428,7 @@
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
+        "src/core/tooling/tool_result_limits.zig",
         "src/core/tooling/toolbox.zig",
         "src/core/upgrade/update_target.zig",
         "src/core/upgrade/upgrade_helpers.zig",
@@ -745,6 +748,19 @@
         "zig-test": "cli_flags"
       },
       "why": "Fuzz target cli_flags covering src/core/cli/cli_flags.zig."
+    },
+    "fuzz:clip_line_around_match": {
+      "covers": [
+        "src/core/tooling/tool_result_limits.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/clip_line_around_match/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "clip_line_around_match"
+      },
+      "why": "Fuzz target clip_line_around_match covering src/core/tooling/tool_result_limits.zig."
     },
     "fuzz:clipboard_read": {
       "covers": [
@@ -2305,6 +2321,19 @@
         "zig-test": "oauth_reply_secrets"
       },
       "why": "Fuzz target oauth_reply_secrets covering src/core/auth/oauth.zig."
+    },
+    "fuzz:old_login_swap_digest": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/old_login_swap_digest/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "old_login_swap_digest"
+      },
+      "why": "Fuzz target old_login_swap_digest covering src/core/auth/oauth_session.zig."
     },
     "fuzz:out_of_credits": {
       "covers": [

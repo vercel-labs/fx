@@ -340,8 +340,14 @@ class PipelinePaths:
         root: pathlib.Path,
         *,
         selector: str = "fx",
+        global_cache: pathlib.Path | None = None,
     ) -> "PipelinePaths":
-        return cls._initialize(root, selector=selector, require_empty=True)
+        return cls._initialize(
+            root,
+            selector=selector,
+            require_empty=True,
+            global_cache=global_cache,
+        )
 
     @classmethod
     def open(
@@ -349,6 +355,7 @@ class PipelinePaths:
         root: pathlib.Path,
         *,
         selector: str = "fx",
+        global_cache: pathlib.Path | None = None,
     ) -> "PipelinePaths":
         root = resolved(root, "pipeline output directory")
         try:
@@ -357,7 +364,12 @@ class PipelinePaths:
             raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
         if not found:
             raise PgsoError(f"pipeline output directory does not exist: {root}")
-        return cls._initialize(root, selector=selector, require_empty=False)
+        return cls._initialize(
+            root,
+            selector=selector,
+            require_empty=False,
+            global_cache=global_cache,
+        )
 
     @classmethod
     def _initialize(
@@ -366,6 +378,7 @@ class PipelinePaths:
         *,
         selector: str,
         require_empty: bool,
+        global_cache: pathlib.Path | None = None,
     ) -> "PipelinePaths":
         if selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
@@ -383,7 +396,11 @@ class PipelinePaths:
         cache = root / "cache"
         control_cache = cache / "control"
         ir_cache = cache / "ir"
-        global_cache = cache / "global"
+        resolved_global_cache = (
+            cache / "global"
+            if global_cache is None
+            else resolved(global_cache, "Zig global cache directory")
+        )
         logs = root / "logs"
         try:
             # exists() is False on Python 3.14 for a path it cannot check.
@@ -393,6 +410,16 @@ class PipelinePaths:
         try:
             if found and any(root.iterdir()):
                 raise PgsoError(f"pipeline output directory is not empty: {root}")
+        except OSError as error:
+            raise PgsoError(f"could not prepare pipeline output directory: {path_error(root, error)}") from error
+        if global_cache is not None:
+            try:
+                resolved_global_cache.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise PgsoError(
+                    f"could not prepare Zig global cache directory: {path_error(resolved_global_cache, error)}"
+                ) from error
+        try:
             for directory in (
                 root,
                 control_prefix,
@@ -406,7 +433,7 @@ class PipelinePaths:
                 runtime_home,
                 control_cache,
                 ir_cache,
-                global_cache,
+                *(() if global_cache is not None else (resolved_global_cache,)),
                 logs,
             ):
                 directory.mkdir(parents=True, exist_ok=True)
@@ -445,7 +472,7 @@ class PipelinePaths:
             cache=cache,
             control_cache=control_cache,
             ir_cache=ir_cache,
-            global_cache=global_cache,
+            global_cache=resolved_global_cache,
             logs=logs,
         )
 
