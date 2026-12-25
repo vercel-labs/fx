@@ -1139,6 +1139,17 @@
       "test_file": "tui-resume-history-fill.test.ts"
     },
     {
+      "name": "verify-tui-shell-history",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-shell-history.test.ts"
+      ],
+      "test_file": "tui-shell-history.test.ts"
+    },
+    {
       "name": "verify-tui-program-resume",
       "argv": [
         "bun",

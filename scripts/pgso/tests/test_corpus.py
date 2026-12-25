@@ -138,6 +138,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-resume.test.ts",
     "tui-resume-open.test.ts",
     "tui-resume-history-fill.test.ts",
+    "tui-shell-history.test.ts",
     "tui-program-resume.test.ts",
     "tui-rex-resume-rule.test.ts",
     "tui-rex-session-rename.test.ts",
