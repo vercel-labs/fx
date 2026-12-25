@@ -612,6 +612,10 @@ pub const TransientContextInput = struct {
     host_workspace: ?HostWorkspaceContext = null,
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
+    /// True when the run still offers `ask_user_question` despite being
+    /// noninteractive (such as a subagent routing questions to its parent),
+    /// so the "no question UI" runtime note is omitted.
+    questions_answerable: bool = false,
     permission_mode: types.PermissionMode,
     model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent

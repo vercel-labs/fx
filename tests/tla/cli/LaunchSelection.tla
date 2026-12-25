@@ -22,11 +22,11 @@ EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
   Design,   \* "current" | "proposed"
-  Mutant,   \* "none" | "reject_weak" | "no_canonical" | "block_frame" | "persist" | "silent"
+  Mutant,   \* "none" | "reject_weak" | "reject_disk_copy" | "no_canonical" | "block_frame" | "persist" | "silent"
   Class     \* "all" | "ideal" | "nonideal": which scenarios Init may pick
 
 ASSUME Design \in {"current", "proposed"}
-ASSUME Mutant \in {"none", "reject_weak", "no_canonical", "block_frame", "persist", "silent"}
+ASSUME Mutant \in {"none", "reject_weak", "reject_disk_copy", "no_canonical", "block_frame", "persist", "silent"}
 ASSUME Class \in {"all", "ideal", "nonideal"}
 
 VARIABLE st
@@ -42,7 +42,9 @@ ModelReqs  == {"none", "exact", "partial_unique", "partial_ambiguous", "unknown"
 SpeedReqs  == {"none", "fast", "ultrafast", "off"}
 EffortReqs == {"none", "supported", "unsupported"}
 (* absent: a provider without a catalog, such as a configured provider.     *)
-Catalogs   == {"authenticated", "anonymous", "failed", "absent"}
+(* disk_copy: a fresh cached copy from an earlier run whose live refresh    *)
+(*            has not answered or failed; never backs a rejection.          *)
+Catalogs   == {"authenticated", "anonymous", "disk_copy", "failed", "absent"}
 
 ScenarioSpace ==
   [path: Paths, model: ModelReqs, speed: SpeedReqs, effort: EffortReqs,
@@ -120,8 +122,14 @@ S == st.sc
 
 (* The proposed decision, shared by both entry points.                      *)
 ModelRejected(s) ==
-  /\ Match(s) \in {"ambiguous", "unknown"}
-  /\ (Authoritative(s) \/ Mutant = "reject_weak")
+  \/ /\ Match(s) \in {"ambiguous", "unknown"}
+     /\ (Authoritative(s) \/ Mutant = "reject_weak")
+  \/ /\ Mutant = "reject_disk_copy"
+     /\ s.catalog = "disk_copy"
+     /\ s.model \in {"partial_ambiguous", "unknown", "private_hidden"}
+
+RejectCapKnownFor(s, m) ==
+  CapKnownFor(s, m) \/ (Mutant = "reject_disk_copy" /\ s.catalog = "disk_copy")
 
 Resolved(s, cur) ==
   IF Match(s) = "matched" /\ Mutant # "no_canonical" THEN "canonical" ELSE cur
@@ -135,11 +143,12 @@ AskValidate ==
        THEN st' = [st EXCEPT !.phase = "running"]
        ELSE LET m == Resolved(S, st.sel.model)
                 k == CapKnownFor(S, m)
+                rk == RejectCapKnownFor(S, m)
                 reason ==
                   CASE ModelRejected(S)                                  -> "rejected_model"
                     [] st.sel.ultra /\ ~(k /\ S.ultraCap)                -> "rejected_ultrafast"
-                    [] st.sel.fast /\ k /\ ~S.fastCap                    -> "rejected_fast"
-                    [] st.sel.effort = "unsupported" /\ k                -> "rejected_effort"
+                    [] st.sel.fast /\ rk /\ ~S.fastCap                   -> "rejected_fast"
+                    [] st.sel.effort = "unsupported" /\ rk               -> "rejected_effort"
                     [] OTHER                                             -> "none"
             IN st' = [st EXCEPT !.sel.model = m,
                                 !.phase = IF reason = "none" THEN "running" ELSE "done",
@@ -159,9 +168,10 @@ Corrected(s, sel) ==
            corrections |-> {"model"} ]
     ELSE LET m == Resolved(s, sel.model)
              k == CapKnownFor(s, m)
-             fast   == sel.fast /\ ~(k /\ ~s.fastCap)
+             rk == RejectCapKnownFor(s, m)
+             fast   == sel.fast /\ ~(rk /\ ~s.fastCap)
              ultra  == sel.ultra /\ k /\ s.ultraCap
-             effort == IF sel.effort = "unsupported" /\ k THEN "none" ELSE sel.effort
+             effort == IF sel.effort = "unsupported" /\ rk THEN "none" ELSE sel.effort
          IN [ sel |-> [model |-> m, fast |-> fast, ultra |-> ultra, effort |-> effort],
               corrections |-> { c \in {"fast", "ultrafast", "effort"} :
                                   CASE c = "fast"      -> fast # sel.fast
