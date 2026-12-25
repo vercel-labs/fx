@@ -1,15 +1,40 @@
-// A stdio MCP server whose tools are the names in FX_MCP_TOOLS_FILE, a JSON
+// A stdio MCP server whose tools are the entries in FX_MCP_TOOLS_FILE, a JSON
 // array read at each tools/list, so a test can change the list, or its order,
-// between runs. Each tools/call goes to FX_MCP_CALL_LOG as one JSON line with
-// the tool's name and arguments, and answers `RAN_<name>`. With
-// FX_MCP_ANNOUNCE_ON_CHANGE set to 1, it says its list changed each time the
-// file's bytes change, so fx reads the list again. With FX_MCP_LIST_RELEASE_PATH
-// set, each tools/list waits until that file exists, so a test can hold the list.
+// between runs. Each entry is a tool name string or a full tool definition object.
+// Each tools/call goes to FX_MCP_CALL_LOG as one JSON line with the tool's name
+// and arguments, and answers `RAN_<name>`. With FX_MCP_ANNOUNCE_ON_CHANGE set to
+// 1, it says its list changed each time the file's bytes change, so fx reads the
+// list again. With FX_MCP_LIST_RELEASE_PATH set, each tools/list waits until that
+// file exists, so a test can hold the list. With FX_MCP_LIST_FAIL_FLAG_PATH set,
+// tools/list returns JSON-RPC error -32000 while that file exists, unless a line
+// in FX_MCP_LIST_RECOVER_TRACE_PATH contains every comma-separated token in
+// FX_MCP_LIST_RECOVER_TRACE_TOKENS. With FX_MCP_LIST_LOG set, each tools/list
+// response is logged as one JSON line with pid, ok, and optional error code.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 const toolsFile = process.env.FX_MCP_TOOLS_FILE;
 const callLog = process.env.FX_MCP_CALL_LOG;
+const listLog = process.env.FX_MCP_LIST_LOG;
 const listReleasePath = process.env.FX_MCP_LIST_RELEASE_PATH;
+const listFailFlagPath = process.env.FX_MCP_LIST_FAIL_FLAG_PATH;
+const listRecoverTracePath = process.env.FX_MCP_LIST_RECOVER_TRACE_PATH;
+const listRecoverTokens = (process.env.FX_MCP_LIST_RECOVER_TRACE_TOKENS ?? "")
+  .split(",")
+  .filter(Boolean);
+const pendingTimers = new Set();
+
+function listRecovered() {
+  if (!listRecoverTracePath || listRecoverTokens.length === 0 || !existsSync(listRecoverTracePath)) {
+    return false;
+  }
+  return readFileSync(listRecoverTracePath, "utf8")
+    .split("\n")
+    .some((line) => listRecoverTokens.every((token) => line.includes(token)));
+}
+
+function logList(entry) {
+  if (listLog) appendFileSync(listLog, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
+}
 if (process.env.FX_MCP_ANNOUNCE_ON_CHANGE === "1") {
   const read = () => {
     try {
@@ -31,6 +56,12 @@ let buffer = "";
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
+
+process.stdin.on("end", () => {
+  for (const timer of pendingTimers) clearTimeout(timer);
+  pendingTimers.clear();
+  process.stdin.pause();
+});
 
 process.stdin.on("data", (chunk) => {
   buffer += chunk.toString("utf8");
@@ -57,19 +88,33 @@ function handle(message) {
   }
   if (message.method === "tools/list") {
     if (listReleasePath && !existsSync(listReleasePath)) {
-      setTimeout(() => handle(message), 25);
+      const timer = setTimeout(() => {
+        pendingTimers.delete(timer);
+        handle(message);
+      }, 25);
+      pendingTimers.add(timer);
       return;
     }
-    const names = JSON.parse(readFileSync(toolsFile, "utf8"));
+    if (listFailFlagPath && existsSync(listFailFlagPath) && !listRecovered()) {
+      logList({ ok: false, code: -32000 });
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "tool catalog unavailable" } });
+      return;
+    }
+    const entries = JSON.parse(readFileSync(toolsFile, "utf8"));
+    logList({ ok: true });
     send({
       jsonrpc: "2.0",
       id: message.id,
       result: {
-        tools: names.map((name) => ({
-          name,
-          description: `The ${name} tool of the listed-tools fixture`,
-          inputSchema: { type: "object", properties: { text: { type: "string" } } },
-        })),
+        tools: entries.map((entry) =>
+          typeof entry === "string"
+            ? {
+                name: entry,
+                description: `The ${entry} tool of the listed-tools fixture`,
+                inputSchema: { type: "object", properties: { text: { type: "string" } } },
+              }
+            : entry
+        ),
       },
     });
     return;

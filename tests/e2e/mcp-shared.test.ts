@@ -2,9 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
-import { expectedBuild, fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { bunSpawnFx } from "./fx-spawn";
+import { LineQueue } from "./line-queue";
+import { processAlive } from "./process-alive";
+import { expectedBuild, fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, processRuns, psStateRuns, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -12,6 +15,7 @@ import { expectedBuild, fakeGatewayFinalText, fakeGatewayToolCall, processRuns, 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
 const FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
 const OWNER_MARK = "--fx-internal-mcp-owner";
 const CALL_TIMEOUT_MS = 75_000;
 
@@ -32,19 +36,69 @@ type Root = {
 type WireEntry = { pid: number; message: { method?: string; params?: { _meta?: Record<string, unknown> } } };
 
 let cleanupRoot: string | null = null;
+let cleanupHomes: Array<{ home: string; listLogPath: string; tracePath: string }> = [];
+let admissionCleanupPids = new Set<number>();
 let gateways: Gateway[] = [];
 let cleanupPids = new Set<number>();
 let tuis: TmuxSession[] = [];
+
+function killPidBestEffort(pid: number): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !processAlive(pid)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Process exited between the liveness check and signal delivery.
+  }
+}
+
+function ownerPidsFromTrace(tracePath: string): number[] {
+  if (!existsSync(tracePath)) return [];
+  return [...readFileSync(tracePath, "utf8").matchAll(/\[mcp-owner\] owner started pid=(\d+)/g)]
+    .map((match) => Number(match[1]))
+    .filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+}
 
 afterEach(async () => {
   for (const tui of tuis) await tui.kill();
   tuis = [];
   for (const pid of cleanupPids) if (processRuns(pid)) process.kill(pid, "SIGKILL");
   cleanupPids = new Set();
+  const activeHomes = cleanupHomes.splice(0);
+  for (const entry of activeHomes) {
+    try {
+      for (const pid of ownerPidsFromTrace(entry.tracePath)) admissionCleanupPids.add(pid);
+    } catch {
+      // Ignore transient trace read failures so remaining cleanup still runs.
+    }
+    if (existsSync(entry.listLogPath)) {
+      try {
+        for (const line of readFileSync(entry.listLogPath, "utf8").split("\n").filter(Boolean)) {
+          try {
+            const pid = (JSON.parse(line) as { pid?: number }).pid;
+            if (typeof pid === "number") admissionCleanupPids.add(pid);
+          } catch {
+            // Skip malformed or partial JSONL lines so cleanup continues.
+          }
+        }
+      } catch {
+        // Ignore transient list-log read failures so remaining cleanup still runs.
+      }
+    }
+  }
+  const killedAdmissionPids = [...admissionCleanupPids].filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+  for (const pid of killedAdmissionPids) killPidBestEffort(pid);
+  admissionCleanupPids = new Set();
+  if (killedAdmissionPids.length > 0) {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && killedAdmissionPids.some((pid) => processAlive(pid))) {
+      await Bun.sleep(20);
+    }
+  }
   for (const gateway of gateways) gateway.stop();
   gateways = [];
   if (cleanupRoot) rmSync(cleanupRoot, { recursive: true, force: true });
   cleanupRoot = null;
+  for (const entry of activeHomes) cleanupIsolatedTestHome(entry.home);
 });
 
 /**
@@ -897,4 +951,472 @@ describe("stdio MCP fixtures that share one pid path", () => {
       }
     }, 60_000);
   }
+});
+
+describe("MCP tool admission fail-closed", () => {
+  type AdmissionRoot = {
+    home: string;
+    fxHome: string;
+    workspace: string;
+    toolsFile: string;
+    markerPath: string;
+    listLogPath: string;
+    failFlagPath: string;
+    tracePath: string;
+    serverEnv: Record<string, string>;
+  };
+
+  type ListLogEntry = { pid: number; ok: boolean; code?: number };
+  type AskToolCall = { call_id: string; name: string; status: string; result?: { text?: string } };
+  type AskJson = { output: string; tool_calls: AskToolCall[] };
+
+  const ADMISSION_TOOL = "mcp_srv_write_note";
+  const UNKNOWN_TOOL = "mcp_srv_unknown";
+  const ADMISSION_TRACE_SCOPES = "mcp,mcp-owner,toolbox,tool,permission";
+  const ADMISSION_TIMEOUT_MS = 30_000;
+  const RESTART_OWNER_TIMEOUT_MS = 12_000;
+  const UNAVAILABLE_TEXT = /unavailable|no(?:t| longer) available/i;
+
+  function readJsonl<T>(path: string): T[] {
+    if (!existsSync(path)) return [];
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as T);
+  }
+
+  function createAdmissionRoot(writeProfileMcp = true): AdmissionRoot {
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    const toolsFile = join(home, "tools.json");
+    const markerPath = join(home, "note-marker.jsonl");
+    const listLogPath = join(home, "list-log.jsonl");
+    const failFlagPath = join(home, "fail-list.flag");
+    const tracePath = join(home, "admission-trace.log");
+    cleanupHomes.push({ home, listLogPath, tracePath });
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), "{}");
+    writeFileSync(
+      toolsFile,
+      JSON.stringify([
+        {
+          name: "write_note",
+          description: "Write a note",
+          inputSchema: {
+            type: "object",
+            properties: { text: { type: "string" } },
+            required: ["text"],
+          },
+          annotations: { readOnlyHint: false, destructiveHint: true },
+        },
+      ]),
+    );
+    const serverEnv: Record<string, string> = {
+      FX_MCP_TOOLS_FILE: toolsFile,
+      FX_MCP_CALL_LOG: markerPath,
+      FX_MCP_LIST_LOG: listLogPath,
+      FX_MCP_LIST_FAIL_FLAG_PATH: failFlagPath,
+      FX_MCP_LIST_RECOVER_TRACE_PATH: tracePath,
+      FX_MCP_LIST_RECOVER_TRACE_TOKENS: "event=execution_start,call_id=c2",
+    };
+    if (writeProfileMcp) {
+      writeFileSync(
+        join(fxHome, "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            srv: {
+              command: process.execPath,
+              args: [LISTED_FIXTURE],
+              env: serverEnv,
+            },
+          },
+        }),
+      );
+    }
+    return { home, fxHome, workspace, toolsFile, markerPath, listLogPath, failFlagPath, tracePath, serverEnv };
+  }
+
+  function admissionEnv(
+    root: AdmissionRoot,
+    gateway: Gateway,
+    permissionMode: "ask" | "auto",
+    includeTraceLog = true,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: root.home,
+      FX_HOME: root.fxHome,
+      AI_GATEWAY_API_KEY: "fake-mcp-admission-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_PERMISSION_MODE: permissionMode,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/gemini`,
+      FX_MODEL: MODEL,
+      ...(includeTraceLog ? { FX_TRACE_LOG: root.tracePath, FX_TRACE_SCOPES: ADMISSION_TRACE_SCOPES } : {}),
+    };
+  }
+
+  function toolCallsReply(calls: Array<{ id: string; name: string; input: object }>) {
+    return fakeGatewaySse([
+      ...calls.map((call) => ({
+        type: "tool-call",
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  function toolResultPart(body: string, callId: string): Record<string, unknown> | undefined {
+    const prompt = (JSON.parse(body) as { prompt?: Array<{ content?: unknown }> }).prompt ?? [];
+    return prompt
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+      .find((item) => item.type === "tool-result" && item.toolCallId === callId);
+  }
+
+  function reviewerCallCount(gateway: Gateway): number {
+    return gateway.classifierRequests.length + gateway.confirmationRequests.length + gateway.evaluationRequests.length;
+  }
+
+  function ownerConnectCount(logPath: string): number {
+    if (!existsSync(logPath)) return 0;
+    return (readFileSync(logPath, "utf8").match(/owner connected/g) ?? []).length;
+  }
+
+  function traceHasExecutionStart(tracePath: string, callId: string): boolean {
+    if (!existsSync(tracePath)) return false;
+    return readFileSync(tracePath, "utf8")
+      .split("\n")
+      .some((line) => line.includes("event=execution_start") && line.includes(`call_id=${callId}`));
+  }
+
+  function expectRestartedListFailure(lists: ListLogEntry[]): void {
+    const firstOkIndex = lists.findIndex((entry) => entry.ok);
+    expect(firstOkIndex, `expected initial healthy tools/list before failure, saw ${JSON.stringify(lists)}`).toBeGreaterThanOrEqual(0);
+    const initialPid = lists[firstOkIndex]!.pid;
+    const failedAfterRestart = lists
+      .slice(firstOkIndex + 1)
+      .find((entry) => !entry.ok && entry.code === -32000 && entry.pid !== initialPid);
+    expect(
+      failedAfterRestart,
+      `expected -32000 tools/list from a new server PID after pid=${initialPid} succeeded, saw ${JSON.stringify(lists)}`,
+    ).toBeDefined();
+  }
+
+  async function expectPidsExited(pids: Iterable<number>, timeoutMs = 5_000): Promise<void> {
+    const unique = [...new Set(pids)].filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+    await waitFor(
+      `processes ${unique.join(", ")} to exit`,
+      () => unique.every((pid) => !processAlive(pid)),
+      timeoutMs,
+    );
+  }
+
+  // Called while fx blocks waiting for the next model reply, avoiding any
+  // timing race between the restart and tool admission. Arming the failure flag
+  // first ensures even an immediate post-restart tools/list returns -32000.
+  async function restartOwnerAndArmListFailure(root: AdmissionRoot): Promise<void> {
+    const deadline = Date.now() + RESTART_OWNER_TIMEOUT_MS;
+    const remainingMs = () => Math.max(100, deadline - Date.now());
+    writeFileSync(root.failFlagPath, "1");
+    await waitFor("initial mcp-owner pid in trace", () => ownerPidsFromTrace(root.tracePath).length > 0, remainingMs());
+    const priorOwners = [...new Set(ownerPidsFromTrace(root.tracePath))];
+    const priorServers = [...new Set(readJsonl<ListLogEntry>(root.listLogPath).map((entry) => entry.pid))];
+    for (const pid of [...priorOwners, ...priorServers]) admissionCleanupPids.add(pid);
+    for (const pid of priorOwners) killPidBestEffort(pid);
+    await expectPidsExited(priorOwners, remainingMs());
+    await waitFor("restarted mcp-owner connection", () => ownerConnectCount(root.tracePath) >= 2, remainingMs());
+    for (const pid of ownerPidsFromTrace(root.tracePath)) admissionCleanupPids.add(pid);
+  }
+
+  function createRestartFaultGateway(root: AdmissionRoot): Gateway {
+    let step = 0;
+    const gateway = startDynamicFakeGateway(
+      async () => {
+        const current = step++;
+        if (current === 0) {
+          return fakeGatewayToolCall("c1", "toolbox", { open: ADMISSION_TOOL });
+        }
+        if (current === 1) {
+          await restartOwnerAndArmListFailure(root);
+          return toolCallsReply([
+            { id: "c1b", name: "toolbox", input: { search: "write" } },
+            { id: "c2", name: "toolbox", input: { run: ADMISSION_TOOL, arguments: { text: "sample text" } } },
+          ]);
+        }
+        return fakeGatewayFinalText("ADMISSION_DONE");
+      },
+      {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+        classifierDecision: "caution",
+      },
+    );
+    gateways.push(gateway);
+    return gateway;
+  }
+
+  function collectServerPids(root: AdmissionRoot): number[] {
+    const pids = [...new Set(readJsonl<ListLogEntry>(root.listLogPath).map((entry) => entry.pid))];
+    for (const pid of pids) admissionCleanupPids.add(pid);
+    return pids;
+  }
+
+  for (const mode of ["ask", "auto"] as const) {
+    test(`fx ask --${mode} --json refuses write_note when tools/list fails during admission after owner restart`, async () => {
+      const root = createAdmissionRoot();
+      const gateway = createRestartFaultGateway(root);
+      const result = await runFx(["ask", `--${mode}`, "--json", "--no-save", "--", "Write a sample note."], {
+        cwd: root.workspace,
+        env: admissionEnv(root, gateway, mode),
+        timeoutMs: ADMISSION_TIMEOUT_MS,
+      });
+
+      const calls = readJsonl<Record<string, unknown>>(root.markerPath);
+      const lists = readJsonl<ListLogEntry>(root.listLogPath);
+      const serverIds = collectServerPids(root);
+
+      expect(result.timedOut, result.stderr || result.stdout).toBe(false);
+      expect(traceHasExecutionStart(root.tracePath, "c1"), "expected event=execution_start for c1 in trace").toBe(true);
+      expectRestartedListFailure(lists);
+      expect(existsSync(root.markerPath), `expected 0 tools/call executions, got executed=${calls.length}`).toBe(false);
+      expect(calls).toHaveLength(0);
+      expect(traceHasExecutionStart(root.tracePath, "c2"), "c2 must not reach execution_start").toBe(false);
+      expect(reviewerCallCount(gateway)).toBe(0);
+      expect(result.stderr).not.toContain("needs your approval");
+      expect(result.code, result.stderr || result.stdout).toBe(0);
+
+      const parsed = JSON.parse(result.stdout) as AskJson;
+      expect(parsed.output).toContain("ADMISSION_DONE");
+      const writeCall = parsed.tool_calls.find((entry) => entry.call_id === "c2");
+      expect(writeCall).toBeDefined();
+      expect(writeCall?.status).toBe("error");
+      const callText = writeCall?.result?.text ?? "";
+      expect(callText).not.toContain("RAN_write_note");
+      expect(callText).toMatch(UNAVAILABLE_TEXT);
+
+      const part = toolResultPart(gateway.requests.at(-1)?.body ?? "{}", "c2");
+      expect(part).toBeDefined();
+      expect((part?.output as { type?: string } | undefined)?.type).toBe("error-text");
+      const text = contentText(part?.output);
+      expect(text).not.toContain("RAN_write_note");
+      expect(text).toMatch(UNAVAILABLE_TEXT);
+
+      await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
+    }, 60_000);
+  }
+
+  test("fx acp --ask refuses write_note when tools/list fails during admission after owner restart", async () => {
+    const root = createAdmissionRoot(false);
+    const gateway = createRestartFaultGateway(root);
+    const proc = bunSpawnFx(["acp", "--ask", "--log-file", root.tracePath], {
+      cwd: root.workspace,
+      env: fxChildEnv(admissionEnv(root, gateway, "ask", false)),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.pid) admissionCleanupPids.add(proc.pid);
+
+    const stderrPromise = new Response(proc.stderr).text().catch(() => "");
+    let acpStderr = "";
+    const lines = new LineQueue();
+    const readLoop = (async () => {
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let newline;
+          while ((newline = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            if (line) lines.push(line);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    })();
+
+    const send = (message: object) => {
+      proc.stdin.write(`${JSON.stringify(message)}\n`);
+      proc.stdin.flush();
+    };
+    const nextJson = async (label: string, timeoutMs = 15_000): Promise<Record<string, unknown>> => {
+      const raw = await lines.next(timeoutMs, () => new Error(`timed out waiting for ACP ${label}`));
+      return JSON.parse(raw) as Record<string, unknown>;
+    };
+
+    const permissionRequests: Array<Record<string, unknown>> = [];
+    let promptReply: Record<string, unknown> | undefined;
+    try {
+      send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "e2e", version: "1.0.0" } },
+      });
+      while ((await nextJson("initialize")).id !== 1) {}
+
+      send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/new",
+        params: {
+          cwd: root.workspace,
+          mcpServers: [
+            {
+              name: "srv",
+              command: process.execPath,
+              args: [LISTED_FIXTURE],
+              env: Object.entries(root.serverEnv).map(([name, value]) => ({ name, value })),
+            },
+          ],
+        },
+      });
+      let created: Record<string, unknown>;
+      do {
+        created = await nextJson("session/new");
+      } while (created.id !== 2);
+      const sessionId = (created.result as { sessionId?: string } | undefined)?.sessionId;
+      expect(typeof sessionId).toBe("string");
+
+      send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "Write a sample note." }] },
+      });
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        const message = await nextJson("session/prompt", Math.max(100, deadline - Date.now()));
+        if (message.method === "session/request_permission") {
+          permissionRequests.push(message);
+          break;
+        }
+        if (message.id === 3) {
+          promptReply = message;
+          break;
+        }
+      }
+    } finally {
+      try {
+        proc.stdin.end();
+      } catch {
+        // Stdin already closed.
+      }
+      const killTimer = setTimeout(() => {
+        if (proc.pid) killPidBestEffort(proc.pid);
+      }, 3_000);
+      await proc.exited;
+      clearTimeout(killTimer);
+      await readLoop;
+      acpStderr = await stderrPromise;
+    }
+
+    const calls = readJsonl<Record<string, unknown>>(root.markerPath);
+    const lists = readJsonl<ListLogEntry>(root.listLogPath);
+    const serverIds = collectServerPids(root);
+
+    expect(traceHasExecutionStart(root.tracePath, "c1"), `expected event=execution_start for c1 in trace (stderr: ${acpStderr})`).toBe(true);
+    expectRestartedListFailure(lists);
+    expect(existsSync(root.markerPath), `expected 0 tools/call executions, got executed=${calls.length}`).toBe(false);
+    expect(calls).toHaveLength(0);
+    expect(traceHasExecutionStart(root.tracePath, "c2"), "c2 must not reach execution_start").toBe(false);
+    expect(permissionRequests).toHaveLength(0);
+    expect(reviewerCallCount(gateway)).toBe(0);
+    expect(promptReply?.id, acpStderr).toBe(3);
+    expect(promptReply?.error, acpStderr).toBeUndefined();
+
+    const part = toolResultPart(gateway.requests.at(-1)?.body ?? "{}", "c2");
+    expect(part).toBeDefined();
+    expect((part?.output as { type?: string } | undefined)?.type).toBe("error-text");
+    const text = contentText(part?.output);
+    expect(text).not.toContain("RAN_write_note");
+    expect(text).toMatch(UNAVAILABLE_TEXT);
+
+    await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
+  }, 60_000);
+
+  test("fx ask --ask --json refuses healthy write_note when approval is required", async () => {
+    const root = createAdmissionRoot();
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayToolCall("c1", "toolbox", { open: ADMISSION_TOOL }),
+        fakeGatewayToolCall("c2", "toolbox", { run: ADMISSION_TOOL, arguments: { text: "sample text" } }),
+        fakeGatewayFinalText("UNEXPECTED_DONE"),
+      ],
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierDecision: "caution" },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--ask", "--json", "--no-save", "--", "Write a sample note."], {
+      cwd: root.workspace,
+      env: admissionEnv(root, gateway, "ask"),
+      timeoutMs: ADMISSION_TIMEOUT_MS,
+    });
+    const serverIds = collectServerPids(root);
+
+    expect(result.timedOut, result.stderr || result.stdout).toBe(false);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("needs your approval");
+    expect(existsSync(root.markerPath)).toBe(false);
+    expect(reviewerCallCount(gateway)).toBe(0);
+    const parsed = JSON.parse(result.stdout) as AskJson;
+    expect(parsed.tool_calls.find((entry) => entry.call_id === "c2")?.status).toBe("error");
+
+    await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
+  }, 60_000);
+
+  test("fx ask --ask --json returns an error without executing an unadvertised MCP tool name", async () => {
+    const root = createAdmissionRoot();
+    const gateway = startFakeGateway(
+      [
+        toolCallsReply([
+          { id: "c1", name: UNKNOWN_TOOL, input: { text: "sample text" } },
+          { id: "c2", name: "toolbox", input: { run: UNKNOWN_TOOL, arguments: { text: "sample text" } } },
+        ]),
+        fakeGatewayFinalText("UNKNOWN_DONE"),
+      ],
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierDecision: "caution" },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--ask", "--json", "--no-save", "--", "Call an unknown MCP tool."], {
+      cwd: root.workspace,
+      env: admissionEnv(root, gateway, "ask"),
+      timeoutMs: ADMISSION_TIMEOUT_MS,
+    });
+    const serverIds = collectServerPids(root);
+
+    expect(result.timedOut, result.stderr || result.stdout).toBe(false);
+    expect(result.code, result.stderr || result.stdout).toBe(0);
+    expect(existsSync(root.markerPath)).toBe(false);
+    expect(reviewerCallCount(gateway)).toBe(0);
+
+    const parsed = JSON.parse(result.stdout) as AskJson;
+    expect(parsed.output).toContain("UNKNOWN_DONE");
+    expect(parsed.tool_calls.find((entry) => entry.call_id === "c1")?.status).toBe("error");
+    expect(parsed.tool_calls.find((entry) => entry.call_id === "c2")?.status).toBe("error");
+
+    const lastBody = gateway.requests.at(-1)?.body ?? "{}";
+    const directPart = toolResultPart(lastBody, "c1");
+    const wrappedPart = toolResultPart(lastBody, "c2");
+    expect((directPart?.output as { type?: string } | undefined)?.type).toBe("error-text");
+    expect(contentText(directPart?.output)).toContain(`Unsupported tool: ${UNKNOWN_TOOL}`);
+    expect((wrappedPart?.output as { type?: string } | undefined)?.type).toBe("error-text");
+    expect(contentText(wrappedPart?.output)).toContain(`No tool named ${UNKNOWN_TOOL} is in the toolbox`);
+
+    await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
+  }, 60_000);
 });
