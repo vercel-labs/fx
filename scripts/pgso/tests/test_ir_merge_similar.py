@@ -3317,6 +3317,55 @@ attributes #0 = { minsize nounwind }
         summary, _, _ = self._run_pass(ir, min_insts=4)
         self.assertEqual(0, summary["merged_groups"], summary)
 
+    def test_cal_rejects_mismatched_calling_convention(self) -> None:
+        cases = [
+            (
+                "fastcc_vs_ccc_callees",
+                "declare fastcc void @cc_a(i8)\ndeclare void @cc_b(i8)",
+            ),
+            (
+                "both_fastcc_called_as_ccc",
+                "declare fastcc void @cc_a(i8)\ndeclare fastcc void @cc_b(i8)",
+            ),
+        ]
+        for label, decls in cases:
+            with self.subTest(label=label):
+                ir = f"""
+{decls}
+
+define internal void @m1(i8 %v) #0 {{
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  call void @cc_a(i8 %f)
+  ret void
+}}
+
+define internal void @m2(i8 %v) #0 {{
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  call void @cc_b(i8 %f)
+  ret void
+}}
+
+define void @entry(i8 %v) {{
+  call void @m1(i8 %v)
+  call void @m2(i8 %v)
+  ret void
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+                summary, _, _ = self._run_pass(ir, min_insts=4)
+                self.assertEqual(0, summary["merged_groups"], f"{label}: {summary}")
+
 
 
 
