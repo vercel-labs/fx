@@ -1786,11 +1786,8 @@ const IssuerProgress = struct {
 /// `login_plan.afterFailedRefresh`.
 fn fxRefreshFailure(err: anyerror) login_plan.RefreshFailure {
     return switch (err) {
-        error.InvalidGrant,
-        error.AccessDenied,
-        error.ExpiredToken,
-        error.InvalidClient,
-        => .issuer_refused,
+        // Only HTTP 400 with parsed top-level JSON error `invalid_grant` retires the login.
+        error.InvalidGrant => .issuer_refused,
         error.InvalidOAuthResponse => .malformed_reply,
         else => .temporary,
     };
@@ -3246,6 +3243,54 @@ test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, wha
         try std.testing.expectEqualStrings(saved, kept);
         try expectIssuerFailure("step=token err=OAuthRequestFailed", "login_deleted=false");
     }
+}
+
+test "an fx login refresh keeps the saved login on non-terminal error statuses and bodies" {
+    const alloc = std.testing.allocator;
+    const Case = struct { status: u16, body: []const u8 };
+    const kept_cases = [_]Case{
+        .{ .status = 401, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .status = 403, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .status = 404, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .status = 400, .body = "<html>\"invalid_grant\"</html>" },
+        .{ .status = 400, .body = "not json" },
+        .{ .status = 400, .body = "{\"error\":{\"code\":\"invalid_grant\"}}" },
+        .{ .status = 400, .body = "{\"error_description\":\"invalid_grant\"}" },
+        .{ .status = 400, .body = "{\"error\":\"access_denied\"}" },
+    };
+    for (kept_cases) |case| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        const saved = try fixture.readSaved();
+        defer alloc.free(saved);
+        var refresh = FxLoginRefreshProbe{
+            .token_status = case.status,
+            .token_body = case.body,
+        };
+        try std.testing.expectError(
+            error.OAuthRequestFailed,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        const kept = try fixture.readSaved();
+        defer alloc.free(kept);
+        try std.testing.expectEqualStrings(saved, kept);
+    }
+
+    try std.testing.expectEqual(login_plan.RefreshFailure.issuer_refused, fxRefreshFailure(error.InvalidGrant));
+    for ([_]anyerror{ error.AccessDenied, error.ExpiredToken, error.InvalidClient }) |err| {
+        try std.testing.expectEqual(login_plan.RefreshFailure.temporary, fxRefreshFailure(err));
+    }
+
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    var revoked = FxLoginRefreshProbe{
+        .token_status = 400,
+        .token_body = "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}",
+    };
+    try std.testing.expectError(error.InvalidGrant, refreshFxLoginCredential(alloc, revoked.provider(), null));
+    var persisted = try oauth_session.load(alloc);
+    defer if (persisted) |*session| session.deinit(alloc);
+    try std.testing.expect(persisted == null);
 }
 
 test "an fx login refresh without a rotated refresh token keeps the saved login" {

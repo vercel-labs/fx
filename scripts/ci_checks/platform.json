@@ -2377,6 +2377,19 @@
       },
       "why": "Fuzz target oauth_signin_url_validation covering src/core/auth/oauth.zig."
     },
+    "fuzz:oauth_terminal_error_classification": {
+      "covers": [
+        "src/core/auth/oauth_transport.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_terminal_error_classification/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_terminal_error_classification"
+      },
+      "why": "Fuzz target oauth_terminal_error_classification covering src/core/auth/oauth_transport.zig."
+    },
     "fuzz:old_login_swap_digest": {
       "covers": [
         "src/core/auth/oauth_session.zig"

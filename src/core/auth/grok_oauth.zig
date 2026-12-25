@@ -708,7 +708,7 @@ fn requestRefreshToken(
     }
     if (response.disposition != .accepted) {
         debug_trace.logf("auth", "Grok refresh request rejected status={d}", .{response.status});
-        if (response.refusedByIssuer() and std.mem.find(u8, response.body, "\"invalid_grant\"") != null) {
+        if (response.status == 400 and try oauth_transport.hasOAuthErrorCode(alloc, response.body, false, &.{"invalid_grant"})) {
             return error.CredentialRefreshRejected;
         }
         return error.GrokOAuthRequestFailed;
@@ -1426,6 +1426,30 @@ test "a Grok refresh that gets a redirect fails as a request and keeps the login
     }
     var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
     try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "grant_type=refresh_token"));
+}
+
+test "a Grok refresh retires only on HTTP 400 with parsed top-level JSON invalid_grant" {
+    const alloc = std.testing.allocator;
+    var described: RefusingTokenEndpoint = .{ .status = 400, .body = "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}" };
+    try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(alloc, described.provider(), "grant_type=refresh_token"));
+
+    for ([_]u16{ 0, 401, 403, 404, 429, 500, 503 }) |status| {
+        var refusal: RefusingTokenEndpoint = .{ .status = status, .body = "{\"error\":\"invalid_grant\"}" };
+        try std.testing.expectError(error.GrokOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "grant_type=refresh_token"));
+    }
+
+    for ([_][]const u8{
+        "<html>\"invalid_grant\"</html>",
+        "not json",
+        "{\"error_description\":\"invalid_grant\"}",
+        "{\"error\":{\"code\":\"invalid_grant\"}}",
+        "{\"error\":\"access_denied\"}",
+        "{\"error\":\"invalid_client\"}",
+        "[]",
+    }) |non_matching| {
+        var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = non_matching };
+        try std.testing.expectError(error.GrokOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "grant_type=refresh_token"));
+    }
 }
 
 /// The saved login a refresh in these tests starts from, owned by the caller.

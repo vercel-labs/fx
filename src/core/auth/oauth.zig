@@ -347,9 +347,11 @@ pub fn refreshToken(
     });
     defer response.deinit(alloc);
     if (response.disposition == .accepted) return parseRefreshedTokenSet(alloc, response.body);
-    // The error a refusal names can end the saved login, so it is read only
-    // from the issuer's own refusal, never from a redirect, a 429, or a 5xx.
-    if (response.refusedByIssuer()) try mapOAuthHttpError(alloc, response.body);
+    // Only an HTTP 400 response with parsed top-level JSON error
+    // `invalid_grant` retires a saved login; other statuses and bodies keep it.
+    if (response.status == 400 and try oauth_transport.hasOAuthErrorCode(alloc, response.body, false, &.{"invalid_grant"})) {
+        return OAuthError.InvalidGrant;
+    }
     return OAuthError.OAuthRequestFailed;
 }
 
@@ -604,7 +606,7 @@ fn fetchJson(
     // device code poll going (RULES.md R4.8).
     if (response.redirected()) return OAuthError.OAuthRequestFailed;
     if (response.disposition == .accepted) return response.takeBody();
-    try mapOAuthHttpError(alloc, response.body);
+    if (response.status == 400) try mapOAuthHttpError(alloc, response.body);
     return OAuthError.OAuthRequestFailed;
 }
 
@@ -622,19 +624,14 @@ fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []c
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
     // A refused reply can quote the device code or token it refused, so
     // every block the parse gives back is wiped (R4.8).
-    var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
-    defer parsed.deinit();
-    if (parsed.value != .object) return OAuthError.OAuthRequestFailed;
-    const object = parsed.value.object;
-    const value = object.get("error") orelse return OAuthError.OAuthRequestFailed;
-    if (value != .string) return OAuthError.OAuthRequestFailed;
-    if (std.mem.eql(u8, value.string, "authorization_pending")) return OAuthError.AuthorizationPending;
-    if (std.mem.eql(u8, value.string, "slow_down")) return OAuthError.SlowDown;
-    if (std.mem.eql(u8, value.string, "access_denied")) return OAuthError.AccessDenied;
-    if (std.mem.eql(u8, value.string, "expired_token")) return OAuthError.ExpiredToken;
-    if (std.mem.eql(u8, value.string, "invalid_client")) return OAuthError.InvalidClient;
-    if (std.mem.eql(u8, value.string, "invalid_grant")) return OAuthError.InvalidGrant;
+    const code = (try oauth_transport.parseOAuthErrorCode(alloc, body, false)) orelse return OAuthError.OAuthRequestFailed;
+    defer secret.zeroAndFree(alloc, code);
+    if (std.mem.eql(u8, code, "authorization_pending")) return OAuthError.AuthorizationPending;
+    if (std.mem.eql(u8, code, "slow_down")) return OAuthError.SlowDown;
+    if (std.mem.eql(u8, code, "access_denied")) return OAuthError.AccessDenied;
+    if (std.mem.eql(u8, code, "expired_token")) return OAuthError.ExpiredToken;
+    if (std.mem.eql(u8, code, "invalid_client")) return OAuthError.InvalidClient;
+    if (std.mem.eql(u8, code, "invalid_grant")) return OAuthError.InvalidGrant;
     return OAuthError.OAuthRequestFailed;
 }
 
@@ -1042,6 +1039,7 @@ const TransportProbe = struct {
     expected_url: []const u8,
     expected_payload: ?[]const u8 = null,
     response_disposition: oauth_transport.Disposition = .accepted,
+    response_status: u16 = 0,
     response_body: []const u8,
     expected_cancel_flag: ?*std.atomic.Value(bool) = null,
     expect_deadline: bool = false,
@@ -1067,6 +1065,7 @@ const TransportProbe = struct {
             (request.deadline != null) == self.expect_deadline;
         return .{
             .disposition = self.response_disposition,
+            .status = self.response_status,
             .body = try alloc.dupe(u8, self.response_body),
         };
     }
@@ -1128,6 +1127,7 @@ test "oauth polling forwards bounds and preserves pending responses" {
         .expected_url = "https://vercel.test/token",
         .expected_payload = "client_id=client&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=device",
         .response_disposition = .rejected,
+        .response_status = 400,
         .response_body = "{\"error\":\"authorization_pending\"}",
         .expected_cancel_flag = &cancel_flag,
         .expect_deadline = true,
@@ -1204,6 +1204,45 @@ test "a device code start or a refresh that gets a redirect fails without readin
     var refresh: RedirectingIssuer = .{ .status = 302, .body = "{\"error\":\"invalid_grant\"}" };
     try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(std.testing.allocator, refresh.provider(), redirect_test_metadata, "client", "refresh"));
     try std.testing.expectEqual(@as(usize, 1), refresh.requests);
+}
+
+test "refreshToken returns InvalidGrant only on HTTP 400 with top-level JSON invalid_grant" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}",
+    }) |body| {
+        var revoked: RedirectingIssuer = .{ .status = 400, .body = body };
+        try std.testing.expectError(OAuthError.InvalidGrant, refreshToken(alloc, revoked.provider(), redirect_test_metadata, "client", "refresh"));
+    }
+
+    for ([_]u16{ 0, 401, 403, 404, 429, 500, 503 }) |status| {
+        var non_400: RedirectingIssuer = .{ .status = status, .body = "{\"error\":\"invalid_grant\"}" };
+        try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(alloc, non_400.provider(), redirect_test_metadata, "client", "refresh"));
+    }
+
+    for ([_][]const u8{
+        "<html>\"invalid_grant\"</html>",
+        "not json",
+        "{\"error\":{\"code\":\"invalid_grant\"}}",
+        "{\"error_description\":\"invalid_grant\"}",
+        "{\"error\":\"access_denied\"}",
+        "{\"error\":\"expired_token\"}",
+        "{\"error\":\"invalid_client\"}",
+        "[]",
+    }) |non_terminal| {
+        var refusal: RedirectingIssuer = .{ .status = 400, .body = non_terminal };
+        try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(alloc, refusal.provider(), redirect_test_metadata, "client", "refresh"));
+    }
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(30_000) });
+    for ([_]u16{ 0, 401, 403, 404, 429, 500 }) |status| {
+        var non_400_poll: RedirectingIssuer = .{ .status = status, .body = "{\"error\":\"authorization_pending\"}" };
+        try std.testing.expectError(OAuthError.OAuthRequestFailed, pollDeviceTokenBounded(alloc, non_400_poll.provider(), redirect_test_metadata, "client", "device", &cancel_flag, deadline));
+    }
+    var denied_poll: RedirectingIssuer = .{ .status = 400, .body = "{\"error\":\"access_denied\"}" };
+    try std.testing.expectError(OAuthError.AccessDenied, pollDeviceTokenBounded(alloc, denied_poll.provider(), redirect_test_metadata, "client", "device", &cancel_flag, deadline));
 }
 
 test "a discovery that is not answered with a 200 is a failed request, whatever its body says" {

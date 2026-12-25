@@ -1165,6 +1165,12 @@
       "iterations": 400000
     },
     {
+      "name": "oauth_terminal_error_classification",
+      "module": "fx",
+      "test": "oauth_terminal_error_classification: OAuth error codes parse strictly or return null on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "old_login_swap_digest",
       "module": "fx",
       "test": "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes",
