@@ -1846,16 +1846,27 @@ const RuntimeArgMatches = struct {
     query: []const u8,
 
     pub fn matchAt(self: RuntimeArgMatches, position: usize) ?fuzzy_match.Match {
-        const rest = self.group[position].full[runtimeArgCommand(self.group).len + 1 ..];
+        const command = runtimeArgCommand(self.group);
+        const rest = self.group[position].full[command.len + 1 ..];
         const query_space = std.mem.findScalar(u8, self.query, ' ');
         const rest_space = std.mem.findScalar(u8, rest, ' ');
         if ((query_space == null) != (rest_space == null)) return null;
         const verb_end = rest_space orelse
             return if (std.ascii.startsWithIgnoreCase(rest, self.query)) .{ .tier = .prefix, .field = 0 } else null;
         if (!std.ascii.eqlIgnoreCase(rest[0..verb_end], self.query[0..query_space.?])) return null;
-        return fuzzy_match.match(self.query[query_space.? + 1 ..], &.{.{ .text = rest[verb_end + 1 ..] }});
+        const arg_query = self.query[query_space.? + 1 ..];
+        if (std.mem.eql(u8, command, "/mcp") and hasOptionToken(arg_query)) return null;
+        return fuzzy_match.match(arg_query, &.{.{ .text = rest[verb_end + 1 ..] }});
     }
 };
+
+fn hasOptionToken(text: []const u8) bool {
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (tokens.next()) |token| {
+        if (token[0] == '-') return true;
+    }
+    return false;
+}
 
 fn runtimeArgFilter(query: RuntimeArgQuery) fuzzy_match.Filter(RuntimeArgMatches) {
     return .init(.{ .group = query.group, .query = query.text }, query.group.len);
@@ -3315,6 +3326,116 @@ test "app argument completions route each command to its own group" {
     try std.testing.expect(!nthSlashCompletionSelectsDescription(registry, "/mcp ", 0));
     // A command without a group, or without its space, completes nothing from the app.
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/launchx "));
+}
+
+test "/mcp runtime argument completion stops on any leading-dash token" {
+    const mcp = [_]ArgumentCompletion{
+        .{ .full = "/mcp approve --all" },
+        .{ .full = "/mcp approve all" },
+        .{ .full = "/mcp approve ops--all" },
+        .{ .full = "/mcp approve my--srv" },
+        .{ .full = "/mcp approve helper" },
+        .{ .full = "/mcp reject all" },
+        .{ .full = "/mcp reject ops--all" },
+        .{ .full = "/mcp remove global" },
+        .{ .full = "/mcp remove ops--all" },
+        .{ .full = "/mcp login browser" },
+        .{ .full = "/mcp login ops--all" },
+        .{ .full = "/mcp logout all" },
+        .{ .full = "/mcp show helper" },
+    };
+    var registry = testSlashRegistry();
+    registry.argument_groups = .{ &mcp, &.{}, &.{} };
+
+    const verbs = [_][]const u8{ "approve", "reject", "remove", "login", "logout", "show" };
+    const option_queries = [_][]const u8{
+        "-- --all",
+        "-- -h",
+        "-- --no-browser",
+        "-- --global",
+        "  -- --all",
+        "--",
+        "-- ",
+        "-",
+        "-h",
+        "--help",
+        "--all",
+        "--global",
+        "'--' --all",
+        "all -h",
+    };
+    var buf: [128]u8 = undefined;
+    for (verbs) |verb| {
+        for (option_queries) |q| {
+            const input = try std.mem.print(&buf, "/mcp {s} {s}", .{ verb, q });
+            try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, input));
+            try std.testing.expectEqualStrings(input, resolveSlashSubmission(registry, input, 0));
+        }
+    }
+    try std.testing.expect(slashCompletionCount(registry, "/mcp approve al") > 0);
+    try std.testing.expectEqualStrings("/mcp approve my--srv", nthSlashCompletion(registry, "/mcp approve my--srv", 0).?);
+}
+
+test "/mcp runtime argument completion returns no match for seeded queries with any leading-dash token" {
+    const mcp = [_]ArgumentCompletion{
+        .{ .full = "/mcp approve --all" },
+        .{ .full = "/mcp approve all" },
+        .{ .full = "/mcp approve ops--all" },
+        .{ .full = "/mcp approve my--srv" },
+        .{ .full = "/mcp approve helper" },
+        .{ .full = "/mcp reject all" },
+        .{ .full = "/mcp remove global" },
+        .{ .full = "/mcp login browser" },
+        .{ .full = "/mcp logout all" },
+        .{ .full = "/mcp show helper" },
+    };
+    var registry = testSlashRegistry();
+    registry.argument_groups = .{ &mcp, &.{}, &.{} };
+
+    const verbs = [_][]const u8{ "approve", "reject", "remove", "login", "logout", "show" };
+    const alphabet = "- \t\r\nabcdefghijlmnoprstuvwxy'\"012";
+    const injected = [_][]const u8{ "-", "--", "-h", "--help", "--all", "--global", "--no-browser" };
+
+    var prng = std.Random.DefaultPrng.init(0x5eed4b19);
+    const rng = prng.random();
+    var option_hits: usize = 0;
+    var query_buf: [64]u8 = undefined;
+    var input_buf: [96]u8 = undefined;
+
+    for (0..500) |i| {
+        const len = rng.intRangeAtMost(usize, 0, 32);
+        for (0..len) |j| query_buf[j] = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        var qlen = len;
+        if (i % 2 == 1) {
+            const tok = injected[rng.uintLessThan(usize, injected.len)];
+            if (qlen > 0) {
+                query_buf[qlen] = ' ';
+                qlen += 1;
+            }
+            @memcpy(query_buf[qlen .. qlen + tok.len], tok);
+            qlen += tok.len;
+        }
+        const arg_query = query_buf[0..qlen];
+        var expected_option = false;
+        var it = std.mem.tokenizeAny(u8, arg_query, " \t\r\n");
+        while (it.next()) |tok| {
+            if (tok[0] == '-') {
+                expected_option = true;
+                break;
+            }
+        }
+        const verb = verbs[rng.uintLessThan(usize, verbs.len)];
+        const input = try std.mem.print(&input_buf, "/mcp {s} {s}", .{ verb, arg_query });
+        const count = slashCompletionCount(registry, input);
+        try std.testing.expect(count <= mcp.len);
+        if (expected_option) {
+            option_hits += 1;
+            try std.testing.expectEqual(@as(usize, 0), count);
+            try std.testing.expect(nthSlashCompletion(registry, input, 0) == null);
+            try std.testing.expectEqualStrings(input, resolveSlashSubmission(registry, input, 0));
+        }
+    }
+    try std.testing.expect(option_hits >= 250);
 }
 
 fn typeContainsPointer(comptime T: type) bool {

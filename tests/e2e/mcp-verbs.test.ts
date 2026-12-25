@@ -23,13 +23,16 @@ let tui: TmuxSession | null = null;
 const fixtureStops: (() => void)[] = [];
 
 afterEach(async () => {
-  if (tui) await tui.kill();
-  tui = null;
-  gateway?.stop();
-  gateway = null;
-  for (const stop of fixtureStops.splice(0)) stop();
-  for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
-  for (const home of cleanupHomes.splice(0)) cleanupIsolatedTestHome(home);
+  try {
+    if (tui) await tui.kill();
+  } finally {
+    tui = null;
+    gateway?.stop();
+    gateway = null;
+    for (const stop of fixtureStops.splice(0)) stop();
+    for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
+    for (const home of cleanupHomes.splice(0)) cleanupIsolatedTestHome(home);
+  }
 });
 
 function createRoot(profile?: unknown, project?: unknown) {
@@ -3462,7 +3465,7 @@ describe("fx mcp leading-dash and empty server names", () => {
     const session = await openTui(c);
     await session.waitForText(/MCP need attention · \/mcp|waiting for approval · \/mcp/, 10_000);
     await session.sendLiteral("/mcp approve ");
-    await session.waitForText(/approve bystander/, 10_000);
+    await session.waitForPane((pane) => /approve bystander/.test(pane) && /approve ops--all/.test(pane), 10_000);
     await session.sendLiteral("-- --all");
     await session.waitForPane((pane) => pane.includes("/mcp approve -- --all") && !pane.includes("approve bystander"), 10_000);
     await session.sendKeys("Enter");
@@ -3486,4 +3489,105 @@ describe("fx mcp leading-dash and empty server names", () => {
       bystanderRan: false,
     });
   }, 60_000);
+
+  test("seeded randomized server names skip every empty or leading-dash entry on list and reject them on add", async () => {
+    let state = 0x5eed9c2a >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const randStr = (len: number, alphabet: string): string => {
+      let out = "";
+      for (let i = 0; i < len; i += 1) {
+        out += alphabet[nextU32() % alphabet.length]!;
+      }
+      return out;
+    };
+
+    const VALID_HEAD = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const VALID_BODY = `${VALID_HEAD}_-`;
+    const DASH_TAIL = `${VALID_BODY}.:/ caféαβ`;
+
+    const seen = new Set<string>(["helper"]);
+    const addUnique = (name: string, bucket: string[]) => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      bucket.push(name);
+    };
+
+    const invalidNames: string[] = [];
+    for (const fixed of ["", "-", "--", "--all", "-h", "--help", "--no-browser", "--json", "--global"]) {
+      addUnique(fixed, invalidNames);
+    }
+    while (invalidNames.length < 20) {
+      const prefix = nextU32() % 2 === 0 ? "-" : "--";
+      const tailLen = 1 + (nextU32() % 12);
+      addUnique(`${prefix}${randStr(tailLen, DASH_TAIL)}`, invalidNames);
+    }
+
+    const validNames: string[] = [];
+    while (validNames.length < 10) {
+      const bodyLen = nextU32() % 10;
+      addUnique(`${randStr(1, VALID_HEAD)}${randStr(bodyLen, VALID_BODY)}`, validNames);
+    }
+
+    const entries: Record<string, unknown> = { helper: { command: process.execPath } };
+    for (const name of [...invalidNames, ...validNames]) {
+      entries[name] = { command: process.execPath };
+    }
+    const expectedEmptyNotes = invalidNames.filter((n) => n.length === 0).length;
+    const expectedDashNotes = invalidNames.filter((n) => n.startsWith("-")).length;
+
+    for (const mode of ["project", "profile"] as const) {
+      const c = mode === "project"
+        ? createIsolatedCase({ project: { mcpServers: entries } })
+        : createIsolatedCase({ profile: { mcp: entries }, useFxHome: true });
+      const fileLabel = mode === "project" ? ".mcp.json" : "$FX_HOME/mcp.json";
+
+      const listText = await runMcp(c, "list");
+      expect(listText.code, mode).toBe(0);
+      const stderrLines = listText.stderr.split("\n");
+      const emptyNoteCount = stderrLines.filter(
+        (line) => line === `note: ${fileLabel} server '' was skipped: its name is empty.`,
+      ).length;
+      const dashNoteCount = stderrLines.filter(
+        (line) => line.startsWith(`note: ${fileLabel} server '-`) && line.endsWith('was skipped: its name starts with "-".'),
+      ).length;
+      expect(emptyNoteCount, mode).toBe(expectedEmptyNotes);
+      expect(dashNoteCount, mode).toBe(expectedDashNotes);
+
+      const listJson = await runMcp(c, "list", "--json");
+      expect(listJson.code, mode).toBe(0);
+      const listedNames = (JSON.parse(listJson.stdout).servers as { name: string }[]).map((s) => s.name);
+      expect(listedNames.some((n) => n.length === 0 || n.startsWith("-")), mode).toBe(false);
+      expect(listedNames, mode).toContain("helper");
+      for (const name of validNames) {
+        expect(listedNames, `${mode}:${name}`).toContain(name);
+      }
+      expect(listedNames.length, mode).toBe(1 + validNames.length);
+    }
+
+    const addCase = createIsolatedCase({
+      project: { mcpServers: { helper: { command: process.execPath } } },
+    });
+    const beforeProject = bytesOf(addCase.projectPath);
+    const invalidForAdd = invalidNames.filter((n) => n !== "-h" && n !== "--help").slice(0, 12);
+    expect(invalidForAdd.length).toBe(12);
+    for (const name of invalidForAdd) {
+      const res = await runMcp(addCase, "add", "--project", name, "--", process.execPath, "-e", "");
+      expect({ name, code: res.code, stdout: res.stdout, hasDiag: res.stderr.trim().length > 0 }).toEqual({
+        name,
+        code: 2,
+        stdout: "",
+        hasDiag: true,
+      });
+      expect(bytesOf(addCase.projectPath), name).toBe(beforeProject);
+    }
+    for (const name of validNames.slice(0, 5)) {
+      const res = await runMcp(addCase, "add", "--project", name, "--", process.execPath, "-e", "");
+      expect({ name, code: res.code, stderr: res.stderr }).toEqual({ name, code: 0, stderr: "" });
+    }
+  }, 30_000);
 });
