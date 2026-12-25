@@ -541,7 +541,7 @@ pub fn build(b: *std.Build) void {
 
     const pgso_ir_step = b.step(
         "pgso-ir",
-        "Emit selected ReleaseSafe LLVM bitcode for PGO/PGSO qualification",
+        "Check the selected ReleaseSafe artifact and print its compile command for PGO/PGSO bitcode emission",
     );
     if (pgso_artifact) |artifact| {
         const selected: *std.Build.Step.Compile = switch (artifact) {
@@ -551,26 +551,26 @@ pub fn build(b: *std.Build) void {
             .approval_review => approval_review_bench,
             .unit_tests => pgso_tests,
         };
-        const output_name = switch (artifact) {
-            .fx => "pgso/fx.bc",
-            .file_index => "pgso/file-index.bc",
-            .ui_activity => "pgso/ui-activity.bc",
-            .approval_review => "pgso/approval-review.bc",
-            .unit_tests => "pgso/unit-tests.bc",
+        // Zig 0.17.1 writes `-femit-llvm-bc` after LLVM's passes, so PGSO
+        // reruns the printed compile with `--verbose-llvm-bc`. Build a no-emit
+        // twin here so `zig build pgso-ir --verbose` prints the compile
+        // command and updates its cache manifest without running LLVM -O2.
+        const no_emit = switch (artifact) {
+            .unit_tests => b.addTest(.{
+                .name = selected.name,
+                .root_module = selected.root_module,
+                .filters = test_filters,
+            }),
+            else => b.addExecutable(.{
+                .name = selected.name,
+                .root_module = selected.root_module,
+            }),
         };
-        // Zig 0.17.1 writes this bitcode after LLVM's passes. PGSO needs the
-        // module before them, so scripts/pgso/pipeline.py runs this compile
-        // again with --verbose-llvm-bc (`emit_bitcode`).
-        const install_ir = b.addInstallFile(
-            selected.getEmittedLlvmBc(),
-            output_name,
-        );
-        pgso_ir_step.dependOn(&install_ir.step);
-        // The tests launch the fx installed under this build's prefix. Run `fx`
-        // before the unit test IR compile so their LLVM passes do not overlap on
-        // a 16 GiB runner.
+        no_emit.pie = selected.pie;
+        pgso_ir_step.dependOn(&no_emit.step);
+        // The tests launch the fx installed under this build's prefix.
         if (artifact == .unit_tests) {
-            selected.step.dependOn(b.getInstallStep());
+            no_emit.step.dependOn(b.getInstallStep());
             pgso_ir_step.dependOn(b.getInstallStep());
         }
     } else {

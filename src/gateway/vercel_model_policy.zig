@@ -55,9 +55,11 @@ fn takesBedrockCachePoints(model: []const u8) bool {
 
 /// Whether `model` takes only one system message, at the start. Qwen's chat
 /// template rejects a second one once a tool call is in the history ("System
-/// message must be at the beginning").
+/// message must be at the beginning"). Gemini has one system instruction, and
+/// AI Gateway joins several messages into it with nothing between them, so the
+/// last word of one runs into the first word of the next.
 pub fn singleSystemMessage(model: []const u8) bool {
-    return std.mem.startsWith(u8, model, "alibaba/");
+    return std.mem.startsWith(u8, model, "alibaba/") or std.mem.startsWith(u8, model, "google/");
 }
 
 pub fn namesAlias(model: []const u8) bool {
@@ -68,6 +70,49 @@ pub fn namesAlias(model: []const u8) bool {
 }
 
 const alias_prefixes = [_][]const u8{ "vercel/", "vmc/", "router/" };
+
+pub const OpenAITextMetadata = enum { keep, strip };
+pub const CapturedProvider = enum { absent, openai, other_or_malformed };
+const GatewayProviderTarget = enum { unrestricted, only_openai, only_other };
+
+fn isOpenAIServedGatewayModel(model: []const u8) bool {
+    const prefix = "openai/";
+    if (!std.mem.startsWith(u8, model, prefix)) return false;
+    const rest = model[prefix.len..];
+    if (std.mem.startsWith(u8, rest, "gpt-")) return rest.len > "gpt-".len and std.ascii.isDigit(rest["gpt-".len]);
+    return std.mem.startsWith(u8, rest, "chatgpt-") or
+        std.mem.startsWith(u8, rest, "codex-") or
+        isOpenAIReasoningSeries(rest);
+}
+
+pub fn gatewayProviderTarget(options: model_capabilities.ResolvedProviderOptions) GatewayProviderTarget {
+    if (options.ultrafast) return .only_openai;
+    if (!options.provider_strict or options.provider_order.len == 0) return .unrestricted;
+    if (options.provider_order.len == 1 and std.mem.eql(u8, options.provider_order[0], "openai")) return .only_openai;
+    return .only_other;
+}
+
+pub fn openAITextMetadataForCapture(
+    requested_model: ?[]const u8,
+    provider: CapturedProvider,
+    routed_model: ?[]const u8,
+) OpenAITextMetadata {
+    const model = requested_model orelse return .strip;
+    const keep = switch (provider) {
+        .absent => isOpenAIServedGatewayModel(model),
+        .openai => isOpenAIServedGatewayModel(model) or
+            (namesAlias(model) and routed_model != null and isOpenAIServedGatewayModel(routed_model.?)),
+        .other_or_malformed => false,
+    };
+    return if (keep) .keep else .strip;
+}
+
+pub fn openAITextMetadataForSend(model: []const u8, options: model_capabilities.ResolvedProviderOptions) OpenAITextMetadata {
+    const target = gatewayProviderTarget(options);
+    const keep = (isOpenAIServedGatewayModel(model) and target != .only_other) or
+        (namesAlias(model) and target == .only_openai);
+    return if (keep) .keep else .strip;
+}
 
 pub const ProviderCompaction = model_capabilities.ProviderCompaction;
 
@@ -90,11 +135,13 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
 /// Astra drops the reasoning of every reply sent after its block: measured
 /// live in December 2026, its next request reported `inputTransformations`
 /// `removed` with `prefix_mismatch` and counted none of that reasoning, where
-/// GPT-6.1 Sol and Claude kept it. So Astra's block takes everything and only
-/// the running turn's first message follows it
+/// GPT-6.1 Sol and Claude kept it. Strip at most one trailing `-fast` suffix
+/// so Astra's fast variant shares the same rule: its block takes everything
+/// and only the running turn's first message follows it
 /// (`tests/tla/compaction/ProviderCompaction.tla` WholeCompaction).
 pub fn keepsTurnsAfterBlock(model: []const u8) bool {
-    return !std.mem.eql(u8, model, "openai/gpt-6.3-astra");
+    const base = std.mem.cutSuffix(u8, model, "-fast") orelse model;
+    return !std.mem.eql(u8, base, "openai/gpt-6.3-astra");
 }
 
 /// A reply `model` wrote keeps its reasoning only after the exact messages it
@@ -282,9 +329,28 @@ fn leadingVersion(rest: []const u8) ?ModelVersion {
 const test_later_gpt = "openai/gpt-4000000000";
 const test_long_minor_gpt = "openai/gpt-5.4000000000";
 
-test "only GPT-6.3 Astra keeps no turn after its own compaction block" {
-    try std.testing.expect(!keepsTurnsAfterBlock("openai/gpt-6.3-astra"));
-    for ([_][]const u8{ "openai/gpt-6.1-sol", "openai/gpt-6-luna", "openai/gpt-6.2-astra", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5.5" }) |model| {
+test "only GPT-6.3 Astra and its fast variant keep no turn after their own compaction block" {
+    for ([_][]const u8{ "openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!keepsTurnsAfterBlock(model));
+    }
+    for ([_][]const u8{
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6-luna",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-astra-fast",
+        "openai/gpt-6.3-astra-fast-fast",
+        "openai/gpt-6.3-astra-mini",
+        "openai/gpt-6.3-astra-pro",
+        "openai/gpt-6.3-astra-20270101",
+        "openai/gpt-6.3-astra-ultrafast",
+        "openai/gpt-6.3-astra-FAST",
+        "gpt-6.3-astra-fast",
+        "-fast",
+        "",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-5.5",
+    }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(keepsTurnsAfterBlock(model));
     }
@@ -328,7 +394,7 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
 /// its examples use gpt-6.3-astra). GPT-6 and later write a block in fx's
 /// recorded fixtures (`tests/e2e/fixtures/provider-compaction/`). Whether
 /// GPT-5.x does is unverified, so it keeps fx's summary.
-const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction };
+const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction, keeps_turns_after_block: bool = true };
 const published_paths = [_]PublishedPath{
     .{ .id = "anthropic/claude-fable-5.2", .compaction = .anthropic },
     .{ .id = "anthropic/claude-fable-5.2-fast", .compaction = .anthropic },
@@ -349,8 +415,8 @@ const published_paths = [_]PublishedPath{
     .{ .id = "anthropic/claude-haiku-4.5", .compaction = null },
     .{ .id = "anthropic/claude-opus-4.5", .compaction = null },
     .{ .id = "anthropic/claude-sonnet-4.5", .compaction = null },
-    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai },
-    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai, .keeps_turns_after_block = false },
+    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai, .keeps_turns_after_block = false },
     .{ .id = "openai/gpt-6.2-astra", .compaction = .openai },
     .{ .id = "openai/gpt-6.2-astra-fast", .compaction = .openai },
     .{ .id = "openai/gpt-6.2-sol", .compaction = .openai },
@@ -418,6 +484,18 @@ test "every Claude and GPT model in the AI Gateway catalog compacts through its 
         // fx's own summary keeps no turn of a model whose provider compacts,
         // and keeps the newest turns of any other.
         try std.testing.expectEqual(entry.compaction != null, bindsReasoningAnyForm(entry.id));
+        try std.testing.expectEqual(entry.keeps_turns_after_block, keepsTurnsAfterBlock(entry.id));
+        if (std.mem.cutSuffix(u8, entry.id, "-fast")) |base_id| {
+            var found_base = false;
+            for (published_paths) |base_entry| {
+                if (std.mem.eql(u8, base_entry.id, base_id)) {
+                    try std.testing.expectEqual(keepsTurnsAfterBlock(base_entry.id), keepsTurnsAfterBlock(entry.id));
+                    found_base = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found_base);
+        }
     }
     // A published model whose id names no version reads as none, so it keeps
     // fx's summary until the policy names it: Anthropic lists Claude Mythos
@@ -691,10 +769,12 @@ test "only GPT-5.6 and later take OpenAI prompt cache options" {
     }
 }
 
-test "only Qwen models take their instructions as one system message" {
+test "only Qwen and Google models take their instructions as one system message" {
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.8-max"));
+    try std.testing.expect(singleSystemMessage("google/gemini-4-neon"));
+    try std.testing.expect(singleSystemMessage("google/gemma-4-31b-it"));
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.7-plus"));
-    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "gemini-4-neon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!singleSystemMessage(model));
     }
@@ -876,4 +956,47 @@ test "a Vercel-managed model, a team's virtual model and a team's router are ali
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!namesAlias(model));
     }
+}
+
+test "gateway replay policy keeps OpenAI text metadata only for OpenAI-served models and routes" {
+    const Routing = model_capabilities.GatewayRouting;
+    for ([_][]const u8{ "openai/gpt-4o", "openai/gpt-5.5", "openai/gpt-6.1-sol", "openai/chatgpt-4o-latest", "openai/codex-mini-latest", "openai/o1", "openai/o3-mini", "openai/O4" }) |model| {
+        errdefer std.debug.print("failed allowed: {s}\n", .{model});
+        try std.testing.expect(isOpenAIServedGatewayModel(model));
+    }
+    for ([_][]const u8{ "openai/gpt-oss-120b", "openai/gpt-oss-20b", "openai/gpt-", "openai/text-embedding-3-small", "openai/whisper-1", "OpenAI/gpt-5", "openai/GPT-5", "azure/gpt-6.1-sol", "openrouter/openai/gpt-6-luna", "zai/glm-5.3", "anthropic/claude-opus-5.5", "vercel/auto", "vmc/team", "router/coding", "test", "" }) |model| {
+        errdefer std.debug.print("failed excluded: {s}\n", .{model});
+        try std.testing.expect(!isOpenAIServedGatewayModel(model));
+    }
+    const only_openai = Routing.on(.gateway, &.{"openai"}, true).apply(.{}, .agent);
+    const order_openai = Routing.on(.gateway, &.{"openai"}, false).apply(.{}, .agent);
+    const dup_openai = Routing.on(.gateway, &.{ "openai", "openai" }, true).apply(.{}, .agent);
+    const mixed = Routing.on(.gateway, &.{ "openai", "bedrock" }, true).apply(.{}, .agent);
+    const empty_strict = Routing.on(.gateway, &.{}, true).apply(.{}, .agent);
+    const side_strict = Routing.on(.gateway, &.{"openai"}, true).apply(.{}, .side);
+    const side_order = Routing.on(.gateway, &.{"openai"}, false).apply(.{}, .side);
+    try std.testing.expectEqual(GatewayProviderTarget.only_openai, gatewayProviderTarget(only_openai));
+    try std.testing.expectEqual(GatewayProviderTarget.only_openai, gatewayProviderTarget(side_strict));
+    try std.testing.expectEqual(GatewayProviderTarget.only_openai, gatewayProviderTarget(.{ .ultrafast = true }));
+    try std.testing.expectEqual(GatewayProviderTarget.unrestricted, gatewayProviderTarget(order_openai));
+    try std.testing.expectEqual(GatewayProviderTarget.unrestricted, gatewayProviderTarget(side_order));
+    try std.testing.expectEqual(GatewayProviderTarget.unrestricted, gatewayProviderTarget(empty_strict));
+    try std.testing.expectEqual(GatewayProviderTarget.only_other, gatewayProviderTarget(dup_openai));
+    try std.testing.expectEqual(GatewayProviderTarget.only_other, gatewayProviderTarget(mixed));
+
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture(null, .openai, "openai/gpt-5"));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForCapture("openai/gpt-5", .absent, null));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForCapture("openai/gpt-5", .openai, null));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("openai/gpt-5", .other_or_malformed, null));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("openai/gpt-oss-120b", .openai, null));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForCapture("router/coding", .openai, "openai/gpt-5"));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("router/coding", .openai, null));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("router/coding", .openai, "openai/gpt-oss-120b"));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("router/coding", .absent, "openai/gpt-5"));
+
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForSend("openai/gpt-5", .{}));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForSend("openai/gpt-5", dup_openai));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForSend("vmc/team", only_openai));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForSend("vmc/team", order_openai));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForSend("openai/gpt-oss-120b", .{ .ultrafast = true }));
 }

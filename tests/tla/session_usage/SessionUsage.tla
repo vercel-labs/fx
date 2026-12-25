@@ -10,9 +10,16 @@
 (* confirmed price after a pending one, or newer token counts, or a        *)
 (* delivery with no counts. fx records each delivery into its ledger and   *)
 (* writes the ledger with the D92 totals as one `set usage`                *)
-(* line, so a kill at any point keeps what was written. A resume reads the *)
-(* newest line back. The ledger keeps at most MaxOpen named requests open; *)
-(* the oldest then settles, and its id is forgotten.                       *)
+(* line, so a process kill (SIGKILL) at any point keeps what was written.  *)
+(* In-turn `set usage` skips its own fsync and rides the next durability   *)
+(* point (before a model request, before a tool step, on `compacted`, on   *)
+(* turn end, on `markClosing`, on between-turn `set usage`, or on `close`, *)
+(* D126); a sudden power loss or OS crash mid-turn can drop unsynced       *)
+(* in-turn lines, whereas `Crash` below models SIGKILL. A resume reads the *)
+(* newest line back. The ledger keeps at most MaxOpen (16, fixed for       *)
+(* release compatibility) named requests open; the oldest then settles,    *)
+(* and its id is forgotten. Future side-call callers must avoid pushing    *)
+(* open main-request ids past MaxOpen.                                     *)
 (*                                                                         *)
 (* fx assumes a request's evidence comes again only while the request is   *)
 (* still open. LateDuplicates drops that assumption, which shows the bound *)
@@ -147,7 +154,9 @@ SaveTotals ==
     /\ owed' = FALSE
     /\ UNCHANGED <<up, crashes, delivered, newest, known, mopen, msettled, mstokens, mtotals, sopen, ssettled, sstokens, recorded>>
 
-(* A kill at any point between two writes. *)
+(* A process kill (SIGKILL) at any point between two writes; written bytes *)
+(* stay in the kernel page cache. Power loss of unsynced in-turn lines is  *)
+(* not modeled here (D126).                                                *)
 Crash ==
     /\ up /\ crashes < MaxCrashes
     /\ up' = FALSE
