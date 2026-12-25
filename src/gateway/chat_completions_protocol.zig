@@ -295,10 +295,20 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
 
 const UnicodeMode = enum { word, no_space, non_quote, all };
 
+fn anyTrue(slice: []const bool) bool {
+    for (slice) |v| if (v) return true;
+    return false;
+}
+
 fn parseHex(slice: []const u8) ?u16 {
     var value: u16 = 0;
     for (slice) |c| {
-        const digit = std.fmt.charToDigit(c, 16) catch return null;
+        const digit: u16 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
         value = (value << 4) | digit;
     }
     return value;
@@ -333,8 +343,10 @@ noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []co
         return copy;
     }
     const decoded = try work.alloc(u8, text.len);
-    const starts = try work.alloc(usize, text.len);
-    const ends = try work.alloc(usize, text.len);
+    const tok_raw_start = try work.alloc(u32, text.len);
+    const tok_raw_end = try work.alloc(u32, text.len);
+    const tok_dec_len = try work.alloc(u8, text.len);
+    var tok_count: usize = 0;
     var n: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
@@ -393,40 +405,58 @@ noinline fn maskHeldAcrossEscapes(work: Allocator, text: []const u8, forms: []co
             out_len = 1;
             i += 1;
         }
-        for (out_buf[0..out_len]) |b| {
-            decoded[n] = b;
-            starts[n] = raw_start;
-            ends[n] = i;
-            n += 1;
-        }
+        @memcpy(decoded[n..][0..out_len], out_buf[0..out_len]);
+        tok_raw_start[tok_count] = @intCast(raw_start);
+        tok_raw_end[tok_count] = @intCast(i);
+        tok_dec_len[tok_count] = @intCast(out_len);
+        tok_count += 1;
+        n += out_len;
     }
     const view = decoded[0..n];
-    var masked: ?[]u8 = null;
+    const dec_mask = try work.alloc(bool, n);
+    @memset(dec_mask, false);
+    const raw_mask = try work.alloc(bool, text.len);
+    @memset(raw_mask, false);
+    var any_masked = false;
     for (forms) |form| {
         if (form.len == 0) continue;
-        var raw_pos: usize = 0;
-        while (std.mem.findPos(u8, text, raw_pos, form)) |at| : (raw_pos = at + 1) {
-            const dst = masked orelse blk: {
-                const copy = try work.dupe(u8, text);
-                masked = copy;
-                break :blk copy;
-            };
-            @memset(dst[at..][0..form.len], '*');
+        var pos: usize = 0;
+        while (std.mem.findPos(u8, text, pos, form)) |at| : (pos = at + 1) {
+            @memset(raw_mask[at..][0..form.len], true);
+            any_masked = true;
         }
-        var dec_pos: usize = 0;
-        while (std.mem.findPos(u8, view, dec_pos, form)) |at| : (dec_pos = at + 1) {
-            const dst = masked orelse blk: {
-                const copy = try work.dupe(u8, text);
-                masked = copy;
-                break :blk copy;
-            };
-            @memset(dst[starts[at]..ends[at + form.len - 1]], '*');
+        pos = 0;
+        while (std.mem.findPos(u8, view, pos, form)) |at| : (pos = at + 1) {
+            @memset(dec_mask[at..][0..form.len], true);
+            any_masked = true;
         }
     }
-    return masked orelse text;
+    if (!any_masked) return text;
+    // Emit one `*` per masked decoded byte (matching `maskHeldForms` length on
+    // decoded escapes), or per raw byte when only the literal span matched.
+    const out = try work.alloc(u8, text.len);
+    var out_n: usize = 0;
+    var dec_i: usize = 0;
+    for (0..tok_count) |t| {
+        const s: usize = tok_raw_start[t];
+        const e: usize = tok_raw_end[t];
+        const c: usize = tok_dec_len[t];
+        if (anyTrue(dec_mask[dec_i..][0..c])) {
+            @memset(out[out_n..][0..c], '*');
+            out_n += c;
+        } else if (anyTrue(raw_mask[s..e])) {
+            @memset(out[out_n..][0 .. e - s], '*');
+            out_n += e - s;
+        } else {
+            @memcpy(out[out_n..][0 .. e - s], text[s..e]);
+            out_n += e - s;
+        }
+        dec_i += c;
+    }
+    return out[0..out_n];
 }
 
-fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeMode, json: bool) Allocator.Error!?[]u8 {
+noinline fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeMode, json: bool) Allocator.Error!?[]u8 {
     if ((mode == .all and json) or std.mem.find(u8, text, "\\u00") == null) return null;
     const out = try work.alloc(u8, text.len);
     var n: usize = 0;
@@ -466,7 +496,7 @@ fn decodeAsciiUnicode(work: Allocator, text: []const u8, mode: UnicodeMode, json
 /// Masks held secrets across decoded escapes first, then masks across
 /// progressively decoded printable ASCII `\u00XX` escapes so escaped prefixes
 /// match before escaped quotes or spaces split a secret.
-fn maskStagedUnicode(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
+noinline fn maskStagedUnicode(work: Allocator, text: []const u8, forms: []const []const u8, json: bool) Allocator.Error![]const u8 {
     var current = try maskHeldAcrossEscapes(work, text, forms, json);
     for ([_]?UnicodeMode{ .word, null, .no_space, .non_quote, .all }) |maybe_mode| {
         const candidate = if (maybe_mode) |mode|
@@ -483,7 +513,7 @@ fn maskStagedUnicode(work: Allocator, text: []const u8, forms: []const []const u
 /// Rewrites validated JSON text when any string holding an unescaped `\u00XX`
 /// changes under staged masking, masking held secrets across decoded escapes
 /// before general patterns run.
-fn preMaskJsonStrings(wiped: Allocator, scratch: *std.heap.ArenaAllocator, raw: []const u8, forms: []const []const u8) Allocator.Error!?[]u8 {
+noinline fn preMaskJsonStrings(wiped: Allocator, scratch: *std.heap.ArenaAllocator, raw: []const u8, forms: []const []const u8) Allocator.Error!?[]u8 {
     if (std.mem.find(u8, raw, "\\u00") == null) return null;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(wiped);
