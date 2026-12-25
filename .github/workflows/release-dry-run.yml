@@ -194,7 +194,8 @@ jobs:
             --target aarch64-linux \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -273,7 +274,8 @@ jobs:
             --target x86_64-linux \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload
@@ -354,7 +356,8 @@ jobs:
             --target aarch64-macos \
             --commit "$(git rev-parse HEAD)" \
             --version-file src/version.zig \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
+            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}"
 
       - name: Upload fast PGSO evidence
         id: upload

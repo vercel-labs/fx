@@ -497,10 +497,20 @@ test(
   "bare Esc followed by /quit across a SIGSTOP stall exits instead of pairing as Meta-/",
   async () => {
     await startFx(40, ["ok"]);
-    write("\x1b");
-    // Give fx a short moment (< 30 ms) to read 0x1b before stopping it so 0x1b
-    // is held in-process across the 500 ms stall while /quit waits unread.
-    await Bun.sleep(10);
+    write(MARKER);
+    await waitFor(() => {
+      const markerAt = ptyOutput.indexOf(MARKER);
+      return markerAt !== -1 && ptyOutput.includes("\x1b[?25h", markerAt);
+    }, "composer marker before bare Esc");
+    const afterMarker = ptyOutput.length;
+    // Send Ctrl+U and bare Esc in one write and wait for the cleared composer
+    // frame so 0x1b is guaranteed to have been read into fx (not left unread in
+    // the PTY to coalesce with /quit as atomic Meta-/) before SIGSTOP.
+    write("\x15\x1b");
+    await waitFor(() => {
+      const cleared = ptyOutput.slice(afterMarker);
+      return cleared.includes("\x1b[?2026h") && cleared.includes("\x1b[K") && cleared.includes("\x1b[?25h") && !cleared.includes(MARKER);
+    }, "cleared composer after bare Esc");
     const pid = ptyFx!.pid;
     process.kill(pid, "SIGSTOP");
     try {

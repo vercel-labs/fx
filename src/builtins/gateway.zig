@@ -829,6 +829,7 @@ fn streamAgentCompletion(
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
         .on_reasoning_start = agent_stream_provider_contract.EventSink.onReasoningStart,
         .on_early_tool_start = agent_stream_provider_contract.EventSink.onEarlyToolStart,
+        .on_stream_tool_start = agent_stream_provider_contract.EventSink.onStreamToolStart,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
         .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
