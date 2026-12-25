@@ -7,7 +7,7 @@ import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewrite
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
-const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
+const { TmuxSession, nonRepeatingText, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
 const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
@@ -22,7 +22,8 @@ type Gateway = ReturnType<typeof startProviderGateway>;
 // provider's 400. When the provider does not give a block, fx writes its own
 // summary and keeps no turn after it.
 
-const OLDER_TEXT = "Older turn detail that only the summary keeps. ".repeat(4_200);
+const OLDER_UNIT = "Older turn detail that only the summary keeps. ";
+const OLDER_TEXT = nonRepeatingText(OLDER_UNIT.length * 4_200, 0, OLDER_UNIT);
 
 /** A ThreadSanitizer build of fx reads its options from the environment;
  * passing them on lets a race check collect every report. */
@@ -930,7 +931,7 @@ describe("provider compaction", () => {
     const started = startProviderGateway({
       models: effortModels(() => contextWindow),
       defaultModel: model,
-      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : turnOf(request) === 4 ? `Turn 4 done. ${"Detail of turn four. ".repeat(800)}` : `Turn ${turnOf(request)} done.` }),
+      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : turnOf(request) === 4 ? `Turn 4 done. ${nonRepeatingText("Detail of turn four. ".length * 800, 4_000, "Detail of turn four. ")}` : `Turn ${turnOf(request)} done.` }),
       compaction: () => ({ kind: "block" }),
     });
     const { gateway, edits, observed, counts } = started;
@@ -947,7 +948,11 @@ describe("provider compaction", () => {
       expect(first.code).toBe(0);
       const sessionId: string = first.json.session_id;
       for (let turn = 2; turn <= 7; turn += 1) {
-        if (turn === 7) contextWindow = 45_000;
+        if (turn === 7) {
+          contextWindow = 45_000;
+          // Drop the 400k catalog copy saved by turns 1 to 6 so turn 7 reads the smaller window live.
+          rmSync(join(home, ".fx", "model-catalog"), { recursive: true, force: true });
+        }
         const compact = turn >= 6 ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
         const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
         expect(next.code).toBe(0);
@@ -1070,7 +1075,7 @@ describe("provider compaction", () => {
         const turn = turnOf(request);
         if (turn === 3) {
           turnThreeRequests += 1;
-          if (turnThreeRequests === 1) return { kind: "tool" as const, text: "Step detail kept with its turn. ".repeat(2_375) };
+          if (turnThreeRequests === 1) return { kind: "tool" as const, text: nonRepeatingText("Step detail kept with its turn. ".length * 2_375, 8_000, "Step detail kept with its turn. ") };
         }
         return { kind: "final" as const, text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
       },
@@ -2337,7 +2342,7 @@ describe("provider compaction", () => {
     // may follow the block: the first message does.
     const family = FAMILIES.anthropic;
     const { root, home, cwd } = fixture(family.model);
-    const sizes = ["x".repeat(138 * 1024), "y".repeat(18 * 1024)];
+    const sizes = [nonRepeatingText(138 * 1024, 1), nonRepeatingText(18 * 1024, 1_000)];
     const { gateway, edits, observed, counts } = startProviderGateway({
       models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
       defaultModel: family.model,
@@ -2477,7 +2482,7 @@ describe("provider compaction", () => {
     const head = `BEGIN_${tag}`, tail = ` END_${tag}`;
     const unit = " alpha_beta_gamma_delta_epsilon_0123456789.";
     const reps = Math.max(0, Math.ceil((targetBytes - head.length - tail.length) / unit.length));
-    return head + unit.repeat(reps) + tail;
+    return head + nonRepeatingText(unit.length * reps, 0, unit) + tail;
   };
 
   const hasOpenAiCompactionBlock = (message: Message | undefined): boolean =>

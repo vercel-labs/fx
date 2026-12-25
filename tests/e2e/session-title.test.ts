@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTrace, type TraceReport } from "./trace-report";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { endedLogLines, logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
   bearer,
@@ -14,6 +14,7 @@ import {
   unauthorized,
   writeFxLogin,
 } from "./fx-login-fakes";
+import { signInKeyedFxLogin, signOutKeyedFxLogin } from "./fx-login-store";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -21,6 +22,7 @@ import {
   fakeShellRun,
   startDynamicFakeGateway,
   startUpgradeServer,
+  TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
@@ -1125,6 +1127,191 @@ test("fx ask never sends the title with the login another fx signed in to anothe
   expect(run.title).toContain("refactor the renderer loop");
 }, 45_000);
 
+function seedSameTeamAccount(
+  home: string,
+  issuer: string,
+  accessToken: string,
+  accountId: string,
+): string {
+  return signInKeyedFxLogin(home, {
+    issuer,
+    client_id: "test-client",
+    access_token: accessToken,
+    refresh_token: `${accessToken}-refresh`,
+    expires_at_ms: Date.now() + 60 * 60 * 1000,
+    scope: "openid offline_access use:ai-gateway",
+    token_type: "Bearer",
+    team_id: "team_shared",
+    team_slug: "team-shared-slug",
+    account_id: accountId,
+  });
+}
+
+function replaceSameTeamAccount(
+  home: string,
+  issuer: string,
+  previousKey: string,
+  accessToken: string,
+  accountId: string,
+): void {
+  seedSameTeamAccount(home, issuer, accessToken, accountId);
+  signOutKeyedFxLogin(home, previousKey);
+}
+
+function sameTeamLoginEnv(
+  root: FixtureRoot,
+  gateway: { baseUrl: string; chatUrl: string },
+  issuer: { issuerUrl: string },
+  tracePath: string,
+) {
+  return {
+    ...loginEnv(root, gateway, issuer),
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "session",
+  };
+}
+
+test("fx ask never sends the title with another account's login on the same team after switching before send", async () => {
+  const fixture = createIsolatedReasoningFixture();
+  const root: FixtureRoot = { root: fixture.home, home: fixture.home, workspace: fixture.workspace };
+  const tracePath = join(fixture.home, "trace.log");
+  const modelsArrived = createDeferred<void>();
+  const releaseModels = createDeferred<void>();
+  const titleArrived = createDeferred<CapturedGatewayCall>();
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  let issuer: ReturnType<typeof startFakeIssuer> | undefined;
+  let gateway: ReturnType<typeof startReasoningGateway> | undefined;
+  try {
+    issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuerUrl = issuer.issuerUrl;
+    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    gateway = startReasoningGateway();
+    let titlesBeforeRelease = 0;
+    const record = gateway.reset({
+      modelsResponse: async () => {
+        modelsArrived.resolve();
+        await releaseModels.promise;
+        return Response.json(payload);
+      },
+      onTitle: (call) => {
+        titleArrived.resolve(call);
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      },
+      onMain: async () => {
+        await waitUntil(
+          () => traceHas(tracePath, "event=title_generation_done"),
+          "the title task to finish before the main answer",
+        );
+        return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      },
+    });
+    const askPromise = runFx(["ask", FIRST_PROMPT], {
+      cwd: fixture.workspace,
+      env: sameTeamLoginEnv(root, gateway, issuer, tracePath),
+      timeoutMs: 30_000,
+    });
+    let earlyExit: Awaited<typeof askPromise> | undefined;
+    try {
+      const gate = await Promise.race([
+        modelsArrived.promise.then(() => "models" as const),
+        askPromise.then((early) => ({ early })),
+      ]);
+      if (gate !== "models") {
+        earlyExit = gate.early;
+      } else {
+        titlesBeforeRelease = record.titleCalls.length;
+        replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+      }
+    } finally {
+      releaseModels.resolve();
+    }
+    const result = earlyExit ?? await askPromise;
+    expect(
+      earlyExit,
+      earlyExit ? `fx ask exited before requesting /models (code=${earlyExit.code}): ${earlyExit.stderr}` : undefined,
+    ).toBeUndefined();
+    expect(result.timedOut).toBe(false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(record.unexpected).toEqual([]);
+    expect(titlesBeforeRelease).toBe(0);
+    const titleCall = await waitWithTimeout(titleArrived.promise, 500);
+    expect(titleCall, "title request missing").toBeDefined();
+    expect(record.titleCalls).toHaveLength(1);
+    expectModelsBefore(record, 200, titleCall!.seq, "pre-send switch title");
+    expect(record.titleCalls.map((call) => call.authorization)).toEqual(["Bearer tok-acct-a"]);
+    expect(titleCall!.model).toBe(TITLE_MODEL);
+    expect(titleCall!.body.reasoning).toBe("none");
+    expect(issuer.refreshes).toHaveLength(0);
+    expect(storedFxLoginToken(fixture.home)).toBe("tok-acct-b");
+    expect(lastTitle(root, endedLogLines)).toBe(GENERATED_TITLE);
+  } finally {
+    releaseModels.resolve();
+    gateway?.stop();
+    issuer?.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+}, 45_000);
+
+test("fx ask never sends the title with another account's login on the same team after a 401", async () => {
+  const fixture = createIsolatedReasoningFixture();
+  const root: FixtureRoot = { root: fixture.home, home: fixture.home, workspace: fixture.workspace };
+  const tracePath = join(fixture.home, "trace.log");
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  let issuer: ReturnType<typeof startFakeIssuer> | undefined;
+  let gateway: ReturnType<typeof startReasoningGateway> | undefined;
+  try {
+    issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuerUrl = issuer.issuerUrl;
+    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    gateway = startReasoningGateway();
+    let titleAttempts = 0;
+    const record = gateway.reset({
+      modelsResponse: () => Response.json(payload),
+      onTitle: () => {
+        titleAttempts += 1;
+        if (titleAttempts === 1) {
+          replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+          return unauthorized();
+        }
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      },
+      onMain: async () => {
+        await waitUntil(
+          () => traceHas(tracePath, "event=title_generation_done"),
+          "the title task to finish before the main answer",
+        );
+        return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      },
+    });
+    const result = await runFx(["ask", FIRST_PROMPT], {
+      cwd: fixture.workspace,
+      env: sameTeamLoginEnv(root, gateway, issuer, tracePath),
+      timeoutMs: 30_000,
+    });
+    expect(result.timedOut).toBe(false);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(record.unexpected).toEqual([]);
+    expect(record.titleCalls).toHaveLength(1);
+    expect(record.titleCalls.map((call) => call.authorization)).toEqual(["Bearer tok-acct-a"]);
+    expect(issuer.refreshes).toHaveLength(0);
+    expect(storedFxLoginToken(fixture.home)).toBe("tok-acct-b");
+    expect(lastTitle(root, endedLogLines)).toContain("refactor the renderer loop");
+  } finally {
+    gateway?.stop();
+    issuer?.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+}, 45_000);
+
 test("fx ask does not send the title again when the gateway refuses it with 403", async () => {
   const forbidden = () => Response.json({ error: { message: "Model not allowed", type: "permission_error" } }, { status: 403 });
   const run = await askWithLogin("login-403", (home) => [() => {
@@ -1328,3 +1515,715 @@ test.skipIf(SKIP_TMUX)("tui titles the next session after /new when the first se
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
+
+const GLM_SESSION_MODEL = "zai/glm-5.3";
+const GLM_TITLE_MODEL = "zai/glm-5.3-flash";
+const TITLE_REASONING_FUZZ_SEED = 0x73172026;
+const MAX_REASONING_OPTIONS = 16;
+const VALID_EFFORT_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+const CHAT_MODEL_TYPES = new Set(["language", "router", "virtual"]);
+const PANIC_STDERR = /panic:|reached unreachable code|SIGSEGV|SIGABRT|Segmentation fault/i;
+const TITLE_WAIT_TIMEOUT_MS = 15_000;
+
+type CapturedGatewayCall = {
+  seq: number;
+  method: string;
+  path: string;
+  authorization: string | null;
+  specVersion: string | null;
+  model: string | null;
+  body: Record<string, unknown>;
+};
+
+type ReasoningModelSpec = {
+  id: string;
+  efforts?: unknown[];
+  reasoningOptions?: unknown;
+  tokenPass?: boolean;
+  tags?: string[];
+  type?: string;
+};
+
+type ReasoningTurnHandlers = {
+  modelsResponse: () => Response | Promise<Response>;
+  creditsResponse?: () => Response;
+  onMain: (call: CapturedGatewayCall, mainIndex: number) => Response | Promise<Response>;
+  onTitle?: (call: CapturedGatewayCall) => Response | Promise<Response>;
+};
+
+type ReasoningTurnRecord = {
+  modelsEvents: Array<{ seq: number; path: string; status: number }>;
+  mainCalls: CapturedGatewayCall[];
+  titleCalls: CapturedGatewayCall[];
+  unexpected: Array<{ seq: number; method: string; path: string }>;
+};
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function buildReasoningModelsPayload(entries: ReasoningModelSpec[]) {
+  return {
+    object: "list",
+    data: entries.map((entry) => {
+      const hasReasoning = (entry.efforts && entry.efforts.length > 0) || entry.reasoningOptions !== undefined;
+      const row: Record<string, unknown> = {
+        id: entry.id,
+        type: entry.type ?? "language",
+        tags: entry.tags ?? (hasReasoning ? ["tool-use", "reasoning"] : ["tool-use"]),
+        context_window: 1_000_000,
+        max_tokens: 65_536,
+      };
+      if (entry.reasoningOptions !== undefined) {
+        row.reasoning_options = entry.reasoningOptions;
+      } else if (entry.efforts !== undefined) {
+        row.reasoning_options = [{ type: "effort", values: entry.efforts }];
+      }
+      if (entry.tokenPass) row.token_pass = true;
+      return row;
+    }),
+  };
+}
+
+function createIsolatedReasoningFixture(): { home: string; workspace: string } {
+  const home = createIsolatedTestHome();
+  const workspace = join(home, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), "{}");
+  return { home, workspace: realpathSync(workspace) };
+}
+
+function reasoningFixtureEnv(
+  fixture: { home: string; workspace: string },
+  gateway: { baseUrl: string; chatUrl: string },
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  return {
+    ...baseEnv({ root: fixture.home, home: fixture.home, workspace: fixture.workspace }, gateway),
+    FX_MODEL: undefined,
+    FX_MAX_AGENT_STEPS: "4",
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TRACE_LOG: join(fixture.home, "trace.log"),
+    ...extra,
+  };
+}
+
+/// Loopback gateway serving both catalog paths, credits, and language-model
+/// requests across sequential runs, releasing parked replies on stop.
+function startReasoningGateway() {
+  let seq = 0;
+  let handlers: ReasoningTurnHandlers = {
+    modelsResponse: () => Response.json({ object: "list", data: [] }),
+    onMain: () => fakeGatewayFinalText("MAIN_ANSWER_OK"),
+  };
+  let record: ReasoningTurnRecord = {
+    modelsEvents: [],
+    mainCalls: [],
+    titleCalls: [],
+    unexpected: [],
+  };
+  const pendingReleases = new Set<() => void>();
+  const drainPending = () => {
+    for (const release of pendingReleases) release();
+    pendingReleases.clear();
+  };
+
+  const track = (work: Promise<Response>): Promise<Response> =>
+    new Promise<Response>((resolve, reject) => {
+      const release = () => resolve(new Response("gateway stopped", { status: 503 }));
+      pendingReleases.add(release);
+      work.then(
+        (res) => {
+          pendingReleases.delete(release);
+          resolve(res);
+        },
+        (err) => {
+          pendingReleases.delete(release);
+          reject(err);
+        },
+      );
+    });
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    fetch(req) {
+      const activeHandlers = handlers;
+      const activeRecord = record;
+      return track((async () => {
+        const currentSeq = ++seq;
+        const path = new URL(req.url).pathname;
+        if (req.method === "GET" && (path === "/coding-agent/v1/models" || path === "/v1/models")) {
+          const response = await activeHandlers.modelsResponse();
+          activeRecord.modelsEvents.push({ seq: currentSeq, path, status: response.status });
+          return response;
+        }
+        if (req.method === "GET" && path === "/coding-agent/v1/credits") {
+          return activeHandlers.creditsResponse
+            ? activeHandlers.creditsResponse()
+            : Response.json({ balance: "10.00", total_used: "0.00", token_pass: null });
+        }
+        if (req.method === "POST" && path === "/v4/ai/language-model") {
+          const raw = await req.text();
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error(`Expected JSON object body, got ${typeof parsed}`);
+          }
+          const call: CapturedGatewayCall = {
+            seq: currentSeq,
+            method: req.method,
+            path,
+            authorization: req.headers.get("authorization"),
+            specVersion: req.headers.get("ai-language-model-specification-version"),
+            model: req.headers.get("ai-language-model-id"),
+            body: parsed as Record<string, unknown>,
+          };
+          if (raw.includes(TITLE_GENERATION_MARKER)) {
+            activeRecord.titleCalls.push(call);
+            return activeHandlers.onTitle ? await activeHandlers.onTitle(call) : fakeGatewayTitleDefault();
+          }
+          const mainIndex = activeRecord.mainCalls.length;
+          activeRecord.mainCalls.push(call);
+          return await activeHandlers.onMain(call, mainIndex);
+        }
+        activeRecord.unexpected.push({ seq: currentSeq, method: req.method, path });
+        return new Response("not found", { status: 404 });
+      })());
+    },
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  return {
+    baseUrl,
+    chatUrl: `${baseUrl}/v4/ai/language-model`,
+    reset(next: ReasoningTurnHandlers): ReasoningTurnRecord {
+      drainPending();
+      handlers = next;
+      record = { modelsEvents: [], mainCalls: [], titleCalls: [], unexpected: [] };
+      return record;
+    },
+    stop() {
+      server.stop(true);
+      drainPending();
+    },
+  };
+}
+
+function expectLanguageModelEnvelope(call: CapturedGatewayCall, label: string): void {
+  expect(call.method, `${label} method`).toBe("POST");
+  expect(call.path, `${label} path`).toBe("/v4/ai/language-model");
+  expect(call.specVersion, `${label} specification version`).toBe("4");
+  expect(call.body.reasoningEffort, `${label} reasoningEffort`).toBeUndefined();
+  expect(call.body.reasoning_effort, `${label} reasoning_effort`).toBeUndefined();
+  const providerOptions = call.body.providerOptions as Record<string, unknown> | undefined;
+  if (providerOptions === undefined) return;
+  expect(typeof providerOptions, `${label} providerOptions type`).toBe("object");
+  expect(Array.isArray(providerOptions), `${label} providerOptions array`).toBe(false);
+  expect(Object.keys(providerOptions).length, `${label} empty providerOptions`).toBeGreaterThan(0);
+  for (const [vendor, value] of Object.entries(providerOptions)) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      expect(Object.keys(value as Record<string, unknown>).length, `${label} empty providerOptions.${vendor}`).toBeGreaterThan(0);
+    }
+  }
+  const openai = providerOptions.openai as Record<string, unknown> | undefined;
+  expect(openai?.reasoningEffort, `${label} openai.reasoningEffort`).toBeUndefined();
+  expect(openai?.reasoning_effort, `${label} openai.reasoning_effort`).toBeUndefined();
+}
+
+function expectModelsBefore(record: ReasoningTurnRecord, status: number, targetSeq: number, label: string): void {
+  const completed = record.modelsEvents.some((event) => event.status === status && event.seq < targetSeq);
+  expect(completed, `${label}: expected catalog status ${status} before seq ${targetSeq}, saw ${JSON.stringify(record.modelsEvents)}`).toBe(true);
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+  };
+}
+
+/// Mirrors the catalog parser's first effort block, 16-option cap, default
+/// filtering, and exact-match lookup for `none` on unique model IDs.
+function catalogAdvertisesNone(rawBody: string, modelId: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const data = (parsed as { data?: unknown }).data;
+  if (!Array.isArray(data)) return false;
+  for (const item of data) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (entry.id !== modelId) continue;
+    if (typeof entry.type === "string" && !CHAT_MODEL_TYPES.has(entry.type.toLowerCase())) continue;
+    const options = entry.reasoning_options;
+    if (!Array.isArray(options)) return false;
+    for (const option of options) {
+      if (!option || typeof option !== "object" || Array.isArray(option)) continue;
+      const opt = option as Record<string, unknown>;
+      if (opt.type !== "effort" || !Array.isArray(opt.values)) continue;
+      const kept: string[] = [];
+      for (const raw of opt.values) {
+        if (kept.length >= MAX_REASONING_OPTIONS) break;
+        if (typeof raw !== "string" || !VALID_EFFORT_NAME.test(raw)) continue;
+        const lower = raw.toLowerCase();
+        if (lower === "auto" || lower === "adaptive" || lower === "default") continue;
+        kept.push(raw);
+      }
+      return kept.includes("none");
+    }
+    return false;
+  }
+  return false;
+}
+
+test("fx ask sends reasoning none for title generation when listed after index zero", async () => {
+  const gateway = startReasoningGateway();
+  const cases = [
+    { label: "middle", efforts: ["low", "none", "high"] },
+    { label: "descending-tail", efforts: ["high", "medium", "low", "none"] },
+  ] as const;
+  try {
+    for (const entry of cases) {
+      const fixture = createIsolatedReasoningFixture();
+      const titleArrived = createDeferred<CapturedGatewayCall>();
+      // Keep the session model distinct and without "none" so only the title model's list triggers it.
+      const payload = buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: ["medium", "high"] },
+        { id: TITLE_MODEL, efforts: [...entry.efforts] },
+      ]);
+      const record = gateway.reset({
+        modelsResponse: () => Response.json(payload),
+        onTitle: (call) => {
+          titleArrived.resolve(call);
+          return fakeGatewayFinalText("Repository summary");
+        },
+        onMain: async () => {
+          await waitWithTimeout(titleArrived.promise, TITLE_WAIT_TIMEOUT_MS);
+          return fakeGatewayFinalText("MAIN_ANSWER_OK");
+        },
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--effort", "high", "--model", MAIN_MODEL, "Summarize this repository briefly"],
+          { cwd: fixture.workspace, env: reasoningFixtureEnv(fixture, gateway), timeoutMs: 30_000 },
+        );
+        expect(result.timedOut, entry.label).toBe(false);
+        expect(result.code, `${entry.label}: ${result.stderr}`).toBe(0);
+        expect(record.unexpected, entry.label).toEqual([]);
+        expect(record.mainCalls.length, entry.label).toBe(1);
+        const mainCall = record.mainCalls[0]!;
+        expectModelsBefore(record, 200, mainCall.seq, `${entry.label} main`);
+        expectLanguageModelEnvelope(mainCall, `${entry.label} main`);
+        expect(mainCall.model, entry.label).toBe(MAIN_MODEL);
+        expect(mainCall.body.reasoning, entry.label).toBe("high");
+
+        const titleCall = await waitWithTimeout(titleArrived.promise, 500);
+        expect(titleCall, `${entry.label} title request missing`).toBeDefined();
+        expect(record.titleCalls.length, entry.label).toBe(1);
+        expectModelsBefore(record, 200, titleCall!.seq, `${entry.label} title`);
+        expectLanguageModelEnvelope(titleCall!, `${entry.label} title`);
+        expect(titleCall!.model, entry.label).toBe(TITLE_MODEL);
+        expect(titleCall!.body.reasoning, entry.label).toBe("none");
+      } finally {
+        cleanupIsolatedTestHome(fixture.home);
+      }
+    }
+  } finally {
+    gateway.stop();
+  }
+}, 60_000);
+
+test("fx ask preserves high effort on main chat and omits reasoning for auto and default", async () => {
+  const gateway = startReasoningGateway();
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  try {
+    {
+      const fixture = createIsolatedReasoningFixture();
+      const record = gateway.reset({
+        modelsResponse: () => Response.json(payload),
+        onMain: (_call, mainIndex) =>
+          mainIndex === 0
+            ? fakeShellRun("effort_high_1", "ls", { profile: "clean" })
+            : fakeGatewayFinalText("OK_HIGH"),
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--no-save", "--effort", "high", "--model", MAIN_MODEL, "list files"],
+          { cwd: fixture.workspace, env: reasoningFixtureEnv(fixture, gateway), timeoutMs: 30_000 },
+        );
+        expect(result.timedOut, "effort-high").toBe(false);
+        expect(result.code, `effort-high: ${result.stderr}`).toBe(0);
+        expect(record.unexpected, "effort-high").toEqual([]);
+        expect(record.titleCalls.length, "effort-high").toBe(0);
+        expect(record.mainCalls.length, "effort-high").toBe(2);
+        expectModelsBefore(record, 200, record.mainCalls[0]!.seq, "effort-high main[0]");
+        for (const [step, call] of record.mainCalls.entries()) {
+          expectLanguageModelEnvelope(call, `effort-high main[${step}]`);
+          expect(call.model).toBe(MAIN_MODEL);
+          expect(call.body.reasoning).toBe("high");
+        }
+      } finally {
+        cleanupIsolatedTestHome(fixture.home);
+      }
+    }
+
+    for (const effortFlag of ["auto", "default"] as const) {
+      const fixture = createIsolatedReasoningFixture();
+      const record = gateway.reset({
+        modelsResponse: () => Response.json(payload),
+        onMain: () => fakeGatewayFinalText(`OK_${effortFlag}`),
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--no-save", "--effort", effortFlag, "--model", TITLE_MODEL, "say ok"],
+          { cwd: fixture.workspace, env: reasoningFixtureEnv(fixture, gateway), timeoutMs: 30_000 },
+        );
+        expect(result.timedOut, effortFlag).toBe(false);
+        expect(result.code, `${effortFlag}: ${result.stderr}`).toBe(0);
+        expect(record.unexpected, effortFlag).toEqual([]);
+        expect(record.titleCalls.length, effortFlag).toBe(0);
+        expect(record.mainCalls.length, effortFlag).toBe(1);
+        const call = record.mainCalls[0]!;
+        expectLanguageModelEnvelope(call, effortFlag);
+        expect(call.model, effortFlag).toBe(TITLE_MODEL);
+        expect(call.body.reasoning, effortFlag).toBeUndefined();
+      } finally {
+        cleanupIsolatedTestHome(fixture.home);
+      }
+    }
+  } finally {
+    gateway.stop();
+  }
+}, 60_000);
+
+test("fx ask omits title reasoning when the title model does not list none", async () => {
+  const gateway = startReasoningGateway();
+  const sessionWithNone = ["none", "low", "medium", "high"];
+  const cases: Array<{
+    label: string;
+    sessionModel: string;
+    expectedTitleModel: string;
+    payload: ReturnType<typeof buildReasoningModelsPayload>;
+    tokenPass?: boolean;
+  }> = [
+    {
+      label: "low-high",
+      sessionModel: MAIN_MODEL,
+      expectedTitleModel: TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: sessionWithNone },
+        { id: TITLE_MODEL, efforts: ["low", "high"] },
+      ]),
+    },
+    {
+      label: "minimal-low",
+      sessionModel: MAIN_MODEL,
+      expectedTitleModel: TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: sessionWithNone },
+        { id: TITLE_MODEL, efforts: ["minimal", "low"] },
+      ]),
+    },
+    {
+      label: "descending-no-none",
+      sessionModel: MAIN_MODEL,
+      expectedTitleModel: TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: sessionWithNone },
+        { id: TITLE_MODEL, efforts: ["high", "medium", "low"] },
+      ]),
+    },
+    {
+      label: "unranked-only",
+      sessionModel: MAIN_MODEL,
+      expectedTitleModel: TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: sessionWithNone },
+        { id: TITLE_MODEL, efforts: ["future-tier", "custom-tier"] },
+      ]),
+    },
+    {
+      label: "toggle-only",
+      sessionModel: MAIN_MODEL,
+      expectedTitleModel: TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: sessionWithNone },
+        { id: TITLE_MODEL, reasoningOptions: [{ type: "toggle" }] },
+      ]),
+    },
+    {
+      label: "missing-reasoning-options",
+      sessionModel: MAIN_MODEL,
+      expectedTitleModel: TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: MAIN_MODEL, efforts: sessionWithNone },
+        { id: TITLE_MODEL },
+      ]),
+    },
+    {
+      label: "split-token-pass",
+      sessionModel: GLM_SESSION_MODEL,
+      expectedTitleModel: GLM_TITLE_MODEL,
+      payload: buildReasoningModelsPayload([
+        { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+        { id: GLM_SESSION_MODEL, efforts: ["none", "low", "high"], tokenPass: true },
+        { id: GLM_TITLE_MODEL, efforts: ["low", "high"], tokenPass: true },
+      ]),
+      tokenPass: true,
+    },
+  ];
+  try {
+    for (const entry of cases) {
+      const fixture = createIsolatedReasoningFixture();
+      const titleArrived = createDeferred<CapturedGatewayCall>();
+      const record = gateway.reset({
+        modelsResponse: () => Response.json(entry.payload),
+        creditsResponse: entry.tokenPass
+          ? () => Response.json({
+              balance: "10.00",
+              total_used: "0.00",
+              token_pass: { remaining: "10.00", resets_at: "2027-01-01T00:00:00.000Z" },
+            })
+          : undefined,
+        onTitle: (call) => {
+          titleArrived.resolve(call);
+          return fakeGatewayFinalText("Project overview");
+        },
+        onMain: async () => {
+          await waitWithTimeout(titleArrived.promise, TITLE_WAIT_TIMEOUT_MS);
+          return fakeGatewayFinalText("MAIN_ANSWER_OK");
+        },
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--model", entry.sessionModel, "Summarize this repository structure"],
+          { cwd: fixture.workspace, env: reasoningFixtureEnv(fixture, gateway), timeoutMs: 30_000 },
+        );
+        expect(result.timedOut, entry.label).toBe(false);
+        expect(result.code, `${entry.label}: ${result.stderr}`).toBe(0);
+        expect(record.unexpected, entry.label).toEqual([]);
+        const titleCall = await waitWithTimeout(titleArrived.promise, 500);
+        expect(titleCall, `${entry.label} title request missing`).toBeDefined();
+        expect(record.titleCalls.length, entry.label).toBe(1);
+        expectModelsBefore(record, 200, titleCall!.seq, `${entry.label} title`);
+        expectLanguageModelEnvelope(titleCall!, `${entry.label} title`);
+        expect(titleCall!.model, entry.label).toBe(entry.expectedTitleModel);
+        expect(titleCall!.body.reasoning, entry.label).toBeUndefined();
+      } finally {
+        cleanupIsolatedTestHome(fixture.home);
+      }
+    }
+  } finally {
+    gateway.stop();
+  }
+}, 60_000);
+
+test("fx ask title reasoning matches gateway catalog across seeded random model lists", async () => {
+  const rand = mulberry32(TITLE_REASONING_FUZZ_SEED);
+  const randInt = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
+  const pick = <T,>(items: readonly T[]): T => items[randInt(0, items.length - 1)]!;
+  const shuffle = <T,>(items: readonly T[]): T[] => {
+    const out = [...items];
+    for (let i = out.length - 1; i > 0; i -= 1) {
+      const j = randInt(0, i);
+      [out[i], out[j]] = [out[j]!, out[i]!];
+    }
+    return out;
+  };
+  const effortPool = [
+    "none",
+    "NONE",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "custom-a",
+    "future-tier",
+    "deep",
+    "auto",
+    "adaptive",
+    "default",
+  ] as const;
+  const nonNonePool = effortPool.filter((value) => value !== "none");
+  const keptNonNonePool = nonNonePool.filter((value) => value !== "auto" && value !== "adaptive" && value !== "default");
+  const shapes = shuffle([
+    "efforts-with-none",
+    "efforts-with-none",
+    "efforts-with-none-dups",
+    "efforts-no-none",
+    "efforts-dups",
+    "empty-efforts",
+    "toggle-only",
+    "toggle-with-none",
+    "missing-opts",
+    "omit-title",
+    "mixed-raw",
+    "over-cap-efforts",
+    "second-effort-block",
+  ] as const);
+
+  type FuzzCase = { label: string; status: number; rawBody: string };
+  const cases: FuzzCase[] = shapes.map((shape, index) => {
+    const fillerCount = randInt(1, 25);
+    const entries: ReasoningModelSpec[] = Array.from({ length: fillerCount }, (_, k) => ({
+      id: `fuzz/model-${k}`,
+    }));
+    if (rand() < 0.75) {
+      entries.splice(randInt(0, entries.length), 0, {
+        id: MAIN_MODEL,
+        efforts: rand() < 0.5 ? ["none", "high"] : ["low", "high"],
+      });
+    }
+    if (shape !== "omit-title") {
+      const titleEntry: ReasoningModelSpec = { id: TITLE_MODEL };
+      if (shape === "efforts-with-none") {
+        titleEntry.efforts = shuffle(["none", ...shuffle(nonNonePool).slice(0, randInt(1, 6))]);
+      } else if (shape === "efforts-with-none-dups") {
+        titleEntry.efforts = shuffle([
+          "none",
+          "none",
+          "low",
+          "low",
+          ...Array.from({ length: randInt(1, 4) }, () => pick(effortPool)),
+        ]);
+      } else if (shape === "efforts-no-none") {
+        titleEntry.efforts = shuffle(nonNonePool).slice(0, randInt(1, 5));
+      } else if (shape === "efforts-dups") {
+        titleEntry.efforts = Array.from({ length: randInt(4, 10) }, () => pick(effortPool));
+      } else if (shape === "empty-efforts") {
+        titleEntry.efforts = [];
+      } else if (shape === "toggle-only") {
+        titleEntry.reasoningOptions = [{ type: "toggle" }];
+      } else if (shape === "toggle-with-none") {
+        titleEntry.reasoningOptions = [{ type: "toggle", values: ["none"] }];
+      } else if (shape === "mixed-raw") {
+        titleEntry.reasoningOptions = [
+          42,
+          { type: "toggle", values: ["none"] },
+          {
+            type: "effort",
+            values: shuffle(["bad value", 7, ...Array.from({ length: randInt(2, 6) }, () => pick(effortPool))]),
+          },
+        ];
+      } else if (shape === "over-cap-efforts") {
+        const count = randInt(MAX_REASONING_OPTIONS + 1, MAX_REASONING_OPTIONS + 4);
+        const values: string[] = Array.from({ length: count }, () => pick(keptNonNonePool));
+        values[randInt(MAX_REASONING_OPTIONS, count - 1)] = "none";
+        titleEntry.efforts = values;
+      } else if (shape === "second-effort-block") {
+        titleEntry.reasoningOptions = [
+          { type: "effort", values: shuffle(nonNonePool).slice(0, randInt(1, 4)) },
+          { type: "effort", values: ["none", ...shuffle(nonNonePool).slice(0, 2)] },
+        ];
+      }
+      entries.splice(randInt(0, entries.length), 0, titleEntry);
+    }
+    while (entries.length > 25) {
+      const dropIndex = entries.findIndex((item) => item.id.startsWith("fuzz/"));
+      if (dropIndex < 0) break;
+      entries.splice(dropIndex, 1);
+    }
+    return {
+      label: `iter-${index}-${shape}`,
+      status: 200,
+      rawBody: JSON.stringify(buildReasoningModelsPayload(entries)),
+    };
+  });
+  cases.push(
+    { label: "iter-13-empty-catalog", status: 200, rawBody: JSON.stringify({ object: "list", data: [] }) },
+    { label: "iter-14-malformed-json", status: 200, rawBody: '{"object":"list","data":[{"id":"openai/gpt-5.6-luna"' },
+    { label: "iter-15-invalid-data", status: 200, rawBody: JSON.stringify({ object: "list", data: null }) },
+    { label: "iter-16-http-500", status: 500, rawBody: JSON.stringify({ error: "catalog unavailable" }) },
+  );
+
+  const gateway = startReasoningGateway();
+  try {
+    for (const [index, entry] of cases.entries()) {
+      const fixture = createIsolatedReasoningFixture();
+      const titleArrived = createDeferred<CapturedGatewayCall>();
+      const modelsPath = index % 2 === 0 ? "/coding-agent/v1/models" : "/v1/models";
+      const expectedNone = entry.status === 200 && catalogAdvertisesNone(entry.rawBody, TITLE_MODEL);
+      const replyMarker = `FUZZ_OK_${index}`;
+      const record = gateway.reset({
+        modelsResponse: () => new Response(entry.rawBody, {
+          status: entry.status,
+          headers: { "content-type": "application/json" },
+        }),
+        onTitle: (call) => {
+          titleArrived.resolve(call);
+          return fakeGatewayFinalText("Fuzz session title");
+        },
+        onMain: async () => {
+          await waitWithTimeout(titleArrived.promise, TITLE_WAIT_TIMEOUT_MS);
+          return fakeGatewayFinalText(replyMarker);
+        },
+      });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--model", MAIN_MODEL, `Describe catalog case ${index}`],
+          {
+            cwd: fixture.workspace,
+            env: reasoningFixtureEnv(fixture, gateway, {
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}${modelsPath}`,
+            }),
+            timeoutMs: 30_000,
+          },
+        );
+        expect(result.timedOut, entry.label).toBe(false);
+        expect(result.code, `${entry.label}: ${result.stderr}`).toBe(0);
+        expect(result.stderr, entry.label).not.toMatch(PANIC_STDERR);
+        expect(result.stdout, entry.label).toContain(replyMarker);
+        expect(record.unexpected, entry.label).toEqual([]);
+        expect(record.mainCalls.length, entry.label).toBe(1);
+        expectLanguageModelEnvelope(record.mainCalls[0]!, `${entry.label} main`);
+        expect(record.mainCalls[0]!.body.reasoning, `${entry.label} main reasoning`).toBeUndefined();
+
+        const titleCall = await waitWithTimeout(titleArrived.promise, 500);
+        expect(titleCall, `${entry.label} title request missing`).toBeDefined();
+        expect(record.titleCalls.length, entry.label).toBe(1);
+        expectModelsBefore(record, entry.status, titleCall!.seq, `${entry.label} title`);
+        expectLanguageModelEnvelope(titleCall!, `${entry.label} title`);
+        expect(titleCall!.model, entry.label).toBe(TITLE_MODEL);
+        expect(titleCall!.body.reasoning, `${entry.label} expectedNone=${expectedNone}`).toBe(
+          expectedNone ? "none" : undefined,
+        );
+      } finally {
+        cleanupIsolatedTestHome(fixture.home);
+      }
+    }
+  } finally {
+    gateway.stop();
+  }
+}, 90_000);
