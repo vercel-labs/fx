@@ -32,6 +32,7 @@
     {"name": "intercom_contact", "module": "fx", "test": "an Intercom contact record decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
     {"name": "control_dir_command", "module": "fx", "test": "control dir command decoder parses or rejects fuzzed bytes", "iterations": 100000},
     {"name": "mcp_add_reader_agree", "module": "fx", "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files", "iterations": 60000},
+    {"name": "mcp_server_name_and_menu_dispatch", "module": "fx", "test": "MCP server names and menu dispatch reject empty or leading-dash names and never re-parse menu targets on fuzzed bytes", "iterations": 200000},
     {"name": "fx_login_replace_rejected", "module": "fx", "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
     {"name": "subscription_replace_rejected", "module": "fx", "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
     {"name": "mcp_store_lock_wait", "module": "fx", "test": "the store and refresh locks' wait rules hold for fuzzed stamps and times", "iterations": 100000},
