@@ -571,6 +571,14 @@ fn signalLauncherProcessGroup(pid: std.c.pid_t, signal: std.c.SIG) !void {
     };
 }
 
+fn isLauncherContinuedStatus(raw_status: u32) bool {
+    return switch (builtin.target.os.tag) {
+        .macos => (raw_status & 0o177) == 0o177 and (raw_status >> 8) == @as(u32, @backingInt(std.c.SIG.CONT)),
+        .linux => raw_status == 0xffff,
+        else => false,
+    };
+}
+
 fn launcherStatusToTerm(raw_status: u32) std.process.Child.Term {
     return if (std.c.W.IFEXITED(raw_status))
         .{ .exited = std.c.W.EXITSTATUS(raw_status) }
@@ -601,13 +609,39 @@ test "launcher wait status classifies terminal results before stops" {
     );
 }
 
-fn waitLauncherChild(child: *std.process.Child) !std.process.Child.Term {
-    const pid = child.id orelse return error.ChildIdentityMissing;
+test "launcher wait status recognizes continued child notifications" {
+    const continued: u32 = switch (builtin.target.os.tag) {
+        .macos => (@as(u32, @backingInt(std.c.SIG.CONT)) << 8) | 0o177,
+        .linux => 0xffff,
+        else => return error.SkipZigTest,
+    };
+    try std.testing.expect(isLauncherContinuedStatus(continued));
+    try std.testing.expect(!isLauncherContinuedStatus((@as(u32, @backingInt(std.c.SIG.STOP)) << 8) | 0x7f));
+    try std.testing.expect(!isLauncherContinuedStatus(@backingInt(std.c.SIG.KILL)));
+    try std.testing.expect(!isLauncherContinuedStatus(0));
+}
+
+const SystemLauncherWaiter = struct {
+    fn waitpid(pid: std.c.pid_t, status: *c_int, flags: c_int) std.c.pid_t {
+        return std.c.waitpid(pid, status, flags);
+    }
+
+    fn resumeForeground(pid: std.c.pid_t) !void {
+        try signalLauncherProcessGroup(pid, std.c.SIG.CONT);
+        debug_trace.logf(
+            "terminal_host",
+            "resumed terminal child after foreground race pid={d}",
+            .{pid},
+        );
+    }
+};
+
+fn waitLauncherChildWith(pid: std.c.pid_t, waiter: anytype) !std.process.Child.Term {
     var observe_stops = true;
     while (true) {
         var status: c_int = undefined;
         const flags: c_int = if (observe_stops) std.c.W.UNTRACED else 0;
-        const waited = std.c.waitpid(pid, &status, flags);
+        const waited = waiter.waitpid(pid, &status, flags);
         switch (std.c.errno(waited)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -616,30 +650,71 @@ fn waitLauncherChild(child: *std.process.Child) !std.process.Child.Term {
         if (waited != pid) return error.ChildWaitFailed;
 
         const raw_status: u32 = @bitCast(status);
+        // On macOS, a SIGCONT that races a SIGSTOP while waitpid(WUNTRACED) is
+        // collecting the stop status can deliver WIFCONTINUED (`0x137f`), which
+        // `std.c.W.IFSTOPPED` excludes (`STOPSIG != 0x13`). The child is still
+        // running, so stop observing stops and keep waiting for its real exit.
+        if (isLauncherContinuedStatus(raw_status)) {
+            observe_stops = false;
+            continue;
+        }
         const term = launcherStatusToTerm(raw_status);
         switch (term) {
             .stopped => |signal| {
                 if (signal == std.c.SIG.TTIN or signal == std.c.SIG.TTOU) {
-                    try signalLauncherProcessGroup(pid, std.c.SIG.CONT);
-                    debug_trace.logf(
-                        "terminal_host",
-                        "resumed terminal child after foreground race pid={d}",
-                        .{pid},
-                    );
+                    try waiter.resumeForeground(pid);
                 } else {
                     observe_stops = false;
                 }
                 continue;
             },
-            .exited, .signal, .unknown => {},
+            .exited, .signal, .unknown => return term,
+        }
+    }
+}
+
+test "waitLauncherChild keeps waiting after a continued notification and drops WUNTRACED" {
+    const continued: u32 = switch (builtin.target.os.tag) {
+        .macos => (@as(u32, @backingInt(std.c.SIG.CONT)) << 8) | 0o177,
+        .linux => 0xffff,
+        else => return error.SkipZigTest,
+    };
+    const FakeWaiter = struct {
+        statuses: [2]u32,
+        flags_seen: [2]c_int = .{ -1, -1 },
+        calls: usize = 0,
+        resumed: usize = 0,
+
+        fn waitpid(self: *@This(), pid: std.c.pid_t, status: *c_int, flags: c_int) std.c.pid_t {
+            const idx = self.calls;
+            self.calls += 1;
+            self.flags_seen[idx] = flags;
+            status.* = @bitCast(self.statuses[idx]);
+            return pid;
         }
 
-        std.debug.assert(child.stdin == null);
-        std.debug.assert(child.stdout == null);
-        std.debug.assert(child.stderr == null);
-        child.id = null;
-        return term;
-    }
+        fn resumeForeground(self: *@This(), _: std.c.pid_t) !void {
+            self.resumed += 1;
+        }
+    };
+
+    var waiter: FakeWaiter = .{ .statuses = .{ continued, @backingInt(std.c.SIG.KILL) } };
+    const term = try waitLauncherChildWith(4242, &waiter);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, term);
+    try std.testing.expectEqual(@as(usize, 2), waiter.calls);
+    try std.testing.expectEqual(std.c.W.UNTRACED, waiter.flags_seen[0]);
+    try std.testing.expectEqual(@as(c_int, 0), waiter.flags_seen[1]);
+    try std.testing.expectEqual(@as(usize, 0), waiter.resumed);
+}
+
+fn waitLauncherChild(child: *std.process.Child) !std.process.Child.Term {
+    const pid = child.id orelse return error.ChildIdentityMissing;
+    const term = try waitLauncherChildWith(pid, SystemLauncherWaiter);
+    std.debug.assert(child.stdin == null);
+    std.debug.assert(child.stdout == null);
+    std.debug.assert(child.stderr == null);
+    child.id = null;
+    return term;
 }
 
 pub const Registry = if (isSupported()) SupportedRegistry else UnsupportedRegistry;
@@ -1877,10 +1952,8 @@ const Session = struct {
     }
 
     fn launchNative(self: *Session, request: contracts.StartRequest) !void {
-        var invocation = try shell_resolver.resolve(
-            null,
-            pinnedShell(request.shell, self.shell),
-        );
+        const pinned = pinnedShell(request.shell, self.shell);
+        var invocation = try shell_resolver.resolve(null, pinned);
 
         var nonce_bytes: [16]u8 = undefined;
         io_mod.getIo().random(&nonce_bytes);
@@ -1909,15 +1982,25 @@ const Session = struct {
 
         const executable = try self_exe.pathForPeerReexec(self.alloc);
         defer self.alloc.free(executable);
-        const bootstrap = try shell_resolver.buildBootstrap(
+        const path_restore = if (!pinned.executable.clean_start)
+            if (io_mod.getenv("PATH")) |inherited|
+                try shell_resolver.formatPathResetRestore(self.alloc, inherited)
+            else
+                null
+        else
+            null;
+        defer if (path_restore) |snippet| self.alloc.free(snippet);
+        const shell_kind = shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell;
+        var bootstrap = try shell_resolver.buildBootstrapWithPathRestore(
             self.alloc,
-            shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell,
+            shell_kind,
             executable,
             control_path,
             &nonce,
             command_path,
             request.identity,
             request.environment,
+            path_restore,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(
@@ -1973,7 +2056,7 @@ const Session = struct {
 
         var config_output: std.Io.Writer.Allocating = .init(self.alloc);
         defer config_output.deinit();
-        try std.json.Stringify.value(LauncherConfig{
+        var config = LauncherConfig{
             .argv = invocation.argv(),
             .cwd = request.cwd,
             .dimensions = self.dimensions,
@@ -1983,7 +2066,34 @@ const Session = struct {
             .bootstrap = bootstrap,
             .command_path = command_path,
             .command = request.command,
-        }, .{}, &config_output.writer);
+        };
+        try std.json.Stringify.value(config, .{}, &config_output.writer);
+        if (config_output.written().len > launcher_config_bytes) {
+            if (path_restore) |snippet| {
+                debug_trace.logf(
+                    "terminal_host",
+                    "native session dropped path restore bytes={d} config_bytes={d}",
+                    .{ snippet.len, config_output.written().len },
+                );
+                // Allocate before freeing `bootstrap` so OOM never double-frees in `defer`.
+                const plain = try shell_resolver.buildBootstrapWithPathRestore(
+                    self.alloc,
+                    shell_kind,
+                    executable,
+                    control_path,
+                    &nonce,
+                    command_path,
+                    request.identity,
+                    request.environment,
+                    null,
+                );
+                self.alloc.free(bootstrap);
+                bootstrap = plain;
+                config.bootstrap = bootstrap;
+                config_output.clearRetainingCapacity();
+                try std.json.Stringify.value(config, .{}, &config_output.writer);
+            }
+        }
         if (config_output.written().len > launcher_config_bytes) {
             return error.LauncherConfigTooLarge;
         }
@@ -7336,6 +7446,10 @@ test "a start starts its backend under the lock an exit close joins it by" {
     BackendJoiner.stop.store(false, .monotonic);
     BackendJoiner.joins.store(0, .monotonic);
     const joiner = try std.Thread.spawn(.{}, BackendJoiner.run, .{&session});
+    errdefer {
+        BackendJoiner.stop.store(true, .monotonic);
+        joiner.join();
+    }
     BackendJoiner.waitForJoins(1);
     // With no terminal and no control file, both backend threads end at once.
     try session.startBackend();
@@ -7402,6 +7516,10 @@ test "a start releases its launcher before an exit close can close the liveness 
     LivenessCloser.stop.store(false, .monotonic);
     LivenessCloser.closes.store(0, .monotonic);
     const closer = try std.Thread.spawn(.{}, LivenessCloser.run, .{&session});
+    errdefer {
+        LivenessCloser.stop.store(true, .monotonic);
+        closer.join();
+    }
     LivenessCloser.waitForCloses(1);
     try session.releaseLauncher(input);
     LivenessCloser.waitForCloses(LivenessCloser.closes.load(.monotonic) + 100);

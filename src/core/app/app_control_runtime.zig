@@ -926,6 +926,7 @@ fn encodeQuestionWaitJson(
         .agent_question => "question",
         .route_recovery => "route_recovery",
         .mcp_elicitation => "mcp_elicitation",
+        .compaction => "compaction",
     };
     try w.writeAll("{\"schema\":1,\"session_id\":");
     try text_utils.writeJsonCompact(session_id, w);
@@ -1100,6 +1101,12 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn tick(app: *App) void {
             if (!app.control.enabled()) return;
+            // Wait until any resumed stopped turn has consumed its waiting
+            // inbox answer (`continueStoppedTurn` -> `takeResumedAskAnswer`)
+            // before polling `inbox/` as live commands (R1.8).
+            if (comptime @hasField(@TypeOf(app.main_agent), "session_persistence")) {
+                if (app.main_agent.session_persistence.pending_request_resume != null) return;
+            }
             // The first instance's close ended main's session for good, and
             // with it the control session: its wait.json goes, and commands
             // stay in inbox/ (RULES.md D9, RULES D7).

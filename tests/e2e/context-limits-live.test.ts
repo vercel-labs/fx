@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { HAS_API_KEY, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 
 const LIVE_ENABLED = process.env.FX_E2E_REAL_API === "1";
 const TIMEOUT = 180_000;
@@ -12,7 +11,7 @@ describe.skipIf(!LIVE_ENABLED || !HAS_API_KEY)("live source context limits", () 
   test(
     "fresh binary sends a bounded real Gateway request and returns normally",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-context-limits-live-")));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const skillDirectory = join(

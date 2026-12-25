@@ -127,11 +127,11 @@ pub fn buildRequest(
     }
     try writer.writeByte('}');
 
-    if (request.provider_options.reasoning) |effort| {
+    if (request.provider_options.reasoning) |*effort| if (effort.gatewayValue()) |label| {
         try writer.writeAll(",\"reasoning\":{\"effort\":");
-        try text_utils.writeJsonCompact(effort.label(), writer);
+        try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
-    }
+    };
     // xAI exposes Fast mode as its priority service tier; the subscription
     // proxy accepts the parameter endpoint-wide, independent of the model.
     if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
@@ -204,7 +204,7 @@ fn streamCompletion(
 
 fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     const deadline = request.deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
@@ -308,8 +308,9 @@ pub fn streamPrepared(
         .session_id = request.session_id,
     });
 
+    const connect_clock: std.Io.Clock = if (request.deadline) |deadline| deadline.clock else .awake;
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
     if (request.deadline) |deadline| {
@@ -337,14 +338,13 @@ pub fn streamPrepared(
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [8192]u8 = undefined;
     if (!request.delivery.beginDelivery()) return error.Cancelled;
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    gateway_client.sendRequestBody(http_request, payload, &send_buffer) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "request_send_error", request.trace_ctx);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     if (watch.armHead()) |err| return err;
-    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    var response = http_request.receiveHead(&.{}) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "receive_head_error", request.trace_ctx);
     request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
@@ -379,7 +379,8 @@ pub fn streamPrepared(
     // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err| return watch.failure(err);
+    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -567,6 +568,26 @@ test "xAI Grok fast requests use the priority service tier" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
+}
+
+test "xAI Grok omits reasoning when effort is auto" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const omitted = try buildRequest(std.testing.allocator, .{
+        .model = "grok-4.20",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(omitted);
+    const auto_body = try buildRequest(std.testing.allocator, .{
+        .model = "grok-4.20",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.auto },
+    });
+    defer std.testing.allocator.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+    try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
 }
 
 test "xAI Grok standard requests omit the priority service tier" {
@@ -766,6 +787,7 @@ const TestResponseFixture = struct {
     thread: ?std.Thread = null,
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
+    stop_event: std.Io.Event = .unset,
     reached_stage: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
@@ -786,6 +808,7 @@ const TestResponseFixture = struct {
     fn deinit(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
+        self.stop_event.set(io_mod.getIo());
         if (self.thread) |thread| {
             thread.join();
             self.thread = null;
@@ -840,10 +863,7 @@ const TestResponseFixture = struct {
             },
         }
         self.reached_stage.store(true, .seq_cst);
-        while (!self.stopping.load(.seq_cst)) {
-            var sleep_io: std.Io.Threaded = .init_single_threaded;
-            sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
-        }
+        self.stop_event.waitUncancelable(io_mod.getIo());
     }
 };
 
@@ -958,6 +978,23 @@ fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
     request.content_capture_limit = 1024;
     request.deadline = deadline;
     return agent_stream_provider.stream(std.testing.allocator, request);
+}
+
+test "xAI Grok unwraps truncated chunked SSE to HttpChunkTruncated" {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":");
+    defer server.abandon();
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+
+    const result = runXaiTestStream(null);
+    if (result) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestExpectedTruncatedChunk;
+    } else |err| try std.testing.expectEqual(error.HttpChunkTruncated, err);
 }
 
 test "xAI Grok request deadline closes slow headers and stalled SSE" {

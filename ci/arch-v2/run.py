@@ -23,7 +23,7 @@ the lane check and the ratchet, with the scripts they import, are main's: a
 pull request cannot pass by editing them. The check files, their commands, and
 the tree are the pull request's.
 
-Task 11 of the plan removes this folder and .github/workflows/arch-v2.yml.
+Task 11 of the plan removes this folder and the `arch-v2` job in .github/workflows/pr.yml.
 """
 
 from __future__ import annotations

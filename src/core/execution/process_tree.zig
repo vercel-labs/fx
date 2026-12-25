@@ -2807,6 +2807,7 @@ test "a stopped child, an exited child, and a gone pid count as stopped, and a r
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var running = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    errdefer running.kill(io);
     const pid = running.id.?;
     try std.testing.expect(!try processIsStopped(alloc, pid));
     try std.posix.kill(pid, .STOP);

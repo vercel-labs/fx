@@ -17,6 +17,7 @@ const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge
 const child_env = @import("../../core/child_env/child_env.zig");
 const experiments = @import("../../core/config/experiments.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
@@ -528,10 +529,18 @@ fn boundedYieldTime(action: Action, requested_ms: u32) u32 {
     };
 }
 
-fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
+fn effective_interact_yield_time(
+    backend: managed_contract.Backend,
+    has_input: bool,
+    requested_ms: u32,
+) u32 {
     if (!has_input) {
+        const floor_ms: u32 = switch (backend) {
+            .captured => managed_contract.min_captured_interact_yield_time_ms,
+            .tty => managed_contract.default_wait_ceiling_ms,
+        };
         return @min(
-            @max(requested_ms, managed_contract.default_wait_ceiling_ms),
+            @max(requested_ms, floor_ms),
             managed_contract.max_wait_ceiling_ms,
         );
     }
@@ -877,7 +886,7 @@ fn validateRun(
     input: Input,
 ) tool_dispatch.DispatchError!?[]u8 {
     if (argument_problem(input)) |problem| return try ctx.allocator.dupe(u8, problem);
-    _ = resolveCwd(arena, ctx, input.cwd) catch |err| {
+    _ = resolveCwd(arena, ctx, input.cwd, false) catch |err| {
         return try ctx.allocator.print(
             "shell run cwd is invalid: {s}",
             .{@errorName(err)},
@@ -901,7 +910,13 @@ pub fn call(
     const owned = erased.as(OwnedInput);
     const input = owned.value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input), owned.runner),
+        .run => blk: {
+            const run_input = runInputFor(ctx, input);
+            if (!input.tty and input.yield_time_ms > 0 and input.yield_time_ms < managed_contract.min_captured_run_yield_time_ms) {
+                debug_trace.logf("shell", "shell run yield floored requested_ms={d} effective_ms={d} trailing={}", .{ input.yield_time_ms, run_input.yield_time_ms, ctx.has_trailing_ready_call });
+            }
+            break :blk callRun(ctx, run_input, owned.runner);
+        },
         .interact => callInteract(ctx, input),
         .stop => callStop(ctx, input),
     };
@@ -928,7 +943,7 @@ fn callRun(
     var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(request_arena_state);
     const request_arena = request_arena_state.allocator();
-    const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
+    const cwd = resolveCwd(request_arena, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try ctx.allocator.print(
             "shell run cwd is invalid: {s}",
@@ -1012,6 +1027,7 @@ fn callRun(
         try hostNoteLine(request_arena, note)
     else
         null;
+    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
@@ -1225,12 +1241,18 @@ fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
     return flag.load(.seq_cst);
 }
 
+const SteeringYield = struct {
+    body: []u8,
+    yielded: bool,
+};
+
 /// Adds `steering_notice` to a JSON result of a command that returned
 /// running for steering. Frees `body` only when it returns the new one.
-fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error![]u8 {
-    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse return body;
+fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error!SteeringYield {
+    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse
+        return .{ .body = body, .yielded = false };
     alloc.free(body);
-    return updated;
+    return .{ .body = updated, .yielded = true };
 }
 
 /// `attachSteeringNotice` for a result of `prepared` when its command still
@@ -1248,8 +1270,10 @@ fn noteSteeringYield(
     prepared: *managed_execution.PreparedSnapshot,
     body: []u8,
     started_here: bool,
-) Allocator.Error![]u8 {
-    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) return body;
+) Allocator.Error!SteeringYield {
+    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) {
+        return .{ .body = body, .yielded = false };
+    }
     const updated = attachSteeringNotice(ctx.allocator, body) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -1257,11 +1281,27 @@ fn noteSteeringYield(
         ) catch {};
         return err;
     };
-    if (!started_here) return updated;
+    if (!started_here or !updated.yielded) return updated;
     if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
         runtime.markSteeringDetached(prepared.snapshot.execution_id, lifecycle_id.turn_id);
     }
     return updated;
+}
+
+/// Records a non-monitor `run` started in this turn that returned running after
+/// waiting on a nonzero `yield_time_ms` (without steering asking it to yield),
+/// so a cancel of a subagent turn can stop it alongside steering-detached runs.
+fn noteTimeoutYield(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    snapshot: managed_execution.Snapshot,
+    yield_time_ms: u32,
+) void {
+    if (yield_time_ms == 0 or snapshot.state != .running) return;
+    if (ctx.monitor_output != null or steerYieldRequested(ctx)) return;
+    if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
+        runtime.markTimeoutYielded(snapshot.execution_id, lifecycle_id.turn_id);
+    }
 }
 
 /// A call that asked to return at once (`yield_time_ms` 0) never waited, so
@@ -1285,9 +1325,16 @@ fn runYieldTimeFor(role: terminal_contracts.TransportRole, requested_ms: u32) u3
     };
 }
 
+/// Applies the solo captured non-TTY `run` yield floor (`yield_time_ms > 0`)
+/// and transport ceiling. Leaves `yield_time_ms == 0`, TTY runs, and calls
+/// followed by another ready call in the same batch at their requested wait.
 fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
     var result = input;
-    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, input.yield_time_ms);
+    const requested_ms = if (!input.tty and input.yield_time_ms > 0 and !ctx.has_trailing_ready_call)
+        @max(input.yield_time_ms, managed_contract.min_captured_run_yield_time_ms)
+    else
+        input.yield_time_ms;
+    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, requested_ms);
     return result;
 }
 
@@ -1316,12 +1363,25 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
 /// adds another 2 s wait. A stop the busy terminal client refuses runs
 /// again (`max_busy_terminal_attempts`), which can add up to about 3.1 s
 /// for each command; process exit ends those waits at once.
-pub fn stopSteeringDetached(
+fn stopSteeringDetached(
     ctx: tool_dispatch.DispatchContext,
     turn_id: u64,
 ) Allocator.Error!void {
+    return stopDetachedForTurn(ctx, turn_id, false);
+}
+
+/// Stops detached commands from `turn_id` asynchronously without shutting down
+/// `managed_executions`. When `include_timeout_yielded` is true (used for
+/// subagent turns), nonzero-`yield_time_ms` commands started in `turn_id` that
+/// timed out into the background are stopped in the same job alongside
+/// steering-detached commands.
+pub fn stopDetachedForTurn(
+    ctx: tool_dispatch.DispatchContext,
+    turn_id: u64,
+    include_timeout_yielded: bool,
+) Allocator.Error!void {
     const runtime = ctx.managed_executions orelse return;
-    const job = try DetachedStopJob.create(ctx, runtime, turn_id);
+    const job = try DetachedStopJob.create(ctx, runtime, turn_id, include_timeout_yielded);
     if (job.ids.len == 0) {
         job.finish();
         return;
@@ -1393,6 +1453,7 @@ const DetachedStopJob = struct {
         source: tool_dispatch.DispatchContext,
         runtime: *managed_execution.Runtime,
         turn_id: u64,
+        include_timeout_yielded: bool,
     ) Allocator.Error!*DetachedStopJob {
         // Thread-safe, unlike the caller's allocator, which may be an arena
         // that only its own thread may use.
@@ -1438,7 +1499,7 @@ const DetachedStopJob = struct {
             };
             if (job.capability) |*owned| job.ctx.session_child_capability = owned;
         }
-        job.ids = try runtime.takeSteeringDetached(alloc, turn_id);
+        job.ids = try runtime.takeDetached(alloc, turn_id, include_timeout_yielded);
         return job;
     }
 
@@ -1597,6 +1658,22 @@ fn busyRetryDelayMs(attempt: usize) ?u64 {
 /// after it: the one whose check came just before exit began.
 var test_busy_sleeps_after_exit = std.atomic.Value(usize).init(0);
 
+/// Test builds: one-shot signal fired after `retryWhileBusy` logs a busy
+/// refusal and before `waitBusyBackoff` runs. When `hold` is true, the retry
+/// waits on `test_busy_proceed` until the test frees the terminal client.
+var test_busy_refusal_armed = std.atomic.Value(bool).init(false);
+var test_busy_refusal_hold = std.atomic.Value(bool).init(false);
+var test_busy_refused: std.Io.Event = .unset;
+var test_busy_proceed: std.Io.Event = .unset;
+
+fn notifyBusyRefusalForTest() void {
+    if (!test_busy_refusal_armed.swap(false, .acq_rel)) return;
+    const io = io_mod.getIo();
+    const hold = test_busy_refusal_hold.load(.acquire);
+    test_busy_refused.set(io);
+    if (hold) _ = testing_event.setInTime(&test_busy_proceed);
+}
+
 /// Waits `delay_ms` before a refused request runs again. Returns false, at
 /// once, when process exit begins before or during the wait, so exit never
 /// waits out a retry.
@@ -1656,6 +1733,7 @@ fn retryWhileBusy(
                 "{s} refused session_id={s}{s} attempt={d} reason=terminal_busy retry_in_ms={d}",
                 .{ request.what, request.session_id, request.forceText(), attempt, delay_ms },
             );
+            if (comptime builtin.is_test) notifyBusyRefusalForTest();
             if (waitBusyBackoff(ctx, delay_ms)) continue;
             break :give_up .runtime_stopping;
         };
@@ -1796,7 +1874,6 @@ fn callInteract(
         .ended_with_owner => return terminalEndedWithOwner(ctx, session_id),
     }
     const chars = input.chars orelse "";
-    const yield_time_ms = effective_interact_yield_time(chars.len != 0, input.yield_time_ms);
     if (runtime.isTombstone(session_id)) {
         if (chars.len != 0) return runtimeFailure(ctx, error.ExecutionTerminal);
         if (runtime.retainedTerminalSnapshot(ctx.allocator, session_id) catch |err|
@@ -1807,10 +1884,19 @@ fn callInteract(
             return finishPrepared(ctx, runtime, &prepared, .command);
         }
     }
-    if (runtime.backendFor(session_id) == .tty) {
-        return callTtyInteract(ctx, input, yield_time_ms);
+    const backend = runtime.backendFor(session_id);
+    if (backend == .tty) {
+        return callTtyInteract(ctx, input, effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms));
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
+    const yield_time_ms = effective_interact_yield_time(.captured, false, input.yield_time_ms);
+    if (backend == .captured and yield_time_ms > input.yield_time_ms) {
+        debug_trace.logf(
+            "shell",
+            "shell interact yield floored requested_ms={d} effective_ms={d}",
+            .{ input.yield_time_ms, yield_time_ms },
+        );
+    }
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
@@ -2066,7 +2152,7 @@ fn callTtyRun(
     const owner = ctx.session_child_capability orelse return unavailable(ctx);
     const durable_session_id = ctx.terminal_owner_session_id orelse return unavailable(ctx);
     const command = input.command orelse return unavailable(ctx);
-    const cwd = resolveCwd(ctx.allocator, ctx, input.cwd) catch |err| {
+    const cwd = resolveCwd(ctx.allocator, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
@@ -2202,6 +2288,7 @@ fn callTtyRun(
     start_marked = false;
     defer prepared.deinit(ctx.allocator);
     _ = owner;
+    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     // A tty run is local (admission refuses any other), so no host timeout line applies.
     return attachSnapshotNotice(ctx.allocator, result, reason_line, null) catch |err| {
@@ -2746,7 +2833,7 @@ fn finishPreparedWithAccepted(
     prepared: *managed_execution.PreparedSnapshot,
     accepted_bytes: u32,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    var body = formatSnapshotWithLimit(
+    const formatted = formatSnapshotWithLimitTracked(
         ctx.allocator,
         prepared.snapshot,
         accepted_bytes,
@@ -2759,8 +2846,10 @@ fn finishPreparedWithAccepted(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    var body = formatted.body;
     errdefer ctx.allocator.free(body);
-    body = try noteSteeringYield(ctx, runtime, prepared, body, false);
+    const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, false);
+    body = steering_yield.body;
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -2769,8 +2858,12 @@ fn finishPreparedWithAccepted(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
+        runtime.markOutputTruncated(prepared.snapshot.execution_id);
+    }
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
         return runtimeFailure(ctx, error.ResultCommitFailed);
+    if (steering_yield.yielded) tool_dispatch.reportYieldedForSteering(ctx);
     return .{ .success = body };
 }
 
@@ -2875,7 +2968,7 @@ fn finishPrepared(
         runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
         return error.TerminalHungUp;
     }
-    var body = formatSnapshotWithLimit(
+    const formatted = formatSnapshotWithLimitTracked(
         ctx.allocator,
         prepared.snapshot,
         null,
@@ -2888,9 +2981,15 @@ fn finishPrepared(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result is unavailable") };
     };
+    var body = formatted.body;
     errdefer ctx.allocator.free(body);
+    var yielded_for_steering = false;
     switch (action) {
-        .run, .command => body = try noteSteeringYield(ctx, runtime, prepared, body, action == .run),
+        .run, .command => {
+            const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, action == .run);
+            body = steering_yield.body;
+            yielded_for_steering = steering_yield.yielded;
+        },
         .stop => {},
     }
     // A run's host note goes with its reason line in `callRun`, so only the other actions attach it here.
@@ -2903,9 +3002,13 @@ fn finishPrepared(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
+        runtime.markOutputTruncated(prepared.snapshot.execution_id);
+    }
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch {
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result commit failed") };
     };
+    if (yielded_for_steering) tool_dispatch.reportYieldedForSteering(ctx);
     const failed = switch (action) {
         .run, .command => snapshotFailed(prepared.snapshot),
         .stop => stop_result_failed(prepared.snapshot.state),
@@ -3055,12 +3158,31 @@ fn formatSnapshot(
     );
 }
 
+const FormattedSnapshot = struct {
+    body: []u8,
+    inexact: bool,
+};
+
+const ModelSafeSnapshot = struct {
+    body: []u8,
+    escaped: bool,
+};
+
 fn formatSnapshotWithLimit(
     alloc: Allocator,
     snapshot: managed_execution.Snapshot,
     accepted_bytes: ?u32,
     max_bytes: usize,
 ) ![]u8 {
+    return (try formatSnapshotWithLimitTracked(alloc, snapshot, accepted_bytes, max_bytes)).body;
+}
+
+fn formatSnapshotWithLimitTracked(
+    alloc: Allocator,
+    snapshot: managed_execution.Snapshot,
+    accepted_bytes: ?u32,
+    max_bytes: usize,
+) !FormattedSnapshot {
     const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external);
     if (try formatModelSafeSnapshotRaw(
         alloc,
@@ -3070,59 +3192,165 @@ fn formatSnapshotWithLimit(
         snapshot.output_truncated,
         inline_max_bytes,
     )) |full| {
-        if (full.len <= inline_max_bytes) return full;
-        alloc.free(full);
+        if (full.body.len <= inline_max_bytes) {
+            return .{
+                .body = full.body,
+                .inexact = full.escaped or snapshot.output_truncated or snapshot.output_incomplete,
+            };
+        }
+        alloc.free(full.body);
     }
 
+    const has_handle = snapshot.output_file != null;
     var minimum: usize = 0;
-    var maximum: usize = @min(snapshot.output_delta.len, inline_max_bytes);
+    var maximum: usize = inline_max_bytes;
     var best: ?[]u8 = null;
     errdefer if (best) |value| alloc.free(value);
     while (minimum <= maximum) {
         const content_budget = minimum + (maximum - minimum) / 2;
-        const marker = "\n... bytes omitted; use full_output_handle for exact output ...\n";
-        var projected_writer: std.Io.Writer.Allocating = .init(alloc);
-        defer projected_writer.deinit();
-        try text_utils.writeHeadTailBounded(
-            &projected_writer.writer,
-            snapshot.output_delta,
-            content_budget,
-            marker,
-            .up,
-        );
-        const projected = try projected_writer.toOwnedSlice();
-        defer alloc.free(projected);
-        const candidate = (try formatModelSafeSnapshotRaw(
+        var marker_buf: [truncation_marker_max_bytes]u8 = undefined;
+        var marker_len = formatTruncationMarker(&marker_buf, 0, has_handle).len;
+        var split: HeadTailSplit = undefined;
+        var marker: []const u8 = &.{};
+        for (0..3) |_| {
+            split = splitOutputForBudget(snapshot, content_budget -| marker_len);
+            marker = formatTruncationMarker(&marker_buf, split.omitted_bytes, has_handle);
+            if (marker.len == marker_len) break;
+            marker_len = marker.len;
+        }
+        if (split.omitted_bytes == 0 and snapshot.output_gap == null) {
+            if (content_budget == 0) break;
+            maximum = content_budget - 1;
+            continue;
+        }
+        const candidate = (try formatModelSafeSplitSnapshotRaw(
             alloc,
             snapshot,
             accepted_bytes,
-            projected,
-            true,
+            split.head,
+            marker,
+            split.tail,
             inline_max_bytes,
         )) orelse {
             if (content_budget == 0) break;
             maximum = content_budget - 1;
             continue;
         };
-        if (candidate.len <= inline_max_bytes) {
+        if (candidate.body.len <= inline_max_bytes) {
             if (best) |value| alloc.free(value);
-            best = candidate;
+            best = candidate.body;
             minimum = content_budget + 1;
         } else {
-            alloc.free(candidate);
+            alloc.free(candidate.body);
             if (content_budget == 0) break;
             maximum = content_budget - 1;
         }
     }
-    if (best) |value| return value;
-    return formatSnapshotRaw(
-        alloc,
-        snapshot,
-        accepted_bytes,
-        "",
-        true,
-        false,
-    );
+    if (best) |value| return .{ .body = value, .inexact = true };
+    const truncated = snapshot.output_truncated or snapshot.output_delta.len > 0;
+    return .{
+        .body = try formatSnapshotRaw(
+            alloc,
+            snapshot,
+            accepted_bytes,
+            "",
+            truncated,
+            false,
+        ),
+        .inexact = truncated or snapshot.output_incomplete,
+    };
+}
+
+const truncation_marker_max_bytes = 96;
+
+const HeadTailSplit = struct {
+    head: []const u8,
+    tail: []const u8,
+    omitted_bytes: u64,
+};
+
+fn formatTruncationMarker(buf: *[truncation_marker_max_bytes]u8, omitted_bytes: u64, has_handle: bool) []const u8 {
+    const with_handle = " bytes omitted; use full_output_handle for exact output ...\n";
+    const without_handle = " bytes omitted ...\n";
+    comptime std.debug.assert(truncation_marker_max_bytes >= "\n... ".len + 20 + with_handle.len);
+    const suffix = if (has_handle) with_handle else without_handle;
+    return std.mem.print(buf, "\n... {d}{s}", .{ omitted_bytes, suffix }) catch "";
+}
+
+fn splitOutputForBudget(snapshot: managed_execution.Snapshot, retained_bytes: usize) HeadTailSplit {
+    const delta = snapshot.output_delta;
+    if (snapshot.output_gap) |gap| {
+        const gap_head_len = @min(gap.head_len, delta.len);
+        const gap_tail_start = @min(@max(gap.tail_start, gap_head_len), delta.len);
+        const raw_head = delta[0..gap_head_len];
+        const raw_tail = delta[gap_tail_start..];
+        const head_bytes = (retained_bytes +| 1) / 2;
+        const tail_bytes = retained_bytes -| head_bytes;
+        const head_end = text_utils.utf8BackwardBoundary(raw_head, @min(head_bytes, raw_head.len));
+        const tail_drop = text_utils.utf8ForwardBoundary(raw_tail, raw_tail.len -| tail_bytes);
+        const tail_start = gap_tail_start + tail_drop;
+        return .{
+            .head = raw_head[0..head_end],
+            .tail = delta[tail_start..],
+            .omitted_bytes = @as(u64, gap_head_len - head_end) +| gap.omitted_bytes +| @as(u64, tail_start - gap_tail_start),
+        };
+    }
+    if (retained_bytes >= delta.len) {
+        return .{ .head = delta, .tail = &.{}, .omitted_bytes = 0 };
+    }
+    const head_bytes = (retained_bytes +| 1) / 2;
+    const tail_bytes = retained_bytes - head_bytes;
+    const head_end = text_utils.utf8BackwardBoundary(delta, head_bytes);
+    const tail_start = text_utils.utf8ForwardBoundary(delta, delta.len - tail_bytes);
+    return .{
+        .head = delta[0..head_end],
+        .tail = delta[tail_start..],
+        .omitted_bytes = @as(u64, tail_start -| head_end),
+    };
+}
+
+fn formatModelSafeSplitSnapshotRaw(
+    alloc: Allocator,
+    snapshot: managed_execution.Snapshot,
+    accepted_bytes: ?u32,
+    head: []const u8,
+    marker: []const u8,
+    tail: []const u8,
+    max_encoded_bytes: usize,
+) !?ModelSafeSnapshot {
+    if (marker.len > max_encoded_bytes) return null;
+    const needs_escape = !text_utils.isModelSafeText(head) or !text_utils.isModelSafeText(tail);
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(alloc);
+    if (!needs_escape) {
+        const head_and_marker = std.math.add(usize, head.len, marker.len) catch return null;
+        const total = std.math.add(usize, head_and_marker, tail.len) catch return null;
+        if (total > max_encoded_bytes) return null;
+        try combined.ensureTotalCapacity(alloc, total);
+        combined.appendSliceAssumeCapacity(head);
+        combined.appendSliceAssumeCapacity(marker);
+        combined.appendSliceAssumeCapacity(tail);
+        return .{
+            .body = try formatSnapshotRaw(alloc, snapshot, accepted_bytes, combined.items, true, false),
+            .escaped = false,
+        };
+    }
+    const slice_budget = max_encoded_bytes - marker.len;
+    var encoded_head = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, head, slice_budget);
+    defer encoded_head.deinit(alloc);
+    if (encoded_head.truncated) return null;
+    const tail_budget = slice_budget -| encoded_head.bytes.len;
+    var encoded_tail = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, tail, tail_budget);
+    defer encoded_tail.deinit(alloc);
+    if (encoded_tail.truncated) return null;
+    try combined.ensureTotalCapacity(alloc, encoded_head.bytes.len + marker.len + encoded_tail.bytes.len);
+    combined.appendSliceAssumeCapacity(encoded_head.bytes);
+    combined.appendSliceAssumeCapacity(marker);
+    combined.appendSliceAssumeCapacity(encoded_tail.bytes);
+    return .{
+        .body = try formatSnapshotRaw(alloc, snapshot, accepted_bytes, combined.items, true, true),
+        .escaped = true,
+    };
 }
 
 fn formatModelSafeSnapshotRaw(
@@ -3132,32 +3360,38 @@ fn formatModelSafeSnapshotRaw(
     output_delta: []const u8,
     output_truncated: bool,
     max_encoded_bytes: usize,
-) !?[]u8 {
+) !?ModelSafeSnapshot {
     if (text_utils.isModelSafeText(output_delta)) {
-        return try formatSnapshotRaw(
-            alloc,
-            snapshot,
-            accepted_bytes,
-            output_delta,
-            output_truncated,
-            false,
-        );
+        return .{
+            .body = try formatSnapshotRaw(
+                alloc,
+                snapshot,
+                accepted_bytes,
+                output_delta,
+                output_truncated,
+                false,
+            ),
+            .escaped = false,
+        };
     }
-    var encoded = try text_utils.encodeTerminalSafe(
+    var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(
         alloc,
         output_delta,
         max_encoded_bytes,
     );
     defer encoded.deinit(alloc);
     if (encoded.truncated) return null;
-    return try formatSnapshotRaw(
-        alloc,
-        snapshot,
-        accepted_bytes,
-        encoded.bytes,
-        output_truncated,
-        true,
-    );
+    return .{
+        .body = try formatSnapshotRaw(
+            alloc,
+            snapshot,
+            accepted_bytes,
+            encoded.bytes,
+            output_truncated,
+            true,
+        ),
+        .escaped = true,
+    };
 }
 
 // zsh parses a whole command before it runs any of it. bash, sh, and dash
@@ -3257,7 +3491,8 @@ fn hasUsageBannerOutput(output: []const u8) bool {
 /// `captured` and `process`, such as a command that ran on a terminal.
 /// `output_terminal_safe` marks output whose unsafe bytes were written as
 /// escapes (`escaped`). `full_output_handle` comes only when `output_delta`
-/// is not the exact output: cut off, incomplete, or escaped. A running
+/// is not the exact output: cut off, incomplete, or escaped, or when an
+/// earlier running snapshot was not exact. A running
 /// captured command also says how long it has run (`running_ms`) and printed
 /// nothing (`quiet_ms`), and once that quiet time reaches the limit,
 /// `quiet_notice` asks the model to check it
@@ -3303,7 +3538,7 @@ fn formatSnapshotRaw(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const retained = snapshot.retained;
-    const output_exact = !(output_truncated or snapshot.output_incomplete or escaped);
+    const output_exact = !(output_truncated or snapshot.output_incomplete or escaped or snapshot.prior_output_truncated);
     try std.json.Stringify.value(.{
         .session_id = if (retained) snapshot.execution_id else null,
         .state = snapshotStateName(snapshot.state),
@@ -3434,17 +3669,33 @@ fn resolveCwd(
     arena: Allocator,
     ctx: tool_dispatch.DispatchContext,
     requested: ?[]const u8,
+    check_primary: bool,
 ) ![]const u8 {
     const primary = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
-    const value = requested orelse return arena.dupe(u8, primary);
-    if (std.mem.eql(u8, value, ".")) {
-        return arena.dupe(u8, primary);
+    const is_primary = requested == null or std.mem.eql(u8, requested.?, ".");
+    const resolved = if (is_primary)
+        try arena.dupe(u8, primary)
+    else
+        try pathing.resolveWorkspaceOrExternalPath(arena, primary, requested.?);
+    errdefer arena.free(resolved);
+    if (check_primary or !is_primary) try ensureEnterableDirectory(resolved);
+    return resolved;
+}
+
+/// Confirms `path` is a directory a child process can enter (`chdir` needs
+/// search permission, not read permission, while Linux `openDir` uses `O_PATH`).
+fn ensureEnterableDirectory(path: []const u8) !void {
+    if (comptime host_target.is_wasm) return;
+    if (!std.Io.Dir.path.isAbsolute(path)) return;
+    const io = io_mod.getIo();
+    if (comptime builtin.target.os.tag == .windows) {
+        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+        dir.close(io);
+        return;
     }
-    return pathing.resolveWorkspaceOrExternalPath(
-        arena,
-        primary,
-        value,
-    );
+    const stat = try io_mod.statFileWithIo(io, std.Io.Dir.cwd(), path, .{});
+    if (stat.kind != .directory) return error.NotDir;
+    try std.Io.Dir.accessAbsolute(io, path, .{ .execute = true });
 }
 
 fn commandEnvironment(
@@ -4699,8 +4950,9 @@ test "a command returned for steering tells the model it still runs" {
     const alloc = std.testing.allocator;
     const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-1\"}");
     const updated = try attachSteeringNotice(alloc, body);
-    defer alloc.free(updated);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+    defer alloc.free(updated.body);
+    try std.testing.expect(updated.yielded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("shell-1", parsed.value.object.get("session_id").?.string);
     try std.testing.expectEqualStrings(steering_notice, parsed.value.object.get("steering_notice").?.string);
@@ -4714,24 +4966,50 @@ test "a command returned for steering tells the model it still runs" {
 
 test "shell interaction wait bounds empty observations without delaying writes" {
     const cases = [_]struct {
+        backend: managed_contract.Backend,
         has_input: bool,
         requested_ms: u32,
         expected_ms: u32,
     }{
-        .{ .has_input = false, .requested_ms = 0, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 1_000, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 5_000, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
-        .{ .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .has_input = true, .requested_ms = 0, .expected_ms = 0 },
-        .{ .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
-        .{ .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
-        .{ .has_input = true, .requested_ms = 300_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 0, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 200, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 1_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 0, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 200, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 5_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 29_999, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 300_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 999_999, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 999_999, .expected_ms = 30_000 },
     };
     for (cases) |case| {
         try std.testing.expectEqual(
             case.expected_ms,
-            effective_interact_yield_time(case.has_input, case.requested_ms),
+            effective_interact_yield_time(case.backend, case.has_input, case.requested_ms),
         );
     }
 
@@ -4781,6 +5059,54 @@ test "a run keeps the 30 s wait on fx acp and the longer wait elsewhere" {
     try std.testing.expectEqual(@as(u32, 0), runYieldTimeFor(.acp, 0));
     try std.testing.expectEqual(@as(u32, 120_000), runYieldTimeFor(.headless, 120_000));
     try std.testing.expectEqual(@as(u32, 300_000), runYieldTimeFor(.interactive, 300_000));
+}
+
+test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        role: terminal_contracts.TransportRole = .interactive,
+        tty: bool = false,
+        has_trailing_ready_call: bool = false,
+        requested_ms: u32,
+        expected_ms: u32,
+    }{
+        .{ .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .role = .headless, .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 0, .expected_ms = 0 },
+        .{ .requested_ms = 10_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 15_000, .expected_ms = 15_000 },
+        .{ .tty = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .has_trailing_ready_call = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .role = .acp, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .has_trailing_ready_call = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .role = .acp, .requested_ms = 0, .expected_ms = 0 },
+        .{ .role = .acp, .tty = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .role = .acp, .has_trailing_ready_call = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+    };
+    for (cases) |case| {
+        var flag = std.atomic.Value(bool).init(false);
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .terminal_transport_role = case.role,
+            .has_trailing_ready_call = case.has_trailing_ready_call,
+            .tool_yield_flag = &flag,
+        };
+        const out = runInputFor(ctx, .{
+            .action = .run,
+            .command = "true",
+            .tty = case.tty,
+            .yield_time_ms = case.requested_ms,
+            .timeout_ms = 2_000,
+        });
+        try std.testing.expectEqual(case.expected_ms, out.yield_time_ms);
+        try std.testing.expectEqual(@as(?u64, 2_000), out.timeout_ms);
+        if (case.requested_ms == 0) {
+            try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == null);
+        } else {
+            try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == &flag);
+        }
+    }
 }
 
 test "shell decoder rejects removed handoff and legacy actions" {
@@ -5465,6 +5791,341 @@ test "each observation of a running command carries a handle only when its own d
     try expectReplayHandle(testReplaySnapshot(completed, "second\n", true, false, test_replay_handle), test_replay_handle);
 }
 
+test "ended captured shell emits full_output_handle after JSON-truncated running snapshot" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const ready_prefix = "ready\n";
+    const burst_len: usize = 20 * 1024 + 1;
+    const Progress = struct {
+        seen: std.atomic.Value(usize) = .init(0),
+        ready: std.Io.Event = .unset,
+        burst: std.Io.Event = .unset,
+
+        fn onChunk(
+            raw: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            chunk: []const u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const total = self.seen.fetchAdd(chunk.len, .acq_rel) + chunk.len;
+            if (total >= ready_prefix.len) self.ready.set(io_mod.getIo());
+            if (total >= ready_prefix.len + burst_len) self.burst.set(io_mod.getIo());
+        }
+    };
+    var progress: Progress = .{};
+
+    const command = "mkfifo go gate && printf 'ready\\n' && { read -r _ < go || true; } && dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; } && printf 'done\\n'";
+    const command_ctx = command_admission.CommandContext{
+        .command = command,
+        .resolved_cwd = cwd,
+        .target_os = builtin.target.os.tag,
+        .environment = .legacy,
+    };
+    const execution_id = "trunc-running-captured";
+    var started = try runtime.startCaptured(alloc, .{
+        .execution_id = execution_id,
+        .command = command_ctx.command,
+        .cwd = command_ctx.resolved_cwd,
+        .environment = command_ctx.environment,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 64 * 1024,
+        .timeout_ms = 30_000,
+        .command_artifact_dir = null,
+        .output_chunk_ctx = &progress,
+        .on_output_chunk = Progress.onChunk,
+        .yield_time_ms = 0,
+    });
+    defer started.deinit(alloc);
+    try progress.ready.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+    var started_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &started, .run);
+    defer started_res.deinit(alloc);
+    try std.testing.expect(started_res == .success);
+
+    {
+        var go_file = try tmp.dir.openFile(zio, "go", .{ .mode = .write_only });
+        go_file.close(zio);
+    }
+    try progress.burst.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+
+    var mid = try runtime.wait(alloc, execution_id, 0, null);
+    defer mid.deinit(alloc);
+    var mid_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &mid, .command);
+    defer mid_res.deinit(alloc);
+    try std.testing.expect(mid_res == .success);
+    var mid_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mid_res.success, .{});
+    defer mid_parsed.deinit();
+    const mid_obj = mid_parsed.value.object;
+    try std.testing.expectEqualStrings("running", mid_obj.get("state").?.string);
+    try std.testing.expect(mid_obj.get("output_truncated").?.bool);
+    try std.testing.expect(mid_obj.get("full_output_handle") == null);
+
+    {
+        var gate_file = try tmp.dir.openFile(zio, "gate", .{ .mode = .write_only });
+        gate_file.close(zio);
+    }
+
+    var done = try runtime.wait(alloc, execution_id, 5_000, null);
+    defer done.deinit(alloc);
+    var done_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &done, .command);
+    defer done_res.deinit(alloc);
+    try std.testing.expect(done_res == .success);
+    var done_parsed = try std.json.parseFromSlice(std.json.Value, alloc, done_res.success, .{});
+    defer done_parsed.deinit();
+    const done_obj = done_parsed.value.object;
+    try std.testing.expectEqualStrings("completed", done_obj.get("state").?.string);
+    try std.testing.expectEqual(@as(i64, 0), done_obj.get("exit_code").?.integer);
+    try std.testing.expect(done_obj.get("output_truncated") == null);
+    try std.testing.expect(std.mem.find(u8, done_obj.get("output_delta").?.string, "done\n") != null);
+    const handle = done_obj.get("full_output_handle") orelse return error.TestExpectedEqual;
+    try std.testing.expect(handle == .string and handle.string.len > 0);
+}
+
+test "ended TTY shell emits full_output_handle after escaped accepted or runner-truncated snapshot" {
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // Case 1: escaped running snapshot via finishPreparedWithAccepted.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-escaped-running",
+            .command = "tty-escaped",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-escaped-running",
+            .command = "tty-escaped",
+            .state = .running,
+            .output = "raw\x00byte\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 3);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("running", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_terminal_safe").?.bool);
+        try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-escaped-running",
+            .command = "tty-escaped",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        try std.testing.expectEqualStrings("completed", parsed3.value.object.get("state").?.string);
+        try std.testing.expect(parsed3.value.object.get("output_truncated") == null);
+        try std.testing.expect(parsed3.value.object.get("output_terminal_safe") == null);
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // Case 2: runner-cap truncation (appendBoundedOutput) committed without finishPrepared.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-runner-trunc",
+            .command = "tty-trunc",
+            .state = .running,
+            .output = text_utils.repeat("a", 64),
+            .max_output_bytes = 16,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(p1.snapshot.output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-runner-trunc",
+            .command = "tty-trunc",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "ok\n",
+            .max_output_bytes = 16,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(!p2.snapshot.output_truncated);
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .command);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
+        const handle = parsed2.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // Case 3: exact running and terminal snapshots still omit full_output_handle.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-exact-running",
+            .command = "tty-exact",
+            .state = .running,
+            .output = "first\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-exact-running",
+            .command = "tty-exact",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "second\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .command);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+    }
+}
+
+test "ended shell emits full_output_handle after inexact lost snapshot without output_file" {
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // finishPrepared: StopSettlementTimedOut returns a local .lost snapshot with output_file == null.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .running,
+            .output = "partial\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_file == null);
+        p2.snapshot.state = .lost;
+        p2.snapshot.output_incomplete = true;
+        if (p2.snapshot.error_name) |name| alloc.free(name);
+        p2.snapshot.error_name = try alloc.dupe(u8, "StopSettlementTimedOut");
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .stop);
+        defer r2.deinit(alloc);
+        try std.testing.expect(r2 == .failure);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.failure, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_incomplete").?.bool);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // finishPreparedWithAccepted: same non-running, output_file == null inexact path.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .running,
+            .output = "raw\x00byte\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_file == null);
+        p2.snapshot.state = .lost;
+        var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 3);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_terminal_safe").?.bool);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+}
+
 test "a shell result clipped only by the result limit keeps its handle" {
     const alloc = std.testing.allocator;
     const output = "HEAD\n" ++ text_utils.repeat("y", 4 * 1024) ++ "\nTAIL";
@@ -5484,6 +6145,156 @@ test "a shell result clipped only by the result limit keeps its handle" {
     try std.testing.expect(object.get("output_truncated").?.bool);
     try std.testing.expectEqualStrings(test_replay_handle, object.get("full_output_handle").?.string);
     try std.testing.expect(std.mem.find(u8, object.get("output_delta").?.string, "use full_output_handle") != null);
+}
+
+fn parseOmittedMarker(delta: []const u8) !struct { head: []const u8, marker: []const u8, tail: []const u8, count: u64 } {
+    const tag = " bytes omitted";
+    const tag_pos = std.mem.find(u8, delta, tag) orelse return error.TestExpectedEqual;
+    const line_start = std.mem.findScalarLast(u8, delta[0..tag_pos], '\n') orelse return error.TestExpectedEqual;
+    const line_end_rel = std.mem.findScalar(u8, delta[tag_pos..], '\n') orelse return error.TestExpectedEqual;
+    const line_end = tag_pos + line_end_rel;
+    const prefix = "\n... ";
+    try std.testing.expect(std.mem.startsWith(u8, delta[line_start..], prefix));
+    if (tag_pos <= line_start + prefix.len) return error.TestExpectedEqual;
+    const count_slice = delta[line_start + prefix.len .. tag_pos];
+    const count = try std.fmt.parseInt(u64, count_slice, 10);
+    return .{
+        .head = delta[0..line_start],
+        .marker = delta[line_start + 1 .. line_end],
+        .tail = delta[line_end + 1 ..],
+        .count = count,
+    };
+}
+
+test "truncated shell snapshot without output_file omits the full_output_handle hint" {
+    const alloc = std.testing.allocator;
+    const output = "HEAD\n" ++ text_utils.repeat("r", 4 * 1024) ++ "\nTAIL";
+    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.running, output, false, false, null), null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("full_output_handle") == null);
+    try std.testing.expect(obj.get("output_truncated").?.bool);
+    const delta = obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, delta, "use full_output_handle") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "full_output_handle") == null);
+    const parts = try parseOmittedMarker(delta);
+    try std.testing.expectEqual(@as(u64, output.len), parts.head.len + parts.count + parts.tail.len);
+    try std.testing.expect(std.mem.startsWith(u8, output, parts.head));
+    try std.testing.expect(std.mem.endsWith(u8, output, parts.tail));
+
+    // Tiny budget fallback with an empty delta must not flip output_truncated true.
+    const empty_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(.{ .completed = .{ .exit_code = 0 } }, "", false, false, null), null, 16);
+    defer alloc.free(empty_body);
+    var empty_parsed = try std.json.parseFromSlice(std.json.Value, alloc, empty_body, .{});
+    defer empty_parsed.deinit();
+    try std.testing.expect(empty_parsed.value.object.get("output_truncated") == null);
+}
+
+test "truncated shell snapshot reports exact omitted byte counts across digit boundary and output_gap" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+
+    // Sweep limits around the 99 -> 100 omitted-byte digit-width transition.
+    // Mark prior_output_truncated so the exact envelope already carries full_output_handle,
+    // allowing omitted counts below 100 before the untruncated payload fits.
+    const small = text_utils.repeat("a", 500);
+    for ([_]?[]const u8{ test_replay_handle, null }) |maybe_handle| {
+        var saw_two_digit = false;
+        var saw_three_digit = false;
+        var small_snap = testReplaySnapshot(completed, small, false, false, maybe_handle);
+        small_snap.prior_output_truncated = true;
+        for (450..650) |limit| {
+            const body = try formatSnapshotWithLimit(alloc, small_snap, null, limit);
+            defer alloc.free(body);
+            try std.testing.expect(body.len <= limit);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (obj.get("output_truncated")) |flag| {
+                try std.testing.expectEqual(true, flag.bool);
+                const parts = try parseOmittedMarker(obj.get("output_delta").?.string);
+                try std.testing.expect(parts.count > 0);
+                try std.testing.expectEqual(@as(u64, small.len), parts.head.len + parts.count + parts.tail.len);
+                const has_hint = std.mem.find(u8, parts.marker, "use full_output_handle") != null;
+                try std.testing.expectEqual(maybe_handle != null, has_hint);
+                if (parts.count < 100) saw_two_digit = true;
+                if (parts.count >= 100) saw_three_digit = true;
+            }
+        }
+        try std.testing.expectEqual(true, saw_two_digit);
+        try std.testing.expectEqual(true, saw_three_digit);
+    }
+
+    // UTF-8 multi-byte boundaries keep exact byte counts.
+    const utf8 = text_utils.repeat("h\xc3\xa9llo\n", 400);
+    const utf8_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, utf8, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(utf8_body);
+    var utf8_parsed = try std.json.parseFromSlice(std.json.Value, alloc, utf8_body, .{});
+    defer utf8_parsed.deinit();
+    const utf8_parts = try parseOmittedMarker(utf8_parsed.value.object.get("output_delta").?.string);
+    try std.testing.expectEqual(@as(u64, utf8.len), utf8_parts.head.len + utf8_parts.count + utf8_parts.tail.len);
+    try std.testing.expect(std.mem.startsWith(u8, utf8, utf8_parts.head));
+    try std.testing.expect(std.mem.endsWith(u8, utf8, utf8_parts.tail));
+
+    // Pre-truncated snapshot with output_gap reports combined omitted bytes and drops the inner marker.
+    const kept_head = "HEAD_" ++ text_utils.repeat("a", 32 * 1024 - 5);
+    const kept_tail = text_utils.repeat("a", 32 * 1024 - 5) ++ "_TAIL";
+    const gap_omitted: u64 = 14_464;
+    const inner = "\n[... 14464 bytes truncated ...]\n";
+    const delta = try std.mem.concat(alloc, u8, &.{ kept_head, inner, kept_tail });
+    defer alloc.free(delta);
+    var snap = testReplaySnapshot(completed, delta, true, false, test_replay_handle);
+    snap.output_gap = .{
+        .head_len = kept_head.len,
+        .tail_start = kept_head.len + inner.len,
+        .tail_starts_line = false,
+        .omitted_bytes = gap_omitted,
+    };
+    const gap_body = try formatSnapshotWithLimit(alloc, snap, null, 64 * 1024);
+    defer alloc.free(gap_body);
+    var gap_parsed = try std.json.parseFromSlice(std.json.Value, alloc, gap_body, .{});
+    defer gap_parsed.deinit();
+    const gap_delta = gap_parsed.value.object.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, gap_delta, "bytes truncated") == null);
+    const gap_parts = try parseOmittedMarker(gap_delta);
+    const expected_total: u64 = kept_head.len + gap_omitted + kept_tail.len;
+    try std.testing.expectEqual(expected_total, gap_parts.head.len + gap_parts.count + gap_parts.tail.len);
+}
+
+test "truncated shell snapshot preserves CR LF TAB and marker newlines while escaping head and tail hazards" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    const head_raw = "H1\r\nH2\t\x1b[31mRED\x1b[0m\x00AFTER\n";
+    const tail_raw = "\nT1\t\x1b[32mGRN\x1b[0m\xc2\x9b\u{202e}\xffTAIL\r\n";
+    const raw = head_raw ++ text_utils.repeat("m", 4 * 1024) ++ tail_raw;
+    const body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, raw, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expect(obj.get("output_terminal_safe").?.bool);
+    const delta = obj.get("output_delta").?.string;
+    try std.testing.expect(std.mem.find(u8, delta, "\\x0a") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "\\x0d") == null);
+    try std.testing.expect(std.mem.find(u8, delta, "\\x09") == null);
+    try std.testing.expect(std.mem.startsWith(u8, delta, "H1\r\nH2\t\\x1b[31mRED\\x1b[0m\\x00AFTER\n"));
+    try std.testing.expect(std.mem.endsWith(u8, delta, "\nT1\t\\x1b[32mGRN\\x1b[0m\\u{009b}\\u{202e}\\xffTAIL\r\n"));
+    const parts = try parseOmittedMarker(delta);
+    try std.testing.expect(std.mem.find(u8, parts.marker, "use full_output_handle") != null);
+
+    // When only head contains NUL, tail's raw ESC is still escaped because output_terminal_safe is true.
+    const one_side = "A\x00B\n" ++ text_utils.repeat("z", 4 * 1024) ++ "\n\x1b[32mOK\n";
+    const one_body = try formatSnapshotWithLimit(alloc, testReplaySnapshot(completed, one_side, false, false, test_replay_handle), null, 1024);
+    defer alloc.free(one_body);
+    var one_parsed = try std.json.parseFromSlice(std.json.Value, alloc, one_body, .{});
+    defer one_parsed.deinit();
+    const one_delta = one_parsed.value.object.get("output_delta").?.string;
+    try std.testing.expect(std.mem.findScalar(u8, one_delta, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, one_delta, "\n\\x1b[32mOK\n"));
 }
 
 test "running shell snapshot leaves continuation intent to the caller" {
@@ -5760,8 +6571,9 @@ const SteeringCancelTest = struct {
     environment_arena: std.heap.ArenaAllocator,
     environment: command_environment.Environment,
     yield_flag: std.atomic.Value(bool),
+    has_trailing_ready_call: bool = false,
 
-    const Started = struct { id: []u8, notice: bool };
+    const Started = struct { id: []u8, notice: bool, yielded: bool };
 
     const registry = tool_dispatch.Registry{ .tools = &.{tool_dispatch.Tool{
         .name = "shell",
@@ -5820,6 +6632,7 @@ const SteeringCancelTest = struct {
             }),
             .source = .yolo,
         } };
+        var yielded = false;
         const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = self.alloc,
             .workspace_root = "/tmp",
@@ -5828,6 +6641,8 @@ const SteeringCancelTest = struct {
             .execution_authority = .{ .run_command = authority },
             .max_command_output_bytes = 4096,
             .tool_yield_flag = &self.yield_flag,
+            .has_trailing_ready_call = self.has_trailing_ready_call,
+            .yielded_for_steering_sink = &yielded,
             .output_chunk_lifecycle_id = .{ .turn_id = turn_id, .call_id = "steered-call" },
         }, registry, .{ .id = "steered-call", .name = "shell", .arguments_json = arguments });
         defer result.deinit(self.alloc);
@@ -5837,6 +6652,7 @@ const SteeringCancelTest = struct {
         return .{
             .id = try self.alloc.dupe(u8, parsed.value.object.get("session_id").?.string),
             .notice = parsed.value.object.get("steering_notice") != null,
+            .yielded = yielded,
         };
     }
 
@@ -5877,6 +6693,93 @@ const SteeringCancelTest = struct {
         return self.runtime.stateFor(started.id);
     }
 };
+
+test "subagent turn cancel stops timeout-yielded commands of that turn and keeps background and earlier ones" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+    // Bypass the 10 s solo-run floor so the 20 ms timed yields finish promptly.
+    t.yield_flag.store(false, .seq_cst);
+    t.has_trailing_ready_call = true;
+
+    // Turn 1: one timeout-yielded command (yield_time_ms=20).
+    const earlier = try t.startCommand("sleep 30", 20, 1);
+    defer alloc.free(earlier.id);
+    // Turn 2: one timeout-yielded, one intentionally backgrounded, and an interact poll of turn 1.
+    const timed = try t.startCommand("sleep 30", 20, 2);
+    defer alloc.free(timed.id);
+    const bg = try t.startCommand("sleep 30", 0, 2);
+    defer alloc.free(bg.id);
+    // Steer-yielded interact poll of turn 1's command during turn 2 must not move it into turn 2.
+    t.yield_flag.store(true, .seq_cst);
+    const polled = try t.poll("sleep 30", earlier, 2);
+    defer alloc.free(polled.id);
+    t.yield_flag.store(false, .seq_cst);
+
+    // Main-agent cancel (include_timeout_yielded = false) leaves all running.
+    try stopDetachedForTurn(.{
+        .allocator = alloc,
+        .lifecycle_allocator = alloc,
+        .managed_executions = &t.runtime,
+    }, 2, false);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(timed).?);
+
+    // Subagent cancel of turn 2 (include_timeout_yielded = true) stops only turn 2's timeout-yielded command.
+    try stopDetachedForTurn(.{
+        .allocator = alloc,
+        .lifecycle_allocator = alloc,
+        .managed_executions = &t.runtime,
+    }, 2, true);
+    const deadline = io_mod.awakeMilliTimestamp() + 10_000;
+    while (t.state(timed).? == .running and io_mod.awakeMilliTimestamp() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(t.state(timed).? != .running);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(bg).?);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(earlier).?);
+
+    // Runtime remains reusable after subagent stop (not permanently shut down).
+    const after = try t.startCommand("sleep 30", 0, 3);
+    defer alloc.free(after.id);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(after).?);
+}
+
+test "shell reports steering yield on run and interact waits, not zero-yield or normal waits" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+
+    // 1. run with yield_time_ms > 0 while steering waits reports yielded = true.
+    const steered_run = try t.startCommand("sleep 30", 30_000, 1);
+    defer alloc.free(steered_run.id);
+    try std.testing.expect(steered_run.notice);
+    try std.testing.expect(steered_run.yielded);
+
+    // 2. run with yield_time_ms == 0 never waited, so yielded = false even while steering waits.
+    const bg_run = try t.startCommand("sleep 30", 0, 1);
+    defer alloc.free(bg_run.id);
+    try std.testing.expect(!bg_run.notice);
+    try std.testing.expect(!bg_run.yielded);
+
+    // 3. interact poll while steering waits also reports yielded = true.
+    const steered_poll = try t.poll("sleep 30", bg_run, 1);
+    defer alloc.free(steered_poll.id);
+    try std.testing.expect(steered_poll.notice);
+    try std.testing.expect(steered_poll.yielded);
+
+    // 4. Normal yield_time_ms timeout without steering reports yielded = false.
+    // Bypass the 10 s solo-run floor so the 20 ms timed yield finishes promptly.
+    t.yield_flag.store(false, .seq_cst);
+    t.has_trailing_ready_call = true;
+    const normal_run = try t.startCommand("sleep 30", 20, 1);
+    defer alloc.free(normal_run.id);
+    try std.testing.expect(!normal_run.notice);
+    try std.testing.expect(!normal_run.yielded);
+}
 
 test "a turn cancel stops the command steering detached and keeps a background one" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
@@ -6198,10 +7101,9 @@ const TtySteeringCancelTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    /// Waits `delay_ms`, then cancels the waits `fill` admitted and takes
-    /// their completions, which frees their slots.
-    fn release(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId, delay_ms: u64) void {
-        io_mod.sleep(delay_ms * std.time.ns_per_ms);
+    /// Cancels the waits `fill` admitted and takes their completions, which
+    /// frees their slots.
+    fn release(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId) void {
         for (ids) |id| _ = self.client.cancel(id);
         const deadline_ms = io_mod.milliTimestamp() + 10_000;
         for (ids) |id| while (io_mod.milliTimestamp() < deadline_ms) {
@@ -6212,6 +7114,32 @@ const TtySteeringCancelTest = struct {
             }
             io_mod.sleep(5 * std.time.ns_per_ms);
         };
+    }
+
+    /// Waits for `retryWhileBusy` to record a refusal, frees `ids`, then lets
+    /// a held retry proceed. Always releases `ids` and `test_busy_proceed` so a
+    /// timed-out wait never hangs either task.
+    fn releaseAfterRefusal(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId) void {
+        defer test_busy_proceed.set(io_mod.getIo());
+        _ = testing_event.setInTime(&test_busy_refused);
+        self.release(ids);
+    }
+};
+
+const BusyRefusalGate = struct {
+    fn arm(hold: bool) void {
+        test_busy_refused.reset();
+        test_busy_proceed.reset();
+        test_busy_refusal_hold.store(hold, .release);
+        test_busy_refusal_armed.store(true, .release);
+    }
+
+    fn disarm() void {
+        test_busy_refusal_armed.store(false, .release);
+        test_busy_refusal_hold.store(false, .release);
+        const io = io_mod.getIo();
+        test_busy_refused.set(io);
+        test_busy_proceed.set(io);
     }
 };
 
@@ -6952,20 +7880,26 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         }
     }
 
-    // The slots free up while the cancel runs, after its first stop was
-    // refused. The stop runs again and ends the command.
+    // Free the slots after the first stop is refused, then let the retry run
+    // and end the command.
     const io = io_mod.getIo();
+    BusyRefusalGate.arm(true);
+    defer BusyRefusalGate.disarm();
     var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
-        t.release(fillers[0..filled], 0);
+    releaser.concurrent(io, TtySteeringCancelTest.releaseAfterRefusal, .{ &t, fillers[0..filled] }) catch {
+        t.release(fillers[0..filled]);
         return error.SkipZigTest;
     };
     // The release task borrows `t` and its fillers: a test that fails before
-    // the await leaves nothing running against them.
-    errdefer _ = releaser.await(io) catch {};
+    // the await disarms the gate and leaves nothing running against them.
+    errdefer {
+        BusyRefusalGate.disarm();
+        releaser.await(io) catch {};
+    }
     try stopSteeringDetached(t.context(), 5);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();
+    BusyRefusalGate.disarm();
     releaser.await(io) catch {};
     // A stopped command is either marked stopped or already gone.
     if (t.runtime.stateFor(steered)) |state| try std.testing.expect(state != .running);
@@ -7128,7 +8062,7 @@ test "a turn cancel gives up a steered tty stop the full terminal client keeps r
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
     // The client stays full, so the graceful and the forced stop each run
     // `max_busy_terminal_attempts` times and give up, and the command still
@@ -7165,21 +8099,24 @@ test "a turn-end lease release runs again while the terminal client is full" {
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
 
-    // The slots free up 300 ms into the release, after its first run was
-    // refused, and it runs again.
+    // Free the slots after the release's first run is refused, then let it run
+    // again.
     const io = io_mod.getIo();
+    BusyRefusalGate.arm(true);
+    defer BusyRefusalGate.disarm();
     var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
-        t.release(fillers[0..filled], 0);
+    releaser.concurrent(io, TtySteeringCancelTest.releaseAfterRefusal, .{ &t, fillers[0..filled] }) catch {
+        t.release(fillers[0..filled]);
         return error.SkipZigTest;
     };
     const result = releaseAgentWriteLease(t.context(), steered);
+    BusyRefusalGate.disarm();
     releaser.await(io) catch {};
     try result;
 
     // With the client still full at the end, the release gives up.
     const refilled = try t.fill(steered, &fillers);
-    defer t.release(fillers[0..refilled], 0);
+    defer t.release(fillers[0..refilled]);
     try std.testing.expectError(error.TerminalLeaseCleanupFailed, releaseAgentWriteLease(t.context(), steered));
 }
 
@@ -7194,15 +8131,18 @@ test "an unpublished tty close runs again while the terminal client is full" {
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
 
-    // The slots free up 300 ms into the close, after its first run was
-    // refused, and it runs again and ends the terminal.
+    // Free the slots after the close's first run is refused, then let it run
+    // again and end the terminal.
     const io = io_mod.getIo();
+    BusyRefusalGate.arm(true);
+    defer BusyRefusalGate.disarm();
     var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
-        t.release(fillers[0..filled], 0);
+    releaser.concurrent(io, TtySteeringCancelTest.releaseAfterRefusal, .{ &t, fillers[0..filled] }) catch {
+        t.release(fillers[0..filled]);
         return error.SkipZigTest;
     };
     closeTtyBestEffort(t.context(), command);
+    BusyRefusalGate.disarm();
     releaser.await(io) catch {};
 
     // A closed terminal's authority is revoked; a running one still loads.
@@ -7239,13 +8179,14 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
-    // The stop runs in the background and waits between refused runs while
-    // the client stays full; left alone it gives up after about 3.1 s. Its
-    // first run is refused at once, so it waits by now.
+    // Wait for the stop's first run to be refused and enter retry backoff
+    // before triggering process exit.
+    BusyRefusalGate.arm(false);
+    defer BusyRefusalGate.disarm();
     try stopSteeringDetached(t.context(), 5);
-    io_mod.sleep(300 * std.time.ns_per_ms);
+    try std.testing.expect(testing_event.setInTime(&test_busy_refused));
 
     // Exit ends the waits at once, and the stop logs what it dropped.
     const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
@@ -7311,15 +8252,23 @@ test "process exit during a busy-client retry of the lease release ends it at on
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
-    // The release waits between refused runs while the client stays full;
-    // its first run is refused at once, so it waits by now.
+    // Wait for the release's first run to be refused and enter retry backoff
+    // before triggering process exit.
+    BusyRefusalGate.arm(false);
+    defer BusyRefusalGate.disarm();
     const io = io_mod.getIo();
     var task: std.Io.Group = .init;
     var result: anyerror!void = {};
     task.concurrent(io, releaseLeaseForTest, .{ t.context(), command, &result }) catch return error.SkipZigTest;
-    io_mod.sleep(300 * std.time.ns_per_ms);
+    {
+        errdefer {
+            t.runtime.terminateForProcessExit();
+            task.await(io) catch {};
+        }
+        try std.testing.expect(testing_event.setInTime(&test_busy_refused));
+    }
 
     const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
@@ -7345,14 +8294,22 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
-    defer t.release(fillers[0..filled], 0);
+    defer t.release(fillers[0..filled]);
 
-    // The close waits between refused runs while the client stays full; its
-    // first run is refused at once, so it waits by now.
+    // Wait for the close's first run to be refused and enter retry backoff
+    // before triggering process exit.
+    BusyRefusalGate.arm(false);
+    defer BusyRefusalGate.disarm();
     const io = io_mod.getIo();
     var task: std.Io.Group = .init;
     task.concurrent(io, closeTtyBestEffort, .{ t.context(), command }) catch return error.SkipZigTest;
-    io_mod.sleep(300 * std.time.ns_per_ms);
+    {
+        errdefer {
+            t.runtime.terminateForProcessExit();
+            task.await(io) catch {};
+        }
+        try std.testing.expect(testing_event.setInTime(&test_busy_refused));
+    }
 
     const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
@@ -7423,4 +8380,283 @@ test "captured shell run exports the chat and the agent of its call, not the ses
     }, null);
     defer without_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
+}
+
+const ShellCwdFixture = struct {
+    tmp: std.testing.TmpDir,
+    workspace: []u8,
+    locked_000: []u8,
+    locked_444: []u8,
+    exec_only: []u8,
+    enforce_modes: bool,
+
+    fn init(alloc: Allocator) !ShellCwdFixture {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "valid");
+        try tmp.dir.createDirPath(io, "exec_only");
+        try tmp.dir.createDirPath(io, "locked_000");
+        try tmp.dir.createDirPath(io, "locked_444");
+        var plain = try tmp.dir.createFile(io, "plain", .{});
+        plain.close(io);
+        try tmp.dir.symLink(io, "valid", "link_dir", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "plain", "link_file", .{});
+        try tmp.dir.symLink(io, "absent", "link_dangling", .{});
+        try tmp.dir.symLink(io, "loop", "loop", .{});
+
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(workspace);
+        const locked_000 = try std.Io.Dir.path.join(alloc, &.{ workspace, "locked_000" });
+        errdefer alloc.free(locked_000);
+        const locked_444 = try std.Io.Dir.path.join(alloc, &.{ workspace, "locked_444" });
+        errdefer alloc.free(locked_444);
+        const exec_only = try std.Io.Dir.path.join(alloc, &.{ workspace, "exec_only" });
+        errdefer alloc.free(exec_only);
+
+        var enforce_modes = false;
+        if (comptime builtin.target.os.tag != .windows and !host_target.is_wasm) {
+            try std.Io.Dir.cwd().setFilePermissions(io, locked_000, std.Io.File.Permissions.fromMode(0o000), .{});
+            errdefer restoreFixtureDirMode(locked_000);
+            try std.Io.Dir.cwd().setFilePermissions(io, locked_444, std.Io.File.Permissions.fromMode(0o444), .{});
+            errdefer restoreFixtureDirMode(locked_444);
+            try std.Io.Dir.cwd().setFilePermissions(io, exec_only, std.Io.File.Permissions.fromMode(0o111), .{});
+            errdefer restoreFixtureDirMode(exec_only);
+            enforce_modes = if (std.Io.Dir.accessAbsolute(io, locked_000, .{ .execute = true })) |_| false else |_| true;
+        }
+        return .{
+            .tmp = tmp,
+            .workspace = workspace,
+            .locked_000 = locked_000,
+            .locked_444 = locked_444,
+            .exec_only = exec_only,
+            .enforce_modes = enforce_modes,
+        };
+    }
+
+    fn deinit(self: *ShellCwdFixture, alloc: Allocator) void {
+        if (comptime builtin.target.os.tag != .windows and !host_target.is_wasm) {
+            restoreFixtureDirMode(self.locked_000);
+            restoreFixtureDirMode(self.locked_444);
+            restoreFixtureDirMode(self.exec_only);
+        }
+        alloc.free(self.exec_only);
+        alloc.free(self.locked_444);
+        alloc.free(self.locked_000);
+        alloc.free(self.workspace);
+        self.tmp.cleanup();
+    }
+};
+
+fn restoreFixtureDirMode(path: []const u8) void {
+    std.Io.Dir.cwd().setFilePermissions(
+        std.testing.io,
+        path,
+        std.Io.File.Permissions.fromMode(0o755),
+        .{},
+    ) catch {
+        // Best-effort cleanup so `tmp.cleanup()` can remove the fixture directory during deinit.
+    };
+}
+
+fn checkCwdClassification(
+    workspace: []const u8,
+    enforce_modes: bool,
+    cwd: ?[]const u8,
+    tty: bool,
+    check_primary: bool,
+) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .captured_command_host = .workspace_clean,
+    };
+    const resolved_err: ?anyerror = if (resolveCwd(arena, ctx, cwd, check_primary)) |_| null else |err| err;
+    const refusal = try validateRun(ctx, arena, .{
+        .action = .run,
+        .command = "pwd",
+        .cwd = cwd,
+        .tty = tty,
+    });
+    defer if (refusal) |text| alloc.free(text);
+
+    if (resolved_err) |err| {
+        const expected = try arena.print("shell run cwd is invalid: {s}", .{@errorName(err)});
+        try std.testing.expectEqualStrings(expected, refusal orelse return error.TestExpectedEqual);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), refusal);
+    }
+
+    const name = cwd orelse return;
+    if (std.mem.eql(u8, name, "valid") or std.mem.eql(u8, name, "link_dir") or std.mem.eql(u8, name, "exec_only") or std.mem.eql(u8, name, ".")) {
+        try std.testing.expectEqual(@as(?anyerror, null), resolved_err);
+    } else if (std.mem.eql(u8, name, "plain") or std.mem.eql(u8, name, "link_file") or std.mem.eql(u8, name, "plain/child")) {
+        try std.testing.expectEqual(@as(?anyerror, error.NotDir), resolved_err);
+    } else if (std.mem.eql(u8, name, "missing") or std.mem.eql(u8, name, "link_dangling")) {
+        try std.testing.expectEqual(@as(?anyerror, error.FileNotFound), resolved_err);
+    } else if (std.mem.eql(u8, name, "loop")) {
+        try std.testing.expectEqual(@as(?anyerror, error.SymLinkLoop), resolved_err);
+    } else if (enforce_modes and (std.mem.eql(u8, name, "locked_000") or std.mem.eql(u8, name, "locked_444"))) {
+        const err = resolved_err orelse return error.TestExpectedEqual;
+        try std.testing.expect(err == error.AccessDenied or err == error.PermissionDenied);
+    }
+}
+
+test "resolveCwd and validateRun reject non-directory and unsearchable cwd paths for non-TTY and TTY" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try ShellCwdFixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const names = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    for (names) |name| {
+        for ([_]bool{ false, true }) |tty| {
+            for ([_]bool{ false, true }) |check_primary| {
+                try checkCwdClassification(fixture.workspace, fixture.enforce_modes, name, tty, check_primary);
+            }
+        }
+    }
+
+    // Synthetic missing workspace_root remains accepted in validateRun when cwd is omitted or ".",
+    // while check_primary = true catches missing/non-directory/unsearchable roots without leaking.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const missing_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = "/nonexistent-fx-synthetic-workspace",
+        .captured_command_host = .workspace_clean,
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try validateRun(missing_ctx, arena_state.allocator(), .{ .action = .run, .command = "pwd" }));
+    try std.testing.expectEqual(@as(?[]u8, null), try validateRun(missing_ctx, arena_state.allocator(), .{ .action = .run, .command = "pwd", .cwd = "." }));
+    try std.testing.expectError(error.FileNotFound, resolveCwd(alloc, missing_ctx, null, true));
+    try std.testing.expectError(error.FileNotFound, resolveCwd(alloc, missing_ctx, ".", true));
+
+    const plain_root = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "plain" });
+    defer alloc.free(plain_root);
+    try std.testing.expectError(error.NotDir, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = plain_root }, null, true));
+
+    if (fixture.enforce_modes) {
+        try std.testing.expectError(error.AccessDenied, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = fixture.locked_000 }, null, true));
+        try std.testing.expectError(error.AccessDenied, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = fixture.locked_444 }, ".", true));
+    }
+}
+
+test "fixed-seed PRNG checks resolveCwd and validateRun consistency" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try ShellCwdFixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const names = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eedb722);
+    const rng = prng.random();
+    for (0..256) |_| {
+        const cwd = names[rng.uintLessThan(usize, names.len)];
+        try checkCwdClassification(fixture.workspace, fixture.enforce_modes, cwd, rng.boolean(), rng.boolean());
+    }
+}
+
+const shell_validate_cwd_buffer_bytes: usize = 256;
+
+const ShellCwdFuzzContext = struct {
+    workspace: []const u8,
+    enforce_modes: bool,
+};
+
+fn fuzzShellValidateCwd(ctx: ShellCwdFuzzContext, smith: *std.testing.Smith) !void {
+    var buf: [shell_validate_cwd_buffer_bytes]u8 = undefined;
+    const bytes = buf[0..smith.slice(&buf)];
+    const known = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    if (bytes.len == 0 or (bytes[0] & 1) == 0) {
+        for (bytes[0..@min(bytes.len, 16)]) |b| {
+            const cwd = known[b % known.len];
+            try checkCwdClassification(ctx.workspace, ctx.enforce_modes, cwd, (b & 16) != 0, (b & 32) != 0);
+        }
+        return;
+    }
+
+    // Build a bounded relative path without ".." so fuzzing never leaves `ctx.workspace`.
+    const alphabet = "validplnm04_/";
+    var rel_buf: [64]u8 = undefined;
+    const raw = bytes[1..];
+    const len = @min(raw.len, rel_buf.len);
+    for (raw[0..len], 0..) |b, i| {
+        const ch = alphabet[b % alphabet.len];
+        rel_buf[i] = if (i == 0 and ch == '/') 'a' else ch;
+    }
+    const cwd: ?[]const u8 = if (len == 0) null else rel_buf[0..len];
+    try checkCwdClassification(ctx.workspace, ctx.enforce_modes, cwd, (bytes[0] & 2) != 0, (bytes[0] & 4) != 0);
+}
+
+test "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var fixture = try ShellCwdFixture.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    try std.testing.fuzz(
+        ShellCwdFuzzContext{ .workspace = fixture.workspace, .enforce_modes = fixture.enforce_modes },
+        fuzzShellValidateCwd,
+        .{
+            .corpus = &(@import("fuzz_seed").slices(.{
+                "",
+                "\x00\x05\x06\x0b\x0c",
+                "\x12\x24\x09\x0a\x02",
+                "\x01plain/child",
+            }) ++ @import("fuzz_corpus").shell_validate_cwd.*),
+        },
+    );
+}
+
+test "every saved input of the shell_validate_cwd fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").shell_validate_cwd,
+        shell_validate_cwd_buffer_bytes,
+    );
 }

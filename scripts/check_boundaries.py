@@ -372,7 +372,6 @@ TRANSCRIPT_DETAIL_SETTERS = (
     "keepCancelledSummary",
     "keepShownToolDetail",
     "nameMcpTool",
-    "sealFullToolGroup",
     "setToolCommandMetadataForEntry",
     "setToolDetailEnd",
     "settleToolDetailAfterTerminal",
@@ -456,7 +455,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
-    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
     ("src/core/app/app_session_runtime.zig", "installDetached"),
     ("src/core/auth/auth_runtime.zig", "leaveForExit"),
@@ -652,7 +650,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src/core/compactor",
             "The compactor may import only shared basics; hand anything else in through its API:",
             names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
-            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils", "chat_totals"))
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils", "chat_totals", "agent_frame"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
     ),
@@ -725,7 +723,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports(
             "src/core/indexer",
             "The indexer may import only std, its own files, io.zig and debug_trace.zig:",
-            names=frozenset({"std", "builtin"}),
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=("src/core/shared/io.zig", "src/core/shared/debug_trace.zig"),
         ),
         Scan(
@@ -780,15 +778,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
             "method there would be a second operation. Give the front door a top-level function instead:",
             allowed=("src/core/live_steering/live_steering.zig",),
-        ),
-    ),
-    "mods-store": (
-        OwnImports(
-            ("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
-            "The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
-            own=False,
-            paths=("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
         ),
     ),
     "process-door": (
@@ -852,6 +841,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             ),
             # Test fixtures after their file's first test.
             allowed_decls=(
+                ("src/gateway/client.zig", "FirstOpenStalls"),
                 ("src/gateway/client.zig", "RequestOpenProbe"),
                 ("src/gateway/client.zig", "StuckLookupOpen"),
                 ("src/mcp/io/http.zig", "bypassingRequest"),
@@ -916,7 +906,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
                 # tmux as any word of an argv before one of its options or
                 # commands, whatever wrapper comes before it.
-                r'"(?:[^"\s]*/)*tmux"' + tmux_argv_next(),
+                r'"(?:[^"\s/]*/)*tmux"' + tmux_argv_next(),
                 r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
                 r'^\s*\w+\s*=\s*"tmux"\s*;',
                 r'\]\s*=\s*"tmux"\s*;',

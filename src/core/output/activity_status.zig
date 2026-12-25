@@ -61,7 +61,7 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
 /// app and over ACP.
 pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.stopped_by_hook) return "";
-    if (feedback.scheduled) return "Context will be compacted before your next message.";
+    if (feedback.declined) return "Compaction cancelled.";
     if (feedback.publication == .uncertain)
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
     if (feedback.publication == .committed)
@@ -71,6 +71,9 @@ pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u
             switch (err) {
                 error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
                 error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
+                // The summary request never reached the provider, so no other
+                // model was asked either (`compactor/model.zig` summarizeWith).
+                error.SummaryUnreachable => return "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again.",
                 else => {},
             }
         }
@@ -100,6 +103,11 @@ test "compaction feedback distinguishes authentication and capacity from other s
         "Compaction was not started. Try /compact again.",
         compactionFeedbackLabel(compaction_activity.failure(error.OutOfMemory, .preparation, false)),
     );
+    try std.testing.expectEqualStrings(
+        "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again.",
+        compactionFeedbackLabel(compaction_activity.failure(error.SummaryUnreachable, .summary, false)),
+    );
+    try std.testing.expectEqualStrings("Compaction failed. Try /compact again.", compactionFeedbackLabel(compaction_activity.failure(error.ModelFailed, .summary, false)));
     // The compactor refuses a credential its provider does not take, which
     // another try cannot change (`compactor.compact`).
     try std.testing.expectEqualStrings(
@@ -114,6 +122,10 @@ test "a compaction stopped by a PreCompact hook has no label, and a plain no-op 
     // The compactor found no turns to compact (`compactor.compact`), the same
     // as a compaction that chose none.
     try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(compaction_activity.failure(error.NothingToCompact, .summary, false)));
+}
+
+test "a /compact the person answered No to says it was cancelled, with no try-again" {
+    try std.testing.expectEqualStrings("Compaction cancelled.", compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
 }
 
 const ActivityPart = struct {
@@ -157,10 +169,39 @@ pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
     };
 }
 
+pub fn formatHeldBlockLabel(buf: []u8, held: types.HeldBlockProgress) []const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    switch (held.kind) {
+        .code => {
+            if (held.lines == 0) {
+                out.writeAll("• Writing code") catch return "• Writing code";
+            } else if (held.lines == 1) {
+                out.writeAll("• Writing code… 1 line") catch return "• Writing code";
+            } else {
+                out.print("• Writing code… {d} lines", .{held.lines}) catch return "• Writing code";
+            }
+        },
+        .table => {
+            if (held.lines == 0) {
+                out.writeAll("• Writing table") catch return "• Writing table";
+            } else if (held.lines == 1) {
+                out.writeAll("• Writing table… 1 row") catch return "• Writing table";
+            } else {
+                out.print("• Writing table… {d} rows", .{held.lines}) catch return "• Writing table";
+            }
+        },
+    }
+    return out.buffered();
+}
+
 pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     if (stream.last_activity_kind != null) return null;
     var out: std.Io.Writer = .fixed(buf);
-    const marked_phase = markedTurnPhaseLabel(stream.phase);
+    var held_buf: [64]u8 = undefined;
+    const marked_phase = if (stream.phase == .generating and stream.held_block != null)
+        formatHeldBlockLabel(&held_buf, stream.held_block.?)
+    else
+        markedTurnPhaseLabel(stream.phase);
     out.writeAll(marked_phase) catch return marked_phase;
     appendTurnElapsedSuffix(&out, stream, now_ms) catch return out.buffered();
     appendTurnTokenSuffix(&out, stream) catch return out.buffered();
@@ -760,6 +801,39 @@ test "token progress suffix abbreviates values without exactness markers" {
         .output_exact = false,
     });
     try std.testing.expectEqualStrings(" (↑50k ↓1.2k)", out.buffered());
+}
+
+test "buildTurnLabel shows held code and table progress during generation" {
+    var buf: [128]u8 = undefined;
+    const base_stream = StreamState{
+        .active = true,
+        .phase = .generating,
+        .turn_started_ms = 1_000,
+        .token_progress = .{ .input_tokens = 12, .output_tokens = 80 },
+    };
+
+    var s = base_stream;
+    s.held_block = .{ .kind = .code, .lines = 0 };
+    try std.testing.expectEqualStrings("• Writing code (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .code, .lines = 1 };
+    try std.testing.expectEqualStrings("• Writing code… 1 line (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .code, .lines = 42 };
+    try std.testing.expectEqualStrings("• Writing code… 42 lines (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .table, .lines = 0 };
+    try std.testing.expectEqualStrings("• Writing table (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .table, .lines = 1 };
+    try std.testing.expectEqualStrings("• Writing table… 1 row (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    s.held_block = .{ .kind = .table, .lines = 12 };
+    try std.testing.expectEqualStrings("• Writing table… 12 rows (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
+
+    // Non-generating phases keep their own phase label.
+    s.phase = .thinking;
+    try std.testing.expectEqualStrings("• Thinking (2s) (↑12 ↓80)", buildTurnLabel(&buf, s, 3_000).?);
 }
 
 test "a step after tools keeps the row's Running until its model shows what it does" {

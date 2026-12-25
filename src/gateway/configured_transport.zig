@@ -177,11 +177,12 @@ test "a custom connection's error masks a secret whole when another sits inside 
 }
 
 fn expired(deadline: std.Io.Clock.Timestamp) bool {
-    return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io.getIo(), .awake), .lt, deadline);
+    return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io.getIo(), deadline.clock), .lt, deadline);
 }
 
 fn phaseDeadline(milliseconds: i64, caller: ?std.Io.Clock.Timestamp) std.Io.Clock.Timestamp {
-    const phase = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(milliseconds) });
+    const clock: std.Io.Clock = if (caller) |deadline| deadline.clock else .awake;
+    const phase = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = clock, .raw = .fromMilliseconds(milliseconds) });
     if (caller) |deadline| if (std.Io.Clock.Timestamp.compare(deadline, .lt, phase)) return deadline;
     return phase;
 }
@@ -190,7 +191,7 @@ fn commandConnection(definition: *const definitions.Definition) command_auth.Con
     return .{
         .identity = definition.binding_identity(),
         .argv = definition.auth.command,
-        .cwd = definition.working_dir orelse io.homeDir(),
+        .cwd = io.homeDir(),
     };
 }
 
@@ -272,9 +273,9 @@ fn postAndClassify(
     // The wait the request is in, so a bound that runs out can name itself.
     var wait: request_deadlines.Wait = .connecting;
     return post(alloc, definition, request, token, headers, payload, consume, &wait) catch |err| {
-        request.attempt_evidence.network_failure = client_mod.networkFailureEvidence(err, request.delivery.load());
         if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
         if (request.deadline) |deadline| if (expired(deadline)) return error.Timeout;
+        request.attempt_evidence.network_failure = client_mod.networkFailureEvidence(err, request.delivery.load());
         if (err == error.Timeout or err == error.StreamStalled) {
             debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={s}", .{ definition.id, wait.setting(), @errorName(err) });
         }
@@ -327,11 +328,10 @@ fn post(
     var buffer: [8192]u8 = undefined;
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     if (!request.delivery.beginDelivery()) return error.Cancelled;
-    var body = try http.sendBodyUnflushed(&buffer);
-    try body.writer.writeAll(payload);
-    try body.end();
-    if (http.connection) |connection| try connection.flush();
-    var response = http.receiveHead(&.{}) catch |err| return watch.failure(err);
+    client_mod.sendRequestBody(http, payload, &buffer) catch |err|
+        return client_mod.resolveTransportFailure(&watch, http, null, err, "request_send_error", request.trace_ctx);
+    var response = http.receiveHead(&.{}) catch |err|
+        return client_mod.resolveTransportFailure(&watch, http, null, err, "receive_head_error", request.trace_ctx);
     request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     wait.* = .streaming;
@@ -363,7 +363,8 @@ fn post(
     const secret_list = try alloc.alloc([]const u8, headers.owned + 1);
     defer alloc.free(secret_list);
     const secrets = headers.secretsInto(secret_list, token);
-    var result = consume(alloc, reader, request, watch.progress(), secrets) catch |err| return watch.failure(err);
+    var result = consume(alloc, reader, request, watch.progress(), secrets) catch |err|
+        return client_mod.resolveTransportFailure(&watch, http, &response, err, "sse_consume_error", request.trace_ctx);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -701,6 +702,87 @@ fn expectModelListFailure(answer: ?[]const u8, expected: ModelsFailure) !void {
             return error.TestExpectedModelListFailure;
         },
     }
+}
+
+test "configured transport unwraps HttpChunkTruncated with socket_err and keeps network_failure null on cancel" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "configured-chunk.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway");
+
+    const truncated = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":";
+    var server = try raw_answer_testing.AnswerServer.start(alloc, truncated);
+    defer server.abandon();
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"none\"}}}}}}",
+        .{base_url},
+    );
+    defer alloc.free(json);
+    var registry = try definitions.Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.HttpChunkTruncated, sendTestRequestWith(alloc, registry.get("local").?, &cancel, "", testConsume));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io.getIo(), trace_path, .{});
+    defer trace_file.close(io.getIo());
+    const trace = try io.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=sse_consume_error") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=ReadFailed socket_err=HttpChunkTruncated") != null);
+
+    // Cancel set while `consume` fails leaves `attempt_evidence.network_failure` null.
+    var server2 = try raw_answer_testing.AnswerServer.start(alloc, truncated);
+    defer server2.abandon();
+    const base_url2 = try server2.url(alloc, "/v1");
+    defer alloc.free(base_url2);
+    const json2 = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"none\"}}}}}}",
+        .{base_url2},
+    );
+    defer alloc.free(json2);
+    var registry2 = try definitions.Registry.parse_json(alloc, json2);
+    defer registry2.deinit(alloc);
+    var delivery = streams.DeliveryCertainty.init();
+    var evidence = streams.AttemptEvidence{};
+    var admission = TestAdmission{};
+    var ctx: u8 = 0;
+    var cancel2 = std.atomic.Value(bool).init(false);
+    const CancelConsume = struct {
+        fn consume(a: Allocator, r: *std.Io.Reader, req: streams.ModelRequest, p: ?sse.Progress, s: []const []const u8) anyerror!streams.Result {
+            return testConsume(a, r, req, p, s) catch |err| {
+                req.cancel_flag.store(true, .seq_cst);
+                return err;
+            };
+        }
+    };
+    const res = send(alloc, registry2.get("local").?, .{
+        .credential = .{ .direct = .{ .secret_bytes = "", .source = .configured } },
+        .model = "m",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .none,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = 1024,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .admission = .{ .context = &admission, .admit_fn = TestAdmission.admit },
+        .events = .{ .context = &ctx, .emit_fn = ignoreTestEvent },
+        .cancel_flag = &cancel2,
+    }, "{}", CancelConsume.consume);
+    try std.testing.expectError(error.Cancelled, res);
+    try std.testing.expect(evidence.network_failure == null);
 }
 
 test "configured model list cut inside its Content-Length is malformed, not an empty list" {
@@ -1410,7 +1492,7 @@ test "a configured model list request wipes the error body it reads" {
     try scan.expectWiped();
 }
 
-test "commandConnection uses definition working_dir when set and falls back to homeDir" {
+test "commandConnection uses homeDir as its working directory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1423,8 +1505,4 @@ test "commandConnection uses definition working_dir when set and falls back to h
     defer reg.deinit(alloc);
     const s = reg.get("s").?;
     try std.testing.expectEqualStrings(home, commandConnection(s).cwd.?);
-
-    var mod_def = s.*;
-    mod_def.working_dir = "/tmp/mods/glm";
-    try std.testing.expectEqualStrings("/tmp/mods/glm", commandConnection(&mod_def).cwd.?);
 }

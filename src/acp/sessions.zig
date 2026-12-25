@@ -1,7 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
-const mods_included = @import("../core/config/experiment_build.zig").native;
 const io_mod = @import("../core/shared/io.zig");
 const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -1096,6 +1094,9 @@ fn handleRestoreSession(
     // A paged load finds the owed reports once its newest page is out.
     if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
+    if (v2_resumed) |resumed| if (resumed.cycle_cut) {
+        prompt_handler.sendStoreNotice(state, session_id, session_adapter.open_cut_notice, kind.replaysHistory());
+    };
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);
@@ -1148,15 +1149,7 @@ fn appendMcpConfigs(
         for (profile.items) |*config| config.deinit(alloc);
         profile.deinit(alloc);
     }
-    var mod_configs: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
-    defer {
-        for (mod_configs.items) |*config| config.deinit(alloc);
-        mod_configs.deinit(alloc);
-    }
-    if (comptime mods_included) {
-        mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
-    }
-    try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
+    try builtin_mcp.mergeNativeConfigs(alloc, &loaded, &profile, &project);
     // Read only while the servers are composed.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
@@ -1166,14 +1159,6 @@ fn appendMcpConfigs(
     configs.setNotes(alloc, notes);
     try configs.items.appendSlice(alloc, loaded.configs.items);
     loaded.configs.clearRetainingCapacity();
-    if (comptime mods_included) {
-        if (configs.mod_pins) |*p| p.deinit(alloc);
-        configs.mod_pins = loaded.mod_pins;
-        loaded.mod_pins = null;
-        if (configs.mods_root) |r| alloc.free(r);
-        configs.mods_root = loaded.mods_root;
-        loaded.mods_root = null;
-    }
 }
 
 fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
@@ -1271,8 +1256,9 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
 ///
 /// A child that waits on an approval is stopped, as the reload always did,
 /// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends. Its work ends interrupted and
-/// owes its report. The other children go on.
+/// the child's turn ends. Its work ends interrupted and owes its report
+/// (`tests/tla/subagent/ParentApproval.tla` `ReloadStopsWaiting`). The other
+/// children go on.
 ///
 /// What the reload may not do to a working child is destroy the MCP host its
 /// tool context holds. So a session with no working subagent swaps its host
@@ -1294,13 +1280,16 @@ fn reloadActiveSession(
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
+    const subagents_for_reload = if (state.cfg.allowsNativeTools()) state.subagent_host else null;
+    if (subagents_for_reload) |subagents| subagents.beginInterruptingApprovalWaits();
+    defer if (subagents_for_reload) |subagents| subagents.endInterruptingApprovalWaits();
     server.cancelAndReapActivePrompt(state);
-    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |subagents| {
+    if (subagents_for_reload) |subagents| {
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
         }
-    };
+    }
     const previous_host = active.mcp_host;
     const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
     const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
@@ -5463,82 +5452,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), remaining.ids.len);
     try std.testing.expectEqualStrings("keep across failed acp scan", remaining.texts[0]);
-}
-
-test "ACP profileMcpServers loads mod MCP servers and clash notes through shared helper" {
-    if (comptime build_options.libfx) return;
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
-    try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-alpha");
-    try tmp.dir.createDirPath(io, "src-beta");
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
-    defer alloc.free(alpha_src);
-    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
-    defer alloc.free(beta_src);
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-alpha/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"mod_srv\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-beta/mod.json",
-        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
-    });
-
-    const mods_mod = @import("../core/mods/mods.zig");
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
-
-    var state: server.ServerState = .{
-        .alloc = alloc,
-        .cfg = .{
-            .default_model = "m",
-            .default_agent_step_limit = 1,
-            .gateway_retry_count = 0,
-            .gateway_chat_url = "",
-            .gateway_models_path = "",
-            .gateway_provider = test_builtin_gateway.provider,
-            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
-            .secret_store = host.unavailable_secret_store,
-            .prompt_policy = .{ .system_prompt = "" },
-            .ignored_list_entries = &.{},
-            .max_list_entries = 0,
-            .max_read_file_bytes = 0,
-            .max_read_file_lines = 0,
-            .max_read_file_line_len = 0,
-            .max_command_output_bytes = 0,
-            .max_tool_result_bytes = 1024,
-            .max_history_turns = 10,
-            .context_registry = undefined,
-            .mode_registry = undefined,
-            .home_override = home,
-        },
-        .writer = undefined,
-    };
-
-    var configs: mcp_servers.OwnedServerConfigs = .{};
-    defer configs.deinit(alloc);
-    try appendMcpConfigs(&state, alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}", workspace, &configs);
-
-    try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
-    try std.testing.expectEqualStrings("mod_srv", configs.items.items[0].name);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items.items[0].source);
-    try std.testing.expectEqualStrings("alpha", configs.items.items[0].mod_name.?);
-    try std.testing.expect(configs.mod_pins != null);
-    try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
-    try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
 }
 
 test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {

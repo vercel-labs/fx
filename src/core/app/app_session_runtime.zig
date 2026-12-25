@@ -3526,6 +3526,21 @@ pub fn Runtime(comptime App: type) type {
             return saver.takeOpenedInputs();
         }
 
+        /// Milliseconds until `collectDraft` has work to do, or null when the
+        /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
+        /// polls with a 0 ms timeout when no save can start, such as while a
+        /// secret entry holds the composer or after a move fails (R3.9).
+        pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
+            if (comptime !keepsDrafts()) return null;
+            const agent = &app.main_agent;
+            const v2 = agent.session_persistence.v2 orelse return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.busy()) return saver.wakeMs(now_ms);
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            if (ownDraftHolder(app) == null) return null;
+            return saver.wakeMs(now_ms);
+        }
+
         /// Keeps the main conversation's unsent text in its session's draft
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
@@ -3565,6 +3580,7 @@ pub fn Runtime(comptime App: type) type {
             if (saver.needsNote(revision)) {
                 const draft = own_draft.read(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                    if (saver.saveDue(now_ms)) saver.noteReadFailed();
                     return;
                 };
                 defer draft.deinit(app.alloc);
@@ -3573,6 +3589,7 @@ pub fn Runtime(comptime App: type) type {
             if (!saver.saveDue(now_ms)) return;
             const draft = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                saver.noteReadFailed();
                 return;
             };
             defer draft.deinit(app.alloc);
@@ -3788,6 +3805,10 @@ pub fn Runtime(comptime App: type) type {
         /// kept draft that the box has not taken yet stays with it, after
         /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+            flushDraftForExitBefore(app, agent, null);
+        }
+
+        pub fn flushDraftForExitBefore(app: *App, agent: *AppAgent, handover_ms: ?i64) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
@@ -3806,7 +3827,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer last.deinit(app.alloc);
-            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.flushForExitBefore(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp(), handover_ms);
             withdrawHeldInputs(agent, v2, .kept);
         }
 
@@ -4675,6 +4696,7 @@ pub fn Runtime(comptime App: type) type {
                 );
             } else if (task.failure) |err| {
                 if (picker.load_state != .ready) picker.load_state = .failed;
+                picker.enter_while_loading = false;
                 // A Load more that waited on this listing ends with it, so
                 // the person can ask again.
                 picker.loading_more = false;
@@ -5055,6 +5077,20 @@ pub fn Runtime(comptime App: type) type {
             // close writes the cancel's mark itself (`Session.markClosing`).
             end_saved = save_failure == null;
             committed = turn;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                switch (turn) {
+                    .assistant => agent.session_persistence.title_generation.markFirstTurnCompleted(),
+                    .interrupted => |entry| if (entry.terminal_reason == .cancelled and !entry.steering_handoff) {
+                        agent.session_persistence.title_generation.cancelForTurn();
+                    } else {
+                        agent.session_persistence.title_generation.markFirstTurnCompleted();
+                    },
+                    .compacted_summary => {},
+                }
+                _ = applyGeneratedTitle(app, agent) catch |err| {
+                    debug_trace.logf("session", "event=title_generation_apply result=failed err={s}", .{@errorName(err)});
+                };
+            }
             if (comptime agents.hasAgentField(App, "child_run")) {
                 @import("app_agents_runtime.zig").Runtime(App).commitChildTurn(app, agent, finished);
             }
@@ -5292,6 +5328,17 @@ pub fn Runtime(comptime App: type) type {
         ) ?*PendingCancelledCommand {
             if (agent.session_persistence.pending_cancelled_command) |*pending| {
                 if (pending.matches(id)) return pending;
+                // A cancelled step finishes its active command first, then
+                // cancels each queued sibling in the same step
+                // (`finishPendingCancelledCalls`). Keep the active command's
+                // metadata so D100's `cancelled_command` item matches
+                // `interrupted.tool_call` instead of being overwritten by the
+                // last queued sibling.
+                if (pending.lifecycle_id.turn_id == id.turn_id and
+                    pending.lifecycle_id.step_id == id.step_id)
+                {
+                    return null;
+                }
                 discardAnyPendingCancelledCommand(app, agent, "lifecycle_replaced");
             }
 
@@ -5364,6 +5411,7 @@ pub fn Runtime(comptime App: type) type {
                     try agent.session.appendHistoryEntry(app.alloc, prepared);
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
+                // Best-effort title cache refresh; the session turn is already persisted.
                 ensureCachedSessionTitle(app, agent) catch {};
                 commitJsHostSnapshot(app, agent, "history_turn", .clear);
                 return null;
@@ -5382,6 +5430,7 @@ pub fn Runtime(comptime App: type) type {
                     try agent.session.appendHistoryEntry(app.alloc, prepared);
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
+                // Best-effort title cache refresh; the underlying save failure is returned below.
                 ensureCachedSessionTitle(app, agent) catch {};
                 return save_failure;
             }
@@ -5393,6 +5442,7 @@ pub fn Runtime(comptime App: type) type {
                 try agent.session.appendHistoryEntry(app.alloc, prepared);
             }
             if (snapshot_file_ownership) |ownership| ownership.transfer();
+            // Best-effort title cache refresh; the session turn is already persisted.
             ensureCachedSessionTitle(app, agent) catch {};
             commitJsHostSnapshot(app, agent, "history_turn", .clear);
             return null;
@@ -5572,12 +5622,14 @@ pub fn Runtime(comptime App: type) type {
                 if (patch.model == null and isLaterInstance(app, agent)) {
                     without_run_model = withSavedModel(app.alloc, v2, preferences) catch |err| {
                         result.session_error = err;
+                        // Best-effort warning; the underlying error is returned in `result.session_error`.
                         warnDegraded(app, agent, err) catch {};
                         return result;
                     };
                 }
                 v2.setPreferences(without_run_model orelse preferences) catch |err| {
                     result.session_error = err;
+                    // Best-effort warning; the underlying error is returned in `result.session_error`.
                     warnDegraded(app, agent, err) catch {};
                 };
                 return result;
@@ -5993,6 +6045,10 @@ pub fn Runtime(comptime App: type) type {
                 const settings = agent.worker.effectiveAgentTurnSettings();
                 break :routing .on(provider, settings.provider_order, settings.provider_strict);
             } else .{};
+            const reasoning: ?types.ReasoningEffort = if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf"))
+                if (provider == .gateway) session_title_generation.reasoningFor(provider, app.resolvedModelCapabilitiesOf(agent, title_model)) else null
+            else
+                null;
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
                 .model = title_model,
@@ -6005,6 +6061,7 @@ pub fn Runtime(comptime App: type) type {
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
                 .gateway_routing = routing,
+                .reasoning = reasoning,
                 .trace_chat = traceChatOf(app, agent),
             }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
@@ -6178,6 +6235,11 @@ pub fn Runtime(comptime App: type) type {
             const task = agent.session_persistence.title_generation.takeCompleted() orelse return false;
             defer task.destroy();
             agent.session_persistence.title_generation.recordFinished(task);
+            if (task.isCancelled()) {
+                debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+                agent.session_persistence.title_generation.recordDropped(.cancelled, "");
+                return false;
+            }
             const title = task.takeTitle() orelse {
                 debug_trace.logf("session", "event=title_generation_apply result=unavailable session={s}", .{task.session_id});
                 return false;
@@ -6369,17 +6431,24 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2 == null) return error.SessionPersistenceUnavailable;
         }
 
-        pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
+        pub fn suspendToJobControl(app: *App, footer_rows: u16, keep_input: bool) !void {
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
-                app.terminal_input_runtime.paste_events_enabled
+                app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
                 true;
-            return app_lifecycle.suspendToJobControl(
+            const resume_cursor = if (comptime @hasField(App, "terminal_input_runtime") and
+                @hasField(@FieldType(App, "terminal_input_runtime"), "terminal_launch_cursor"))
+                &app.terminal_input_runtime.terminal_launch_cursor
+            else
+                null;
+            return app_lifecycle.suspendToJobControlWithInput(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
+                resume_cursor,
+                keep_input,
             );
         }
 
@@ -6448,6 +6517,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.session_picker_load.requestStop();
             agent.session_persistence.session_picker_open.cancel("shutdown");
             agent.session_persistence.title_generation.requestStop();
+            agent.session_persistence.draft.requestStop();
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
             }
@@ -7250,9 +7320,9 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
             };
             const slice_started_ns = io_mod.nanoTimestamp();
-            // The notice stands before the turns it explains; a read with
-            // none is an empty cycle, which the page skips below.
-            if (task.cut and !replay.cut_noted and task.turns.items.len > 0) {
+            // The notice stands before the cycle's turns, or alone when a hard
+            // raw-scan cap leaves no complete turn to replay.
+            if (task.cut and !replay.cut_noted) {
                 try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
                 replay.cut_noted = true;
             }
@@ -7563,7 +7633,9 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
-                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
+                            if (assistant.len > 0 and !isDuplicatedInterruptedStepAssistant(entry, final_calls)) {
+                                try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
+                            }
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
@@ -7571,9 +7643,23 @@ pub fn Runtime(comptime App: type) type {
                             try writeCancelledCommandPresentation(app, agent, sink, entry.tool_call.?, presentation, labels);
                         } else if (try cancelledCallOf(app, agent, entry)) |call| {
                             wrote_cancelled_call = try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels);
+                        } else if (try legacyOverwrittenCancelledCommandOf(app, agent, entry)) |call| {
+                            try writeCancelledCommandPresentation(app, agent, sink, call, .{}, labels);
+                            wrote_cancelled_call = true;
                         }
                         if (entry.tool_call) |call| {
                             try writeBridgeCallRows(app, sink, entry.execution.bridge_calls, call.id);
+                        }
+                        if (entry.terminal_reason == .cancelled and
+                            entry.cancellation_origin == .turn and
+                            !entry.steering_handoff and
+                            !entry.yielded)
+                        {
+                            for (entry.cancelled_pending_calls) |pending_call| {
+                                if (try writeCancelledPendingCallPresentation(app, agent, sink, pending_call, labels)) {
+                                    wrote_cancelled_call = true;
+                                }
+                            }
                         }
                         // The cancelled call's row says the turn stopped, as
                         // it did live.
@@ -7712,6 +7798,27 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Sessions saved before mid-step cancel stopped copying the current
+        /// step's prose onto `interrupted.assistant` carry that prose twice: on
+        /// the last `tool_step` and again on `interrupted.assistant` before the
+        /// cancelled call. Skip the duplicate on resume without rewriting the
+        /// saved log (R3.5).
+        fn isDuplicatedInterruptedStepAssistant(
+            entry: types.InterruptedHistoryTurn,
+            final_calls: full_transcript_metadata.StepCalls,
+        ) bool {
+            const assistant = entry.assistant orelse return false;
+            if (assistant.len == 0 or entry.tool_call == null) return false;
+            if (entry.execution.tool_steps.len == 0) return false;
+            if (final_calls.all.len > 0) return false;
+            for (entry.execution.steering) |steering| {
+                if (steering.after_tool_step_count >= entry.execution.tool_steps.len) return false;
+            }
+            const last_step = entry.execution.tool_steps[entry.execution.tool_steps.len - 1];
+            const step_assistant = last_step.assistant orelse return false;
+            return std.mem.eql(u8, step_assistant, assistant);
+        }
+
         fn writeCancelledCommandPresentation(
             app: *App,
             agent: *AppAgent,
@@ -7763,6 +7870,53 @@ pub fn Runtime(comptime App: type) type {
             return switch (app.historicalToolActivityKind(agent, shown)) {
                 .command, .ask => null,
                 else => call,
+            };
+        }
+
+        /// Recovers the active cancelled command row for pre-fix multi-call
+        /// sessions (R3.5) where `finishPendingCancelledCalls` overwrote
+        /// `pending_cancelled_command`, causing the active command's
+        /// `cancelled_command` item to be omitted even though queued siblings
+        /// were saved as `tool_running`.
+        fn legacyOverwrittenCancelledCommandOf(
+            app: *App,
+            agent: *AppAgent,
+            entry: types.InterruptedHistoryTurn,
+        ) !?types.ToolCall {
+            if (entry.cancelled_command != null) return null;
+            if (entry.cancelled_pending_calls.len == 0) return null;
+            if (entry.terminal_reason != .cancelled or entry.cancellation_origin != .turn) return null;
+            if (entry.steering_handoff or entry.yielded) return null;
+            const call = entry.tool_call orelse return null;
+            var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
+            defer shown_arena.deinit();
+            const shown = try shownHistoricalCall(app, agent, shown_arena.allocator(), call);
+            return switch (app.historicalToolActivityKind(agent, shown)) {
+                .command => call,
+                else => null,
+            };
+        }
+
+        /// Writes the cancelled row of a queued sibling call that never ran
+        /// because the user cancelled the turn mid-step, matching live
+        /// `finishPendingCancelledCalls`.
+        fn writeCancelledPendingCallPresentation(
+            app: *App,
+            agent: *AppAgent,
+            sink: anytype,
+            model_call: types.ToolCall,
+            labels: *HistoricalSessionLabels,
+        ) !bool {
+            var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
+            defer shown_arena.deinit();
+            const shown = try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call);
+            return switch (app.historicalToolActivityKind(agent, shown)) {
+                .ask => false,
+                .command => {
+                    try writeCancelledCommandPresentation(app, agent, sink, model_call, .{}, labels);
+                    return true;
+                },
+                else => try writeCancelledCallPresentation(app, agent, sink, model_call, null, labels),
             };
         }
 
@@ -8422,6 +8576,8 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             if (result.status != .success or
+                result.provider_native or
+                call.executionProvenance() != .fx_local or
                 !std.mem.eql(u8, call.name, "ask_user_question") or
                 !@hasDecl(App, "writeHistoricalQuestionResolution")) return false;
 
@@ -8647,7 +8803,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
+        pub fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
             var sink = LiveHistorySink(App){ .app = app };
             return writeAssistantHistoryMarkdownToSink(app, &sink, null, text);
         }
@@ -13789,6 +13945,35 @@ test "execution replay keeps invalid question results on the generic path" {
     try std.testing.expectEqual(@as(usize, 3), app.historical_tool_detail_entry_ids.items.len);
 }
 
+test "execution replay keeps provider-executed question results on the generic path" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+
+    const answered = "[{\"question\":\"Q\",\"answer\":\"A\"}]";
+    var calls = [_]types.ToolCall{
+        .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "prov-toolbox", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "v1-payload", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provider_result = answered },
+        .{ .id = "native-flag", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("prov-direct"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("prov-toolbox"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("v1-payload"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("native-flag"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len, .provider_native = true },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+
+    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+
+    try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 4), app.completed_tool_statuses.items.len);
+}
+
 test "execution replay preserves paired deferred tools without command output" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
@@ -14555,6 +14740,61 @@ test "an open that cut its cycle leaves Ctrl+O no older cycle to read" {
     // A cut one: the turns before the cut stay in the log, out of reach.
     Runtime(TestApp).setResumedArchiveBoundary(app.agent(), .{ .cut = true });
     try std.testing.expect(app.agent().session_persistence.resumed_archive_boundary == null);
+}
+
+test "advanceTranscriptArchiveReplay installs open_cut_notice for an empty raw-capped cycle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    defer app.shell.discardTranscriptArchive();
+    app.shell.full_transcript.depth = .full;
+    try std.testing.expect(app.shell.fullTranscriptOpenOrOpening());
+
+    // Both `start != null` (older cycle exists) and `start == null` (oldest
+    // cycle) install the notice instead of skipping or blanking the page.
+    const starts = [_]?session_adapter.LogCursor{ .{ .offset = 128, .seq = 2 }, null };
+    for (starts) |start| {
+        app.shell.discardTranscriptArchive();
+        app.shell.transcript_archive_request = 1;
+        var task: session_persistence.TranscriptArchiveRead.Task = .{
+            .reader = undefined,
+            .request = .{ .back = 1, .start = start, .generation = 0 },
+            .started_ns = 0,
+            .cut = true,
+        };
+        defer if (task.replay) |held| held.deinit_fn(held.state);
+
+        const outcome = try Runtime(TestApp).advanceTranscriptArchiveReplay(&app, app.agent(), &task);
+        try std.testing.expectEqual(Runtime(TestApp).ArchiveReplayOutcome.installed, outcome);
+        const archive = app.shell.transcript_archive orelse return error.TestExpectedTranscriptArchive;
+        try std.testing.expectEqual(start != null, archive.has_older);
+        const entries = archive.runtime.notebook.entries.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expect(entries[0] == .semantic_notice);
+        try std.testing.expectEqualStrings(session_adapter.open_cut_notice, entries[0].semantic_notice.body);
+    }
+
+    // An uncut empty cycle with `start != null` still enters the skip path.
+    var uncut: session_persistence.TranscriptArchiveRead.Task = .{
+        .reader = undefined,
+        .request = .{ .back = 1, .start = .{ .offset = 128, .seq = 2 }, .generation = 0 },
+        .started_ns = 0,
+        .cut = false,
+    };
+    defer if (uncut.replay) |held| held.deinit_fn(held.state);
+    try std.testing.expectError(
+        error.SessionPersistenceUnavailable,
+        Runtime(TestApp).advanceTranscriptArchiveReplay(&app, app.agent(), &uncut),
+    );
 }
 
 test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
@@ -15478,6 +15718,160 @@ test "cancelled durable terminal action preserves exec metadata" {
     const pending = app.agent().session_persistence.pending_cancelled_command orelse
         return error.TestExpectedEqual;
     try std.testing.expect(pending.matches(exec_id));
+}
+
+test "pending cancelled sibling commands do not overwrite active cancelled command (D100)" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const active_id = types.ToolLifecycleId{
+        .turn_id = 12,
+        .step_id = 1,
+        .call_id = "c1",
+    };
+    const sibling_two = types.ToolLifecycleId{
+        .turn_id = 12,
+        .step_id = 1,
+        .call_id = "c2",
+    };
+    const sibling_three = types.ToolLifecycleId{
+        .turn_id = 12,
+        .step_id = 1,
+        .call_id = "c3",
+    };
+
+    // Active command is cancelled first, then queued siblings are cancelled in the same step.
+    Runtime(TestApp).recordToolTerminal(
+        &app,
+        (&app).agent(),
+        .{ .terminal = .{
+            .id = active_id,
+            .outcome = .{ .kind = .cancelled, .summary = "Cancelled sleep 8" },
+        } },
+        true,
+    );
+    Runtime(TestApp).recordToolTerminal(
+        &app,
+        (&app).agent(),
+        .{ .terminal = .{
+            .id = sibling_two,
+            .outcome = .{ .kind = .cancelled, .summary = "Cancelled sleep 9" },
+        } },
+        true,
+    );
+    Runtime(TestApp).recordToolTerminal(
+        &app,
+        (&app).agent(),
+        .{ .terminal = .{
+            .id = sibling_three,
+            .outcome = .{ .kind = .cancelled, .summary = "Cancelled sleep 10" },
+        } },
+        true,
+    );
+
+    try Runtime(TestApp).appendHistoryTurn(&app, (&app).agent(), .{ .interrupted = .{
+        .user = .{ .text = @constCast("run three sleeps") },
+        .tool_call = .{
+            .id = "c1",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}",
+        },
+    } });
+
+    const history = try app.agent().session.snapshotHistory(alloc);
+    defer session_runtime.freeHistoryTurnSlice(alloc, history);
+    try std.testing.expectEqual(@as(usize, 1), history.len);
+    try std.testing.expect(history[0].interrupted.cancelled_command != null);
+}
+
+test "replay renders cancelled sibling calls in call order for new and pre-fix multi-call sessions (R3.5)" {
+    const alloc = std.testing.allocator;
+    const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
+    const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
+    const c3: types.ToolCall = .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 10\"}" };
+    const r1: types.ToolCall = .{ .id = "r1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
+    const ask: types.ToolCall = .{ .id = "ask1", .name = "ask_user_question", .arguments_json = "{\"questions\":[{\"question\":\"Which?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}" };
+
+    // 1. New session P1: c1 has cancelled_command, c2 and c3 are queued siblings.
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+        };
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("run three sleeps") },
+            .assistant = @constCast("step prose"),
+            .tool_call = c1,
+            .cancelled_command = .{},
+            .cancelled_pending_calls = @constCast(&[_]types.ToolCall{ c2, c3 }),
+        } }};
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &history, &labels);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 3), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[1].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+        try std.testing.expectEqualStrings("sleep 8", details[0].command_display.?);
+        try std.testing.expectEqualStrings("sleep 9", details[1].command_display.?);
+        try std.testing.expectEqualStrings("sleep 10", details[2].command_display.?);
+
+        // Model context must never synthesize fake tool calls or results for queued siblings.
+        var model_arena = std.heap.ArenaAllocator.init(alloc);
+        defer model_arena.deinit();
+        var model_messages: std.ArrayList(types.ChatMessage) = .empty;
+        try session_runtime.appendHistoryChatMessages(model_arena.allocator(), &model_messages, &history);
+        for (model_messages.items) |msg| {
+            if (msg.tool_call_id) |call_id| {
+                try std.testing.expect(!std.mem.eql(u8, call_id, "c2"));
+                try std.testing.expect(!std.mem.eql(u8, call_id, "c3"));
+            }
+            for (msg.tool_calls) |call| {
+                try std.testing.expect(!std.mem.eql(u8, call.id, "c2"));
+                try std.testing.expect(!std.mem.eql(u8, call.id, "c3"));
+            }
+        }
+    }
+
+    // 2. Pre-fix R3.5 multi-call log: cancelled_command was lost to sibling overwrite,
+    //    yet c1, c2, r1 all recover cleanly in call order while ask_user_question stays hidden.
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+        };
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("legacy cancel") },
+            .assistant = @constCast("legacy prose"),
+            .tool_call = c1,
+            .cancelled_command = null,
+            .cancelled_pending_calls = @constCast(&[_]types.ToolCall{ c2, r1, ask }),
+        } }};
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &history, &labels);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 3), details.len);
+        try std.testing.expectEqualStrings("sleep 8", details[0].command_display.?);
+        try std.testing.expectEqualStrings("sleep 9", details[1].command_display.?);
+        try std.testing.expectEqualStrings("read_file", details[2].tool_name);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
 }
 
 test "history replay keeps compaction handoffs internal" {
@@ -17391,36 +17785,52 @@ fn waitForPickerCancellation(task: *SessionPickerLoad.Task) void {
     task.done.store(true, .release);
 }
 
+fn waitForPickerTaskEnd(seen: u32, deadline_ms: i64) bool {
+    const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+    if (left_ms <= 0) return false;
+    @import("../session/hand_off.zig").waitForTaskEnd(seen, .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(left_ms),
+    } });
+    return true;
+}
+
 fn waitForSessionPickerLoad(app: *TestApp) !void {
-    const deadline_ms = io_mod.milliTimestamp() + 5_000;
-    while (io_mod.milliTimestamp() < deadline_ms) {
+    const hand_off = @import("../session/hand_off.zig");
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         try Runtime(TestApp).pollSessionPicker(app, app.agent());
         const picker = &app.agent().session_persistence.session_picker;
         if (!picker.isLoading() and !picker.loading_more) return;
-        io_mod.sleep(std.time.ns_per_ms);
+        if (!waitForPickerTaskEnd(seen, deadline_ms)) return error.TestExpectedEqual;
     }
-    return error.TestExpectedEqual;
 }
 
 fn waitForSessionPickerOpen(app: *TestApp) !void {
-    const deadline_ms = io_mod.milliTimestamp() + 5_000;
-    while (io_mod.milliTimestamp() < deadline_ms) {
+    const hand_off = @import("../session/hand_off.zig");
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         try Runtime(TestApp).pollSessionPickerOpen(app, app.agent());
-        if (!app.agent().session_persistence.session_picker_open.busy()) return;
-        io_mod.sleep(std.time.ns_per_ms);
+        const open = &app.agent().session_persistence.session_picker_open;
+        if (!open.busy()) return;
+        if (io_mod.awakeMilliTimestamp() >= deadline_ms) return error.TestSessionOpenTimedOut;
+        if (open.replaying() != null) continue;
+        if (!waitForPickerTaskEnd(seen, deadline_ms)) return error.TestSessionOpenTimedOut;
     }
-    return error.TestSessionOpenTimedOut;
 }
 
 fn waitForSessionPickerPrewarm(app: *TestApp) !void {
-    const deadline_ms = io_mod.milliTimestamp() + 5_000;
-    while (io_mod.milliTimestamp() < deadline_ms) {
+    const hand_off = @import("../session/hand_off.zig");
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         try Runtime(TestApp).pollSessionPicker(app, app.agent());
         const loader = &app.agent().session_persistence.session_picker_load;
         if (loader.task == null and loader.pending == null) return;
-        io_mod.sleep(std.time.ns_per_ms);
+        if (!waitForPickerTaskEnd(seen, deadline_ms)) return error.TestExpectedEqual;
     }
-    return error.TestExpectedEqual;
 }
 
 test "new session releases the old writer and replaces the subagent host" {
@@ -17581,6 +17991,7 @@ const TitleGenerationFakeApp = struct {
     selected_provider: model_provider.ProviderId = .gateway,
     stream_content: []const u8 = "Refactor the renderer loop",
     stream_error: ?anyerror = null,
+    last_reasoning: ?types.ReasoningEffort = null,
 
     const TitleTestAuth = struct {
         fn gatewayCredential(_: *const TitleTestAuth) ?@import("../auth/auth_runtime.zig").GatewayCredential {
@@ -17620,6 +18031,7 @@ const TitleGenerationFakeApp = struct {
 
     fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
         const self: *TitleGenerationFakeApp = @ptrCast(@alignCast(raw.?));
+        self.last_reasoning = request.provider_options.reasoning;
         try std.testing.expectEqualStrings("test/title-model", request.model);
         try std.testing.expectEqual(@as(usize, 1), request.messages.len);
         if (self.stream_error) |err| return err;
@@ -17647,12 +18059,10 @@ fn initTitleTestSession(app: *TitleGenerationFakeApp, alloc: Allocator, root: []
 }
 
 fn awaitTitleTask(app: *TitleGenerationFakeApp) !void {
-    var waited_ms: i64 = 0;
-    while (app.agent().session_persistence.title_generation.task != null) {
-        if (waited_ms > 10_000) return error.TitleGenerationTimedOut;
-        io_mod.sleep(10 * std.time.ns_per_ms);
-        waited_ms += 10;
+    while (app.agent().session_persistence.title_generation.task) |task| {
+        task.join();
         _ = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(app, app.agent());
+        try std.testing.expect(app.agent().session_persistence.title_generation.task != task);
     }
 }
 
@@ -17909,6 +18319,206 @@ test "session title generation never sends a sign-in its agent's provider does n
     try awaitTitleTask(&app);
 }
 
+test "spawnTitleTask sends none only on AI Gateway when resolvedModelCapabilitiesOf lists none" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    // TitleGenerationFakeApp omits resolvedModelCapabilitiesOf; guard keeps reasoning null.
+    try std.testing.expect(!@hasDecl(TitleGenerationFakeApp, "resolvedModelCapabilitiesOf"));
+    var fake = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer fake.deinit();
+    const fake_task = switch (Runtime(TitleGenerationFakeApp).spawnTitleTask(&fake, fake.agent(), "s-fake", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |task| task,
+        else => return error.TestUnexpectedResult,
+    };
+    fake_task.join();
+    fake_task.destroy();
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), fake.last_reasoning);
+
+    const CapableApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            source: types.CredentialSource = .ai_gateway_api_key,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                return .{ .api_key = "test-key", .gateway_team = null, .source = self.source };
+            }
+            pub fn accountId(_: *const @This()) ?[]const u8 {
+                return null;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        caps: model_capabilities.Capabilities = .{},
+        seen_model: ?[]const u8 = null,
+        seen_reasoning: ?types.ReasoningEffort = null,
+
+        pub fn resolvedModelCapabilitiesOf(self: *@This(), _: *Agent, model: []const u8) model_capabilities.Capabilities {
+            self.seen_model = model;
+            return self.caps;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.seen_reasoning = request.provider_options.reasoning;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+    const e = types.ReasoningEffort.literal;
+    const with_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), e("none") }) };
+    const without_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+    const cases = [_]struct {
+        provider: model_provider.ProviderId,
+        source: types.CredentialSource,
+        model: []const u8,
+        caps: model_capabilities.Capabilities,
+        expect_queried: bool,
+        expect_none: bool,
+    }{
+        .{ .provider = .gateway, .source = .ai_gateway_api_key, .model = "openai/gpt-5.6-luna", .caps = with_none, .expect_queried = true, .expect_none = true },
+        .{ .provider = .gateway, .source = .ai_gateway_api_key, .model = "zai/glm-5.3", .caps = without_none, .expect_queried = true, .expect_none = false },
+        .{ .provider = .google, .source = .gemini_api_key, .model = "gemini-2.5-flash", .caps = with_none, .expect_queried = false, .expect_none = false },
+    };
+    for (cases) |case| {
+        var capable: CapableApp = .{
+            .auth = .{ .source = case.source },
+            .selected_provider = case.provider,
+            .caps = case.caps,
+        };
+        const task = switch (Runtime(CapableApp).spawnTitleTask(&capable, &capable.main_agent, "s-cap", case.model, "fix the loop", .first_prompt)) {
+            .spawned => |task| task,
+            else => return error.TestUnexpectedResult,
+        };
+        task.join();
+        task.destroy();
+        if (case.expect_queried) try std.testing.expectEqualStrings(case.model, capable.seen_model.?) else try std.testing.expectEqual(@as(?[]const u8, null), capable.seen_model);
+        if (case.expect_none) try std.testing.expect(capable.seen_reasoning.?.eql(e("none"))) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), capable.seen_reasoning);
+    }
+}
+
+test "spawnTitleTask keeps captured account token after live auth switches account or logs out" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+
+    const SwitchingApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            signed_in: bool = true,
+            api_key: []const u8 = "",
+            account_id: ?[]const u8 = null,
+            team: ?[]const u8 = null,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                if (!self.signed_in) return null;
+                return .{ .api_key = self.api_key, .gateway_team = self.team, .source = .fx_login };
+            }
+            pub fn accountId(self: *const @This()) ?[]const u8 {
+                if (!self.signed_in) return null;
+                return self.account_id;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        entered: *std.Io.Event,
+        release: *std.Io.Event,
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn copy(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(self.release)) return error.TestUnexpectedResult;
+            self.token_len = copy(&self.token_buf, request.credential.secret());
+            self.account_len = copy(&self.account_buf, request.credential.accountId());
+            self.team_len = copy(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const key_a = try alloc.dupe(u8, "tok-acct-a");
+    var key_a_freed = false;
+    defer if (!key_a_freed) alloc.free(key_a);
+    const acct_a = try alloc.dupe(u8, "acct-a");
+    var acct_a_freed = false;
+    defer if (!acct_a_freed) alloc.free(acct_a);
+    const team_a = try alloc.dupe(u8, "team-shared");
+    var team_a_freed = false;
+    defer if (!team_a_freed) alloc.free(team_a);
+
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    var app: SwitchingApp = .{
+        .auth = .{ .api_key = key_a, .account_id = acct_a, .team = team_a },
+        .entered = &entered,
+        .release = &release,
+    };
+    const task = switch (Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    defer task.destroy();
+    defer release.set(io_mod.getIo());
+
+    try std.testing.expect(testing_event.setInTime(&entered));
+    @memcpy(key_a, "tok-acct-b");
+    @memcpy(acct_a, "acct-b");
+    @memcpy(team_a, "team-other0");
+    alloc.free(key_a);
+    key_a_freed = true;
+    alloc.free(acct_a);
+    acct_a_freed = true;
+    alloc.free(team_a);
+    team_a_freed = true;
+    app.auth = .{ .api_key = "tok-acct-b", .account_id = "acct-b", .team = "team-shared" };
+
+    release.set(io_mod.getIo());
+    task.join();
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
+    try std.testing.expectEqualStrings("tok-acct-a", app.token_buf[0..app.token_len]);
+    try std.testing.expectEqualStrings("acct-a", app.account_buf[0..app.account_len]);
+    try std.testing.expectEqualStrings("team-shared", app.team_buf[0..app.team_len]);
+
+    app.auth.signed_in = false;
+    try std.testing.expect(Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso-2", "test/title-model", "fix the loop", .first_prompt) == .no_sign_in);
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
+}
+
 test "session title generation starts once per session, even before a stopped turn reaches the history" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -18014,6 +18624,40 @@ test "title generation load retains spawn failures and apply-time drops" {
     load.recordDropped(.user_title_present, "");
     try std.testing.expectEqual(TitleGenerationLoad.Status.dropped, load.last.status);
     try std.testing.expectEqual(session_title_generation.FailureReason.user_title_present, load.last.reason.?);
+}
+
+test "applyGeneratedTitle drops a finished title task that was cancelled and keeps startedFor" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initTitleTestSession(&app, alloc, paths.workspace);
+
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    const task = app.agent().session_persistence.title_generation.task orelse return error.TestExpectedTitleTask;
+    task.join();
+    try std.testing.expect(task.isDone());
+    // Cancel arrives before polling drains the already-finished title task.
+    app.agent().session_persistence.title_generation.cancelForTurn();
+    try std.testing.expect(task.isCancelled());
+
+    const changed = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(&app, (&app).agent());
+    try std.testing.expect(!changed);
+    try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+    try std.testing.expect(Runtime(TitleGenerationFakeApp).cachedSessionTitle((&app).agent()) == null);
+    const last = &app.agent().session_persistence.title_generation.last;
+    try std.testing.expectEqual(TitleGenerationLoad.Status.dropped, last.status);
+    try std.testing.expectEqual(session_title_generation.FailureReason.cancelled, last.reason.?);
+    try std.testing.expect(app.agent().session_persistence.title_generation.startedFor(app.agent().session_persistence.v2.?.id()));
 }
 
 test "terminal title shows the session title once cached and falls back to build and workspace" {
@@ -21724,4 +22368,42 @@ test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy 
     no_handle.output_handle = null;
     const fallback = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, no_handle)).?;
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
+}
+
+test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (R3.5)" {
+    const ToolStep = std.meta.Elem(@FieldType(types.ExecutionMemory, "tool_steps"));
+    const ModelCall = std.meta.Elem(@FieldType(types.ExecutionMemory, "model_calls"));
+    const c3: types.ToolCall = .{
+        .id = @constCast("c3"),
+        .name = @constCast("shell"),
+        .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"sleep 8\"}"),
+    };
+    var steps = [_]ToolStep{.{
+        .assistant = @constCast("Mixed cancel."),
+        .tool_calls = &.{},
+        .tool_results = &.{},
+    }};
+    const base: types.InterruptedHistoryTurn = .{
+        .user = .{ .text = @constCast("run mixed cancel") },
+        .assistant = @constCast("Mixed cancel."),
+        .tool_call = c3,
+        .execution = .{ .tool_steps = &steps },
+    };
+    const no_calls = full_transcript_metadata.stepModelCalls(&.{}, 1);
+    try std.testing.expect(Runtime(TestApp).isDuplicatedInterruptedStepAssistant(base, no_calls));
+
+    // A later model step with identical prose is distinct and must still render.
+    const next_step_call = [_]ModelCall{.{
+        .after_tool_step_count = 1,
+        .provider = "local",
+        .model = "gpt-5",
+        .at_ms = 1,
+    }};
+    const next_calls = full_transcript_metadata.stepModelCalls(&next_step_call, 1);
+    try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(base, next_calls));
+
+    // Distinct prose is never treated as duplicate.
+    var distinct = base;
+    distinct.assistant = @constCast("Next step prose.");
+    try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
 }

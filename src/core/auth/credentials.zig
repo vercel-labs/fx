@@ -1301,13 +1301,30 @@ fn refreshFxLoginCredentialSteps(
                 step.* = .account;
             }
             try checkOldLoginAccount(alloc, transport, &mutation, &session, old_login);
+        } else if (mode == .replace_rejected and !std.mem.eql(u8, session.access_token, mode.replace_rejected)) {
+            sign_in_trace.record(.refresh, true, "mode={t} outcome=old_login_changed step=account", .{mode});
+            return error.OldFxLoginChanged;
         },
     }
     const saved_expired = session.expired(io_mod.milliTimestamp());
     if (refreshed_at_ms == null and fxLoginNeedsRotation(mode, session.access_token, saved_expired)) {
+        const reverify_rotated = mutation.holdsOldRecord() and ((old_login.use == .verify and !old_login.learn) or (old_login.expected != null and old_login.tokens_changed));
+        if (reverify_rotated) {
+            // `checkOldLoginAccount` only checked the pre-rotation access token;
+            // drop any temporary `fx_account` before saving a rotated token from
+            // a previously unverified record, then verify the rotated token.
+            if (session.fx_account) |acct| {
+                alloc.free(acct);
+                session.fx_account = null;
+            }
+        }
         step.* = .issuer;
         try refreshFxSessionKeepingUserInfo(alloc, transport, &mutation, &session, &userinfo);
         refreshed_at_ms = io_mod.milliTimestamp();
+        if (reverify_rotated) {
+            step.* = .account;
+            try checkOldLoginAccount(alloc, transport, &mutation, &session, old_login);
+        }
     } else if (refreshed_at_ms == null and mode == .replace_rejected) {
         debug_trace.logf("auth", "fx login refresh skipped reason=saved_login_replaced", .{});
     }
@@ -1362,6 +1379,7 @@ fn checkOldLoginAccount(
     };
     defer alloc.free(account);
     try mutation.saveOldAccount(alloc, session, account);
+    if (!renewed) oauth_session.noteProcessOldRtUnverified();
     if (check.expectedAccount()) |expected| if (!std.mem.eql(u8, expected, account)) {
         debug_trace.logf("auth", "old login withheld reason=another_account", .{});
         return error.OldFxLoginChanged;
@@ -1421,6 +1439,19 @@ pub const TurnAccountProof = enum {
     unproven,
 };
 
+/// Result of comparing a turn's live token with an unlearned old login that
+/// another process rewrote (`proveChangedFxLogin`).
+pub const ChangedFxLoginProof = union(enum) {
+    /// Both tokens belong to the same account; the caller owns the credential.
+    same: Credential,
+    /// Only the turn's token could be named and is now the process's expected
+    /// account; keep the turn's token.
+    turn_bound,
+    /// Neither condition holds, or the saved login cannot be reused safely
+    /// without rotating it.
+    unproven,
+};
+
 /// Whether `new_token`, a login read after a turn began, such as one an older
 /// fx renewed, may replace `turn_token`, the fx login access token the turn
 /// sends (`TurnAccountProof`). Userinfo spends no refresh token, and the
@@ -1441,6 +1472,43 @@ pub fn sameFxLoginAccount(
     defer mutation.deinit();
     var session = (try mutation.load(alloc)) orelse return .unproven;
     defer session.deinit(alloc);
+    return compareFxLoginAccount(alloc, transport, &mutation, session, mutation.oldLoginCheck(session), turn_token, new_token);
+}
+
+/// Compares `turn_token` against the currently saved old login after an
+/// unlearned rewrite triggered `error.OldFxLoginChanged` during a model pick.
+/// Returns null when the process already has a checked account or the record
+/// moved teams, leaving the caller's existing `OldFxLoginChanged` path intact.
+pub fn proveChangedFxLogin(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    turn_token: []const u8,
+) !?ChangedFxLoginProof {
+    try requireSourceStorage(.fx_login);
+    var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return null;
+    defer mutation.deinit();
+    var session = (try mutation.load(alloc)) orelse return null;
+    defer session.deinit(alloc);
+    const check = mutation.oldLoginCheck(session);
+    if (!check.learn) return null;
+    if (session.expired(io_mod.milliTimestamp())) return .unproven;
+    if (std.mem.eql(u8, session.access_token, turn_token)) return .unproven;
+    return switch (try compareFxLoginAccount(alloc, transport, &mutation, session, check, turn_token, session.access_token)) {
+        .same => .{ .same = takeCredentialFromSession(&session, null) },
+        .turn_bound => .turn_bound,
+        .unproven => .unproven,
+    };
+}
+
+fn compareFxLoginAccount(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    mutation: *oauth_session.Mutation,
+    session: oauth_session.Session,
+    check: oauth_session.OldLoginCheck,
+    turn_token: []const u8,
+    new_token: []const u8,
+) !TurnAccountProof {
     mutation.restamp();
     var metadata = try oauth.discover(alloc, transport, session.issuer);
     defer metadata.deinit(alloc);
@@ -1449,7 +1517,7 @@ pub fn sameFxLoginAccount(
     mutation.restamp();
     const turn_account = (try namedAccount(alloc, transport, metadata, turn_token)) orelse return .unproven;
     defer alloc.free(turn_account);
-    mutation.noteTurnAccount(mutation.oldLoginCheck(session), turn_account);
+    mutation.noteTurnAccount(check, turn_account);
     mutation.restamp();
     const new_account = namedAccount(alloc, transport, metadata, new_token) catch |err| switch (err) {
         error.UserInfoUnavailable => null,
@@ -3895,12 +3963,153 @@ test "a model pick's account check proves nothing when the issuer is down or wil
     try std.testing.expectEqual(TurnAccountProof.unproven, try sameFxLoginAccount(alloc, no_userinfo.provider(), "turn-access", "renewed-access"));
     try std.testing.expectEqual(@as(usize, 0), down.token_calls + refusing.token_calls + no_userinfo.token_calls);
 
-    // Nothing was learned: the next read of an older fx's renewal is used
-    // as it is, with no check.
+    // Nothing was learned: another process's rewrite fails closed without
+    // account proof instead of silently adopting the new tokens.
     try writeOldFxRecord(&fixture, "renewed-access", "renewed-refresh", "team_a");
-    var renewed = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
-    defer renewed.deinit(alloc);
-    try std.testing.expectEqualStrings("renewed-access", renewed.token);
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, oauth_transport.unavailable_provider));
+}
+
+test "an unlearned old login still loads and refreshes its own refresh token in place" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
+    defer fixture.deinit();
+    try writeOldFxRecord(&fixture, "at_1", "rt_1", "team_a");
+    var initial = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer initial.deinit(alloc);
+    try std.testing.expectEqualStrings("at_1", initial.token);
+
+    var issuer: OldLoginIssuer = .{ .userinfo = false };
+    var refreshed = (try refreshFxLoginCredential(alloc, issuer.provider(), "at_1")).?;
+    defer refreshed.deinit(alloc);
+    try std.testing.expectEqualStrings("rotated-access", refreshed.token);
+    try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+    try expectRecordHas(&fixture, "\"refresh_token\":\"rotated-refresh\"");
+
+    var again = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer again.deinit(alloc);
+    try std.testing.expectEqualStrings("rotated-access", again.token);
+}
+
+test "an unlearned old login rewritten by another process fails closed without redeeming its refresh token" {
+    const alloc = std.testing.allocator;
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        try writeOldFxRecord(&fixture, "tok_b1", "rt_b1", "team_a");
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        try std.testing.expectError(error.OldFxLoginChanged, loadStoredSource(alloc, .fx_login));
+        const stamped = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok_b1\",\"refresh_token\":\"rt_b1\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_y\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+        defer alloc.free(stamped);
+        try fixture.writeProfileFile("auth.json", stamped);
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        try std.testing.expectEqual(@as(usize, 0), issuer.userinfo_calls);
+    }
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        const expired = try oldFxRecordJson(alloc, "tok_b1", "rt_b1", "team_a", 1);
+        defer alloc.free(expired);
+        try fixture.writeProfileFile("auth.json", expired);
+        try std.testing.expectError(error.OldFxLoginChanged, refreshFxLoginCredential(alloc, issuer.provider(), "turn-access"));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        try expectRecordHas(&fixture, "\"refresh_token\":\"rt_b1\"");
+    }
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        try writeOldFxRecord(&fixture, "turn-access", "rt_b1", "team_a");
+        try std.testing.expectError(error.OldFxLoginChanged, refreshFxLoginCredential(alloc, issuer.provider(), "turn-access"));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        try expectRecordHas(&fixture, "\"refresh_token\":\"rt_b1\"");
+        try std.testing.expect((try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")).? == .unproven);
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    }
+}
+
+test "an unlearned entry naming the old record fails closed when another process moves its team or rewrites it" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
+    defer fixture.deinit();
+    try writeOldFxRecord(&fixture, "tok_a1", "rt_a1", "team_a");
+    try fixture.tmp.dir.createDirPath(io_mod.getIo(), ".fx/credentials");
+    try fixture.writeProfileFile("logins/team_a.json", "{\"version\":2,\"team_id\":\"team_a\",\"credential\":\"_auth\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_a\",\"keys\":[\"team_a\"]}\n");
+    var initial = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer initial.deinit(alloc);
+    try std.testing.expectEqualStrings("tok_a1", initial.token);
+
+    var issuer: OldLoginIssuer = .{};
+    try writeOldFxRecord(&fixture, "tok_a1", "rt_a1", "team_b");
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+
+    try writeOldFxRecord(&fixture, "tok_b1", "rt_b1", "team_b");
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+
+    const expired = try oldFxRecordJson(alloc, "tok_b1", "rt_b1", "team_b", 1);
+    defer alloc.free(expired);
+    try fixture.writeProfileFile("auth.json", expired);
+    try std.testing.expectError(error.OldFxLoginChanged, refreshFxLoginCredential(alloc, issuer.provider(), "tok_a1"));
+    try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    try expectRecordHas(&fixture, "\"refresh_token\":\"rt_b1\"");
+}
+
+test "a learned old login with matching fx_account still adopts another process's same-account refresh" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
+    defer fixture.deinit();
+    const first_json = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok_a1\",\"refresh_token\":\"rt_a1\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_x\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+    defer alloc.free(first_json);
+    try fixture.writeProfileFile("auth.json", first_json);
+    var first = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer first.deinit(alloc);
+    try std.testing.expectEqualStrings("tok_a1", first.token);
+
+    const next_json = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"tok_a2\",\"refresh_token\":\"rt_a2\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_x\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+    defer alloc.free(next_json);
+    try fixture.writeProfileFile("auth.json", next_json);
+    var next = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    defer next.deinit(alloc);
+    try std.testing.expectEqualStrings("tok_a2", next.token);
+}
+
+test "proveChangedFxLogin adopts a same-account rewrite, binds the turn on another account, and returns null once learned" {
+    const alloc = std.testing.allocator;
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{};
+        try writeOldFxRecord(&fixture, "renewed-access", "renewed-refresh", "team_a");
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        var proof = (try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")).?;
+        switch (proof) {
+            .same => |*credential| {
+                defer credential.deinit(alloc);
+                try std.testing.expectEqualStrings("renewed-access", credential.token);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 2), issuer.userinfo_calls);
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+        const saved = try fixture.readSaved();
+        defer alloc.free(saved);
+        try std.testing.expect(std.mem.find(u8, saved, "fx_account") == null);
+        // Once the process learned the account, proveChangedFxLogin defers to
+        // the standard checked-account flow.
+        try std.testing.expect((try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")) == null);
+    }
+    {
+        var fixture = try installUnlearnedOldRecord(alloc);
+        defer fixture.deinit();
+        var issuer: OldLoginIssuer = .{ .other_token = "y-access" };
+        try writeOldFxRecord(&fixture, "y-access", "y-refresh", "team_a");
+        try std.testing.expect((try proveChangedFxLogin(alloc, issuer.provider(), "turn-access")).? == .turn_bound);
+        try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+        try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+    }
 }
 
 test "a check the issuer keeps refusing renews once, then pauses the chat" {
@@ -4055,4 +4264,44 @@ test "an issuer outage during an account check spends no refresh token and pause
     var credential = (try loadFxLoginCredential(alloc, issuer.provider())).?;
     defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
+}
+
+test "loadStoredSource and sourceExists resolve a bound team-slug login after another fx signs in by team id" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "credentials/cold.json", .{
+        .version = 2,
+        .issuer = "https://vercel.com",
+        .client_id = "client",
+        .access_token = "old-slug-token",
+        .refresh_token = "old-slug-refresh",
+        .expires_at_ms = io_mod.milliTimestamp() + hour_ms,
+        .scope = "openid offline_access",
+        .token_type = "Bearer",
+    });
+    defer fixture.deinit();
+    try fixture.writeProfileFile("logins/example-team.json", "{\"version\":2,\"team_slug\":\"example-team\",\"credential\":\"cold\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"example-team\",\"keys\":[\"example-team\"]}\n");
+
+    // First read binds this process to the slug-only key `example-team`.
+    {
+        var initial = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
+        defer initial.deinit(alloc);
+        try std.testing.expectEqualStrings("old-slug-token", initial.token);
+    }
+
+    // Retire the slug-only entry and file a new login for the same team under its team id.
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), ".fx/logins/example-team.json");
+    const new_cred = try alloc.print(
+        "{{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"new-id-token\",\"refresh_token\":\"new-id-refresh\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}}\n",
+        .{io_mod.milliTimestamp() + hour_ms},
+    );
+    defer alloc.free(new_cred);
+    try fixture.writeProfileFile("credentials/cnew.json", new_cred);
+    try fixture.writeProfileFile("logins/team_fixture.json", "{\"version\":2,\"team_id\":\"team_fixture\",\"team_slug\":\"example-team\",\"credential\":\"cnew\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_fixture\",\"keys\":[\"team_fixture\"]}\n");
+
+    try std.testing.expect(try sourceExists(alloc, host.unavailable_secret_store, .fx_login));
+    var resolved = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
+    defer resolved.deinit(alloc);
+    try std.testing.expectEqualStrings("new-id-token", resolved.token);
 }

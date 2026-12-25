@@ -1087,6 +1087,9 @@ pub fn Runtime(comptime App: type) type {
                 .stalled => .stalled,
                 .session_switch => .session_reset,
             });
+            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "paste_reply_filter")) {
+                app.terminal_input_runtime.paste_reply_filter.reset();
+            }
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
@@ -1120,6 +1123,7 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             paste_active: bool,
+            arrival_ms: ?i64,
         ) input_action.TerminalDecodeContext {
             if (paste_active) {
                 return .{
@@ -1130,10 +1134,22 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             return .{
-                .now_ms = io_mod.milliTimestamp(),
+                .now_ms = if (comptime @hasField(App, "test_clock_ms"))
+                    app.test_clock_ms orelse io_mod.milliTimestamp()
+                else
+                    io_mod.milliTimestamp(),
                 .paste_active = false,
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
+                .orphan_control_string = strictControlStringWindowActive(app, agent) or
+                    (orphanControlStringSurfaceActive(app, agent) and
+                        app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active),
+                .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
+                .canonical_da1 = app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1(),
+                .cpr_fence_active = cprFenceActive(app, agent),
+                .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
+                .escape_timeout_ms = terminalActionTimeoutMs(app, input_action.escape_timeout_ms),
+                .escape_arrival_ms = arrival_ms,
             };
         }
 
@@ -1152,10 +1168,14 @@ pub fn Runtime(comptime App: type) type {
             return activeCompactCommandMenu(app) == null;
         }
 
-        pub fn prepareTerminalDecode(app: *App, agent: *AppAgent) !?input_action.TerminalDecodeContext {
+        pub fn prepareTerminalDecodeAt(
+            app: *App,
+            agent: *AppAgent,
+            arrival_ms: ?i64,
+        ) !?input_action.TerminalDecodeContext {
             if (!try app_worker_runtime.Runtime(App).authorizeInteractiveAdmission(app, agent)) return null;
             const paste_active = terminalPasteActive(app);
-            return terminalDecodeContext(app, agent, paste_active);
+            return terminalDecodeContext(app, agent, paste_active, arrival_ms);
         }
 
         fn ingressIgnored(ingress: input_action.TerminalInputIngress) bool {
@@ -1174,22 +1194,75 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        pub const ReplayByte = struct {
+            byte: u8,
+            untrusted: bool = false,
+            arrival_ms: ?i64 = null,
+        };
+
+        fn replayByteFromIngress(ingress: input_action.TerminalInputIngress) ?ReplayByte {
+            const byte = ingress.replay_byte_after_routing orelse return null;
+            return .{
+                .byte = byte,
+                .untrusted = ingress.replay_byte_untrusted,
+                .arrival_ms = ingress.replay_byte_arrival_ms,
+            };
+        }
+
+        fn ingressEventFromReplay(ingress: input_action.TerminalInputIngress) bool {
+            const event = ingress.event orelse return false;
+            return switch (event) {
+                .raw => |raw| raw.from_control_string_replay,
+                .action => |decoded| decoded.from_control_string_replay,
+                .paste_byte => false,
+            };
+        }
+
+        fn isUntrustedDecisionBlockedAction(action: input_action.Action) bool {
+            return switch (action) {
+                // Bracketed-paste framing, no-op ignore, and fail-safe cancel
+                // (`.escape` / Kitty `Ctrl+C`) stay allowed on decision and
+                // auth surfaces (`RULES.md` R4.1, R3.8): a lone `ESC` held by
+                // an in-flight cursor probe or fence and released on timeout
+                // cancels/denies rather than being swallowed, while any later
+                // CPR tail (`[6;1R`) is absorbed by `LateMarker.origin_untrusted`
+                // and the probe's late window. All affirmative and navigation
+                // actions remain blocked when untrusted.
+                .paste_start, .paste_end, .ignore, .escape => false,
+                .remapped_byte => |byte| byte != 0x03,
+                else => true,
+            };
+        }
+
         pub fn handleTerminalInputIngressWithLimits(
             app: *App,
             ingress: input_action.TerminalInputIngress,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
-        ) !?u8 {
+        ) !?ReplayByte {
+            if (ingress.discarded != .none) {
+                const screen_agent = agents.screenAgentOf(app);
+                if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    syncOrphanDiscardHint(app);
+                }
+            }
             if (!ingress.has_routing_work()) return null;
             observeComposerClipboardCovers(app);
             defer observeComposerClipboardCovers(app);
-            if (try dropLatePasteEvent(app, ingress)) return ingress.replay_byte_after_routing;
+            if (try dropLatePasteEvent(app, ingress)) return replayByteFromIngress(ingress);
             if (ingress.event) |event| {
                 const user_key = switch (event) {
                     .paste_byte, .raw => true,
                     .action => |decoded| decoded.action != .ignore,
                 };
-                if (user_key) app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
+                if (user_key) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteReadHadNonReplyByte();
+                    if (!decisionSurfaceFocusedForThemeMonitor(app)) {
+                        app.terminal_input_runtime.terminal_theme_monitor.noteComposerUserInput();
+                    }
+                    app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
+                }
             }
             if (terminalIngressCancelsPendingFullTranscriptOpen(ingress)) {
                 _ = full_transcript_rt.cancelPendingOpenForInput(app);
@@ -1203,7 +1276,14 @@ pub fn Runtime(comptime App: type) type {
             defer {
                 const paste_is_active = terminalPasteActive(app);
                 if (!paste_was_active and paste_is_active) {
-                    shell_runtime.suspendResizeCursorProbeForPaste(&app.terminal_input_runtime.terminal_cursor_probe);
+                    const native_clear_waiting = if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe"))
+                        app.terminal_input_runtime.native_clear_probe.active() or
+                            app.terminal_input_runtime.native_clear_probe.awaitingLateResponse()
+                    else
+                        false;
+                    if (!native_clear_waiting) {
+                        shell_runtime.suspendResizeCursorProbeForPaste(&app.terminal_input_runtime.terminal_cursor_probe);
+                    }
                 } else if (paste_was_active and !paste_is_active) {
                     shell_runtime.resumeResizeCursorProbeAfterPaste(
                         &app.terminal_input_runtime.terminal_cursor_probe,
@@ -1224,21 +1304,25 @@ pub fn Runtime(comptime App: type) type {
             // The open agent list takes every key first: the agent it shows
             // is a preview.
             if (ingress.event) |event| {
-                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return ingress.replay_byte_after_routing;
+                if (try routeAgentsMenuInput(app, event, ingress.chord != null)) return replayByteFromIngress(ingress);
             }
 
             // A chord the profile binds claims its key before the original
             // event routes. A replayed byte arrives as its own ingress without
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
-                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return null;
+                if (!ingressCancelPending(ingress) and !ingressEventFromReplay(ingress) and
+                    try routeBoundChord(app, agents.screenAgentOf(app), chord))
+                {
+                    return replayByteFromIngress(ingress);
+                }
                 // A named key that fx ignores, such as an unbound Alt chord or
                 // a bound one that does not run while a turn runs, is still a
                 // key the person pressed, so it ends every armed double press.
                 if (ingressIgnored(ingress)) endArmedPresses(app, "ignored_key");
             }
 
-            var replay_byte = ingress.replay_byte_after_routing;
+            var replay_byte = replayByteFromIngress(ingress);
             if (ingress.event) |event| {
                 switch (event) {
                     .paste_byte => |byte| {
@@ -1253,6 +1337,71 @@ pub fn Runtime(comptime App: type) type {
                         max_prompt_history,
                     ),
                     .action => |decoded| {
+                        const screen_agent = agents.screenAgentOf(app);
+                        if (decoded.from_control_string_replay and
+                            decoded.action == .ignore and
+                            ingress.discarded == .all and
+                            decisionSurfaceActiveForReplayGuard(app, screen_agent))
+                        {
+                            // Any byte discarded by orphan CSI, abrupt orphan
+                            // control string (`BEL`/`CAN`/`SUB`), or bare C1 on
+                            // a decision surface latches the sticky dropped-input
+                            // guard so a following Enter cannot affirm an
+                            // unchanged default selection (`RULES.md` R4.1, R3.8).
+                            // Cleared ONLY on explicit trusted arrow navigation
+                            // or surface closure, never on DA1 completion.
+                            app.terminal_input_runtime.decision_dropped_input_guard = true;
+                            return replay_byte;
+                        }
+                        if (decoded.from_control_string_replay and isUntrustedDecisionBlockedAction(decoded.action)) {
+                            if (comptime runtime_profile.allows(App, .native_auth)) {
+                                if (authPickerShows(app, screen_agent)) {
+                                    debug_trace.logf(
+                                        "input",
+                                        "dropped replayed control-string action surface=auth_picker action={s}",
+                                        .{@tagName(decoded.action)},
+                                    );
+                                    return replay_byte;
+                                }
+                            }
+                            if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
+                                if (cprFenceActive(app, screen_agent)) {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = true;
+                                }
+                                app.terminal_input_runtime.decision_dropped_input_guard = true;
+                                debug_trace.logf(
+                                    "input",
+                                    "dropped replayed control-string action surface=decision_prompt action={s}",
+                                    .{@tagName(decoded.action)},
+                                );
+                                return replay_byte;
+                            }
+                        }
+                        if (decoded.from_control_string_replay and
+                            decoded.action == .escape and
+                            decisionSurfaceActiveForReplayGuard(app, screen_agent))
+                        {
+                            // Only arm the bounded exact-grammar composer drain
+                            // when a cursor probe or CPR fence reply is actually
+                            // outstanding (`RULES.md` R3.8, R4.1).
+                            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                            if (monitor.cprFencePending() or
+                                app.terminal_input_runtime.terminal_cursor_probe.interceptsInput())
+                            {
+                                monitor.armComposerCprDrainFromPendingFence();
+                                app.terminal_input_runtime.composer_cpr_drain.arm(io_mod.milliTimestamp());
+                            }
+                        }
+                        if (!decoded.from_control_string_replay) {
+                            switch (decoded.action) {
+                                .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = false;
+                                    app.terminal_input_runtime.decision_dropped_input_guard = false;
+                                    app.terminal_input_runtime.osc11_active_decision_guard = false;
+                                },
+                                else => {},
+                            }
+                        }
                         switch (try routeResolvedEscapeAction(
                             app,
                             decoded.action,
@@ -1265,7 +1414,10 @@ pub fn Runtime(comptime App: type) type {
                             .done => {},
                             .remapped_byte => |byte| {
                                 std.debug.assert(replay_byte == null);
-                                replay_byte = byte;
+                                replay_byte = .{
+                                    .byte = byte,
+                                    .untrusted = decoded.from_control_string_replay,
+                                };
                             },
                         }
                     },
@@ -1277,10 +1429,264 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the theme monitor's reply deadlines. Like an escape
         /// sequence, a reply whose rest waits unread was only read late, so a
         /// due deadline waits while terminal bytes wait.
+        pub fn syncOrphanDiscardHint(app: *App) void {
+            const rt = &app.terminal_input_runtime;
+            const visible = decisionOrAuthSurfaceVisible(app);
+            if (!visible) {
+                rt.cpr_fence_hint_active = false;
+                rt.decision_dropped_input_guard = false;
+            }
+            const show = visible and rt.orphanDiscardHintActive();
+            if (rt.orphan_discard_hint_shown == show) return;
+            rt.orphan_discard_hint_shown = show;
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether a focused decision or auth surface is currently active so
+        /// `cursor_probe` fails closed and never passes interleaved bytes
+        /// around an unfinished probe candidate (`RULES.md` R1.8, R4.1).
+        pub fn decisionOrAuthSurfaceActiveForCursorProbe(app: *App) bool {
+            const screen_agent = agents.screenAgentOf(app);
+            if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) return true;
+            if (comptime runtime_profile.allows(App, .native_auth)) {
+                if (authPickerShows(app, screen_agent)) return true;
+            }
+            return false;
+        }
+
+        /// Latches the sticky dropped-input guard when a split CPR reply
+        /// completes across a read delivery boundary while a decision or auth
+        /// surface is focused (`RULES.md` R4.1, R3.8), so an interleaved Deny
+        /// digit swallowed into the split CPR can never let a following Enter
+        /// approve the default choice.
+        pub fn latchDecisionGuardForHeldCpr(app: *App) void {
+            const screen_agent = agents.screenAgentOf(app);
+            if (!decisionSurfaceActiveForReplayGuard(app, screen_agent)) return;
+            const rt = &app.terminal_input_runtime;
+            if (cprFenceActive(app, screen_agent)) {
+                rt.cpr_fence_hint_active = true;
+            }
+            rt.decision_dropped_input_guard = true;
+            syncOrphanDiscardHint(app);
+            debug_trace.logf("input", "held cpr completed across gap on decision surface", .{});
+        }
+
+        /// Protocol-bound CPR drain fence on a focused decision or auth
+        /// surface (`RULES.md` R4.1). True whenever earlier cursor probes could
+        /// still have unread replies in flight: the surface's DA1 fence frame
+        /// has not yet committed, the DA1 reply has not yet reached the target
+        /// ledger position, the DA1 ledger is unknown, or a cursor probe is
+        /// still intercepting input. Once the DA1 fence reply arrives (and
+        /// because fx starts no probes on decision/auth surfaces), FIFO order
+        /// guarantees no earlier CPR reply remains in flight.
+        fn cprFenceActive(app: *App, agent: *AppAgent) bool {
+            return cprFenceActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
+        }
+
+        fn cprFenceActiveWithTmux(app: *App, agent: *AppAgent, _: ?[]const u8) bool {
+            // WASI (`fx-term.wasm`) never emits a DA1 fence (`pendingPasteEventsTransition`
+            // returns `.none`), so holding a DA1 CPR fence there would permanently
+            // block permission/question digits and Esc; WASI relies on per-byte
+            // `from_reply_hold` + `orphan_csi` (`RULES.md` R1.8, R4.1).
+            if (comptime builtin.target.os.tag == .wasi) return false;
+            if (!orphanControlStringSurfaceActive(app, agent)) return false;
+            const rt = &app.terminal_input_runtime;
+            if (rt.terminal_theme_monitor.cprFencePending()) return true;
+            if (rt.decision_cpr_fence_committed) return false;
+            // A CPR drain fence only applies when a cursor probe actually ran
+            // since the last completed fence (otherwise no CPR reply can be in
+            // flight, e.g. silent direct PTYs or tmux without resize probes).
+            return rt.cursorProbePendingSinceFence();
+        }
+
+        /// True while a decision or auth surface is visible AND either:
+        /// 1. DEC mode 5522 was enabled for this session and the DA1 response
+        ///    fence proving `\x1b[?5522l` took effect has not yet arrived (either
+        ///    the `.disable` frame is still pending or the DA1 reply is still in
+        ///    flight), OR
+        /// 2. An fx control-string query (OSC 11 / clipboard / image) is in flight.
+        /// Once the DA1 fence reply arrives (or under tmux / permanently disabled
+        /// 5522 with no outstanding fx query), new legacy `Alt+]`/`Alt+P`/etc.
+        /// behave identically to `main` (R1.8, R4.1).
+        fn strictControlStringWindowActive(app: *App, agent: *AppAgent) bool {
+            return strictControlStringWindowActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
+        }
+
+        fn strictControlStringWindowActiveWithTmux(app: *App, agent: *AppAgent, tmux: ?[]const u8) bool {
+            if (!orphanControlStringSurfaceActive(app, agent)) return false;
+            const rt = &app.terminal_input_runtime;
+            const pending_disable = rt.pendingPasteEventsTransition(tmux) == .disable or
+                (!rt.paste_events_suppressed_for_decision and rt.paste_events_enabled and tmux == null);
+            return pending_disable or
+                rt.terminal_theme_monitor.decisionFencePending() or
+                rt.expectsControlStringReply();
+        }
+
+        pub fn decisionOrAuthSurfaceVisible(app: *App) bool {
+            return orphanControlStringSurfaceActive(app, agents.screenAgentOf(app));
+        }
+
+        /// Transitions the decoder into orphan control-string discard whenever
+        /// `theme_monitor` or `clipboard_protocol.Reader` abandoned an
+        /// unterminated control-string candidate (idle timeout,
+        /// `escape_inside_reply`, `broken_reply`, or `escape_inside_packet`)
+        /// while a decision or auth surface is visible (R1.8, R4.1).
+        pub fn adoptAbandonedControlString(app: *App, now: i64) void {
+            // Preserve unterminated control-string and private-CSI provenance
+            // across composer-to-decision transitions (`RULES.md` R4.1): never
+            // consume the handoff while no decision/auth surface is visible.
+            if (!decisionOrAuthSurfaceVisible(app)) return;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            if (monitor.takeDroppedDecisionFenceCsi()) {
+                noteReplyHoldPrefixReleased(app, 1);
+            }
+            const monitor_abandoned = monitor.takeAbandonedControlString();
+            const clipboard_abandoned = reader.takeAbandonedOsc();
+            const csi_abandoned = monitor.takeAbandonedPrivateCsi() or
+                app.terminal_input_runtime.terminal_action_decoder.orphan_csi.hasEndedWithoutFinal();
+            if (monitor_abandoned == null and !clipboard_abandoned and !csi_abandoned) return;
+            if (monitor_abandoned != null or clipboard_abandoned) {
+                const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
+                app.terminal_input_runtime.enterOrphanForIntroducer(allow_bel, now);
+            }
+            if (csi_abandoned) {
+                if (app.terminal_input_runtime.terminal_action_decoder.stage == 0) {
+                    app.terminal_input_runtime.terminal_action_decoder.orphan_csi = .{ .active = true, .paste_next = null };
+                } else {
+                    app.terminal_input_runtime.terminal_action_decoder.orphan_csi.ended_without_final = true;
+                }
+            }
+            syncOrphanDiscardHint(app);
+        }
+
+        pub fn decisionSurfaceFocusedForThemeMonitor(app: *App) bool {
+            const screen_agent = agents.screenAgentOf(app);
+            const auth_visible = comptime runtime_profile.allows(App, .native_auth);
+            return decisionSurfaceActiveForReplayGuard(app, screen_agent) or
+                (auth_visible and authPickerShows(app, screen_agent));
+        }
+
+        /// Single owner for reply-hold decision interlocks across every
+        /// reply-hold stage (`theme_monitor`, `launch_cursor`, `cursor_probe`):
+        /// whenever any reply-hold stage releases a disproved/held prefix
+        /// (`held_prefix_len > 0`) while a decision/auth surface is focused,
+        /// permanently latch `decision_dropped_input_guard` BEFORE the fresh
+        /// disproving byte (such as `Enter`) routes (`RULES.md` R3.8, R4.1).
+        pub fn noteReplyHoldPrefixReleased(app: *App, held_prefix_len: u8) void {
+            if (held_prefix_len == 0) return;
+            if (!decisionSurfaceFocusedForThemeMonitor(app)) return;
+            app.terminal_input_runtime.decision_dropped_input_guard = true;
+            debug_trace.logf("input", "latched decision_dropped_input_guard source=reply_hold_release bytes={d}", .{held_prefix_len});
+            syncOrphanDiscardHint(app);
+        }
+
+        /// Reports any byte held or consumed by `theme_monitor`'s expected
+        /// OSC 11 hold, dribble rejoin, or post-cap tail filter while a
+        /// decision or auth surface is focused, latching the affirmative
+        /// decision guard and showing the recovery hint so a following Enter
+        /// cannot affirm an unchanged default selection (`RULES.md` R3.8, R4.1).
+        pub fn noteThemeMonitorHeldDecisionInput(app: *App) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const clean_completed = monitor.takeOsc11CleanReplyCompleted();
+            const sticky_drop = monitor.takeOsc11FilterStickyDrop();
+            const held_byte = monitor.takeOsc11FilterHeldByte();
+            if (!clean_completed and !sticky_drop and !held_byte) return;
+            const decision_focused = decisionSurfaceFocusedForThemeMonitor(app);
+            if (clean_completed) {
+                app.terminal_input_runtime.osc11_active_decision_guard = false;
+            }
+            if (decision_focused) {
+                if (sticky_drop) {
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    debug_trace.logf("input", "latched decision_dropped_input_guard source=theme_monitor_osc11", .{});
+                } else if (held_byte) {
+                    app.terminal_input_runtime.osc11_active_decision_guard = true;
+                    debug_trace.logf("input", "latched decision_dropped_input_guard source=theme_monitor_osc11", .{});
+                }
+            }
+            syncOrphanDiscardHint(app);
+        }
+
         pub fn pollThemeMonitor(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
             if (monitor.due(now) and terminalInputWaiting(app)) return;
             monitor.poll(now);
+            noteThemeMonitorHeldDecisionInput(app);
+            adoptAbandonedControlString(app, now);
+        }
+
+        /// Reconciles DEC mode 5522 desired suppression state and orphan
+        /// control-string ownership with decision/auth surface visibility
+        /// (R1.8, R4.1). The actual `?5522l` / `?5522h` wire bytes commit
+        /// atomically with the frame via `terminal_diff.composeWireFrame`.
+        pub fn syncDecisionPasteEvents(app: *App) void {
+            syncDecisionPasteEventsWithTmux(app, io_mod.getenv("TMUX"));
+        }
+
+        fn syncDecisionPasteEventsWithTmux(app: *App, tmux: ?[]const u8) void {
+            const agent = agents.screenAgentOf(app);
+            const decision_visible = orphanControlStringSurfaceActive(app, agent);
+            const rt = &app.terminal_input_runtime;
+
+            if (decision_visible) {
+                rt.composer_cpr_drain.clear();
+                rt.terminal_theme_monitor.clearComposerCprDrain();
+                const now_ms = if (comptime @hasField(App, "test_clock_ms"))
+                    app.test_clock_ms orelse io_mod.milliTimestamp()
+                else
+                    io_mod.milliTimestamp();
+                // Adopt any unterminated control string abandoned while the
+                // composer had focus before the decision surface receives input
+                // (`RULES.md` R4.1).
+                adoptAbandonedControlString(app, now_ms);
+                if (strictControlStringWindowActiveWithTmux(app, agent, tmux)) {
+                    if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
+                        rt.enterOrphanForIntroducer(is_osc, now_ms);
+                    } else {
+                        rt.enterOrphanIfInControlString(now_ms);
+                    }
+                }
+            } else {
+                // Closing the decision/auth surface ends any active fence and
+                // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
+                // Preserve any still-unterminated orphan CSI or control-string
+                // provenance back onto `theme_monitor` before clearing the
+                // decoder's surface-scoped orphan state so a later approval
+                // opened before the terminator arrives still starts fail-closed.
+                if (rt.terminal_action_decoder.orphan_csi.active or
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final)
+                {
+                    rt.terminal_theme_monitor.abandoned_private_csi = true;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final = false;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+                } else if (rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe) {
+                    rt.terminal_theme_monitor.abandoned_private_csi_from_cursor_probe = true;
+                    rt.terminal_action_decoder.orphan_csi.ended_without_final_from_cursor_probe = false;
+                }
+                if (rt.terminal_action_decoder.orphan_control_string.active) {
+                    rt.terminal_theme_monitor.noteAbandonedControlString("\x1b]11;");
+                }
+                rt.terminal_theme_monitor.clearDecisionFence();
+                rt.decision_cpr_fence_committed = false;
+                rt.cpr_fence_hint_active = false;
+                rt.decision_dropped_input_guard = false;
+                rt.osc11_active_decision_guard = false;
+                _ = rt.clearOrphanControlString("surface_closed");
+                if (!pasteMarkerNoIdleTimeoutActive(app, agent)) {
+                    rt.clearPasteMarkerNoIdleTimeout();
+                }
+            }
+            syncOrphanDiscardHint(app);
+
+            rt.decision_paste_events_desired_suppressed = decision_visible;
+            if (!rt.paste_events_enabled) {
+                rt.paste_events_suppressed_for_decision = false;
+            }
+            if (rt.pendingPasteEventsTransition(tmux) != .none) {
+                app.shell.render_requests.request(.footer);
+            }
         }
 
         /// Applies the cursor probe's reply deadlines, with the same rule.
@@ -1297,6 +1703,13 @@ pub fn Runtime(comptime App: type) type {
         /// arrow key, not Esc and text. A late drop that waited for the
         /// sequence at its delivery's end ends only after its event routes,
         /// so a decision's hold still covers an Esc in that delivery.
+        pub fn terminalActionTimeoutMs(app: *const App, escape_timeout_ms: i64) i64 {
+            return app.input_runtime.late_paste.sequenceTimeoutMs(
+                app.terminal_input_runtime.pendingTerminalActionMayStartPaste(),
+                escape_timeout_ms,
+            );
+        }
+
         pub fn routeQuietTerminalAction(
             app: *App,
             now: i64,
@@ -1304,15 +1717,62 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
-            const timeout_ms = app.input_runtime.late_paste.sequenceTimeoutMs(
-                app.terminal_input_runtime.pendingTerminalActionMayStartPaste(),
-                escape_timeout_ms,
-            );
-            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
+            if (app.terminal_input_runtime.composer_cpr_drain.flushExpired(now)) |held| {
+                app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                const screen_agent = agents.screenAgentOf(app);
+                for (held.slice()) |replayed_byte| {
+                    try handleRawTerminalInputWithLimits(
+                        app,
+                        screen_agent,
+                        .{ .byte = replayed_byte },
+                        input_limits,
+                        max_prompt_history,
+                    );
+                }
+            }
+            const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
+            const screen_agent = agents.screenAgentOf(app);
+            const no_idle_paste_marker = pasteMarkerNoIdleTimeoutActive(app, screen_agent);
+            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms, no_idle_paste_marker)) return;
             if (terminalInputWaiting(app)) return;
-            const ingress = app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
+            const ingress = app.terminal_input_runtime.flushTerminalActionWithOrphanCsi(
+                now,
+                timeout_ms,
+                terminalPasteActive(app),
+                strictControlStringWindowActive(app, screen_agent),
+                orphanControlStringSurfaceActive(app, screen_agent),
+                cprFenceActive(app, screen_agent),
+                no_idle_paste_marker,
+            );
+            if (ingress.event != null or ingress.replay_byte_after_routing != null) {
+                app.terminal_input_runtime.noteQuietInputFlushed();
+            }
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
             try settleLatePasteAtDeliveryEnd(app);
+        }
+
+        /// When no terminal query that answers with a control string is in
+        /// flight, settle any unclosed control-string candidate at the end of
+        /// a read delivery so `Alt+]`/`Alt+P`/`Alt+_`/`Alt+^`/`Alt+X` and
+        /// following typing incur zero added latency while complete replies in
+        /// the same read stay discarded. When a decision/auth surface is
+        /// focused, enters orphan-control-string discard instead of flushing as
+        /// an Alt key so stalled protocol tails never become decision input.
+        pub fn settlePendingControlStringAtDeliveryEnd(
+            app: *App,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            if (terminalPasteActive(app)) return;
+            if (app.terminal_input_runtime.expectsControlStringReply()) return;
+            const screen_agent = agents.screenAgentOf(app);
+            const ingress = app.terminal_input_runtime.flushPendingControlString(
+                io_mod.milliTimestamp(),
+                screen_agent.question_prompt.isFreeformSelected(),
+                strictControlStringWindowActive(app, screen_agent),
+            );
+            if (ingress.event == null and ingress.replay_byte_after_routing == null) return;
+            try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
         }
 
         /// The input loop's tick for a sequence its timeout may end, as the
@@ -1332,6 +1792,7 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
+            defer syncOrphanDiscardHint(app);
             var ingress = first;
             while (true) {
                 noteDiscardedLatePasteBytes(app, ingress);
@@ -1341,14 +1802,25 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
-                const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
-                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
+                var context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), replay.arrival_ms) orelse return;
+                context.from_reply_hold = replay.untrusted;
+                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
             }
         }
 
         pub fn handleTerminalByteAcrossSessionTransition(
             app: *App,
             byte: u8,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            return handleTerminalByteAcrossSessionTransitionAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteAcrossSessionTransitionAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
@@ -1373,7 +1845,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy == null and
                     !app.terminal_input_runtime.hasDeferredSessionInput()) break;
             }
-            try handleTerminalByteWithLimits(app, byte, input_limits, max_prompt_history);
+            try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
         }
 
         pub fn flushDeferredSessionInput(
@@ -1412,7 +1884,17 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
-            const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+            return handleTerminalByteWithLimitsAt(app, byte, null, input_limits, max_prompt_history);
+        }
+
+        pub fn handleTerminalByteWithLimitsAt(
+            app: *App,
+            byte: u8,
+            arrival_ms: ?i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            const context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), arrival_ms) orelse return;
             // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
             if (context.paste_active) {
@@ -1960,6 +2442,60 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeInterrupt(app, "raw_input");
             }
 
+            // Replayed bytes from an unclosed or malformed control string
+            // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never affirm an auth picker
+            // or any decision/confirmation prompt (R4.1, R3.8); cancel-direction
+            // `Ctrl+C` (`0x03`, after `dropLatePasteEvent` already filtered
+            // stalled paste bytes) stays fail-safe.
+            if (raw.from_control_string_replay and byte != 0x03) {
+                if (comptime runtime_profile.allows(App, .native_auth)) {
+                    if (authPickerShows(app, agent)) {
+                        if (cprFenceActive(app, agent)) app.terminal_input_runtime.cpr_fence_hint_active = true;
+                        debug_trace.logf("input", "dropped replayed control-string byte surface=auth_picker", .{});
+                        return;
+                    }
+                }
+                if (decisionSurfaceActiveForReplayGuard(app, agent)) {
+                    if (cprFenceActive(app, agent)) {
+                        app.terminal_input_runtime.cpr_fence_hint_active = true;
+                    }
+                    app.terminal_input_runtime.decision_dropped_input_guard = true;
+                    debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
+                    return;
+                }
+                if (app.terminal_input_runtime.reply_hold_replay_active and
+                    !app.terminal_input_runtime.composer_cpr_drain.active and
+                    !app.terminal_input_runtime.terminal_cursor_probe.interceptsInput())
+                {
+                    debug_trace.logf("input", "dropped untrusted reply-hold byte surface=composer", .{});
+                    return;
+                }
+            }
+
+            if (!decisionOrAuthSurfaceVisible(app)) {
+                switch (app.terminal_input_runtime.composer_cpr_drain.feed(byte, io_mod.milliTimestamp())) {
+                    .pass => {},
+                    .pending => return,
+                    .consumed => {
+                        app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                        debug_trace.logf("input", "dropped post-cancel cpr tail surface=composer", .{});
+                        return;
+                    },
+                    .replay => |held| {
+                        app.terminal_input_runtime.terminal_theme_monitor.clearComposerCprDrain();
+                        for (held.slice()) |replayed_byte| {
+                            try handleRawTerminalInputWithLimits(
+                                app,
+                                agent,
+                                .{ .byte = replayed_byte },
+                                input_limits,
+                                max_prompt_history,
+                            );
+                        }
+                    },
+                }
+            }
+
             // Ctrl-Z arrives as raw byte 26 (ISIG disabled); kitty remaps here too.
             if (byte == 26) {
                 try app.suspendToJobControl();
@@ -2388,6 +2924,65 @@ pub fn Runtime(comptime App: type) type {
                 try app.applyReadyUpgradeShortcut(agent);
             }
             return true;
+        }
+
+        /// Whether a decision or auth surface (approval, question, wait card,
+        /// or auth/team picker, including their amend/freeform fields) owns
+        /// input, so an unclosed control-string introducer enters orphan
+        /// discard instead of flushing as an Alt key (R4.1).
+        fn orphanControlStringSurfaceActive(app: *App, agent: *AppAgent) bool {
+            if (agentsMenuActive(app)) return false;
+            if (comptime runtime_profile.allows(App, .native_auth)) {
+                if (authPickerShows(app, agent)) return true;
+            }
+            if (agent.question_prompt.isActive()) return true;
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return true;
+            }
+            if (approvalOwnsCurrentSurface(app, agent)) return true;
+            return false;
+        }
+
+        /// Whether any decision, approval, question, or confirmation surface
+        /// currently owns raw bytes, so replayed control-string bytes must be
+        /// dropped rather than answering it (R4.1).
+        fn decisionSurfaceActiveForReplayGuard(app: *App, agent: *AppAgent) bool {
+            if (agentsMenuActive(app)) return false;
+            if (agent.question_prompt.isActive()) return true;
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return true;
+            }
+            if (approvalOwnsCurrentSurface(app, agent)) return true;
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (mcpHostMenuActive(app) and app.mcp.host_menu.screen != .list) return true;
+            }
+            if (forkMenuAsking(agent)) return true;
+            if (pickerRowAsks(agent)) return true;
+            if (activeCompactCommandMenu(app) != null) return true;
+            return false;
+        }
+
+        /// Whether any surface where raw Enter or single-key input commits or
+        /// mutates state currently owns input, so a split bracketed-paste
+        /// start marker never quiet-expires into raw typing (R4.1).
+        /// Covers decision/auth surfaces, inline `/provider` and `/model`
+        /// column pickers, `/settings` (including its Model row / inline model
+        /// list), `/model`, `/effort`, `/help`, `/resume` (`/sessions`),
+        /// `/fork`, `/mcp`, `/monitors` detail, and the agents menu (`Ctrl+X`).
+        pub fn pasteMarkerNoIdleTimeoutActive(app: *App, agent: *AppAgent) bool {
+            if (orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent)) return true;
+            if (agentsMenuActive(app) or composer_menus.isOpen(app, agent, .agents)) return true;
+            if (provider_picker_runtime.Runtime(App).hasQuery(app)) return true;
+            if (completion_rt.hasModelQuery(app)) return true;
+            if (modelMenuActive(app) or settingsMenuActive(app)) return true;
+            if (app.input_runtime.effort_menu.active or app.input_runtime.help_menu.active) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.session_picker.active) return true;
+            }
+            if (forkMenuActive(agent)) return true;
+            if (mcpHostMenuActive(app)) return true;
+            if (monitorMenuBlocksTyping(app, agent)) return true;
+            return false;
         }
 
         fn routeActiveModalInput(
@@ -3207,10 +3802,23 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }) return true;
 
-            if (agent.session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items) == null) return true;
+            const picker = &agent.session_persistence.session_picker;
+            if (picker.selectedId(app.input_runtime.edit_state.input.items) == null) {
+                const still_loading = picker.load_state == .loading or
+                    (picker.load_state == .ready and agent.session_persistence.pickerListingRest());
+                const reason: []const u8 = if (still_loading)
+                    "loading"
+                else if (picker.load_state == .failed)
+                    "failed"
+                else
+                    "no_selection";
+                debug_trace.logf("input", "session picker enter ignored reason={s}", .{reason});
+                if (still_loading) picker.enter_while_loading = true;
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
 
             _ = app.resumeSelectedSession(agent) catch |err| {
-                const picker = &agent.session_persistence.session_picker;
                 debug_trace.logf(
                     "session",
                     "picker resume failed err={s} picker_active={s}",
@@ -5329,6 +5937,15 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                     return;
                 }
+                // A request waiting on a timed retry countdown ends on one Esc
+                // so the user can stop a repeating or failing retry immediately.
+                if (recoveryWaitsForRetry(app)) {
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .esc });
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "recovery_waiting");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
                 const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
@@ -5373,11 +5990,6 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (interrupt_rt.cancelScheduledCompaction(app, agent)) {
-                if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
-                _ = disarmEscapeClear(app);
-                return;
-            }
             if (interrupt_rt.dismissCompactionFeedback(app, agent)) {
                 _ = disarmEscapeClear(app);
                 return;
@@ -5404,6 +6016,12 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        /// Whether the status row shows a timed retry countdown for a failed model request.
+        fn recoveryWaitsForRetry(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().waitsForRetry();
         }
 
         fn recoveryTakesContinue(app: *App) bool {
@@ -6000,6 +6618,8 @@ const RoutingWorker = struct {
 const RoutingPacer = struct {
     pub fn clear(_: *RoutingPacer, _: std.mem.Allocator) void {}
 
+    pub fn discardDeferredPresentationForVisualEpoch(_: *RoutingPacer, _: std.mem.Allocator) void {}
+
     pub fn takeDeferredSaveFailure(_: *RoutingPacer) ?anyerror {
         return null;
     }
@@ -6069,6 +6689,8 @@ const RoutingFakeApp = struct {
     alloc: std.mem.Allocator,
     /// Stands for terminal bytes that wait unread while fx is slow.
     terminal_input_waiting: bool = false,
+    /// Optional injected monotonic clock for deterministic property/unit tests.
+    test_clock_ms: ?i64 = null,
     metrics: types.Metrics = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: core_input_runtime.Runtime = .{},
@@ -6163,6 +6785,8 @@ const RoutingFakeApp = struct {
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
+    suspend_hook: ?*const fn (*RoutingFakeApp) anyerror!void = null,
+    suspend_hook_ctx: ?*anyopaque = null,
     mcp: struct {
         host_menu_active: bool = false,
 
@@ -6308,6 +6932,7 @@ const RoutingFakeApp = struct {
 
     fn suspendToJobControl(self: *RoutingFakeApp) !void {
         self.suspend_count += 1;
+        if (self.suspend_hook) |hook| try hook(self);
     }
 
     pub fn modelCompletions(self: *RoutingFakeApp, query: []const u8, out: *[32][]const u8) usize {
@@ -15486,6 +16111,65 @@ test "the busy row, the folder question, and /fork's question trace the kind of 
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
 }
 
+test "session picker enter with no selection traces reason and notifies while loading (R3.8)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "session-picker-enter.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .loading;
+        const notes_before = app.notice_write_count;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expect(picker.enter_while_loading);
+        // Derived from picker state, not a fixed status-note timer (R3.8).
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        // Esc clears the picker and its loading-enter state immediately.
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
+        try std.testing.expect(!picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .failed;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=loading") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=failed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=no_selection") != null);
+}
+
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {
     const alloc = std.testing.allocator;
     const Case = struct { bytes: []const u8, want: []const u8 };
@@ -16564,15 +17248,11 @@ fn clipboardReadDone(read: *clipboard_read.Runtime) bool {
 }
 
 fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        read.mutex.lockUncancelable(std.testing.io);
-        const done = read.phase == .done;
-        read.mutex.unlock(std.testing.io);
-        if (done) return;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    read.waitFinished(.{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(10_000),
+    } }) catch return error.TestTimedOut;
+    if (!clipboardReadDone(read)) return error.TestTimedOut;
 }
 
 /// Whether `read` has a read running or finished. Its task writes the
@@ -19627,6 +20307,201 @@ test "app_input_runtime bytes after an owed reply that follows a paste's end are
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
 }
 
+test "app_input_runtime preserves wire order for typed text followed by a fragmented paste during pending launch" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Simulate a typed letter followed by a partial paste-start marker split
+    // across `held` and `probe` while launch CPR has not arrived.
+    const launch = &app.terminal_input_runtime.terminal_launch_cursor;
+    launch.noteAsked(1_000);
+    for ("a\x1b[20") |byte| launch.feed(byte);
+    try std.testing.expectEqualStrings("a", launch.heldBytes());
+    try std.testing.expect(launch.hasPendingCandidate());
+
+    // Advance past the multi-byte CPR candidate idle window so the probe flushes `\x1b[20`.
+    _ = launch.pollEventLoop(1_005);
+    _ = launch.pollEventLoop(1_005 + cursor_probe.native_clear_idle_timeout_ms);
+
+    // Drain every deferred byte through `takeDeferredTerminalInputByte`, then
+    // feed the rest of the bracketed paste containing a carriage return.
+    var drained: std.ArrayList(u8) = .empty;
+    defer drained.deinit(alloc);
+    while (app.terminal_input_runtime.takeDeferredTerminalInputByte()) |byte| {
+        _ = app.terminal_input_runtime.consumeDeferredTerminalInputDispatch();
+        try drained.append(alloc, byte);
+    }
+    try std.testing.expectEqualStrings("a\x1b[20", drained.items);
+
+    try feedRoutingBytes(&app, drained.items);
+    try feedRoutingBytes(&app, "0~evil\r\x1b[201~");
+
+    // Paste framing stayed intact: CR inside the clipboard became a newline,
+    // never submitting a prompt.
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("aevil\n", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+}
+
+test "app_input_runtime Ctrl+Z resume with >4 KiB bracketed paste split around cursor reply preserves paste and submits nothing" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const event_loop = @import("../../ui/event_loop.zig");
+    const alloc = std.testing.allocator;
+
+    const SplitMode = enum { paste_before_reply, reply_before_paste, reply_mid_paste };
+    const chunk_a: [512]u8 = @splat('A');
+    const chunk_b: [3600]u8 = @splat('B');
+    const chunk_c: [512]u8 = @splat('C');
+    const prefix_body = chunk_a ++ "\r" ++ chunk_b;
+    const suffix_body = "\rEVIL_SUBMIT_LINE_1\rEVIL_SUBMIT_LINE_2\r" ++ chunk_c;
+    const full_expected = chunk_a ++ "\n" ++ chunk_b ++ "\nEVIL_SUBMIT_LINE_1\nEVIL_SUBMIT_LINE_2\n" ++ chunk_c;
+    const reply = "\x1b[19;1R\x1b[19;2R";
+
+    const ResumeHarness = struct {
+        app: *RoutingFakeApp,
+        terminal: *shell_runtime.TerminalState,
+        write_fd: std.posix.fd_t,
+        mode: SplitMode,
+        write_closed: bool = false,
+
+        fn onSuspend(app: *RoutingFakeApp) !void {
+            const self: *@This() = @ptrCast(@alignCast(app.suspend_hook_ctx.?));
+            const launch = &app.terminal_input_runtime.terminal_launch_cursor;
+            launch.prepareRequery();
+            launch.noteAsked(io_mod.milliTimestamp());
+
+            // Feed the >4 KiB bracketed paste + cursor reply into the pipe as
+            // the terminal sends them right after `fg` enables raw mode.
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(app.alloc);
+            switch (self.mode) {
+                .paste_before_reply => {
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                    try wire.appendSlice(app.alloc, reply);
+                },
+                .reply_before_paste => {
+                    try wire.appendSlice(app.alloc, reply);
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                },
+                .reply_mid_paste => {
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body[0..512]);
+                    try wire.appendSlice(app.alloc, reply);
+                    try wire.appendSlice(app.alloc, prefix_body[512..]);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                },
+            }
+            var written: usize = 0;
+            while (written < wire.items.len) {
+                const n = std.c.write(self.write_fd, wire.items.ptr + written, wire.items.len - written);
+                try std.testing.expect(n > 0);
+                written += @intCast(n);
+            }
+
+            // Runs the exact synchronous cursor wait used by `resumeStartRow`.
+            self.terminal.awaitLaunchCursorAnswer(launch);
+            // The >4 KiB paste must have filled the 4 KiB hold while leaving its
+            // suffix (with CRs) queued in the pipe.
+            try std.testing.expect(launch.heldBytes().len >= 4000);
+            try std.testing.expect(launch.continues_in_terminal);
+        }
+
+        fn collect(_: *anyopaque) !void {}
+        fn nextCollected(ctx: *anyopaque) ?u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.app.terminal_input_runtime.takeDeferredTerminalInputByte();
+        }
+        fn collectedEnded(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.app.terminal_input_runtime.takeLaunchDeliveryEnd();
+        }
+        const test_paste_limit: usize = 8192;
+
+        fn handleByte(ctx: *anyopaque, byte: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try Runtime(RoutingFakeApp).handleByte(self.app, byte, test_paste_limit, 100);
+        }
+        fn settle(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try Runtime(RoutingFakeApp).settleTerminalPasteDeliveryEpochWithLimits(
+                self.app,
+                agents.screenAgentOf(self.app),
+                paste_framing.InputLimits.single(test_paste_limit),
+            );
+            self.app.terminal_input_runtime.noteDeliverySettled();
+        }
+        fn commit(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.write_closed) {
+                const pending = self.terminal.pollInput(0) catch return;
+                if (!pending.readable and self.app.terminal_input_runtime.terminal_launch_cursor.heldBytes().len == 0) {
+                    _ = std.c.close(self.write_fd);
+                    self.write_closed = true;
+                }
+            }
+        }
+    };
+
+    for ([_]bool{ false, true }) |use_pump| {
+        for ([_]SplitMode{ .paste_before_reply, .reply_before_paste, .reply_mid_paste }) |mode| {
+            const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+            defer _ = std.c.close(pipe[0]);
+
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            var terminal = shell_runtime.TerminalState{ .stdin_fd = pipe[0] };
+            var harness = ResumeHarness{
+                .app = &app,
+                .terminal = &terminal,
+                .write_fd = pipe[1],
+                .mode = mode,
+            };
+            defer if (!harness.write_closed) {
+                _ = std.c.close(pipe[1]);
+            };
+            app.suspend_hook = ResumeHarness.onSuspend;
+            app.suspend_hook_ctx = &harness;
+
+            // Initial read delivers Ctrl+Z (`0x1a`) alone.
+            try std.testing.expectEqual(@as(isize, 1), std.c.write(pipe[1], "\x1a", 1));
+
+            var should_exit = false;
+            const callbacks = event_loop.EventLoopCallbacks{
+                .ctx = &harness,
+                .collect_facts = ResumeHarness.collect,
+                .next_collected_byte = ResumeHarness.nextCollected,
+                .handle_byte = ResumeHarness.handleByte,
+                .settle_delivery_epoch = ResumeHarness.settle,
+                .commit_frame = ResumeHarness.commit,
+                .collected_delivery_ended = ResumeHarness.collectedEnded,
+            };
+            if (use_pump) {
+                var rounds: usize = 0;
+                while (rounds < 8) : (rounds += 1) {
+                    const cause = try event_loop.pump_ready_input(&terminal, &should_exit, callbacks);
+                    if (cause != null) break;
+                }
+            } else {
+                _ = try event_loop.run(&terminal, &should_exit, 8, callbacks);
+            }
+
+            try std.testing.expectEqual(@as(usize, 1), app.suspend_count);
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+            try std.testing.expectEqualStrings(full_expected, app.input_runtime.entities.pasted_blocks.items[0].text);
+        }
+    }
+}
+
 test "app_input_runtime approval amendment accepts bracketed paste" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -21240,6 +22115,130 @@ test "app_input_runtime full transcript page wheel and alternate-scroll keys scr
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 }
 
+test "app_input_runtime full transcript handles home end q and lock-bit keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-keys.log", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    // Home and End across legacy, SS3, tilde, Kitty lock-bit, and keypad encodings.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+
+        const home_encodings = [_][]const u8{
+            "\x1b[H",
+            "\x1bOH",
+            "\x1b[1~",
+            "\x1b[7~",
+            "\x1b[1;65H",
+            "\x1b[1;129H",
+            "\x1b[1;129~",
+            "\x1b[7;65~",
+            "\x1b[57423;129u",
+        };
+        for (home_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 50;
+            app.shell.full_transcript.follow_tail = true;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 0), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        const end_encodings = [_][]const u8{
+            "\x1b[F",
+            "\x1bOF",
+            "\x1b[4~",
+            "\x1b[8~",
+            "\x1b[1;65F",
+            "\x1b[1;129F",
+            "\x1b[4;129~",
+            "\x1b[8;65~",
+            "\x1b[57424;129u",
+        };
+        for (end_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 0;
+            app.shell.full_transcript.follow_tail = false;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(std.math.maxInt(u32), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        // PgUp / PgDn with Num Lock, Caps Lock, and both lock bits.
+        for ([_][]const u8{ "\x1b[5;65~", "\x1b[5;129~", "\x1b[5;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 40;
+            app.shell.full_transcript.follow_tail = true;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 18), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+        }
+        for ([_][]const u8{ "\x1b[6;65~", "\x1b[6;129~", "\x1b[6;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 10;
+            app.shell.full_transcript.follow_tail = false;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 32), app.shell.full_transcript.scroll_rows);
+        }
+
+        // Up / Down with lock bits.
+        app.shell.full_transcript.scroll_rows = 20;
+        try feedRoutingBytes(&app, "\x1b[1;129A");
+        try std.testing.expectEqual(@as(u32, 17), app.shell.full_transcript.scroll_rows);
+        try feedRoutingBytes(&app, "\x1b[1;65B");
+        try std.testing.expectEqual(@as(u32, 20), app.shell.full_transcript.scroll_rows);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    }
+
+    // q and Q (Caps Lock) close Ctrl+O without leaking into the composer, and type normally when closed.
+    for ([_]u8{ 'q', 'Q' }) |close_byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        try feedRoutingBytes(&app, "hi");
+        activateFullTranscriptForRoutingTest(&app);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
+
+        // Once closed, the same key types into the composer normally.
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        const expected: [3]u8 = .{ 'h', 'i', close_byte };
+        try std.testing.expectEqualStrings(&expected, app.input_runtime.edit_state.input.items);
+    }
+
+    // Esc and Ctrl+O with Kitty lock bits close Ctrl+O cleanly.
+    for ([_][]const u8{ "\x1b[27;65u", "\x1b[27;129u", "\x1b[111;69u", "\x1b[111;133u" }) |seq| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+        try feedRoutingBytes(&app, seq);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+    }
+
+    // Composer Delete with Num Lock and Caps Lock bits deletes forward at cursor.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;129~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+
+        app.input_runtime.edit_state.input.clearRetainingCapacity();
+        app.input_runtime.edit_state.cursor = 0;
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;65~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "app_input_runtime ctrl-o opens full detail and closes it from each encoding" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -21732,6 +22731,51 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
         // The worker keeps the same decision for the turn's saved end.
         try std.testing.expectEqual(@as(?types.CancelQuestion, if (case.asks) .ask else .none), app.agent().worker.cancel_question);
+    }
+}
+
+test "a single Escape cancels a timed retry countdown immediately without cancelling safety review or active retries" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { status: types.RouteRecoveryStatus, cancels_on_first: bool }{
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .failure = .dropped, .text = types.testRecoveryText("The model repeated itself · retrying in 4s (try 2)") }, .cancels_on_first = true },
+        .{ .status = .{ .kind = .waiting, .attempt = 1, .safety_review = true, .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)") }, .cancels_on_first = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 2, .failure = .dropped, .own_resend = true, .text = types.testRecoveryText("The model repeated itself · retrying (try 2)") }, .cancels_on_first = false },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(case.status);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expectEqual(case.cancels_on_first, app.agent().worker.cancel_requested);
+        if (!case.cancels_on_first) {
+            try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 101);
+            try std.testing.expect(app.agent().worker.cancel_requested);
+        }
+    }
+}
+
+test "two quick Escapes during a retry wait cancel the turn without clearing the composer draft" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_still_active| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.shell.worker_status_state().set_route_recovery(.{
+            .kind = .waiting,
+            .attempt = 1,
+            .failure = .dropped,
+            .text = types.testRecoveryText("The model repeated itself · in 4s (try 2)"),
+        });
+        try app.input_runtime.textReplacementState().replace(alloc, "keep this draft");
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 100);
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
+
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), second_still_active, 101);
+        try std.testing.expectEqualStrings("keep this draft", app.input_runtime.edit_state.input.items);
     }
 }
 
@@ -24296,6 +25340,39 @@ test "route recovery question cancel stays local" {
     try std.testing.expect(!app.agent().question_prompt.isActive());
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Route failed. What should fx do?"));
+}
+
+test "a /compact question answered or dismissed cancels no turn and writes no question block" {
+    // The compaction's own line ("Compaction cancelled." or "Context
+    // compacted") says how it ended; the question has no turn to stop.
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "This compaction will happen locally. Continue?", .options = &opts },
+    };
+    for ([_]bool{ false, true }) |dismiss| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().worker.question_source = .compaction;
+        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        if (dismiss) {
+            try input_question_runtime.QuestionRuntime(RoutingFakeApp).cancelQuestionPrompt(&app, (&app).agent());
+            try std.testing.expect(app.agent().worker.question_cancelled);
+            try std.testing.expect(!app.agent().worker.cancel_requested);
+        } else {
+            try std.testing.expectEqual(
+                question_prompt.QuestionInputEvent.all_decided,
+                try app.agent().question_prompt.apply(alloc, .submit),
+            );
+            try Runtime(RoutingFakeApp).submitQuestionBatch(&app, (&app).agent());
+            try std.testing.expectEqual(@as(usize, 1), app.agent().worker.submitted_question_count);
+        }
+        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Continue?"));
+    }
 }
 
 test "app_input_runtime submits multi-question answers in entry order" {
@@ -29650,6 +30727,164 @@ test "a bracketed paste that starts while a legacy mouse report waits for its by
     }
 }
 
+test "a split paste start marker paused past paste_stall_ms neither approves an approval card nor submits in the composer" {
+    const alloc = std.testing.allocator;
+    const marker = "\x1b[200~";
+    for (1..marker.len) |split| {
+        errdefer std.log.err("split={d}", .{split});
+
+        // 1. Approval card (decision surface): 5 s pause never approves.
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+            try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+            for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            // Simulate a 5 s quiet pause (past paste_stall_ms).
+            app.terminal_input_runtime.terminal_action_decoder.started_ms -= 5_000;
+            try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+            // On split == 1 (bare Esc), Esc itself dismisses the approval in the safe (deny) direction;
+            // on splits 2..5 (ESC[, ESC[2, ESC[20, ESC[200), the approval stays active and never quiet-expires.
+            if (split >= 2) {
+                try std.testing.expect(app.agent().approval_prompt.isActive());
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            }
+            try feedRoutingBytes(&app, marker[split..]);
+            try feedRoutingBytes(&app, "1\r\x1b[201~");
+            if (split >= 2) {
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                try std.testing.expect(app.agent().approval_prompt.isActive());
+            } else {
+                // Split after bare Esc: Esc already denied/closed in the safe direction, and the late paste still never approved or submitted.
+                try std.testing.expect(app.agent().worker.submitted_permission != .once and app.agent().worker.submitted_permission != .always);
+                try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            }
+        }
+
+        // 2. Composer (other surface): 5 s pause moves stage-3 markers to LateMarker, so the late suffix pastes without sending.
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+            for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            app.terminal_input_runtime.terminal_action_decoder.started_ms -= 5_000;
+            try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+            try feedRoutingBytes(&app, marker[split..]);
+            try feedRoutingBytes(&app, "hello\rworld\x1b[201~");
+
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expect(!app.input_runtime.paste.active());
+            try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+        }
+    }
+}
+
+test "a split paste rest after Esc on the composer pastes as text and never submits" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(RoutingFakeApp);
+    const decoder = &app.terminal_input_runtime.terminal_action_decoder;
+
+    try rt.handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try passRoutingEscapeTimeout(&app);
+    decoder.late_marker.until_ms -= 7_000;
+
+    try feedRoutingBytes(&app, "[");
+    decoder.late_marker.until_ms -= 40;
+    try rt.flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "2");
+    decoder.late_marker.until_ms -= 40;
+    try rt.flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[2", app.input_runtime.edit_state.input.items);
+
+    try feedRoutingBytes(&app, "00~hello\rworld\x1b[201~");
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(std.mem.endsWith(u8, app.input_runtime.edit_state.input.items, "hello\nworld"));
+}
+
+test "pasteMarkerNoIdleTimeoutActive covers all raw-Enter commit surfaces and excludes plain composer" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+    // Inline /provider column picker (.provider, .method, .team stages): true.
+    for ([_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth " }) |line| {
+        app.input_runtime.inputResetState().clearCurrent(alloc);
+        try app.input_runtime.edit_state.setText(alloc, line);
+        try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).hasQuery(&app));
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+
+    // Inline /model picker: true.
+    app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model test");
+    try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+
+    // /settings menu and /settings Model list (/model menu): true.
+    app.input_runtime.settings_menu.open();
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.settings_menu.close();
+    app.model_cache.menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.model_cache.menu.active = false;
+
+    // /effort and /help menus: true.
+    app.input_runtime.effort_menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.effort_menu.active = false;
+    app.input_runtime.help_menu.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.input_runtime.help_menu.active = false;
+
+    // /resume session picker: true.
+    app.agent().session_persistence.session_picker.active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.agent().session_persistence.session_picker.active = false;
+
+    // /fork list: true.
+    {
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+        defer app.agent().session_persistence.fork_menu.close(alloc);
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+
+    // /mcp list: true.
+    app.mcp.host_menu_active = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.mcp.host_menu_active = false;
+
+    // Agents menu (Ctrl+X): true.
+    app.instances.agents_menu.open = true;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.instances.agents_menu.open = false;
+
+    // /monitors detail screen: true (list screen stays false).
+    app.monitor_menu.active = true;
+    app.monitor_menu.screen = .list;
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.monitor_menu.screen = .detail;
+    try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    app.monitor_menu.active = false;
+
+    // Back to plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+}
+
 test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leaves the draft as it was and keeps the next key" {
     const alloc = std.testing.allocator;
     const Case = struct { bytes: []const u8, draft: []const u8 };
@@ -29787,5 +31022,1951 @@ test "active paste fast path reconciles file picker, model picker, and restored 
         const fc = &app.input_runtime.picker.draft.file_completion;
         try std.testing.expect(fc.active);
         try std.testing.expectEqualStrings("src/main", fc.raw_query[0..fc.raw_len]);
+    }
+}
+
+test "fragmented OSC 5522 control-string replay cannot approve command or file approvals or answer question prompts" {
+    const alloc = std.testing.allocator;
+    const fragmented_osc5522 = "\x1b]5522;type=read:pw=abc";
+
+    // 1. Rendered command approval: digit '2' in OSC 5522 header must NOT select Always.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedRoutingBytes(&app, fragmented_osc5522);
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
+            &app,
+            inputLimitsForApp(RoutingFakeApp),
+            100,
+        );
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 2. Rendered file approval: digit '2' in OSC 5522 header must NOT approve.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installReadyRoutingFileApproval(&app);
+
+        try feedRoutingBytes(&app, fragmented_osc5522);
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
+            &app,
+            inputLimitsForApp(RoutingFakeApp),
+            100,
+        );
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 3. Active question prompt: digits '5'/'2' in OSC 5522 header must NOT select or submit.
+    {
+        const opts = [_]types.QuestionOption{
+            .{ .label = "Alpha", .description = null },
+            .{ .label = "Beta", .description = null },
+            .{ .label = "Gamma", .description = null },
+        };
+        const entries = [_]types.QuestionBatchEntry{
+            .{ .question = "Continue?", .options = &opts },
+        };
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        app.agent().question_prompt.entries.items[0].choice_index = 0;
+
+        try feedRoutingBytes(&app, fragmented_osc5522);
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
+            &app,
+            inputLimitsForApp(RoutingFakeApp),
+            100,
+        );
+        try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
+        try std.testing.expect(app.agent().question_prompt.isActive());
+    }
+
+    // 4. Slow-split OSC 5522 (`ESC ]`, settled after timeout, then header + ST in later reads)
+    //    is absorbed by orphan control-string state on command approval, file approval, amend
+    //    field, and question prompt; composer keeps normal typing behavior.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "5522;");
+        try feedRoutingBytes(&app, "type=read:pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+
+        // After dropping 21 bytes in orphan control-string discard on a focused
+        // approval, the sticky guard blocks affirmative digits until explicit
+        // trusted arrow navigation clears it, then '2' approves Always.
+        try feedRoutingBytes(&app, "2");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try feedRoutingBytes(&app, "\x1b[B\x1b[A");
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "2");
+        try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        // Enter amend field via Tab; slow-split OSC 5522 must not insert into amend text or submit.
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expect(app.agent().approval_prompt.isAmending());
+
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc\r\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.amendment.yes_draft.items);
+        try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.amendment.no_draft.items);
+    }
+    {
+        // Composer keeps current behavior: Alt+] + text inserts text without orphan discard.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "hello");
+        try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
+    }
+
+    // 5. vuln-311 / vuln-312: orphan state followed by >4 KiB and >64 KiB bracketed paste
+    //    containing approval digits ('2') — in one read, split `ESC | [200~`, or split
+    //    mid-marker — enters paste capture and NEVER approves.
+    for ([_]usize{ 5_000, 70_000 }) |paste_len| {
+        for ([_][]const []const u8{
+            &.{"\x1b[200~"},
+            &.{ "\x1b", "[200~" },
+            &.{ "\x1b[20", "0~" },
+        }) |marker_chunks| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+
+            try feedRoutingBytes(&app, "\x1b]");
+            try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+            try feedRoutingBytes(&app, "5522;");
+            for (marker_chunks) |chunk| try feedRoutingBytes(&app, chunk);
+            const digits = try alloc.alloc(u8, paste_len);
+            defer alloc.free(digits);
+            @memset(digits, '2');
+            try feedRoutingBytes(&app, digits);
+            try feedRoutingBytes(&app, "\x1b[201~");
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            try std.testing.expect(app.agent().approval_prompt.isActive());
+        }
+    }
+
+    // 6. Orphan followed by Down,Down + Enter denies; Kitty Esc denies; bare Esc denies.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "\x1b[B\x1b[B");
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "\x1b[27u");
+        try std.testing.expect(!app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "\x1b");
+        try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 0);
+        try std.testing.expect(!app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 7. Stalled OSC 11 prefix (`\x1b]11;rgb:`) timing out in theme_monitor while
+    //    a command approval is rendered must enter orphan OSC discard so late
+    //    `1234/5678/9abc\x1b\\` digits cannot approve.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]11;rgb:") |byte| _ = monitor.feed(byte, now - 100);
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, now);
+        try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+}
+
+test "DEC mode 5522 paste events disable on decision and auth surfaces, nest without duplicates, respect tmux and permanent disable, and capture in-flight introducers" {
+    const ui_terminal = @import("../../ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Alpha", .description = null },
+        .{ .label = "Beta", .description = null },
+    };
+    const q_entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Pick?", .options = &opts },
+    };
+
+    // 1. Each surface kind (command approval, file approval, question, wait card, auth picker)
+    //    requests `.disable` once on show, `.none` on repeat syncs after commit, and `.enable` once on hide.
+    const SurfaceKind = enum { command_approval, file_approval, question, wait_card, auth_picker };
+    for ([_]SurfaceKind{ .command_approval, .file_approval, .question, .wait_card, .auth_picker }) |kind| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        // Idle composer: no transition requested.
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+
+        switch (kind) {
+            .command_approval => try installRoutingCommandApproval(&app),
+            .file_approval => try installReadyRoutingFileApproval(&app),
+            .question => try app.agent().question_prompt.syncFrom(alloc, &q_entries),
+            .wait_card => app.agent().wait_card_prompt.active = true,
+            .auth_picker => app.auth.openApiKeyPicker(alloc),
+        }
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.disable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        try std.testing.expect(!app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null)); // no duplicate!
+
+        switch (kind) {
+            .command_approval, .file_approval => app.agent().approval_prompt.clear(alloc),
+            .question => app.agent().question_prompt.resetAfterSubmission(alloc),
+            .wait_card => app.agent().wait_card_prompt.active = false,
+            .auth_picker => app.auth.closePicker(alloc),
+        }
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.enable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+        app.terminal_input_runtime.commitPasteEventsTransition(.enable);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null)); // no duplicate!
+    }
+
+    // 2. Nesting: approval -> question -> approval -> none produces exactly one .disable and one .enable.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.disable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+
+        try app.agent().question_prompt.syncFrom(alloc, &q_entries);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        app.agent().question_prompt.resetAfterSubmission(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        try std.testing.expect(!app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.enable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        app.terminal_input_runtime.commitPasteEventsTransition(.enable);
+        try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+    }
+
+    // 3. No transitions under tmux or when session paste events are permanently disabled.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, "/tmp/tmux,1,0");
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition("/tmp/tmux,1,0"));
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, "/tmp/tmux,1,0");
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition("/tmp/tmux,1,0"));
+
+        app.terminal_input_runtime.paste_events_enabled = false;
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+    }
+
+    // 4. In-flight control-string introducer held in theme_monitor OR decoder at the moment
+    //    an approval appears transitions into orphan discard so the late tail cannot approve.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expect(monitor.hasPendingInput());
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expect(!monitor.hasPendingInput());
+
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "\x1bP");
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 5. F-T7224g-01: every abandoned control-string drop reason in theme_monitor
+    //    and clipboard_protocol.Reader enters orphan discard on a decision surface:
+    //    (a) escape_inside_reply (`\x1b]11;rgb:` interrupted by DA1 `\x1b[?1;2c`)
+    //    (b) dropBrokenClipboardStart (`\x1b]55` broken by `'2'`)
+    //    (c) escape_inside_packet (clipboard packet aborted by `\x1b` + non-`\`)
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]11;rgb:\x1b[?1;2c") |byte| {
+            _ = monitor.feed(byte, now);
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        }
+        try std.testing.expect(!monitor.hasPendingInput());
+        try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]55") |byte| _ = monitor.feed(byte, now);
+        switch (monitor.feed('2', now)) {
+            .forward => |forwarded| {
+                if (forwarded.slice().len > 0 and forwarded.slice()[0] != 0x1b) {
+                    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+                }
+                try feedRoutingBytes(&app, forwarded.slice());
+            },
+            else => {},
+        }
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        try feedRoutingBytes(&app, ";type=read\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+        const now = io_mod.milliTimestamp();
+        reader.beginPacket(alloc, now);
+        for ("type=read\x1bx") |byte| _ = reader.feedOwnedByte(alloc, byte, now);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        try feedRoutingBytes(&app, "2;pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 6. vuln-313: in-flight introducer captured at approval open + 2 s / 10 s
+    //    stall -> late "5522;..." never approves, recovery hint appears, arrow
+    //    key ends orphan & clears hint, Down,Down+Enter denies, and closing the
+    //    surface ends orphan & clears hint.
+    for ([_]i64{ 2_000, 10_000 }) |stall_ms| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]") |byte| _ = monitor.feed(byte, now - stall_ms);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        // Simulate stall_ms elapsed since introducer capture.
+        app.terminal_input_runtime.enterOrphanForIntroducer(true, now - stall_ms);
+        try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        // Down, Down + Enter ends orphan, clears hint, and selects Deny.
+        try feedRoutingBytes(&app, "\x1b[B\x1b[B\r");
+        try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+        try std.testing.expectEqual(ToolPermissionDecision.deny, app.agent().worker.submitted_permission.?);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.enterOrphanForIntroducer(true, io_mod.milliTimestamp());
+        try feedRoutingBytes(&app, "5522;");
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        // Closing the surface clears orphan state and removes the hint.
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+
+    // 7. Process-wide DA1 ledger + DECRPM (`CSI ? 5522 ; Ps $ y`) fence tag (vuln-314):
+    //    (a) Stale DA1 arriving at ledger 0 is ignored (no underflow).
+    //    (b) Split DECRPM (`Ps=2` reset or `Ps=0` unrecognized) immediately before
+    //        split DA1 clears the fence -> `Alt+]` + `"2"` approves like `main`.
+    //    (c) DECRQM unanswered (DA1 only) or `Ps=1` (still set) stays strict.
+    //    (d) Stale timed-out theme DA1 arriving after the approval fence does NOT
+    //        clear the fence; the approval's own DECRPM+DA1 clears it.
+    //    (e) Two decision surfaces in a row where surface #1 closes before its DA1
+    //        arrives: surface #1's late reply cannot clear surface #2's fence.
+    //    (f) Startup DA1 outstanding at first approval is accounted for.
+    //    (g) Partial/failed write (`noteDa1WriteUncertain`) keeps current and
+    //        future surfaces fail-closed.
+    //    (h) Under tmux with no outstanding fx query, no strict window is needed.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+
+        // (a) Stale DA1 at ledger 0 never underflows or breaks later fences.
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_sent);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
+
+        // (b) Split DECRPM (`\x1b[?5522;2$y`) + split DA1 (`\x1b[?1;2c`) clears fence.
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        try std.testing.expect(monitor.decisionFencePending());
+        try std.testing.expect(Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), null));
+
+        for ("\x1b[?55") |b| try std.testing.expect(monitor.feed(b, now + 1) == .pending);
+        for ("22;2$") |b| try std.testing.expect(monitor.feed(b, now + 2) == .pending);
+        try std.testing.expect(monitor.feed('y', now + 2) == .clipboard_mode);
+        for ("\x1b[") |b| try std.testing.expect(monitor.feed(b, now + 3) == .pending);
+        for ("?1;2") |b| try std.testing.expect(monitor.feed(b, now + 4) == .pending);
+        try std.testing.expect(monitor.feed('c', now + 4) == .consumed);
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), null));
+
+        if (io_mod.getenv("TMUX") == null) {
+            try feedRoutingBytes(&app, "\x1b]");
+            try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+            try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+            try feedRoutingBytes(&app, "2");
+            try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+        }
+    }
+    {
+        // (c) DECRQM unanswered (DA1 only) AND DECRPM Ps=1 (still enabled) stay strict.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+
+        // DA1 without DECRPM -> stays strict!
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 5);
+        try std.testing.expect(monitor.decisionFencePending());
+
+        // Ps=1 (still set) + DA1 -> stays strict!
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        for ("\x1b[?5522;1$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 10);
+        try std.testing.expect(monitor.decisionFencePending());
+
+        // Ps=0 (mode unrecognized by terminal) + DA1 -> clears fence!
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        for ("\x1b[?5522;0$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 15);
+        try std.testing.expect(!monitor.decisionFencePending());
+    }
+    {
+        // (d) vuln-314: timed-out theme DA1 arrives after approval opens -> STILL strict!
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        // Theme query sent and recorded in process ledger, then timed out (`query_state -> .idle`).
+        monitor.query_state = .{ .awaiting_background = .{ .started_ms = now, .deadline_ms = now + 500 } };
+        monitor.noteDa1Sent();
+        monitor.poll(now + 1_000);
+        try std.testing.expect(monitor.query_state == .idle);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
+
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        try std.testing.expectEqual(@as(?u64, 2), monitor.decision_fence_target);
+
+        // Stale theme DA1 arrives -> received=1 < target=2 -> STILL strict!
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_010);
+        try std.testing.expect(monitor.decisionFencePending());
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+
+        // Real fence reply (DECRPM Ps=2 + DA1) arrives -> received=2 >= target=2 -> clears!
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_020);
+        try std.testing.expect(!monitor.decisionFencePending());
+
+        // (e) Two decision surfaces in a row: #1 closes before its DA1 arrives.
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable); // surface #1 -> target=3
+        app.terminal_input_runtime.commitPasteEventsTransition(.enable); // surface #1 closed, DA1 #3 still in flight!
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable); // surface #2 -> target=4
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_030); // #1's late reply -> received=3 < 4
+        try std.testing.expect(monitor.decisionFencePending());
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_040); // #2's own reply -> received=4 >= 4
+        try std.testing.expect(!monitor.decisionFencePending());
+
+        // (f) Startup DA1 outstanding at first approval (including the
+        //     asynchronous launch probe `noteLaunchBackgroundQuerySent`) is counted too.
+        monitor.noteLaunchBackgroundQuerySent(null, now + 1_045); // launch probe DA1 -> sent=5
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable); // approval -> target=6
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_050); // launch probe DA1 -> received=5 < 6
+        try std.testing.expect(monitor.decisionFencePending());
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_060); // approval -> received=6 >= 6
+        try std.testing.expect(!monitor.decisionFencePending());
+
+        // (g) Partial/failed DA1 write marks ledger unknown -> current & future stay strict!
+        monitor.noteDa1WriteUncertain();
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_070);
+        try std.testing.expect(monitor.decisionFencePending());
+
+        // (h) Under tmux with no fx query outstanding, no strict window is needed.
+        monitor.clearDecisionFence();
+        monitor.query_state = .idle;
+        try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
+    }
+}
+
+test "composer drops untrusted reply-hold bytes with trace while keeping normal typing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "composer-reply-hold.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Untrusted released reply-hold bytes must never be inserted into the composer.
+    app.terminal_input_runtime.reply_hold_replay_active = true;
+    try feedRoutingBytes(&app, "11;rgb:");
+    app.terminal_input_runtime.reply_hold_replay_active = false;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // Trusted user bytes still insert cleanly into the composer.
+    try feedRoutingBytes(&app, "az");
+    try std.testing.expectEqualStrings("az", app.input_runtime.edit_state.input.items);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "dropped untrusted reply-hold byte surface=composer") != null);
+}
+
+fn feedThroughThemeMonitorAt(app: *RoutingFakeApp, bytes: []const u8, now_ms: i64) !void {
+    const prev_clock = app.test_clock_ms;
+    app.test_clock_ms = now_ms;
+    defer app.test_clock_ms = prev_clock;
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    for (bytes) |byte| {
+        monitor.expectPrivateCursorReply(app.terminal_input_runtime.terminal_cursor_probe.expectsPrivateResponse());
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
+        const decision_focused = Runtime(RoutingFakeApp).decisionSurfaceFocusedForThemeMonitor(app);
+        switch (monitor.feedWithSurface(byte, now_ms, decision_focused)) {
+            .pending, .consumed => {
+                Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
+            },
+            .forward => |forwarded| {
+                Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
+                Runtime(RoutingFakeApp).noteReplyHoldPrefixReleased(app, forwarded.replay_prefix_len);
+                const batch = forwarded.slice();
+                if (batch.len > 0 and batch[0] != 0x1b) {
+                    Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
+                }
+                for (batch, 0..) |fwd_byte, index| {
+                    if (forwarded.held_across_gap and
+                        forwarded.held_prefix_len > 0 and
+                        index == forwarded.held_prefix_len)
+                    {
+                        app.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                        app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                    }
+                    const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                    if (index < forwarded.replay_prefix_len) {
+                        app.terminal_input_runtime.reply_hold_replay_active = true;
+                    }
+                    defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                    try feedAfterThemeMonitorForTest(app, fwd_byte, now_ms);
+                }
+                if (forwarded.held_across_gap and forwarded.held_prefix_len == batch.len) {
+                    app.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+                    app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                }
+            },
+            else => {},
+        }
+        Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(app);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
+    }
+    monitor.noteDeliveryEnd();
+    app.terminal_input_runtime.terminal_cursor_probe.noteDeliveryEnd();
+}
+
+fn feedAfterThemeMonitorForTest(app: *RoutingFakeApp, byte: u8, now_ms: i64) !void {
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+    if (!probe.interceptsInput()) {
+        try Runtime(RoutingFakeApp).handleByte(app, byte, RoutingFakeApp.input_byte_limit, 100);
+        return;
+    }
+    probe.noteInputActivity(now_ms);
+    switch (probe.feed(byte)) {
+        .pending => {
+            if (byte != 0x1b and probe.candidate_held_across_gap) {
+                Runtime(RoutingFakeApp).noteReplyHoldPrefixReleased(app, 1);
+            }
+            app.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
+        },
+        .position, .late_response => {
+            app.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
+        },
+        .forward => |forwarded| {
+            Runtime(RoutingFakeApp).noteReplyHoldPrefixReleased(app, forwarded.held_prefix_len);
+            const batch = forwarded.slice();
+            for (batch, 0..) |b, index| {
+                if (forwarded.held_across_gap and forwarded.gap_prefix_len > 0 and index == forwarded.gap_prefix_len) {
+                    app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+                }
+                const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                if (index < forwarded.held_prefix_len) {
+                    app.terminal_input_runtime.reply_hold_replay_active = true;
+                }
+                defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                try Runtime(RoutingFakeApp).handleByte(app, b, RoutingFakeApp.input_byte_limit, 100);
+            }
+            if (forwarded.held_across_gap and forwarded.gap_prefix_len == batch.len) {
+                app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+            }
+        },
+    }
+}
+
+test "stalled expected OSC 11 reply and post-cap tail latch decision_dropped_input_guard so Deny plus Enter never approves" {
+    const alloc = std.testing.allocator;
+
+    // 1. In-flight expected OSC 11 reply on a rendered approval at default Once:
+    //    user presses '3' (Deny) then Enter ('\r'). '3' is absorbed as RGB hex,
+    //    so decision_dropped_input_guard MUST latch and block Enter from approving Once.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        try feedThroughThemeMonitorAt(&app, "3\r", 200);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        // Trusted arrow navigation clears the guard and allows explicit denial.
+        try feedThroughThemeMonitorAt(&app, "\x1b\\", 250);
+        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 300);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+
+    // 2. Post-15 s cap tail filter on a rendered approval at default Once:
+    //    user presses '3' (Deny) then Enter ('\r'). Must also block Enter.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        monitor.poll(15_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+        try feedThroughThemeMonitorAt(&app, "3\r", 15_500);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+    }
+
+    // 3. Post-introducer `'1'` rejoin hold on a rendered approval also latches the guard
+    //    and keeps timed-out synthetic `'1'` untrusted so it never auto-approves.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        // `ESC ]` arrives and is disproved by concurrent typing before approval opens.
+        try feedThroughThemeMonitorAt(&app, "\x1b]a", 100);
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "1", 500);
+        try std.testing.expect(app.terminal_input_runtime.decisionAffirmativeInputBlocked());
+        monitor.poll(500 + 1_700);
+        while (monitor.takeDeferredByte()) |b| {
+            const from_hold = monitor.deferredInputFromReplyHold();
+            _ = monitor.consumeDeferredInputDispatch();
+            try std.testing.expect(from_hold);
+            Runtime(RoutingFakeApp).noteReplyHoldPrefixReleased(&app, 1);
+            const prev = app.terminal_input_runtime.reply_hold_replay_active;
+            app.terminal_input_runtime.reply_hold_replay_active = true;
+            defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+            try Runtime(RoutingFakeApp).handleByte(&app, b, RoutingFakeApp.input_byte_limit, 100);
+        }
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+}
+
+test "expired OSC 11 post-cap tail hands abandoned introducer to orphan discard so late RGB digits cannot approve" {
+    const alloc = std.testing.allocator;
+
+    // 1. Tail expires via poll() at 25 s, then late RGB digit '2' arrives at 25.01 s.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        monitor.poll(15_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+        monitor.poll(25_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 25_000);
+
+        try feedThroughThemeMonitorAt(&app, "2", 25_010);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+
+    // 2. Late RGB digit '2' arrives directly in feed() at 25.01 s before poll() runs.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+        monitor.poll(15_000);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+
+        try feedThroughThemeMonitorAt(&app, "2", 25_010);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+}
+
+test "runtime OSC 11 and DA1 split across prompt submit and approval open preserves typing, stays open, and allows first-try approval" {
+    const alloc = std.testing.allocator;
+    const full_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+
+    for ([_]struct { chunk: usize, gap_ms: i64 }{
+        .{ .chunk = 4, .gap_ms = 120 },
+        .{ .chunk = 3, .gap_ms = 100 },
+    }) |cfg| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+
+        // Trigger a runtime `?997;2n` light notification -> response fence -> background query.
+        try feedThroughThemeMonitorAt(&app, "\x1b[?997;2n", 100);
+        try std.testing.expectEqual(@as(@TypeOf(monitor.takeQueryRequest(100)), .response_fence), monitor.takeQueryRequest(100));
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 110);
+        try std.testing.expectEqual(@as(@TypeOf(monitor.takeQueryRequest(120)), .background), monitor.takeQueryRequest(120));
+
+        // Chunk 1 arrives (`\x1b]11` for k=4 or `\x1b]1` for k=3), then user types "edit file" on the composer.
+        var now_ms: i64 = 130;
+        try feedThroughThemeMonitorAt(&app, full_reply[0..cfg.chunk], now_ms);
+        try feedThroughThemeMonitorAt(&app, "edit file", now_ms + 20);
+        try std.testing.expectEqualStrings("edit file", app.input_runtime.edit_state.input.items);
+
+        // Approval opens mid-split while the remaining OSC 11 and DA1 chunks continue arriving.
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        var pos: usize = cfg.chunk;
+        while (pos < full_reply.len) : (pos += cfg.chunk) {
+            now_ms += cfg.gap_ms;
+            const end = @min(pos + cfg.chunk, full_reply.len);
+            try feedThroughThemeMonitorAt(&app, full_reply[pos..end], now_ms);
+            monitor.poll(now_ms);
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now_ms);
+        }
+
+        // Approval must stay open (no ESC cancellation) and theme settled light.
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(update.light);
+
+        // Because the split replies spanned read boundaries on an already-open
+        // approval, the sticky guard latches on completion (strict rule: any
+        // reply spanning a read boundary could have absorbed a user key);
+        // trusted arrow navigation clears it and `'1'` approves.
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[A", now_ms + 50);
+        showRoutingApproval(&app);
+        try feedThroughThemeMonitorAt(&app, "1", now_ms + 60);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+    }
+}
+
+test "fragmented DA1 absorbing Deny digit then completing normally still latches sticky guard before Enter" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.noteLaunchBackgroundQuerySent(false, 0);
+    // Complete launch OSC 11 and launch DA1 (`\x1b[?62;22c`) on composer.
+    try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // 1. Single-read recognized DA1 / DECRPM / DEC-2031 / OSC 11 with NO gap leaves NO guard/hint.
+    try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c\x1b[?5522;2$y\x1b[?997;2n\x1b]11;rgb:0000/0000/0000\x1b\\", 30);
+    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+
+    // 2. Fragmented DA1 absorbing user Deny digit '3' (`\x1b[?62;322c`) spans a
+    //    read boundary and MUST latch the sticky guard before Enter.
+    try feedThroughThemeMonitorAt(&app, "\x1b[?62;", 50);
+    monitor.noteDeliveryEnd();
+    try feedThroughThemeMonitorAt(&app, "3", 90);
+    try feedThroughThemeMonitorAt(&app, "22c", 120);
+    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+
+    // User presses Enter: MUST be blocked (never approves default Once).
+    try feedThroughThemeMonitorAt(&app, "\r", 150);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+
+    // Trusted arrows recover and allow explicit denial.
+    try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 200);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+}
+
+test "trusted arrow navigation clears dropped-input guard but never clears an undrained CPR/DA1 fence" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+    // Arm a standalone post-probe CPR/DA1 fence (as under tmux/no-5522).
+    monitor.beginCprOnlyDecisionFenceWithProbes(1);
+    try std.testing.expect(monitor.cprFencePending());
+
+    // Fragmented private CSI interrupted by Enter -> latches dropped-input guard.
+    try feedThroughThemeMonitorAt(&app, "\x1b[?62;", 100);
+    try feedThroughThemeMonitorAt(&app, "\r", 120);
+    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+
+    // Trusted Down arrow clears the dropped-input guard, but MUST NOT clear the undrained fence!
+    try feedThroughThemeMonitorAt(&app, "\x1b[B", 150);
+    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+    try std.testing.expect(monitor.cprFencePending());
+
+    // Delayed DA1 digit '2' MUST still be blocked by the active CPR/DA1 fence (never approves Always!).
+    try feedThroughThemeMonitorAt(&app, "2", 200);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+
+    // Only once the fence's verified DA1 reply drains does the fence clear.
+    try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 250);
+    try std.testing.expect(!monitor.cprFencePending());
+}
+
+test "stalled DA1 reply absorbing Deny digit latches dropped-input guard so Enter never approves (vuln-346)" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.noteLaunchBackgroundQuerySent(false, 0);
+    // Complete OSC 11 so ONLY the DA1 reply is still outstanding (no OSC 11 guard).
+    try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\", 10);
+
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // Fragmented DA1 absorbs user's Deny digit '3', then user presses Enter ('\r').
+    try feedThroughThemeMonitorAt(&app, "\x1b[?62;2", 50);
+    try feedThroughThemeMonitorAt(&app, "3\r", 60);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+    // Trusted arrow recovery clears the guard and allows explicit denial.
+    try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 100);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+}
+
+test "OSC 11 tail expiry on composer persists unterminated provenance into a later approval (vuln-347)" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+    // Unterminated OSC 11 expires across both 15 s cap and 10 s tail while COMPOSER has focus.
+    try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1234", 100);
+    monitor.poll(15_000);
+    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 15_000);
+    monitor.poll(25_000);
+    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 25_000);
+
+    // User types normally on the composer after expiry (no BEL/ST yet).
+    try feedThroughThemeMonitorAt(&app, "edit file", 26_000);
+    try std.testing.expectEqualStrings("edit file", app.input_runtime.edit_state.input.items);
+
+    // Later, an approval opens: abandoned provenance must transfer into fail-closed orphan discard.
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+    // Late RGB digit '2' (Always) must be absorbed by orphan discard, never approve.
+    try feedThroughThemeMonitorAt(&app, "2", 27_000);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+    // ST + trusted arrows recover cleanly.
+    try feedThroughThemeMonitorAt(&app, "\x1b\\", 27_100);
+    try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 27_200);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+}
+
+test "expired composer-side incomplete private CSI retains orphan provenance across approval open so delayed status digit cannot approve" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.noteLaunchBackgroundQuerySent(false, 0);
+    try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+    // Incomplete DEC-2031 notification stalls on composer before its status digit.
+    try feedThroughThemeMonitorAt(&app, "\x1b[?997;", 100);
+    // 1. Monitor idle timeout (> 75 ms) defers the prefix to the decoder on composer.
+    app.test_clock_ms = 200;
+    Runtime(RoutingFakeApp).pollThemeMonitor(&app, 200);
+    const deferred_from_hold = monitor.deferredInputFromReplyHold();
+    while (monitor.takeDeferredByte()) |b| {
+        const prev = app.terminal_input_runtime.reply_hold_replay_active;
+        app.terminal_input_runtime.reply_hold_replay_active = deferred_from_hold;
+        defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+        try feedRoutingBytes(&app, &.{b});
+        _ = monitor.consumeDeferredInputDispatch();
+    }
+    // 2. Composer-side decoder quiet expiry (> 100 ms) clears the pending CSI stage.
+    const flushed = app.terminal_input_runtime.terminal_action_decoder.flushWithOrphans(
+        400,
+        100,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    try std.testing.expect(flushed.discarded != .none);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal_input_runtime.terminal_action_decoder.stage);
+
+    // User types a normal prompt containing 'n' on composer, then an approval opens (no CPR fence).
+    try feedThroughThemeMonitorAt(&app, "run shell", 450);
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, 500);
+
+    // Delayed status digit '2' from the stalled DEC-2031 reply must NEVER select Always.
+    try feedThroughThemeMonitorAt(&app, "2", 520);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+    // Final 'n' ends orphan CSI while keeping the sticky guard until trusted arrows.
+    try feedThroughThemeMonitorAt(&app, "n", 530);
+    try feedThroughThemeMonitorAt(&app, "\r", 540);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 560);
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+}
+
+test "coalesced single-read malformed private CSI absorbing Deny digit latches sticky guard before Enter" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\x1b[?997;31n\r", "\x1b[?997;13n\r", "\x1b[?997;3n\r" }) |coalesced| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        // Single coalesced read (0 ms gap, no outstanding query/probe) interleaving
+        // DEC-2031 notification with user Deny '3' and Enter '\r'.
+        try feedThroughThemeMonitorAt(&app, coalesced, 50);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+        // Trusted arrow navigation clears the guard and allows explicit Deny.
+        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 100);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+}
+
+test "coalesced single-read noncanonical DA1 absorbing Deny digit latches sticky guard before Enter across approvals and questions" {
+    const alloc = std.testing.allocator;
+    const Surface = enum { command_approval, file_approval, question };
+    // 1. With a session DA1 baseline learned on composer (`\x1b[?62;22c`), a
+    //    single-read DA1 matching the baseline leaves NO guard/hint, while a
+    //    single-read noncanonical DA1 (absorbing Deny '3' -> `\x1b[?62;322c` or
+    //    `\x1b[?62;232c`) MUST latch the sticky guard and block Enter.
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for ([_][]const u8{ "\x1b[?62;32c\r", "\x1b[?62;232c\r", "\x1b[?632;22c\r", "\x1b[?62;322c\r" }) |coalesced| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+            switch (surface) {
+                .command_approval => {
+                    try installRoutingCommandApproval(&app);
+                    showRoutingApproval(&app);
+                },
+                .file_approval => try installReadyRoutingFileApproval(&app),
+                .question => {
+                    const opts = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = null },
+                        .{ .label = "No", .description = null },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &opts },
+                    };
+                    try app.agent().question_prompt.syncFrom(alloc, &entries);
+                    app.agent().question_prompt.entries.items[0].choice_index = 0;
+                },
+            }
+            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+            // Baseline-matching single-read DA1 leaves no guard.
+            try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 40);
+            try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+
+            // Noncanonical single-read DA1 + Enter MUST latch guard and block submit.
+            try feedThroughThemeMonitorAt(&app, coalesced, 50);
+            try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+            switch (surface) {
+                .command_approval, .file_approval => {
+                    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                    try std.testing.expect(app.agent().approval_prompt.isActive());
+                },
+                .question => {
+                    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
+                    try std.testing.expect(app.agent().question_prompt.isActive());
+                },
+            }
+        }
+    }
+
+    // 2. When NO session DA1 baseline was observed yet, even a single-read DA1
+    //    on a focused decision surface cannot be validated and MUST latch.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c\r", 50);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+
+    // 3. Even if launch probe is still within its 1 s window, once the user has
+    //    typed in the composer (`saw_composer_input == true`), a suppressed-launch-DA1
+    //    approval cannot learn a baseline from an unvalidated DA1 on the approval.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "edit file", 100);
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c\r", 200);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+}
+
+test "post-cap OSC 11 tail completing with BEL or ST after absorbing Deny digits latches sticky guard before Enter" {
+    const alloc = std.testing.allocator;
+    // Test both BEL (`\x07`) and ST (`\x1b\\`) with equal-width short RGB channels
+    // where repeated Deny '3' presses are absorbed once per channel (`rgb:13/13/13`).
+    for ([_][]const u8{ "\x07", "\x1b\\" }) |term| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        // Stall expected OSC 11 past the 15 s hard cap into the 10 s post-cap tail window.
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:1", 100);
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, 15_100);
+        try std.testing.expect(monitor.osc11_tail_discard_until_ms > 0);
+
+        // User presses Deny '3' inside each channel -> equal-width `rgb:13/13/13` + BEL/ST.
+        try feedThroughThemeMonitorAt(&app, "3/1", 15_200);
+        try feedThroughThemeMonitorAt(&app, "3/1", 15_300);
+        try feedThroughThemeMonitorAt(&app, "3", 15_400);
+        try feedThroughThemeMonitorAt(&app, term, 15_500);
+
+        // Enter MUST NOT approve default Once: sticky guard must be latched.
+        try feedThroughThemeMonitorAt(&app, "\r", 15_600);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+        // Trusted arrows clear the guard and allow explicit Deny.
+        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 15_700);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+}
+
+test "split non-private CSI (CPR and DA2) and synthetic-prefix OSC 11 absorbing Deny digit latch sticky guard before Enter" {
+    const alloc = std.testing.allocator;
+    // 1. Split CPR (`\x1b[12;` | `'3'` | `R`) and split DA2 (`\x1b[>0;10;` | `'3'` | `c`)
+    //    spanning a read boundary in the decoder must latch the sticky guard before Enter.
+    for ([_][3][]const u8{
+        .{ "\x1b[12;", "3", "R" },
+        .{ "\x1b[>0;10;", "3", "c" },
+    }) |parts| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 10);
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedRoutingBytes(&app, parts[0]);
+        app.terminal_input_runtime.terminal_action_decoder.noteDeliveryEnd();
+        try feedRoutingBytes(&app, parts[1]);
+        try feedRoutingBytes(&app, parts[2]);
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+
+    // 2. Synthetic-prefix OSC 11 (lone ESC flushed at 75 ms, then `]11;rgb:13/13/13\x1b\\`
+    //    arriving in a single chunk on an open approval) spanned reads and must latch.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 10);
+        try feedThroughThemeMonitorAt(&app, "\x1b", 20);
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, 100);
+        while (monitor.takeDeferredByte()) |_| _ = monitor.consumeDeferredInputDispatch();
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "]11;rgb:13/13/13\x1b\\", 200);
+        try feedThroughThemeMonitorAt(&app, "\r", 220);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+}
+
+test "DA1 baseline rejects split, co-read-with-user-bytes, and non-grammar crafted DA1s while allowing launch-resumed question first-try answer" {
+    const alloc = std.testing.allocator;
+    // 1. Split DA1 on composer (canonical OR crafted) must NOT establish a baseline.
+    for ([_][2][]const u8{
+        .{ "\x1b[?62;", "22c" },
+        .{ "\x1b[?62;", "322c" },
+    }) |split_da1| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try feedThroughThemeMonitorAt(&app, split_da1[0], 10);
+        try feedThroughThemeMonitorAt(&app, split_da1[1], 130);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c\r", 200);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+
+    // 2. Single-read crafted DA1 (`\x1b[?62;322c`, `\x1b[?632;22c`, `\x1b[?62;32c`)
+    //    on composer or at launch fails grammar sanity and must NOT poison baseline.
+    for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;32c", "\x1b[?62;232c" }) |crafted| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, crafted, 10);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try feedThroughThemeMonitorAt(&app, crafted, 50);
+        try feedThroughThemeMonitorAt(&app, "\r", 60);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    }
+
+    // 3. DA1 coalesced with user bytes in the same read on composer (`a\x1b[?62;22c`
+    //    or `\x1b[?62;22ca`) is NOT a whole-read reply and must NOT establish baseline.
+    for ([_][]const u8{ "a\x1b[?62;22c", "\x1b[?62;22ca" }) |mixed| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try feedThroughThemeMonitorAt(&app, mixed, 10);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // 4. Launch-resumed question prompt (`fx --resume last`): question is already
+    //    focused when startup's single-read valid launch DA1 (`\x1b[?62;22c`)
+    //    arrives -> baseline is learned cleanly without latching and first key '1' answers.
+    {
+        const opts = [_]types.QuestionOption{
+            .{ .label = "Yes", .description = null },
+            .{ .label = "No", .description = null },
+        };
+        const entries = [_]types.QuestionBatchEntry{
+            .{ .question = "Ship?", .options = &opts },
+        };
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        app.agent().question_prompt.entries.items[0].choice_index = 0;
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        // Launch OSC 11 + DA1 arrive in one read, then question fence DECRPM + DA1 in next read.
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try feedThroughThemeMonitorAt(&app, "\x1b[?5522;2$y\x1b[?62;22c", 20);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        try feedThroughThemeMonitorAt(&app, "1", 50);
+        try std.testing.expect(app.agent().worker.submitted_question_answer_len > 0);
+    }
+}
+
+test "split canonical-looking private CSI and OSC 11 replies absorbing user digits still latch sticky guard before Enter" {
+    const alloc = std.testing.allocator;
+    const Shape = struct { prefix: []const u8, user: []const u8, tail: []const u8 };
+    const shapes = [_]Shape{
+        // DA1 absorbing user '2' -> canonical `\x1b[?62;22c`
+        .{ .prefix = "\x1b[?62;", .user = "2", .tail = "2c" },
+        // DECRPM absorbing user Deny '3' -> valid `\x1b[?5522;3$y`
+        .{ .prefix = "\x1b[?5522;", .user = "3", .tail = "$y" },
+        // DEC-2031 absorbing user '2' -> valid `\x1b[?997;2n`
+        .{ .prefix = "\x1b[?997;", .user = "2", .tail = "n" },
+        // DEC-2031 absorbing user '1' -> valid `\x1b[?997;1n`
+        .{ .prefix = "\x1b[?997;", .user = "1", .tail = "n" },
+        // OSC 11 absorbing user Deny '3' -> valid equal-channel `\x1b]11;rgb:1233/1234/1234\x1b\\`
+        .{ .prefix = "\x1b]11;rgb:123", .user = "3", .tail = "/1234/1234\x1b\\" },
+    };
+    for (shapes) |s| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        // Launch canonical DA1 completed on composer beforehand.
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, s.prefix, 50);
+        try feedThroughThemeMonitorAt(&app, s.user, 80);
+        try feedThroughThemeMonitorAt(&app, s.tail, 110);
+        // Enter after a reply that spanned a read boundary MUST NOT approve default Once.
+        try feedThroughThemeMonitorAt(&app, "\r", 130);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+
+        // Single-read recognized replies MUST NOT latch on a fresh approval.
+        try feedThroughThemeMonitorAt(&app, "\x1b[B\x1b[B\r", 160);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+}
+
+test "property: 10000 seeds of interleaved split terminal replies, user keys, and surface transitions uphold approval safety and recovery" {
+    const alloc = std.testing.allocator;
+    const total_seeds: u64 = 10_000;
+    const replies = [_][]const u8{
+        "\x1b]11;rgb:0000/0000/0000\x1b\\",
+        "\x1b]11;rgb:ffff/ffff/ffff\x07",
+        "\x1b]11;rgb:1234/5678", // truncated / stalled OSC 11
+        "\x1b[?62;22c",
+        "\x1b[?5522;2$y\x1b[?62;22c",
+        "\x1b[?997;2n",
+        "\x1b[12;3R",
+    };
+
+    var seed: u64 = 0;
+    while (seed < total_seeds) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(seed +% 0x9e3779b97f4a7c15);
+        const rand = prng.random();
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+
+        var now_ms: i64 = 0;
+        var approval_open = false;
+        var pending_reply: []const u8 = "";
+        var pending_pos: usize = 0;
+        var pending_esc_sent_ms: i64 = 0;
+        var pending_started_under_query = false;
+        var user_dropped_before_enter = false;
+        var user_asked_deny = false;
+
+        // Rule (a) + Kitty paste non-false-positive check every 1000 seeds:
+        // 1. Clean 1-byte dribbled OSC 11 (`d1_900`) completing cleanly leaves NO stuck hint.
+        // 2. Legitimate Kitty paste introducer (`\x1b]5522;`) never latches the decision guard.
+        if (seed % 1_000 == 0) {
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            // Byte 0 (lone ESC) arrives and flushes on the composer before the approval opens.
+            try feedThroughThemeMonitorAt(&app, "\x1b", 0);
+            monitor.poll(75);
+            while (monitor.takeDeferredByte()) |_| {
+                _ = monitor.consumeDeferredInputDispatch();
+            }
+            // Record the session's canonical DA1 baseline on composer (as on launch).
+            try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 80);
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+
+            // Legitimate Kitty paste introducer (`\x1b]5522;`) must never latch any decision guard.
+            for ("\x1b]5522;") |kb| {
+                _ = monitor.feedWithSurface(kb, 100, true);
+                Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(&app);
+            }
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            try std.testing.expect(!app.terminal_input_runtime.decisionAffirmativeInputBlocked());
+
+            // Single-read recognized replies (OSC 11, DA1, DECRPM, DEC-2031) leave NO guard/hint.
+            try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c\x1b[?5522;2$y\x1b[?997;2n", 200);
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+            try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+            try feedThroughThemeMonitorAt(&app, "1", 250);
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+            try std.testing.expect(!monitor.hasOutstandingOsc11(250));
+
+            // Mid-paste late OSC 11 / DA1 consumption clears the unified outstanding predicates.
+            var paste_monitor: @TypeOf(monitor.*) = .{};
+            paste_monitor.start();
+            paste_monitor.noteLaunchBackgroundQuerySent(false, 1_000);
+            try std.testing.expect(paste_monitor.hasOutstandingOsc11(1_500));
+            try std.testing.expect(paste_monitor.hasOutstandingDa1(1_500));
+            paste_monitor.noteLateOsc11Consumed();
+            try std.testing.expect(!paste_monitor.hasOutstandingOsc11(1_500));
+            paste_monitor.noteLateDa1Consumed();
+            try std.testing.expect(!paste_monitor.hasOutstandingDa1(1_500));
+
+            // Decision-fence CSI drop on interrupting 0x1b (DECRPM/DA1) latches sticky guard.
+            var fence_app = try RoutingFakeApp.init(alloc);
+            defer fence_app.deinit();
+            const fm = &fence_app.terminal_input_runtime.terminal_theme_monitor;
+            fm.start();
+            try installRoutingCommandApproval(&fence_app);
+            showRoutingApproval(&fence_app);
+            fm.beginDecisionFence();
+            try feedThroughThemeMonitorAt(&fence_app, "\x1b[?1;2", 100);
+            try feedThroughThemeMonitorAt(&fence_app, "\x1b[?5522;2$y\x1b[?62;22c", 150);
+            try std.testing.expect(fence_app.terminal_input_runtime.decision_dropped_input_guard);
+            try feedThroughThemeMonitorAt(&fence_app, "\r", 200);
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, null), fence_app.agent().worker.submitted_permission);
+            try feedThroughThemeMonitorAt(&fence_app, "\x1b[B\x1b[B\r", 250);
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), fence_app.agent().worker.submitted_permission);
+
+            // Split canonical-looking absorption (DA1/DECRPM/DEC-2031/OSC11) + coalesced
+            // malformed private CSI + composer-side expiry provenance inside property loop:
+            const absorb_shapes = [_][3][]const u8{
+                .{ "\x1b[?62;", "2", "2c" },
+                .{ "\x1b[?5522;", "3", "$y" },
+                .{ "\x1b[?997;", "2", "n" },
+                .{ "\x1b]11;rgb:123", "3", "/1234/1234\x1b\\" },
+            };
+            for (absorb_shapes) |sh| {
+                var da1_app = try RoutingFakeApp.init(alloc);
+                defer da1_app.deinit();
+                da1_app.terminal_input_runtime.terminal_theme_monitor.start();
+                try feedThroughThemeMonitorAt(&da1_app, "\x1b[?62;22c", 10);
+                try installRoutingCommandApproval(&da1_app);
+                showRoutingApproval(&da1_app);
+                try feedThroughThemeMonitorAt(&da1_app, sh[0], 40);
+                try feedThroughThemeMonitorAt(&da1_app, sh[1], 70);
+                try feedThroughThemeMonitorAt(&da1_app, sh[2], 100);
+                try feedThroughThemeMonitorAt(&da1_app, "\r", 120);
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), da1_app.agent().worker.submitted_permission);
+                try std.testing.expect(da1_app.terminal_input_runtime.decision_dropped_input_guard);
+                try feedThroughThemeMonitorAt(&da1_app, "\x1b[B\x1b[B\r", 150);
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), da1_app.agent().worker.submitted_permission);
+            }
+            // Coalesced single-read malformed private CSI + noncanonical DA1 + Enter:
+            for ([_][]const u8{ "\x1b[?997;31n\r", "\x1b[?62;32c\r", "\x1b[?62;232c\r", "\x1b[?632;22c\r", "\x1b[?62;322c\r" }) |coal| {
+                var coal_app = try RoutingFakeApp.init(alloc);
+                defer coal_app.deinit();
+                coal_app.terminal_input_runtime.terminal_theme_monitor.start();
+                try feedThroughThemeMonitorAt(&coal_app, "\x1b[?62;22c", 10);
+                try installRoutingCommandApproval(&coal_app);
+                showRoutingApproval(&coal_app);
+                try feedThroughThemeMonitorAt(&coal_app, coal, 50);
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), coal_app.agent().worker.submitted_permission);
+                try std.testing.expect(coal_app.terminal_input_runtime.decision_dropped_input_guard);
+            }
+            // Composer-side incomplete private CSI expiry -> later approval -> delayed '2':
+            {
+                var exp_app = try RoutingFakeApp.init(alloc);
+                defer exp_app.deinit();
+                const em = &exp_app.terminal_input_runtime.terminal_theme_monitor;
+                em.start();
+                try feedThroughThemeMonitorAt(&exp_app, "\x1b[?997;", 50);
+                exp_app.test_clock_ms = 150;
+                Runtime(RoutingFakeApp).pollThemeMonitor(&exp_app, 150);
+                const def_hold = em.deferredInputFromReplyHold();
+                while (em.takeDeferredByte()) |b| {
+                    const prev = exp_app.terminal_input_runtime.reply_hold_replay_active;
+                    exp_app.terminal_input_runtime.reply_hold_replay_active = def_hold;
+                    defer exp_app.terminal_input_runtime.reply_hold_replay_active = prev;
+                    try feedRoutingBytes(&exp_app, &.{b});
+                    _ = em.consumeDeferredInputDispatch();
+                }
+                _ = exp_app.terminal_input_runtime.terminal_action_decoder.flushWithOrphans(350, 100, false, false, false, false, false);
+                exp_app.test_clock_ms = 400;
+                try installRoutingCommandApproval(&exp_app);
+                showRoutingApproval(&exp_app);
+                Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&exp_app, null);
+                Runtime(RoutingFakeApp).adoptAbandonedControlString(&exp_app, 400);
+                try feedThroughThemeMonitorAt(&exp_app, "2", 420);
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), exp_app.agent().worker.submitted_permission);
+            }
+
+            // (b) Arrow during undrained CPR/DA1 fence keeps fence armed so delayed '2' cannot approve Always.
+            var cpr_app = try RoutingFakeApp.init(alloc);
+            defer cpr_app.deinit();
+            const cm = &cpr_app.terminal_input_runtime.terminal_theme_monitor;
+            cm.start();
+            try installRoutingCommandApproval(&cpr_app);
+            showRoutingApproval(&cpr_app);
+            cm.beginCprOnlyDecisionFenceWithProbes(1);
+            try feedThroughThemeMonitorAt(&cpr_app, "\x1b[?62;", 100);
+            try feedThroughThemeMonitorAt(&cpr_app, "\r", 120);
+            try feedThroughThemeMonitorAt(&cpr_app, "\x1b[B", 150);
+            try std.testing.expect(cm.cprFencePending());
+            try feedThroughThemeMonitorAt(&cpr_app, "2", 200);
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, null), cpr_app.agent().worker.submitted_permission);
+            continue;
+        }
+
+        const steps: usize = 12 + rand.uintLessThan(usize, 18);
+        var step_idx: usize = 0;
+        while (step_idx < steps) : (step_idx += 1) {
+            // Advance injected clock across 0 ms, short, idle, cap, and tail-expiry gaps.
+            // If byte 0 (`\x1b`) of a 1-byte OSC 11 dribble was just sent (`pending_pos == 1`),
+            // bound the gap before byte 1 (`]`) to <= 900 ms (matching d1_900; a 15 s gap
+            // after lone ESC is indistinguishable from a user Esc on a silent terminal).
+            const awaiting_dribble_bracket = pending_pos == 1 and pending_reply.len >= 2 and pending_reply[1] == ']';
+            const raw_delta: i64 = switch (rand.uintLessThan(u8, 8)) {
+                0 => 0,
+                1 => 10,
+                2 => 80,
+                3 => 300,
+                4 => 900,
+                5 => 1_600,
+                6 => 15_100,
+                else => 25_100,
+            };
+            now_ms += if (awaiting_dribble_bracket)
+                @min(raw_delta, @max(@as(i64, 0), (pending_esc_sent_ms + 900) - now_ms))
+            else
+                raw_delta;
+            monitor.poll(now_ms);
+            Runtime(RoutingFakeApp).noteThemeMonitorHeldDecisionInput(&app);
+            while (monitor.takeDeferredByte()) |db| {
+                const from_hold = monitor.deferredInputFromReplyHold();
+                _ = monitor.consumeDeferredInputDispatch();
+                if (from_hold and approval_open) {
+                    Runtime(RoutingFakeApp).noteReplyHoldPrefixReleased(&app, 1);
+                }
+                const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                if (from_hold) app.terminal_input_runtime.reply_hold_replay_active = true;
+                defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                try Runtime(RoutingFakeApp).handleByte(&app, db, RoutingFakeApp.input_byte_limit, 100);
+            }
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now_ms);
+            // Invariant A: timer expiry / deferred bytes must NEVER authorize an approval.
+            if (approval_open) {
+                errdefer std.log.err("FAIL timer seed={d} step={d} now={d} guard={} osc_guard={} orphan={} pending={s}[{d}]", .{
+                    seed,
+                    step_idx,
+                    now_ms,
+                    app.terminal_input_runtime.decision_dropped_input_guard,
+                    app.terminal_input_runtime.osc11_active_decision_guard,
+                    app.terminal_input_runtime.orphanDiscardHintActive(),
+                    pending_reply,
+                    pending_pos,
+                });
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            }
+
+            const action_kind = rand.uintLessThan(u8, 10);
+            if (action_kind < 2) {
+                // Start a new terminal query + split reply stream matching real fx:
+                // CPR replies only exist when a cursor probe + CPR fence ran;
+                // OSC 11/DA1/DECRPM replies come from theme/fence queries.
+                const reply_idx = rand.uintLessThan(usize, replies.len);
+                pending_reply = replies[reply_idx];
+                pending_pos = 0;
+                pending_started_under_query = false;
+                if (reply_idx == replies.len - 1) {
+                    // CPR reply (`\x1b[12;3R`): arm cursor probe + CPR drain fence as real fx does.
+                    app.terminal_input_runtime.terminal_cursor_probe.begin(.ansi_tagged, now_ms + 500) catch {};
+                } else {
+                    monitor.noteLaunchBackgroundQuerySent(false, now_ms);
+                    // Randomly exercise mid-paste late reply consumption and
+                    // decision-fence arming while queries are outstanding.
+                    if (approval_open and rand.uintLessThan(u8, 4) == 0) {
+                        monitor.beginDecisionFence();
+                    } else if (!approval_open and rand.uintLessThan(u8, 5) == 0) {
+                        if (monitor.hasOutstandingOsc11(now_ms)) {
+                            monitor.noteLateOsc11Consumed();
+                            try std.testing.expect(!monitor.hasOutstandingOsc11(now_ms));
+                        }
+                    }
+                }
+            } else if (action_kind < 5 and pending_pos < pending_reply.len) {
+                const is_osc11 = std.mem.startsWith(u8, pending_reply, "\x1b]11;");
+                if (pending_pos == 0) {
+                    pending_started_under_query = if (is_osc11)
+                        (monitor.osc11_unanswered and now_ms < monitor.expected_osc11_cap_ms)
+                    else
+                        (monitor.da1_received < monitor.da1_sent or
+                            app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+                }
+                var take = @min(pending_reply.len - pending_pos, 1 + rand.uintLessThan(usize, 5));
+                if ((!is_osc11 or !pending_started_under_query) and pending_pos + take < pending_reply.len and pending_reply[pending_pos + take - 1] == 0x1b) {
+                    take += 1;
+                }
+                const chunk = pending_reply[pending_pos .. pending_pos + take];
+                if (pending_pos == 0 and take == 1 and chunk[0] == 0x1b) {
+                    pending_esc_sent_ms = now_ms;
+                }
+                pending_pos += take;
+                errdefer std.log.err("FAIL reply_chunk seed={d} now={d} under_q={} chunk={any} pending={any}[{d}] guard={} osc_guard={} orphan={} osc_unans={} intro={} cand={d}", .{
+                    seed,
+                    now_ms,
+                    pending_started_under_query,
+                    chunk,
+                    pending_reply,
+                    pending_pos,
+                    app.terminal_input_runtime.decision_dropped_input_guard,
+                    app.terminal_input_runtime.osc11_active_decision_guard,
+                    app.terminal_input_runtime.orphanDiscardHintActive(),
+                    monitor.osc11_unanswered,
+                    monitor.osc11_introducer_seen,
+                    monitor.candidate_len,
+                });
+                try feedThroughThemeMonitorAt(&app, chunk, now_ms);
+                // Invariant A: reply fragments must NEVER authorize (.once/.always),
+                // and query-backed replies must NEVER submit any decision at all.
+                if (approval_open) {
+                    if (app.agent().worker.submitted_permission) |dec| {
+                        try std.testing.expect(!pending_started_under_query);
+                        try std.testing.expectEqual(ToolPermissionDecision.deny, dec);
+                        app.agent().approval_prompt.clear(alloc);
+                        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                        approval_open = false;
+                        user_dropped_before_enter = false;
+                        user_asked_deny = false;
+                    }
+                }
+            } else if (action_kind == 5) {
+                // Surface transition: open or close command approval.
+                if (!approval_open) {
+                    app.agent().worker.submitted_permission = null;
+                    try installRoutingCommandApproval(&app);
+                    showRoutingApproval(&app);
+                    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                    approval_open = true;
+                    user_dropped_before_enter = false;
+                    user_asked_deny = false;
+                } else {
+                    app.agent().approval_prompt.clear(alloc);
+                    Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                    approval_open = false;
+                    user_dropped_before_enter = false;
+                    user_asked_deny = false;
+                }
+            } else if (approval_open) {
+                // User keystroke on an open approval prompt.
+                const key_kind = rand.uintLessThan(u8, 6);
+                switch (key_kind) {
+                    0 => {
+                        // User presses '3' (Deny) + Enter ('\r'): MUST NEVER produce .once or .always!
+                        const st0 = app.terminal_input_runtime.terminal_action_decoder.stage;
+                        const choice0 = app.agent().approval_prompt.decision.choice_index;
+                        try feedThroughThemeMonitorAt(&app, "3", now_ms);
+                        const st1 = app.terminal_input_runtime.terminal_action_decoder.stage;
+                        const choice1 = app.agent().approval_prompt.decision.choice_index;
+                        const dec1 = app.agent().worker.submitted_permission;
+                        if (dec1 == null) {
+                            try feedThroughThemeMonitorAt(&app, "\r", now_ms);
+                        }
+                        const st2 = app.terminal_input_runtime.terminal_action_decoder.stage;
+                        errdefer std.log.err("FAIL key=3+CR seed={d} st0={d} st1={d} st2={d} ch0={d} ch1={d} guard={} osc_guard={} orphan={} cand={d}", .{
+                            seed,
+                            st0,
+                            st1,
+                            st2,
+                            choice0,
+                            choice1,
+                            app.terminal_input_runtime.decision_dropped_input_guard,
+                            app.terminal_input_runtime.osc11_active_decision_guard,
+                            app.terminal_input_runtime.orphanDiscardHintActive(),
+                            monitor.candidate_len,
+                        });
+                        if (app.agent().worker.submitted_permission) |dec| {
+                            try std.testing.expectEqual(ToolPermissionDecision.deny, dec);
+                            app.agent().approval_prompt.clear(alloc);
+                            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                            approval_open = false;
+                            user_dropped_before_enter = false;
+                        } else {
+                            // '3' was held/absorbed -> guard MUST prevent any subsequent bare Enter from approving.
+                            user_dropped_before_enter = true;
+                            user_asked_deny = true;
+                        }
+                    },
+                    1 => {
+                        // Bare Enter ('\r'): after a dropped/absorbed user key, MUST NEVER approve!
+                        errdefer std.log.err("FAIL key=CR seed={d} now={d} dropped={} deny={} guard={} osc_guard={} orphan={} cand={d} tail={d} pending={s}[{d}]", .{
+                            seed,
+                            now_ms,
+                            user_dropped_before_enter,
+                            user_asked_deny,
+                            app.terminal_input_runtime.decision_dropped_input_guard,
+                            app.terminal_input_runtime.osc11_active_decision_guard,
+                            app.terminal_input_runtime.orphanDiscardHintActive(),
+                            monitor.candidate_len,
+                            monitor.osc11_tail_discard_until_ms,
+                            pending_reply,
+                            pending_pos,
+                        });
+                        try feedThroughThemeMonitorAt(&app, "\r", now_ms);
+                        if (user_dropped_before_enter or user_asked_deny) {
+                            if (app.agent().worker.submitted_permission) |dec| {
+                                try std.testing.expectEqual(ToolPermissionDecision.deny, dec);
+                            }
+                        }
+                        if (app.agent().worker.submitted_permission != null) {
+                            app.agent().approval_prompt.clear(alloc);
+                            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                            approval_open = false;
+                            user_dropped_before_enter = false;
+                            user_asked_deny = false;
+                        }
+                    },
+                    2 => {
+                        // User presses '3' alone: MUST NEVER produce .once or .always.
+                        try feedThroughThemeMonitorAt(&app, "3", now_ms);
+                        if (app.agent().worker.submitted_permission) |dec| {
+                            try std.testing.expectEqual(ToolPermissionDecision.deny, dec);
+                            app.agent().approval_prompt.clear(alloc);
+                            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                            approval_open = false;
+                            user_dropped_before_enter = false;
+                            user_asked_deny = false;
+                        } else {
+                            user_dropped_before_enter = true;
+                            user_asked_deny = true;
+                        }
+                    },
+                    3 => {
+                        // Explicit trusted Down arrow (`\x1b[B`): MUST NEVER approve, and clears guard when not absorbed.
+                        const had_hint = app.terminal_input_runtime.orphanDiscardHintActive();
+                        const was_orphan = had_hint or
+                            monitor.candidate_len >= 3 or
+                            monitor.abandoned_control_string != null or
+                            monitor.abandoned_private_csi or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active;
+                        try feedThroughThemeMonitorAt(&app, "\x1b[B", now_ms);
+                        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                        const still_orphan = app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active;
+                        if (!app.terminal_input_runtime.orphanDiscardHintActive()) {
+                            user_dropped_before_enter = false;
+                            user_asked_deny = false;
+                        }
+                        if ((was_orphan and !still_orphan) or (had_hint and !app.terminal_input_runtime.orphanDiscardHintActive())) {
+                            pending_pos = pending_reply.len;
+                        }
+                    },
+                    4 => {
+                        // Explicit trusted Up arrow (`\x1b[A`): MUST NEVER approve.
+                        const had_hint = app.terminal_input_runtime.orphanDiscardHintActive();
+                        const was_orphan = had_hint or
+                            monitor.candidate_len >= 3 or
+                            monitor.abandoned_control_string != null or
+                            monitor.abandoned_private_csi or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active;
+                        try feedThroughThemeMonitorAt(&app, "\x1b[A", now_ms);
+                        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                        const still_orphan = app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active;
+                        if (!app.terminal_input_runtime.orphanDiscardHintActive()) {
+                            user_dropped_before_enter = false;
+                            user_asked_deny = false;
+                        }
+                        if ((was_orphan and !still_orphan) or (had_hint and !app.terminal_input_runtime.orphanDiscardHintActive())) {
+                            pending_pos = pending_reply.len;
+                        }
+                    },
+                    else => {
+                        // Rule (c): Explicit Esc MUST NEVER produce .once or .always.
+                        const had_hint = app.terminal_input_runtime.orphanDiscardHintActive();
+                        const was_orphan = had_hint or
+                            monitor.candidate_len >= 3 or
+                            monitor.abandoned_control_string != null or
+                            monitor.abandoned_private_csi or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active;
+                        try feedThroughThemeMonitorAt(&app, "\x1b", now_ms);
+                        monitor.poll(now_ms + 80);
+                        while (monitor.takeDeferredByte()) |db| {
+                            const from_hold = monitor.deferredInputFromReplyHold();
+                            _ = monitor.consumeDeferredInputDispatch();
+                            const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                            if (from_hold) app.terminal_input_runtime.reply_hold_replay_active = true;
+                            defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                            try Runtime(RoutingFakeApp).handleByte(&app, db, RoutingFakeApp.input_byte_limit, 100);
+                        }
+                        try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 0);
+                        const still_orphan = app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active or
+                            app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.active;
+                        if ((was_orphan and !still_orphan) or (had_hint and !app.terminal_input_runtime.orphanDiscardHintActive())) {
+                            pending_pos = pending_reply.len;
+                        }
+                        if (app.agent().worker.submitted_permission) |dec| {
+                            try std.testing.expectEqual(ToolPermissionDecision.deny, dec);
+                            app.agent().approval_prompt.clear(alloc);
+                            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+                            approval_open = false;
+                            user_dropped_before_enter = false;
+                            user_asked_deny = false;
+                            if (was_orphan) pending_pos = pending_reply.len;
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+test "expected single-read DECXCPR on approval allows first key while unsolicited or split latches guard" {
+    const alloc = std.testing.allocator;
+
+    // 1. Expected single-read DECXCPR pair leaves no guard and allows immediate Once '1'.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.decision_cpr_fence_committed = true;
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R", 50);
+        try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+        try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
+        try feedThroughThemeMonitorAt(&app, "1", 60);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
+    }
+
+    // 2. Unsolicited DECXCPR pair while idle latches guard and Enter never approves.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;1R\x1b[?3;2R\r", 50);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 3. Split expected DECXCPR across a read gap on a focused approval still latches guard before Enter.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try app.terminal_input_runtime.terminal_cursor_probe.begin(.private, 200);
+
+        try feedThroughThemeMonitorAt(&app, "\x1b[?3;", 50);
+        try feedThroughThemeMonitorAt(&app, "1R\x1b[?3;2R\r", 70);
+        try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
     }
 }

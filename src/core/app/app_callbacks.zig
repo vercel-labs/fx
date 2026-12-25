@@ -6,8 +6,6 @@ const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const composer_menu = @import("composer_menu.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const config_runtime = @import("../config/config_runtime.zig");
-const configured_provider = @import("../config/configured_provider.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
@@ -43,6 +41,7 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
+const subagent_execution = @import("../subagent/execution.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const types = @import("../shared/types.zig");
@@ -548,6 +547,8 @@ pub fn Bindings(comptime App: type) type {
                 .propagate_grant = agentPropagateGrant,
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
+                .note_held_language_chunk = agentNoteHeldLanguageChunk,
+                .clear_held_language_text = agentClearHeldLanguageText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .early_tool_request_notices = true,
                 .pending_tool_headers = true,
@@ -571,6 +572,10 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .same_fx_login_account = if (comptime @hasField(App, "auth"))
                     sameFxLoginAccount
+                else
+                    null,
+                .prove_changed_fx_login = if (comptime @hasField(App, "auth"))
+                    proveChangedFxLogin
                 else
                     null,
                 .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
@@ -694,6 +699,18 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
+            return try finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed);
+        }
+
+        fn finishWorkerCredentialRefresh(
+            app: *App,
+            agent: *AppAgent,
+            alloc: std.mem.Allocator,
+            source: credentials.Source,
+            expected_account_id: ?[]const u8,
+            refreshed: *credentials.Credential,
+            owns_refreshed: *bool,
+        ) !agent_runtime.RefreshedGatewayCredential {
             // A worker renews the fx login of this process's own key, which
             // no selection decides (`LoginPerTeam.tla` `NoSilentMove`). Any
             // other refreshed login must be the request's own source and
@@ -703,9 +720,9 @@ pub fn Bindings(comptime App: type) type {
             const own_key = if (refreshed.source == .fx_login) try oauth_session.processKey(alloc) else null;
             defer if (own_key) |key| alloc.free(key);
             const decision: auth_transition.WorkerRefresh = if (own_key) |key|
-                (if (refreshed.source == source and auth_runtime.credentialServesKey(refreshed, key)) .share else .refuse)
+                (if (refreshed.source == source and auth_runtime.credentialServesKey(refreshed.*, key)) .share else .refuse)
             else
-                app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
+                app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed.*);
             if (decision == .refuse) return error.CredentialAuthorityChanged;
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
@@ -723,10 +740,10 @@ pub fn Bindings(comptime App: type) type {
             errdefer if (worker_team) |team| alloc.free(team);
             const worker_team_label = if (refreshed.team_slug) |slug| try alloc.dupe(u8, slug) else null;
             errdefer if (worker_team_label) |label| alloc.free(label);
-            const boxed = try worker_runtime.box(std.heap.c_allocator, refreshed);
+            const boxed = try worker_runtime.box(std.heap.c_allocator, refreshed.*);
             errdefer std.heap.c_allocator.destroy(boxed);
             try app_worker_runtime.Runtime(App).pushOwnedEvent(app, agent, .{ .credential_refreshed = boxed });
-            owns_refreshed = false;
+            owns_refreshed.* = false;
             return .{
                 .token = worker_token,
                 .gateway_team = worker_team,
@@ -737,6 +754,22 @@ pub fn Bindings(comptime App: type) type {
         fn sameFxLoginAccount(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             return credentials.sameFxLoginAccount(alloc, appOf(agent).auth.oauthTransport(), turn_token, new_token);
+        }
+
+        fn proveChangedFxLogin(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8) !?agent_runtime.ChangedFxLoginProof {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
+            const app = appOf(agent);
+            var proof = (try credentials.proveChangedFxLogin(std.heap.c_allocator, app.auth.oauthTransport(), turn_token)) orelse return null;
+            return switch (proof) {
+                .same => |*credential| blk: {
+                    var owns = true;
+                    defer if (owns) credential.deinit(std.heap.c_allocator);
+                    const finished = try finishWorkerCredentialRefresh(app, agent, alloc, .fx_login, null, credential, &owns);
+                    break :blk .{ .same = finished };
+                },
+                .turn_bound => .turn_bound,
+                .unproven => .unproven,
+            };
         }
 
         /// Resolves models for `agent`, under its own turn settings.
@@ -762,6 +795,7 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
+                .text_and_tail = agentPushTextAndAssistantTail,
                 .open_line_preview = .live,
             };
         }
@@ -791,6 +825,7 @@ pub fn Bindings(comptime App: type) type {
                 .write_user_prompt = workerBridgeWriteUserPrompt,
                 .write_user_prompt_with_skill_bindings = workerBridgeWriteUserPromptWithSkillBindings,
                 .append_text = workerBridgeAppendText,
+                .append_restart_notice = workerBridgeAppendRestartNotice,
                 .append_table = workerBridgeAppendTable,
                 .append_code_block = workerBridgeAppendCodeBlock,
                 .append_thematic_rule = workerBridgeAppendThematicRule,
@@ -1004,12 +1039,14 @@ pub fn Bindings(comptime App: type) type {
         pub fn onWebSearchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebSearchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            // Best-effort progress update; this void callback cannot propagate errors.
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
         pub fn onWebFetchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebFetchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            // Best-effort progress update; this void callback cannot propagate errors.
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -1655,6 +1692,20 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
         }
 
+        fn agentNoteHeldLanguageChunk(ctx: *anyopaque, expected: ?@import("../shared/language_script.zig").Script, chunk: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(@TypeOf(agent.worker), "appendHeldLanguageChunk")) {
+                agent.worker.appendHeldLanguageChunk(std.heap.c_allocator, expected, chunk);
+            }
+        }
+
+        fn agentClearHeldLanguageText(ctx: *anyopaque) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(@TypeOf(agent.worker), "clearHeldLanguageText")) {
+                agent.worker.clearHeldLanguageText();
+            }
+        }
+
         fn agentPushText(ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1709,6 +1760,18 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, update);
+            update.deinit(alloc);
+        }
+
+        fn agentPushTextAndAssistantTail(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            text: []const u8,
+            update: assistant_presentation.AssistantTailUpdate,
+        ) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushTextAndAssistantTail(app, agent, text, update);
             update.deinit(alloc);
         }
 
@@ -1859,17 +1922,15 @@ pub fn Bindings(comptime App: type) type {
             // the subagent's worker before its turn finishes, and the slot
             // thread reads it only after the main loop ends the run.
             if (comptime agents.hasAgentField(App, "child_run")) {
-                if (agent.child_run) |*run| if (run.turn) |turn| {
+                if (agent.child_run) |*run| {
                     const masked = try execution_memory.maskTextForDisplay(std.heap.c_allocator, message);
                     defer std.heap.c_allocator.free(masked);
-                    turn.setFailureDiagnostic("provider_http_error", masked);
-                };
-            }
-            var configured_repair: ?[]u8 = null;
-            defer if (configured_repair) |note| std.heap.c_allocator.free(note);
-            if (auth_failure) |failure| {
-                if (failure.source == .configured) {
-                    configured_repair = try configuredRepairNote(std.heap.c_allocator, provider_runtime.configuredDefinition(app, provider_runtime.providerOf(app, agent)));
+                    if (run.turn) |turn| {
+                        turn.setFailureDiagnostic("provider_http_error", masked);
+                    } else {
+                        const diagnostic = subagent_execution.failureDiagnosticValue("provider_http_error", masked);
+                        try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .child_failure = &diagnostic });
+                    }
                 }
             }
             const label = if (auth_failure) |failure|
@@ -1884,7 +1945,7 @@ pub fn Bindings(comptime App: type) type {
                             .google_subscription => "Reconnect Google through /login to repair this source.",
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
-                            .configured => configured_repair.?,
+                            .configured => profile_paths.displayText("Check the connection's auth in ~/.fx/settings.json."),
                         },
                     },
                 )
@@ -1992,6 +2053,17 @@ pub fn Bindings(comptime App: type) type {
         fn workerBridgeAppendText(ctx: *anyopaque, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            try app.pacer.enqueue(app.alloc, text);
+        }
+
+        fn workerBridgeAppendRestartNotice(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            app.pacer.dropTail();
+            if (comptime @hasDecl(@TypeOf(app.shell), "appendAssistantRestartNotice")) {
+                _ = try app.shell.appendAssistantRestartNotice(app.alloc, text);
+                return;
+            }
             try app.pacer.enqueue(app.alloc, text);
         }
 
@@ -2343,7 +2415,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
+                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .cancelled_held_begin, .cancelled_held_end, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
                 },
                 else => {},
             }
@@ -2589,42 +2661,6 @@ const FakeAgent = struct {
     session: FakeSession = .{},
     worker: FakeWorker = .{},
 };
-
-/// The end of a custom connection's auth-failure label: where its auth is set.
-/// Caller owns the text.
-fn configuredRepairNote(alloc: std.mem.Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
-    const where = try config_runtime.connectionAuthHome(alloc, definition);
-    defer alloc.free(where);
-    return alloc.print("Check the connection's auth in {s}.", .{where});
-}
-
-test "a custom connection's auth-failure label names its mod, or settings.json, by where the connection came from" {
-    const alloc = std.testing.allocator;
-    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
-    defer mod_parsed.deinit();
-    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
-    defer mod_registry.deinit(alloc);
-    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
-    defer settings_parsed.deinit();
-    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
-    defer settings_registry.deinit(alloc);
-
-    const from_mod = try configuredRepairNote(alloc, mod_registry.get("vault"));
-    defer alloc.free(from_mod);
-    try std.testing.expectEqualStrings("Check the connection's auth in mod demo-kit.", from_mod);
-    const from_settings = try configuredRepairNote(alloc, settings_registry.get("vault"));
-    defer alloc.free(from_settings);
-    try std.testing.expectEqualStrings("Check the connection's auth in ~/.fx/settings.json.", from_settings);
-    const unknown = try configuredRepairNote(alloc, null);
-    defer alloc.free(unknown);
-    try std.testing.expectEqualStrings("Check the connection's auth in ~/.fx/settings.json or its mod.", unknown);
-
-    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
-    defer profile_paths.resetFxHomeForTest();
-    const moved = try configuredRepairNote(alloc, null);
-    defer alloc.free(moved);
-    try std.testing.expectEqualStrings("Check the connection's auth in $FX_HOME/settings.json or its mod.", moved);
-}
 
 const FakeApp = struct {
     alloc: std.mem.Allocator,

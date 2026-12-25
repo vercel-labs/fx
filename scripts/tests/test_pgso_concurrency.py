@@ -195,7 +195,7 @@ class PgsoConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(groups), len(PGSO_WORKFLOWS))
 
     def test_ci_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_pgso_concurrency"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_pgso_concurrency"), "pr.yml must run this test")
 
 
 if __name__ == "__main__":

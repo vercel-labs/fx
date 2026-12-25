@@ -575,3 +575,24 @@ test "a column counts each line of a cell as it measures the cell's widest line"
     const passes = 2;
     try std.testing.expect(probe.polls >= passes * cell.len / quota);
 }
+
+test "table column measurement matches terminal widths for combining marks, Hangul jamo, and format chars" {
+    const cases = [_]struct { text: []const u8, width: usize }{
+        .{ .text = "か\u{3099}き\u{3099}く\u{3099}け\u{3099}", .width = 8 },
+        .{ .text = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}", .width = 4 },
+        .{ .text = "\u{1100}\u{d7b0}\u{d7cb}\u{a960}\u{d7b0}\u{d7cb}", .width = 4 },
+        .{ .text = "\u{ac00}\u{d7cb}\u{ac00}\u{d7fb}", .width = 4 },
+        .{ .text = "م\u{064e}ر\u{0652}ح\u{064e}ب\u{064b}ا", .width = 5 },
+        .{ .text = "a\u{0600}\u{06dd}\u{0890}\u{08e2}b", .width = 2 },
+        .{ .text = "ש\u{05b8}\u{05c1}לו\u{05b9}ם", .width = 4 },
+        .{ .text = "ผ\u{0e39}\u{0e49}หญ\u{0e34}ง", .width = 4 },
+        .{ .text = "a\u{180e}\u{fff9}\u{fffb}b", .width = 2 },
+        .{ .text = "\u{1f3fb}\u{1f3fc}", .width = 4 },
+        .{ .text = "\u{1f44d}\u{1f3fb}\u{1f44d}\u{1f3fc}", .width = 4 },
+    };
+    for (cases) |case| {
+        var col: Column = .{};
+        try col.addCell(case.text, true, null);
+        try std.testing.expectEqual(case.width, col.natural);
+    }
+}

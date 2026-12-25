@@ -358,6 +358,7 @@ const ModelMenu = struct {
         const filter_count = model_provider_filter_count;
         if (filter_count <= 1) return false;
 
+        const available = modelProviderAvailableMask(self.items.items);
         const current = @min(self.provider_index, filter_count - 1);
         const direction: i32 = if (delta < 0) -1 else 1;
         var next: i32 = @intCast(current);
@@ -365,8 +366,7 @@ const ModelMenu = struct {
             next += direction;
             if (next < 0) next = @as(i32, @intCast(filter_count)) - 1;
             if (next >= @as(i32, @intCast(filter_count))) next = 0;
-            const filter: ModelProviderFilter = @fromBackingInt(@intCast(next));
-            if (!modelProviderFilterAvailable(self.items.items, filter)) continue;
+            if (!available[@intCast(next)]) continue;
             if (next == current) return false;
             self.provider_index = @intCast(next);
             self.selected_index = 0;
@@ -399,6 +399,12 @@ pub fn modelMenuFilteredItemCount(
     query: []const u8,
     shows_display_names: bool,
 ) usize {
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return items.len;
+        var total: usize = 0;
+        for (items) |item| total += @intFromBool(providerMatchesFilter(item.provider, provider_filter));
+        return total;
+    }
     return modelMenuRanking(items, provider_filter, query, shows_display_names).count();
 }
 
@@ -411,8 +417,106 @@ pub fn modelMenuItemAt(
     shows_display_names: bool,
     display_index: usize,
 ) ?*const ModelMenuItem {
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return if (display_index < items.len) &items[display_index] else null;
+        var remaining = display_index;
+        for (items) |*item| {
+            if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+            if (remaining == 0) return item;
+            remaining -= 1;
+        }
+        return null;
+    }
     const position = modelMenuRanking(items, provider_filter, query, shows_display_names).at(display_index) orelse return null;
     return &items[position];
+}
+
+/// Result of one pass over a model list: the total match count, the first
+/// `len` ranked base positions (ranks `0..len`), and the bucket histogram
+/// needed to collect a scrolled window without recomputing counts.
+fn ModelMenuScan(comptime max_top: usize) type {
+    return struct {
+        total: usize = 0,
+        positions: [max_top]usize = undefined,
+        len: usize = 0,
+        ranking_counts: ?[fuzzy_match.rank_bucket_count]usize = null,
+    };
+}
+
+/// Counts every matching model and captures up to `max_top` leading ranked
+/// base indices in a single pass (or O(1) when the query is empty on `.all`).
+pub fn modelMenuScanTop(
+    comptime max_top: usize,
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+    shows_display_names: bool,
+) ModelMenuScan(max_top) {
+    var result: ModelMenuScan(max_top) = .{};
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) {
+            result.total = items.len;
+            result.len = @min(items.len, max_top);
+            for (0..result.len) |i| result.positions[i] = i;
+            return result;
+        }
+        for (items, 0..) |item, i| {
+            if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+            if (result.len < max_top) {
+                result.positions[result.len] = i;
+                result.len += 1;
+            }
+            result.total += 1;
+        }
+        return result;
+    }
+    const scan = modelMenuRanking(items, provider_filter, query, shows_display_names).scanTop(max_top);
+    result.total = scan.total;
+    result.len = scan.len;
+    @memcpy(result.positions[0..scan.len], scan.positions[0..scan.len]);
+    result.ranking_counts = scan.counts;
+    return result;
+}
+
+/// Writes up to `out.len` ranked base indices starting at `start`, reusing
+/// `scan.positions` when the window lies inside the captured top slice and
+/// otherwise scanning at most once.
+pub fn modelMenuCollectWindow(
+    comptime max_top: usize,
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+    shows_display_names: bool,
+    scan: *const ModelMenuScan(max_top),
+    start: usize,
+    out: []usize,
+) usize {
+    if (out.len == 0 or start >= scan.total) return 0;
+    const want = @min(out.len, scan.total - start);
+    if (start + want <= scan.len) {
+        @memcpy(out[0..want], scan.positions[start .. start + want]);
+        return want;
+    }
+    if (scan.ranking_counts) |*counts| {
+        return modelMenuRanking(items, provider_filter, query, shows_display_names).collectRange(counts, start, out[0..want]);
+    }
+    if (provider_filter == .all) {
+        for (0..want) |offset| out[offset] = start + offset;
+        return want;
+    }
+    var skipped: usize = 0;
+    var written: usize = 0;
+    for (items, 0..) |item, i| {
+        if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+        if (skipped < start) {
+            skipped += 1;
+            continue;
+        }
+        out[written] = i;
+        written += 1;
+        if (written == want) break;
+    }
+    return written;
 }
 
 /// The inverse of `modelMenuItemAt` for the first item with `id`.
@@ -426,6 +530,13 @@ fn modelMenuDisplayIndex(
     const position = for (items, 0..) |item, position| {
         if (std.mem.eql(u8, item.id, id)) break position;
     } else return null;
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return position;
+        if (!providerMatchesFilter(items[position].provider, provider_filter)) return null;
+        var rank: usize = 0;
+        for (items[0..position]) |item| rank += @intFromBool(providerMatchesFilter(item.provider, provider_filter));
+        return rank;
+    }
     return modelMenuRanking(items, provider_filter, query, shows_display_names).rankOf(position);
 }
 
@@ -506,14 +617,27 @@ fn providerFilter(provider: []const u8) ModelProviderFilter {
         .others;
 }
 
-pub fn modelProviderFilterAvailable(items: []const ModelMenuItem, filter: ModelProviderFilter) bool {
-    if (filter == .all) return true;
+/// Which provider tabs are available for `items`, computed in one pass with
+/// early exit once every specific provider bucket is seen.
+pub fn modelProviderAvailableMask(items: []const ModelMenuItem) [model_provider_filter_count]bool {
     var seen: [model_provider_filter_count]bool = @splat(false);
-    for (items) |item| seen[@backingInt(providerFilter(item.provider))] = true;
-
     var specific_count: usize = 0;
-    for (seen[1..]) |available| specific_count += @intFromBool(available);
-    return specific_count > 1 and seen[@backingInt(filter)];
+    for (items) |item| {
+        const idx = @backingInt(providerFilter(item.provider));
+        if (!seen[idx]) {
+            seen[idx] = true;
+            specific_count += 1;
+            if (specific_count == model_provider_filter_count - 1) break;
+        }
+    }
+    if (specific_count <= 1) seen = @splat(false);
+    seen[@backingInt(ModelProviderFilter.all)] = true;
+    return seen;
+}
+
+fn modelProviderFilterAvailable(items: []const ModelMenuItem, filter: ModelProviderFilter) bool {
+    if (filter == .all) return true;
+    return modelProviderAvailableMask(items)[@backingInt(filter)];
 }
 
 fn providerMatchesFilter(provider: []const u8, filter: ModelProviderFilter) bool {
@@ -1290,12 +1414,25 @@ pub const Runtime = struct {
         self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (self.state != .ready) return 0;
+        if (self.state != .ready or out.len == 0) return 0;
+
+        if (fuzzy_match.isEmptyQuery(query)) {
+            const count = @min(out.len, self.catalog.items.len);
+            for (0..count) |i| out[i] = self.catalog.items[i].id;
+            return count;
+        }
 
         const ranking: fuzzy_match.Ranking(CatalogIdMatches) = .{
             .context = .{ .entries = self.catalog.items, .query = query },
             .len = self.catalog.items.len,
         };
+        const single_pass_limit = 32;
+        if (out.len <= single_pass_limit) {
+            const scan = ranking.scanTop(single_pass_limit);
+            const count = @min(out.len, scan.len);
+            for (0..count) |i| out[i] = self.catalog.items[scan.positions[i]].id;
+            return count;
+        }
         var matches = ranking.iterator();
         var count: usize = 0;
         while (count < out.len) : (count += 1) {
@@ -1518,6 +1655,7 @@ pub const Runtime = struct {
         const fetch = self.fetch orelse return;
         self.fetch = null;
         fetch.cancel.store(true, .seq_cst);
+        if (comptime @import("builtin").is_test) FetchWake.note();
         fetch.next = self.retired_fetches;
         self.retired_fetches = fetch;
     }
@@ -1532,7 +1670,6 @@ pub const Runtime = struct {
             self.fetch = null;
             fetch.next = ended;
             ended = fetch;
-            self.completion_pending = true;
         };
         var link = &self.retired_fetches;
         while (link.*) |fetch| {
@@ -1737,11 +1874,20 @@ const TestEnv = struct {
 };
 
 fn waitForFetchToSettle(runtime: *Runtime) !void {
-    var remaining_ms: u64 = 5000;
-    while (fetchInFlight(runtime) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (true) {
+        const seen = FetchesEnded.count.load(.seq_cst);
+        if (!fetchInFlight(runtime)) return;
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestFetchNeverEnded;
+        io_mod.getIo().futexWaitTimeout(u32, &FetchesEnded.count.raw, seen, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left_ms),
+        } }) catch |err| switch (err) {
+            // The loop rechecks `fetchInFlight` and the deadline either way.
+            error.Canceled => {},
+        };
     }
-    try std.testing.expect(!fetchInFlight(runtime));
 }
 
 /// Waits for the running fetch, then crosses the publication boundary the UI
@@ -1825,17 +1971,23 @@ const AuthChangeCatalog = struct {
 };
 
 const StaleCatalog = struct {
-    started: std.atomic.Value(bool) = .init(false),
+    started: std.Io.Event = .unset,
     observed_cancel: std.atomic.Value(bool) = .init(false),
 
     fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
         const self: *StaleCatalog = @ptrCast(@alignCast(raw.?));
         const cancel_flag = input.cancel_flag orelse return .{ .failure = .{ .category = .runtime } };
-        self.started.store(true, .seq_cst);
+        self.started.set(io_mod.getIo());
         // Bounded, so a load that is never cancelled fails its test instead
         // of hanging it.
         const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
-        while (!cancel_flag.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) io_mod.sleep(std.time.ns_per_ms);
+        while (!cancel_flag.load(.seq_cst)) {
+            const seen = FetchWake.count.load(.seq_cst);
+            if (cancel_flag.load(.seq_cst)) break;
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            FetchWake.waitAfter(seen, left_ms);
+        }
         self.observed_cancel.store(cancel_flag.load(.seq_cst), .seq_cst);
         return .{ .catalog = try testCatalog(alloc, "public/stale") };
     }
@@ -2278,14 +2430,24 @@ const GatedCatalog = struct {
     calls: std.atomic.Value(usize) = .init(0),
     open: std.atomic.Value(bool) = .init(true),
 
+    fn setOpen(self: *GatedCatalog, value: bool) void {
+        self.open.store(value, .seq_cst);
+        if (value) FetchWake.note();
+    }
+
     fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
         const self: *GatedCatalog = @ptrCast(@alignCast(raw.?));
         _ = self.calls.fetchAdd(1, .seq_cst);
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
         while (!self.open.load(.seq_cst)) {
+            const seen = FetchWake.count.load(.seq_cst);
+            if (self.open.load(.seq_cst)) break;
             if (input.cancel_flag) |flag| {
                 if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
             }
-            io_mod.sleep(std.time.ns_per_ms);
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return .{ .failure = .{ .category = .runtime } };
+            FetchWake.waitAfter(seen, left_ms);
         }
         if (self.fail) return .{ .failure = .{
             .category = .gateway_unavailable,
@@ -2297,6 +2459,27 @@ const GatedCatalog = struct {
 
     fn provider(self: *GatedCatalog) model_catalog.Provider {
         return .{ .context = self, .fetch_fn = fetch, .refresh_interval_ms = self.refresh_interval_ms };
+    }
+};
+
+/// Tests only: wakes held test fetches when `retireFetch` cancels a fetch or a
+/// `GatedCatalog` opens.
+const FetchWake = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn note() void {
+        _ = count.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+    }
+
+    fn waitAfter(seen: u32, left_ms: i64) void {
+        io_mod.getIo().futexWaitTimeout(u32, &count.raw, seen, .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(left_ms),
+        } }) catch |err| switch (err) {
+            // The caller rechecks its predicate and deadline either way.
+            error.Canceled => {},
+        };
     }
 };
 
@@ -2435,7 +2618,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     try waitForWarmup(&runtime);
 
     source.model_id = "second";
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= 60_000;
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
@@ -2451,7 +2634,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     // Another trigger joins the running fetch instead of starting one.
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
     runtime.startWarmup(source.provider(), public, .picker_open);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
 
@@ -2519,7 +2702,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try std.testing.expect(runtime.isFailed());
 
     source.fail = false;
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
@@ -2540,7 +2723,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
@@ -2553,7 +2736,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
 
@@ -2573,7 +2756,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isLoading());
 
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
@@ -2588,12 +2771,12 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     var source = GatedCatalog{ .fail = true };
 
     // The first load is loading while it runs, then fails with no retry in flight.
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
@@ -2602,14 +2785,14 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // A retry from failed keeps the failed state, so requests keep their bounded
     // wait, and the picker shows loading while it runs. The retry fails again.
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(runtime.isFailed());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
@@ -2619,11 +2802,11 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // The next retry succeeds: the catalog lands and the picker stops loading.
     source.fail = false;
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(runtime.isLoading());
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
@@ -2634,14 +2817,14 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     // A background refresh of the ready catalog is not loading: the loaded models
     // stay on screen until the refresh lands.
     source.model_id = "second";
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
     runtime.startWarmup(source.provider(), public, .picker_open);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
@@ -2700,14 +2883,14 @@ test "model cache reloads a public catalog whose public reason changes while a r
     runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .activity);
     try waitForWarmup(&runtime);
 
-    source.open.store(false, .seq_cst);
+    source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
     runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .picker_open);
     try std.testing.expect(fetchInFlight(&runtime));
 
     // The refresh started under the old reason must not land over the new one.
     runtime.startWarmup(source.provider(), credentials.catalogAccessAfterRefreshFailure(.fx_login), .activity);
-    source.open.store(true, .seq_cst);
+    source.setOpen(true);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 3), source.calls.load(.seq_cst));
     try std.testing.expectEqual(
@@ -3042,11 +3225,7 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     var stale = StaleCatalog{};
     runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
 
-    var remaining_ms: u64 = 5000;
-    while (!stale.started.load(.seq_cst) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(stale.started.load(.seq_cst));
+    try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
@@ -3153,11 +3332,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
 
     var stale = StaleCatalog{};
     runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
-    var remaining_ms: u64 = 5000;
-    while (!stale.started.load(.seq_cst) and remaining_ms > 0) : (remaining_ms -= 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(stale.started.load(.seq_cst));
+    try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
@@ -3595,8 +3770,6 @@ test "model menu snapshot construction cleans every allocation failure" {
 test "model cache completion hydrates an open menu and reports once" {
     var fixture = try test_gateway_client.TestModelCatalogFixture.initPrivate();
     defer fixture.deinit();
-    try fixture.start();
-    try std.testing.expect(fixture.waitForAcceptStart(5000));
 
     const models_url = try std.testing.allocator.print(
         "http://127.0.0.1:{d}/v1/models",
@@ -3612,13 +3785,13 @@ test "model cache completion hydrates an open menu and reports once" {
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
-    var changed = false;
-    var remaining_ms: u64 = 5000;
-    while (!changed and remaining_ms > 0) : (remaining_ms -= 1) {
-        changed = try runtime.pollLoadTransition("");
-        if (!changed) io_mod.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(changed);
+    // Start accepting only after the menu is open in `.loading`, so the
+    // loopback fetch cannot finish before `openMenu()` runs on a loaded host.
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.menu.catalog_state.access_level.?);
     try std.testing.expect(runtime.menu.catalog_state.public_only_reason == null);
@@ -3631,6 +3804,65 @@ test "model cache completion hydrates an open menu and reports once" {
     try std.testing.expect(!runtime.menu.active);
     try std.testing.expectEqual(ModelCacheState.idle, runtime.state);
     if (fixture.failure()) |err| return err;
+}
+
+test "reaping a finished fetch after pollLoadTransition already consumed completion reports once" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    const Gate = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        published: bool = false,
+        allow_done: bool = false,
+
+        fn run(rt: *Runtime, fetch: *Fetch, gate: *@This()) void {
+            const zio = io_mod.getIo();
+            defer fetch.done.store(true, .release);
+            const catalog = testCatalogIds(rt.alloc, &.{"openai/model-a"}) catch unreachable;
+            _ = rt.completeFetch(fetch.generation, .{ .loaded = .{
+                .catalog = catalog,
+                .provenance = .{ .access = model_catalog.AccessMetadata.init(.{ .public_only = .no_credential }) },
+            } });
+            gate.mutex.lockUncancelable(zio);
+            gate.published = true;
+            gate.cond.broadcast(zio);
+            while (!gate.allow_done) gate.cond.waitUncancelable(zio, &gate.mutex);
+            gate.mutex.unlock(zio);
+        }
+    };
+
+    var gate: Gate = .{};
+    const fetch = try alloc.create(Fetch);
+    fetch.* = .{ .generation = 1, .first_load = true };
+    runtime.state = .loading;
+    runtime.fetch_in_flight = true;
+    runtime.fetch_generation = 1;
+    runtime.fetch = fetch;
+    try runtime.openMenu();
+    try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
+
+    fetch.future = try io.concurrent(Gate.run, .{ &runtime, fetch, &gate });
+    gate.mutex.lockUncancelable(io);
+    while (!gate.published) gate.cond.waitUncancelable(io, &gate.mutex);
+    gate.mutex.unlock(io);
+
+    // First poll consumes the completion while the fetch task has not yet stored `fetch.done = true`.
+    try std.testing.expect(try runtime.pollLoadTransition(""));
+    try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
+
+    // Once the fetch task finishes and sets `fetch.done = true`, reaping it must not re-report completion.
+    gate.mutex.lockUncancelable(io);
+    gate.allow_done = true;
+    gate.cond.broadcast(io);
+    gate.mutex.unlock(io);
+    // Yielding is only a scheduling hint while waiting for `defer fetch.done.store(true, .release)`;
+    // if the OS cannot yield (`SystemCannotYield`), fall back to a CPU spin hint.
+    while (!fetch.done.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
+    try std.testing.expect(!(try runtime.pollLoadTransition("")));
+    try std.testing.expect(runtime.fetch == null);
 }
 
 test "provider changes discard public catalog fallback without changing ordinary reset" {
@@ -3993,5 +4225,61 @@ test "model cache defers helper-backed warmup until first frame and runs non-hel
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 1), source.calls);
         try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+    }
+}
+
+test "modelMenuScanTop and modelMenuCollectWindow match modelMenuRanking across filters and queries" {
+    const alloc = std.testing.allocator;
+    const providers = [_][]const u8{ "anthropic", "openai", "xai", "zai", "other" };
+    const words = [_][]const u8{ "alpha", "bravo", "delta", "echo" };
+    var items: std.ArrayList(ModelMenuItem) = .empty;
+    defer {
+        for (items.items) |item| item.deinit(alloc);
+        items.deinit(alloc);
+    }
+    for (0..90) |i| {
+        const provider = providers[i % providers.len];
+        try items.append(alloc, .{
+            .id = try alloc.print("{s}/model-{d:0>3}-{s}", .{ provider, i, words[i % words.len] }),
+            .name = try alloc.print("Name {d:0>3} {s}", .{ i, words[i % words.len] }),
+            .provider = provider,
+            .capabilities = .{},
+        });
+    }
+
+    const mask = modelProviderAvailableMask(items.items);
+    for (0..model_provider_filter_count) |idx| {
+        const filter: ModelProviderFilter = @fromBackingInt(@intCast(idx));
+        try std.testing.expectEqual(modelProviderFilterAvailable(items.items, filter), mask[idx]);
+    }
+
+    for ([_]ModelProviderFilter{ .all, .anthropic, .openai, .others }) |filter| {
+        for ([_][]const u8{ "", "   \t ", "model", "042", "delta", "Name 01", "none" }) |query| {
+            for ([_]bool{ false, true }) |shows_names| {
+                const ranking = modelMenuRanking(items.items, filter, query, shows_names);
+                const expected_count = ranking.count();
+                try std.testing.expectEqual(expected_count, modelMenuFilteredItemCount(items.items, filter, query, shows_names));
+
+                const scan = modelMenuScanTop(12, items.items, filter, query, shows_names);
+                try std.testing.expectEqual(expected_count, scan.total);
+                try std.testing.expectEqual(@min(expected_count, 12), scan.len);
+
+                var out: [12]usize = undefined;
+                var start: usize = 0;
+                while (start <= expected_count + 1) : (start += 5) {
+                    const got = modelMenuCollectWindow(12, items.items, filter, query, shows_names, &scan, start, &out);
+                    try std.testing.expectEqual(@min(out.len, expected_count -| start), got);
+                    for (out[0..got], 0..) |pos, offset| {
+                        const expected_pos = ranking.at(start + offset).?;
+                        try std.testing.expectEqual(expected_pos, pos);
+                        try std.testing.expectEqual(&items.items[expected_pos], modelMenuItemAt(items.items, filter, query, shows_names, start + offset).?);
+                    }
+                }
+                if (expected_count > 0) {
+                    const first = modelMenuItemAt(items.items, filter, query, shows_names, 0).?;
+                    try std.testing.expectEqual(@as(?usize, 0), modelMenuDisplayIndex(items.items, filter, query, shows_names, first.id));
+                }
+            }
+        }
     }
 }

@@ -100,13 +100,16 @@ pub const Outcome = union(enum) {
     /// No usable text. `detail` names the cause in `key=value` form, safe to
     /// trace; allocated with the caller's allocator. `unauthorized` when the
     /// provider rejected the credential with 401, `context_overflow` when it
-    /// refused the request as longer than the model's context window.
+    /// refused the request as longer than the model's context window,
+    /// `offline` when the network path was down and nothing was sent, as the
+    /// transport classes it (`NetworkFailureCause.connectivity_lost`).
     failed: struct {
         reason: Reason,
         detail: []u8,
         unauthorized: bool = false,
         renews_credential_on_replay: bool = false,
         context_overflow: bool = false,
+        offline: bool = false,
     },
 };
 
@@ -193,11 +196,15 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             err == error.Cancelled,
             err,
         ));
-        return switch (err) {
-            error.Cancelled => error.Cancelled,
-            error.OutOfMemory => error.OutOfMemory,
-            else => failed(alloc, .transport, "err={s}", .{@errorName(err)}),
-        };
+        switch (err) {
+            error.Cancelled => return error.Cancelled,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var outcome = try failed(alloc, .transport, "err={s}", .{@errorName(err)});
+                if (attempt_evidence.network_failure) |evidence| outcome.failed.offline = evidence.cause == .connectivity_lost;
+                return outcome;
+            },
+        }
     };
     defer streamed.deinit(alloc);
     if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
@@ -503,7 +510,11 @@ pub const CompactorCaller = struct {
             // A Token Pass conversation of a team with Token Pass retries its
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
-            .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
+            // The route's own policy is the one answer: only a route whose
+            // provider writes compaction blocks has one
+            // (`agent_stream_provider.Provider.providerCompaction`).
+            .provider_compaction = self.stream_provider.providerCompaction(self.model),
+            .keeps_turns_after_block = self.stream_provider.keepsTurnsAfterBlock(self.model),
         };
     }
 
@@ -522,7 +533,7 @@ pub const CompactorCaller = struct {
     fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
-        const kind = (if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null) orelse
+        const kind = self.stream_provider.providerCompaction(self.model) orelse
             return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
         var conversation = sent;
         if (call.older) |older| {
@@ -695,7 +706,12 @@ pub const CompactorCaller = struct {
         }
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
         compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
-        return .{ .reply = .{ .block = .{ .provider = try alloc.dupe(u8, self.provider.label()), .text = try alloc.dupe(u8, text), .parts_json = try alloc.dupe(u8, parts) } } };
+        const provider = try alloc.dupe(u8, self.provider.label());
+        errdefer alloc.free(provider);
+        const owned_text = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned_text);
+        const parts_json = try alloc.dupe(u8, parts);
+        return .{ .reply = .{ .block = .{ .provider = provider, .text = owned_text, .parts_json = parts_json } } };
     }
 
     fn capabilities(context: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -825,6 +841,7 @@ pub const CompactorCaller = struct {
                     .truncated => .truncated,
                 },
                 .detail = failure.detail,
+                .offline = failure.offline,
             } },
         };
     }

@@ -15,7 +15,6 @@ from scripts.zig_imports import show_error
 # Use feature-specific text, not shared names like 'hooks' or saved record types.
 MARKERS = (
     b"experimental.",
-    b"Install and manage fx mods",
     b"inline_tool_images",
     b"child_cooperation",
     b'"type":"command_status"',
@@ -44,7 +43,7 @@ def check_commands(binary: Path, home: Path) -> None:
     profile = home / ".fx"
     profile.mkdir(mode=0o700)
     settings = profile / "settings.json"
-    saved = {"experimental": {"mods": True, "monitor": True, "hooks": True}, "update_channel": "dev"}
+    saved = {"experimental": {"monitor": True, "hooks": True}, "update_channel": "dev"}
     settings.write_text(json.dumps(saved))
     env = dict(
         HOME=str(home), FX_HOME=str(profile), FX_AUTO_UPGRADE="0", FX_SOUND="0",
@@ -66,9 +65,9 @@ def check_commands(binary: Path, home: Path) -> None:
         raise ValueError("stable advertises the monitor tool")
     for args in [("help",), ("completion", "bash"), ("config", "list")]:
         text = run(*args)
-        if any(word in text for word in ("experimental.", "Install and manage fx mods", "hook <command>")):
+        if any(word in text for word in ("experimental.", "hook <command>")):
             raise ValueError(f"fx {' '.join(args)} exposes experiments")
-    for name in ("hooks", "intercom", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
+    for name in ("hooks", "intercom", "monitor", "sandbox_execution", "workspace_capture", "inline_tool_images",
                  "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering", "respond_style_short"):
         run("config", "set", f"experimental.{name}", "true", status=2)
     run("config", "set", "fast_mode", "true")

@@ -3319,7 +3319,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         let printed = "";
         await withHost(answerByLetter, { instances: 3, remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
           await session.sendText("HOST_A only");
-          await session.waitForText("HOST_ANSWER_A", 30_000);
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           // Only fx 1 saved a session, so there is no group to record.

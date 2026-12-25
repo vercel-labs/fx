@@ -422,12 +422,9 @@ test "two names of a file fx may run but not read are one file" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "fx", .data = "" });
     try tmp.dir.hardLink("fx", tmp.dir, "fx (deleted)", io, .{});
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try tmp.dir.setFilePermissions(io, "fx", .fromMode(0o111), .{});
-    // A process that may read any file, such as root, cannot show this.
-    if (tmp.dir.openFile(io, "fx", .{})) |file| {
-        file.close(io);
-        return error.SkipZigTest;
-    } else |_| {}
     const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir_path);
     const left = try std.Io.Dir.path.join(alloc, &.{ dir_path, "fx" });

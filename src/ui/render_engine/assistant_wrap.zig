@@ -114,7 +114,7 @@ const WordBreaks = struct {
 
 /// How many bytes `onlyEscapes` has looked at in tests, at the start of each
 /// escape and at the byte that ends its check, so a test can pin how much
-/// work a wrap does without reading a clock (`RULES.md` V6).
+/// work a wrap does without reading a clock (`RULES.md` R7.3).
 threadlocal var test_escape_checks: usize = 0;
 
 /// Whether `bytes` holds only whole escapes, which draw nothing.
@@ -132,7 +132,19 @@ fn onlyEscapes(bytes: []const u8) bool {
 
 /// Whether text can still come on the last line. While a reply streams, the
 /// end of the bytes is not the end of the line.
-pub const LastLine = enum { closed, open };
+pub const LastLine = enum {
+    /// Finished paragraph: applies orphan avoidance across the entire text.
+    closed,
+    /// Append-only open last line (`fx ask`): disables orphan avoidance on the
+    /// unfinished last line and holds back the last two words whose row
+    /// position could still change when the line closes.
+    open,
+    /// Interactive streaming tail (`fx` TUI): draws every arrived word
+    /// immediately without hold-back while disabling orphan avoidance on the
+    /// unfinished last line so an already-placed word never bounces down to
+    /// the next row and back up as tiny chunks stream.
+    live,
+};
 
 /// A word on an open last line. `break_before` is the latest space run before
 /// it on its row: only a word with another word before it on its row can move
@@ -214,9 +226,16 @@ const RowStarts = struct {
     }
 };
 
+/// Tests turn this off to verify that the bulk printable-ASCII prose wrap fast
+/// path produces byte-for-byte identical output to the per-unit path.
+threadlocal var test_ascii_bulk_wrap: bool = true;
+
 /// How many steps the wrap's loop has taken in tests, so a test can pin how
-/// much work a wrap does without reading a clock (`RULES.md` V6).
-threadlocal var test_wrap_steps: usize = 0;
+/// much work a wrap does without reading a clock (`RULES.md` R7.3).
+pub threadlocal var test_wrap_steps: usize = 0;
+/// How many output bytes the clean-checkpoint non-newline check has scanned in
+/// tests, so a test can verify each emitted byte is examined at most once.
+pub threadlocal var test_checkpoint_scan_bytes: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
 /// How many tab spans `RowTabs.add` has started in tests.
@@ -254,8 +273,13 @@ fn wrapAssistantTextWithBaseGutter(
     last_line: LastLine,
     row_limit: ?usize,
 ) ![]u8 {
-    return wrapAssistantTextFromRow(alloc, text, requested_cols, base_gutter, too_wide, literal, checkpoint, finalized_prefix_bytes, source_map, last_line, row_limit, false);
+    return wrapAssistantTextFromRow(alloc, text, requested_cols, base_gutter, too_wide, literal, checkpoint, finalized_prefix_bytes, source_map, last_line, row_limit, false, null, false);
 }
+
+const WrapCheckpoint = struct {
+    source_end: usize = 0,
+    output_end: usize = 0,
+};
 
 /// `wrapAssistantTextWithBaseGutter`, where `first_row_has_word` says that
 /// the first row goes on from a row of the same line with a word on it, as
@@ -274,15 +298,17 @@ fn wrapAssistantTextFromRow(
     last_line: LastLine,
     row_limit: ?usize,
     first_row_has_word: bool,
+    clean_checkpoint: ?*WrapCheckpoint,
+    had_non_newline_before: bool,
 ) ![]u8 {
     const cols = @min(requested_cols, max_wrap_cols);
     const literal_command = literal != .prose;
     // Held words are cut from the output, which a source map does not follow.
-    std.debug.assert(last_line == .closed or source_map == null);
+    std.debug.assert(last_line != .open or source_map == null);
     // Held words can reach back into rows before the last, so they are not
     // final until the line ends.
-    std.debug.assert(last_line == .closed or row_limit == null);
-    const open_line_start: ?usize = if (last_line == .open and !literal_command) lastLineStart(text) else null;
+    std.debug.assert(last_line != .open or row_limit == null);
+    const open_line_start: ?usize = if (last_line != .closed and !literal_command) lastLineStart(text) else null;
     var open_words: OpenLineWords = .{};
     var open_after_space = true;
     var out: std.ArrayList(u8) = .empty;
@@ -313,6 +339,9 @@ fn wrapAssistantTextFromRow(
     }
 
     if (source_map) |map| try map.rows.append(alloc, 0);
+    if (row_limit == null and text.len >= 256) {
+        try out.ensureTotalCapacity(alloc, text.len + text.len / 16 + 64);
+    }
     var row_starts: RowStarts = .{ .source_map = source_map };
     var sgr: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
@@ -328,6 +357,8 @@ fn wrapAssistantTextFromRow(
     defer row_tabs.deinit(alloc);
     var has_word_on_row = first_row_has_word;
     var row_has_content = false;
+    var has_non_newline_output = had_non_newline_before;
+    var non_newline_checked: usize = 0;
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
@@ -357,7 +388,7 @@ fn wrapAssistantTextFromRow(
         if (!row_has_content and !literal_command and at_line_marker) {
             if (infeasibleMarkerEnd(text, i, base_gutter, cols)) |marker_end| {
                 // The marker goes in one step, so its bytes count as work,
-                // past the first, which the loop's tick took (RULES H3).
+                // past the first, which the loop's tick took (R2.1).
                 try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i + 1, marker_end));
                 i = marker_end;
                 at_line_marker = false;
@@ -386,12 +417,13 @@ fn wrapAssistantTextFromRow(
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const ch = text[i];
         if (ch != 0x1b) at_line_marker = false;
-        const in_open_line = if (open_line_start) |line_start| i >= line_start else false;
+        const in_unclosed_line = if (open_line_start) |line_start| i >= line_start else false;
+        const in_held_open_line = last_line == .open and in_unclosed_line;
 
         if (ch == 0x1b) {
             // The sequence goes in one step, so its bytes count as work, past
             // the first, which the loop's tick took, and past the ones that a
-            // rest-of-line scan counted already (RULES H3).
+            // rest-of-line scan counted already (R2.1).
             const end = display_width.ansiSequenceEnd(text, i);
             if (end <= i) {
                 // Preserve an incomplete trailing escape without stalling the loop.
@@ -423,7 +455,23 @@ fn wrapAssistantTextFromRow(
             try out.append(alloc, ch);
             col = base_gutter + 1;
             i += 1;
-            if (ch == '\n') try row_starts.add(alloc, i);
+            if (ch == '\n') {
+                try row_starts.add(alloc, i);
+                if (clean_checkpoint) |cp| {
+                    if (!has_non_newline_output) {
+                        const checked = @min(non_newline_checked, out.items.len);
+                        if (out.items.len > checked) {
+                            const unchecked = out.items[checked..];
+                            if (builtin.is_test) test_checkpoint_scan_bytes += unchecked.len;
+                            has_non_newline_output = std.mem.findNone(u8, unchecked, "\n") != null;
+                            non_newline_checked = out.items.len;
+                        }
+                    }
+                    if (!sgr.isActive() and hyperlink == null and has_non_newline_output) {
+                        cp.* = .{ .source_end = i, .output_end = out.items.len };
+                    }
+                }
+            }
             if (finalized_prefix_bytes) |bytes| {
                 if (i == finalized_source_end) bytes.* = out.items.len;
             }
@@ -470,7 +518,7 @@ fn wrapAssistantTextFromRow(
             // At the row's last column each tab after this one writes
             // nothing, changes nothing, and starts no row, so the wrap steps
             // over the run at once. Its bytes still count as work
-            // (RULES H3). A source map would record each of them, so a wrap with
+            // (R2.1). A source map would record each of them, so a wrap with
             // one, which only prose has, steps one by one. Prose with none
             // steps over the run too.
             if (source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
@@ -487,7 +535,128 @@ fn wrapAssistantTextFromRow(
             continue;
         }
 
-        const unit = display_width.displayUnitAt(text, i);
+        // Fast path for a contiguous run of printable ASCII prose (including
+        // single spaces) that fits on the current row with default style, no
+        // hyperlink, and no special line-start marker. Updating `word_breaks`
+        // from the last two spaces in the copied slice preserves overflow
+        // reflow and orphan-wrap semantics identically.
+        if (ch >= 0x21 and ch <= 0x7e and
+            source_map == null and
+            row_limit == null and
+            !literal_command and
+            !in_held_open_line and
+            content_cols > 0 and
+            col <= cols and
+            i >= line_marker_end and
+            !drop_blank.holds(i) and
+            !sgr.isActive() and
+            hyperlink == null and
+            (!builtin.is_test or test_ascii_bulk_wrap))
+        {
+            const room: usize = @as(usize, cols) + 1 - col;
+            const limit = @min(text.len, i + room);
+            var end = i + 1;
+            while (end < limit) : (end += 1) {
+                const b = text[end];
+                if (b < 0x20 or b > 0x7e) break;
+                if (b == ' ' and end + 1 < limit and text[end + 1] == ' ') break;
+            }
+            if (end < text.len and text[end] >= 0x80) end -= 1;
+            while (end > i and text[end - 1] == ' ') end -= 1;
+            if (end > i) {
+                const run_len = end - i;
+                if (run_len > 1) try build_checkpoint.consume(checkpoint, run_len - 1);
+                try startRowText(alloc, &out, base_gutter, sgr, literal, hyperlink, &row_has_content, &link_due);
+                const out_start = out.items.len;
+                try out.appendSlice(alloc, text[i..end]);
+                if (std.mem.findScalarLast(u8, text[i..end], ' ')) |rel_sp1| {
+                    if (std.mem.findScalarLast(u8, text[i .. i + rel_sp1], ' ')) |rel_sp2| {
+                        const had_before_sp2 = word_breaks.last != null or
+                            std.mem.findScalar(u8, text[i .. i + rel_sp2], ' ') != null;
+                        word_breaks.previous = .{
+                            .start = out_start + rel_sp2,
+                            .end = out_start + rel_sp2 + 1,
+                            .source_end = i + rel_sp2 + 1,
+                            .sgr = .{},
+                            .hyperlink = null,
+                            .next_sgr = .{},
+                            .next_hyperlink = null,
+                            .has_preceding_word = had_before_sp2,
+                        };
+                        word_breaks.last = .{
+                            .start = out_start + rel_sp1,
+                            .end = out_start + rel_sp1 + 1,
+                            .source_end = i + rel_sp1 + 1,
+                            .sgr = .{},
+                            .hyperlink = null,
+                            .next_sgr = .{},
+                            .next_hyperlink = null,
+                            .has_preceding_word = true,
+                        };
+                    } else {
+                        const had_before_sp1 = word_breaks.last != null;
+                        if (word_breaks.last) |prev| word_breaks.previous = prev;
+                        word_breaks.last = .{
+                            .start = out_start + rel_sp1,
+                            .end = out_start + rel_sp1 + 1,
+                            .source_end = i + rel_sp1 + 1,
+                            .sgr = .{},
+                            .hyperlink = null,
+                            .next_sgr = .{},
+                            .next_hyperlink = null,
+                            .has_preceding_word = had_before_sp1,
+                        };
+                    }
+                    word_breaks.drawn_after_last = true;
+                } else if (word_breaks.last != null) {
+                    word_breaks.drawn_after_last = true;
+                }
+                col += @intCast(run_len);
+                has_word_on_row = true;
+                i = end;
+                continue;
+            }
+        }
+
+        // Fast path for a contiguous run of printable non-space ASCII bytes
+        // that fit on the current row without wrapping or reflow. Stopping
+        // before any byte followed by `>= 0x80` preserves keycap and combining
+        // boundaries, and `consume` preserves checkpoint work accounting (R2.1).
+        if (ch >= 0x21 and ch <= 0x7e and
+            source_map == null and
+            content_cols > 0 and
+            col <= cols and
+            !drop_blank.holds(i) and
+            (!builtin.is_test or test_ascii_bulk_wrap))
+        {
+            const room: usize = @as(usize, cols) + 1 - col;
+            const limit = @min(text.len, i + room);
+            var end = i + 1;
+            while (end < limit and text[end] >= 0x21 and text[end] <= 0x7e) : (end += 1) {}
+            if (end < text.len and text[end] >= 0x80) end -= 1;
+            if (end > i) {
+                const run_len = end - i;
+                if (run_len > 1) try build_checkpoint.consume(checkpoint, run_len - 1);
+                if (literal_command) zero_width_run_bytes = 0;
+                try startRowText(alloc, &out, base_gutter, sgr, literal, hyperlink, &row_has_content, &link_due);
+                try openDueLink(alloc, &out, &link_due, hyperlink);
+                try out.appendSlice(alloc, text[i..end]);
+                col += @intCast(run_len);
+                has_word_on_row = true;
+                if (in_held_open_line and open_after_space) {
+                    open_words.start(word_breaks.last);
+                    open_after_space = false;
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        const unit: display_width.DisplayUnit = if (ch >= 0x20 and ch <= 0x7e and
+            (i + 1 == text.len or text[i + 1] < 0x80))
+            .{ .byte_len = 1, .cell_width = 1 }
+        else
+            display_width.displayUnitAt(text, i);
         if (drop_blank.holds(i) and (ch == ' ' or unit.cell_width == 0)) {
             i = if (ch == ' ')
                 try droppedBlanksEnd(text, i, drop_blank, source_map == null, rest_scans, checkpoint)
@@ -548,12 +717,12 @@ fn wrapAssistantTextFromRow(
             // the row's last break draw no cell, so they go with the break
             // and start no row. An open line can still
             // go on after them.
-            const rest_end = if (literal_command or in_open_line) null else try rest_scans.find(text, i + unit.byte_len, checkpoint);
+            const rest_end = if (literal_command or in_held_open_line) null else try rest_scans.find(text, i + unit.byte_len, checkpoint);
             if (rest_end) |line_end| {
                 drop_blank = .{ .from = i, .until = line_end };
                 continue;
             }
-            const orphan_wrap: ?OrphanWrap = if (word_breaks.last == null or in_open_line)
+            const orphan_wrap: ?OrphanWrap = if (word_breaks.last == null or in_unclosed_line)
                 null
             else
                 try orphanWrapAtSpace(alloc, &out, word_breaks.last.?, row_tabs.after(row_starts.count, word_breaks.last.?.source_end), text, i + unit.byte_len, w, continuation, cols, base_gutter, literal, source_map);
@@ -602,7 +771,7 @@ fn wrapAssistantTextFromRow(
                 if (!literal_command) {
                     // The run goes in one step, so its bytes count as work.
                     // A closed line's rest-of-line scan read them already,
-                    // but an open line makes none (RULES H3).
+                    // but an open line makes none (R2.1).
                     const run_end = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
                     try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i, run_end));
                     i = run_end;
@@ -629,7 +798,7 @@ fn wrapAssistantTextFromRow(
                 has_word_on_row = false;
                 row_has_content = true;
                 try row_starts.add(alloc, i);
-                if (in_open_line) open_after_space = true;
+                if (in_held_open_line) open_after_space = true;
                 continue;
             }
         }
@@ -639,7 +808,7 @@ fn wrapAssistantTextFromRow(
                 var break_to_use = word_break;
                 if (word_breaks.previous) |previous| {
                     if (previous.has_preceding_word and
-                        !in_open_line and
+                        !in_unclosed_line and
                         isFinalWordOnLine(text, i))
                     {
                         const moved = try movedText(alloc, out.items, previous.end, row_tabs.after(row_starts.count, previous.source_end), continuation, cols, base_gutter, w);
@@ -667,7 +836,7 @@ fn wrapAssistantTextFromRow(
                     try row_starts.add(alloc, break_to_use.source_end);
                     // On an open line the reflow moves only the word being
                     // written, which now starts its row.
-                    if (in_open_line and !open_after_space) {
+                    if (in_held_open_line and !open_after_space) {
                         if (open_words.last) |*word| word.break_before = null;
                     }
                 }
@@ -725,7 +894,7 @@ fn wrapAssistantTextFromRow(
         } else if (ch != ' ') {
             has_word_on_row = true;
         }
-        if (in_open_line) {
+        if (in_held_open_line) {
             if (ch == ' ') {
                 open_after_space = true;
             } else if (open_after_space) {
@@ -736,7 +905,7 @@ fn wrapAssistantTextFromRow(
         i += unit.byte_len;
         // The `?` takes the character's place, and its marks go with it, as
         // `transcript_blocks.unitOnRow` draws it. The bytes it drops count
-        // as work, so a long run of them still polls for input (RULES H3).
+        // as work, so a long run of them still polls for input (R2.1).
         if (replace_wide_unit) {
             const marks_end = display_width.marksRunEnd(text, i);
             try build_checkpoint.consume(checkpoint, marks_end - i);
@@ -802,7 +971,7 @@ pub fn gutterWidth(cols: u16) u16 {
 }
 
 /// Counts each line's bytes and its break as work for `checkpoint`, so a
-/// pending key stops a table or a code block of many rows (RULES H3).
+/// pending key stops a table or a code block of many rows (R2.1).
 pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (gutter == 0 or bytes.len == 0) return alloc.dupe(u8, bytes);
 
@@ -878,6 +1047,173 @@ pub fn wrapTranscriptAssistantTextWithFinalityInterruptible(
         .finalized_prefix_bytes = finalized_prefix_bytes,
     };
 }
+
+/// Incremental wrap cache for a single growing committed `.assistant_turn`
+/// entry. Reuses the wrapped output across appends at clean line boundaries
+/// (default SGR, no active hyperlink, non-empty prior content) and returns an
+/// exact copy when the turn finishes unchanged (e.g. when `turn_summary` is
+/// appended). Every reuse is verified by a content hash.
+pub const AssistantWrapCache = struct {
+    entry_id: u32 = 0,
+    cols: u16 = 0,
+    input_len: usize = 0,
+    input_hash: u64 = 0,
+    finalized_prefix_bytes: usize = 0,
+    checkpoint_source_end: usize = 0,
+    checkpoint_source_hash: u64 = 0,
+    checkpoint_output_end: usize = 0,
+    wrapped_bytes: []u8 = &.{},
+    alloc: ?Allocator = null,
+    last_wrap_reused: bool = false,
+
+    pub fn deinit(self: *AssistantWrapCache) void {
+        self.clear();
+    }
+
+    pub fn clear(self: *AssistantWrapCache) void {
+        if (self.alloc) |alloc| {
+            if (self.wrapped_bytes.len > 0) alloc.free(self.wrapped_bytes);
+        }
+        self.* = .{};
+    }
+
+    pub fn wrapInterruptible(
+        self: *AssistantWrapCache,
+        alloc: Allocator,
+        entry_id: u32,
+        text: []const u8,
+        cols: u16,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+        store_result: bool,
+    ) !TranscriptAssistantWrap {
+        self.last_wrap_reused = false;
+        if (text.len == 0 or cols == 0) {
+            return wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, checkpoint, .closed);
+        }
+        // Exact hit: entry did not change since last preparation (e.g. turn end).
+        if (self.alloc != null and self.entry_id == entry_id and self.cols == cols and
+            self.input_len == text.len and std.hash.Wyhash.hash(0, text) == self.input_hash)
+        {
+            const duped = try alloc.dupe(u8, self.wrapped_bytes);
+            self.last_wrap_reused = true;
+            return .{
+                .bytes = duped,
+                .finalized_prefix_bytes = self.finalized_prefix_bytes,
+            };
+        }
+        // Incremental append hit: only wrap the suffix after the last clean line boundary.
+        if (self.alloc != null and self.entry_id == entry_id and self.cols == cols and
+            self.checkpoint_source_end > 0 and self.checkpoint_source_end <= text.len and
+            self.checkpoint_output_end <= self.wrapped_bytes.len and
+            std.hash.Wyhash.hash(0, text[0..self.checkpoint_source_end]) == self.checkpoint_source_hash)
+        {
+            const suffix_text = text[self.checkpoint_source_end..];
+            var suffix_finalized: usize = 0;
+            var suffix_cp: WrapCheckpoint = .{};
+            const suffix_bytes = try wrapAssistantTextFromRow(
+                alloc,
+                suffix_text,
+                cols,
+                gutterWidth(cols),
+                .question_mark,
+                .prose,
+                checkpoint,
+                &suffix_finalized,
+                null,
+                .closed,
+                null,
+                false,
+                &suffix_cp,
+                true,
+            );
+            defer alloc.free(suffix_bytes);
+
+            const prefix = self.wrapped_bytes[0..self.checkpoint_output_end];
+            const combined = try alloc.alloc(u8, prefix.len + suffix_bytes.len);
+            errdefer alloc.free(combined);
+            @memcpy(combined[0..prefix.len], prefix);
+            @memcpy(combined[prefix.len..], suffix_bytes);
+
+            const finalized = if (suffix_finalized > 0) prefix.len + suffix_finalized else prefix.len;
+            const next_cp: WrapCheckpoint = if (suffix_cp.source_end > 0) .{
+                .source_end = self.checkpoint_source_end + suffix_cp.source_end,
+                .output_end = prefix.len + suffix_cp.output_end,
+            } else .{
+                .source_end = self.checkpoint_source_end,
+                .output_end = self.checkpoint_output_end,
+            };
+            if (store_result) {
+                try self.store(alloc, entry_id, cols, text, combined, finalized, next_cp);
+            }
+            self.last_wrap_reused = true;
+            return .{
+                .bytes = combined,
+                .finalized_prefix_bytes = finalized,
+            };
+        }
+
+        // Cache miss: wrap whole entry and record clean line boundary for next append.
+        var finalized_prefix_bytes: usize = 0;
+        var cp: WrapCheckpoint = .{};
+        const bytes = try wrapAssistantTextFromRow(
+            alloc,
+            text,
+            cols,
+            gutterWidth(cols),
+            .question_mark,
+            .prose,
+            checkpoint,
+            &finalized_prefix_bytes,
+            null,
+            .closed,
+            null,
+            false,
+            if (store_result) &cp else null,
+            false,
+        );
+        errdefer alloc.free(bytes);
+        if (store_result) {
+            try self.store(alloc, entry_id, cols, text, bytes, finalized_prefix_bytes, cp);
+        }
+        return .{
+            .bytes = bytes,
+            .finalized_prefix_bytes = finalized_prefix_bytes,
+        };
+    }
+
+    fn store(
+        self: *AssistantWrapCache,
+        alloc: Allocator,
+        entry_id: u32,
+        cols: u16,
+        text: []const u8,
+        wrapped: []const u8,
+        finalized_prefix_bytes: usize,
+        cp: WrapCheckpoint,
+    ) !void {
+        const owned = try alloc.dupe(u8, wrapped);
+        const input_hash = std.hash.Wyhash.hash(0, text);
+        const cp_hash = if (cp.source_end == text.len)
+            input_hash
+        else if (cp.source_end > 0)
+            std.hash.Wyhash.hash(0, text[0..cp.source_end])
+        else
+            0;
+        self.clear();
+        self.* = .{
+            .entry_id = entry_id,
+            .cols = cols,
+            .input_len = text.len,
+            .input_hash = input_hash,
+            .finalized_prefix_bytes = finalized_prefix_bytes,
+            .checkpoint_source_end = cp.source_end,
+            .checkpoint_source_hash = cp_hash,
+            .checkpoint_output_end = cp.output_end,
+            .wrapped_bytes = owned,
+            .alloc = alloc,
+        };
+    }
+};
 
 const RetentionSourceMap = struct {
     pub const Point = struct { source: usize, rendered: usize };
@@ -1035,6 +1371,8 @@ pub fn wrapLiteralToolOutputFromRowInterruptible(
         .closed,
         null,
         first_row_has_word,
+        null,
+        false,
     );
 }
 
@@ -1345,7 +1683,7 @@ fn tabAndMarkRunEnd(text: []const u8, start: usize) usize {
 
 /// How many steps the scans for a rest of a line that draws no cell have
 /// taken in tests, so a test can pin how much work a wrap does without
-/// reading a clock (`RULES.md` V6).
+/// reading a clock (`RULES.md` R7.3).
 threadlocal var test_rest_of_line_steps: usize = 0;
 
 /// What a scan from `start` found in the rest of the line that holds it.
@@ -1380,7 +1718,7 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
 /// finds none too. A later scan from there reads nothing again, and the
 /// scans read each byte of a line once, where the wrap after a break goes on
 /// at the next tab. The bytes a scan reads count as
-/// work (RULES H3).
+/// work (R2.1).
 const RestOfLineScans = struct {
     none_until: ?usize = null,
     /// The end of the bytes that the scans read, which counted as work.
@@ -1417,7 +1755,7 @@ const BlankDrop = struct {
 /// dropped blank draws nothing, so a wrap with no source map, which would
 /// record each one, steps over the run of spaces and tabs that `drop` holds
 /// at once. The run's bytes still count as work, past the first, which the
-/// loop's tick took (RULES H3).
+/// loop's tick took (R2.1).
 fn droppedBlanksEnd(
     text: []const u8,
     start: usize,
@@ -1446,7 +1784,7 @@ const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: Blan
 /// The scans of the line's marker or prose indent, and of the blanks after
 /// it, count as work, each once it ends, so a key pressed while they read a
 /// long marker or run of blanks stops the wrap before the next scan reads it
-/// again (RULES H3).
+/// again (R2.1).
 fn proseLineStart(
     text: []const u8,
     line_start: usize,
@@ -1456,6 +1794,14 @@ fn proseLineStart(
     too_wide: TooWide,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !ProseLineStart {
+    // Plain ASCII letters can never start a list/definition/footnote/blockquote
+    // marker, a prose indent, or a leading zero-width blank run.
+    if (line_start < text.len) {
+        const first = text[line_start];
+        if ((first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z')) {
+            return .{ .continuation = null, .drop = .{}, .marker_end = line_start };
+        }
+    }
     const continuation = assistantContinuation(text, line_start);
     const line_text = lineTextStart(text, line_start, continuation);
     const prefix_len = if (continuation) |prefix| switch (prefix) {
@@ -2827,6 +3173,121 @@ test "the held words of an open line are the ones the closed line moves" {
     }
 }
 
+test "a live last line keeps already-placed words stable while streaming without holding back tokens" {
+    const alloc = std.testing.allocator;
+
+    // 1. Streaming tiny-chunk prose at 80 cols: "bursts" stays on row 1 across every chunk.
+    const prefix = "[T002] Tiny-chunk paragraph two after pause: testing whether paused bursts ";
+    const streaming_steps = [_][]const u8{
+        prefix,
+        prefix ++ "c",
+        prefix ++ "cre",
+        prefix ++ "creat",
+        prefix ++ "create",
+        prefix ++ "create ",
+        prefix ++ "create ph",
+        prefix ++ "create phantom gaps.",
+    };
+    const row1 = "  [T002] Tiny-chunk paragraph two after pause: testing whether paused bursts";
+    for (streaming_steps) |step| {
+        const live = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, step, 80, null, .live);
+        defer alloc.free(live.bytes);
+        var rows = std.mem.splitScalar(u8, live.bytes, '\n');
+        const first = rows.next().?;
+        try std.testing.expect(std.mem.startsWith(u8, first, row1));
+    }
+    // Once a second word sits on row 2, `.live` and `.closed` produce the exact same layout.
+    const live_final = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, prefix ++ "create phantom gaps.", 80, null, .live);
+    defer alloc.free(live_final.bytes);
+    const closed_final = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, prefix ++ "create phantom gaps.", 80, null, .closed);
+    defer alloc.free(closed_final.bytes);
+    try std.testing.expectEqualStrings(closed_final.bytes, live_final.bytes);
+
+    // 2. Finished lines before '\n' keep `.closed` orphan avoidance; once '\n' arrives,
+    //    `.live` equals `.closed` byte-for-byte (final wrapping unchanged).
+    const multi = "alpha beta gamma delta\nalpha beta gamma delta";
+    const multi_live = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, multi, 20, null, .live);
+    defer alloc.free(multi_live.bytes);
+    try std.testing.expectEqualStrings("  alpha beta\n  gamma delta\n  alpha beta gamma\n  delta", multi_live.bytes);
+    const multi_done_live = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, multi ++ "\n", 20, null, .live);
+    defer alloc.free(multi_done_live.bytes);
+    const multi_done_closed = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, multi ++ "\n", 20, null, .closed);
+    defer alloc.free(multi_done_closed.bytes);
+    try std.testing.expectEqualStrings(multi_done_closed.bytes, multi_done_live.bytes);
+
+    // 3. Exhaustive monotonic prefix stability across narrow widths, 48, 80, prose,
+    //    CJK, long words, and tabs: rows above the last are byte-for-byte frozen,
+    //    and completed words on the last row never jump to another row.
+    const corpora = [_][]const u8{
+        "aa bbb c dddd ee f gggg hhh i jjjjj kk l mmm nnnnnn o pp",
+        "alpha supercalifragilisticexpialidocious beta gamma delta epsilon",
+        "hello world 漢字詞語 日本語テスト alpha beta 漢字 extra words",
+        "narrow\tcols test with\ttabs and trailing words here",
+    };
+    const widths = [_]u16{ 4, 8, 12, 16, 20, 48, 80 };
+    for (corpora) |line| {
+        for (widths) |cols| {
+            var prev_bytes: ?[]u8 = null;
+            defer if (prev_bytes) |b| alloc.free(b);
+
+            var end: usize = 0;
+            while (end < line.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(line[end]) catch 1;
+                end = @min(line.len, end + cp_len);
+                const cur = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, line[0..end], cols, null, .live);
+                errdefer alloc.free(cur.bytes);
+
+                // Bulk printable-ASCII fast path must match per-unit path identically on `.live`.
+                {
+                    const saved_bulk = test_ascii_bulk_wrap;
+                    test_ascii_bulk_wrap = false;
+                    defer test_ascii_bulk_wrap = saved_bulk;
+                    const slow = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, line[0..end], cols, null, .live);
+                    defer alloc.free(slow.bytes);
+                    try std.testing.expectEqualStrings(slow.bytes, cur.bytes);
+                }
+
+                if (prev_bytes) |prev| {
+                    var prev_rows = std.mem.splitScalar(u8, prev, '\n');
+                    var cur_rows = std.mem.splitScalar(u8, cur.bytes, '\n');
+                    while (prev_rows.next()) |prow| {
+                        const crow = cur_rows.next() orelse return error.TestRowDisappeared;
+                        if (prev_rows.peek() != null) {
+                            // Every row already above the last row is completely frozen.
+                            try std.testing.expectEqualStrings(prow, crow);
+                        } else if (std.mem.findScalarLast(u8, std.mem.trimEnd(u8, prow, " "), ' ')) |last_sp| {
+                            // Every completed word on the current row stays on this row.
+                            const committed_prefix = prow[0..last_sp];
+                            if (std.mem.trimStart(u8, committed_prefix, " ").len > 0) {
+                                try std.testing.expect(std.mem.startsWith(u8, crow, committed_prefix));
+                            }
+                        }
+                    }
+                    alloc.free(prev);
+                }
+                prev_bytes = cur.bytes;
+            }
+        }
+    }
+
+    // 4. Bulk printable-ASCII fast path stays active on `.live`.
+    var long_line: std.ArrayList(u8) = .empty;
+    defer long_line.deinit(alloc);
+    for (0..80) |_| try long_line.appendSlice(alloc, "streaming prose words stay fast ");
+    const closed_before = test_wrap_steps;
+    const closed_long = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, long_line.items, 80, null, .closed);
+    defer alloc.free(closed_long.bytes);
+    const closed_steps = test_wrap_steps - closed_before;
+
+    const live_before = test_wrap_steps;
+    const live_long = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, long_line.items, 80, null, .live);
+    defer alloc.free(live_long.bytes);
+    const live_steps = test_wrap_steps - live_before;
+    // Both `.live` and `.closed` take the bulk ASCII fast path (far fewer steps than byte length).
+    try std.testing.expect(live_steps < long_line.items.len / 4);
+    try std.testing.expect(live_steps <= closed_steps + 4);
+}
+
 test "wrapAssistantText wraps plain ascii at cols" {
     const alloc = std.testing.allocator;
     const out = try wrapAssistantText(alloc, "abcdefghij", 5);
@@ -3708,7 +4169,7 @@ test "a command output prefix is the full wrap's first rows after a run of tabs 
 }
 
 // The wrap steps over the run at once, but its bytes still count as work, so
-// a key pressed while it reads a long run stops it there (RULES H3).
+// a key pressed while it reads a long run stops it there (R2.1).
 test "a pending key stops a literal wrap in a long run of tabs past the row's end" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4834,7 +5295,7 @@ test "the retention map starts a row after the zero-width characters that a brea
 }
 
 // The wraps count as work the marks they drop after a `?`, as the Ctrl+O
-// rows do, so a key pressed while they drop a long run stops them (RULES H3).
+// rows do, so a key pressed while they drop a long run stops them (R2.1).
 test "a pending key stops the reply and tool wraps while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4876,7 +5337,7 @@ test "a pending key stops the reply and tool wraps while they drop the marks aft
 // does not fit in one step. On a closed line the rest-of-line scan at that
 // break counts those bytes, but an open line makes no such scan, so the wrap
 // counts them itself, and a key pressed while a streaming reply drops a long
-// run stops it (RULES H3).
+// run stops it (R2.1).
 test "a pending key stops the reply wrap while it drops a long run of spaces and marks at a break" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4896,7 +5357,7 @@ test "a pending key stops the reply wrap while it drops a long run of spaces and
     try text.appendSlice(alloc, "ab ");
     for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, " \u{301}");
     try text.append(alloc, 'z');
-    for ([_]LastLine{ .closed, .open }) |last_line| {
+    for ([_]LastLine{ .closed, .open, .live }) |last_line| {
         errdefer std.debug.print("{t} line\n", .{last_line});
         var probe = Probe{ .pending = true };
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
@@ -4920,7 +5381,7 @@ test "a pending key stops the reply wrap while it drops a long run of spaces and
 // escape sequence, in one step that counts all of its bytes as work, so a
 // long marker, a long link, a long run of escapes after a wrapped space on a
 // streaming line, or a long escape cut short at a streaming line's end stops
-// for a key (RULES H3).
+// for a key (R2.1).
 test "a pending key stops the reply wrap in a long marker or escape that it steps over at once" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4966,7 +5427,7 @@ test "a pending key stops the reply wrap in a long marker or escape that it step
         .{ .text = escapes.items, .cols = 4 },
         .{ .text = cut_short.items, .cols = 80 },
     };
-    for (cases) |case| for ([_]LastLine{ .closed, .open }) |last_line| {
+    for (cases) |case| for ([_]LastLine{ .closed, .open, .live }) |last_line| {
         errdefer std.debug.print("{t} line of {d} bytes at {d} columns\n", .{ last_line, case.text.len, case.cols });
         var probe = Probe{ .pending = true };
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
@@ -5101,7 +5562,7 @@ fn expectOpenDrawsAsClosed(text: []const u8, cols: u16) !void {
 
 // Hand-written cases miss bugs that a seeded sweep of generated texts finds
 // at once, so these checks run on generated texts at small widths, in a
-// seeded test and in the `prose_wrap` fuzz target (RULES H8).
+// seeded test and in the `prose_wrap` fuzz target (R3.2).
 
 /// What a piece of a generated text draws: cells of its own, only blanks,
 /// marks, only escapes, or a line break, with the marker the next line
@@ -5636,7 +6097,7 @@ test "the rest-of-line scans read a long run of spaces and tabs once" {
 
 // The bytes that a rest-of-line scan reads count
 // as work, so a key pressed during a long scan stops the wrap there, not
-// after the wrap has read the run again on later rows (RULES H3).
+// after the wrap has read the run again on later rows (R2.1).
 test "a pending key stops the wrap at a long rest-of-line scan" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -5679,7 +6140,7 @@ fn expectRowsCloseLinks(wrapped: []const u8) !void {
     }
 }
 
-// The check reads OSC 8 with `link_rows`, the one parser (RULES A4), so it reads
+// The check reads OSC 8 with `link_rows`, the one parser (R1.8), so it reads
 // a link to `\` as a link, not as a close.
 test "the check that each row closes its links fails on a row that ends inside a link" {
     for ([_][]const u8{
@@ -5902,5 +6363,48 @@ test "a footnote or definition prefix after a line's own blanks, marks, or text 
             try expectNoMarkOnRowBlanks(prose, cols);
             try expectOpenDrawsClosedRows(alloc, case.text, cols, prose);
         }
+    }
+}
+
+test "long reply burst: bulk ASCII wrap matches per-unit wrap byte-for-byte on seeded texts" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "Line 0: the quick brown fox jumps over the lazy dog",
+        "word",
+        "superlongunbreakableword1234567890",
+        " ",
+        "  ",
+        "\n",
+        "\t",
+        "- item ",
+        "\x1b[1mbold\x1b[0m",
+        "\x1b[36mcode\x1b[0m",
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+        "#\u{fe0f}\u{20e3}",
+        "\u{65e5}\u{301}",
+        "• ",
+    };
+    var prng = std.Random.DefaultPrng.init(0x51a7_2424);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+
+    for (0..1000) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 20)) |_| {
+            try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        }
+        const cols = random.intRangeAtMost(u16, 4, 80);
+
+        test_ascii_bulk_wrap = false;
+        const slow = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(slow);
+
+        test_ascii_bulk_wrap = true;
+        const fast = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(fast);
+
+        errdefer std.debug.print("mismatch at cols={d} text={f}\n", .{ cols, std.zig.fmtString(text.items) });
+        try std.testing.expectEqualStrings(slow, fast);
     }
 }

@@ -420,8 +420,8 @@ test "a summary the folder cannot open for a permission reason fails with that e
     defer file.close(testing.io);
     try file.setPermissions(testing.io, .fromMode(0));
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
-    const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
-    if (!refused) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try testing.expectError(error.AccessDenied, Summary.load(testing.allocator, tmp.dir, testing.io));
 }
 

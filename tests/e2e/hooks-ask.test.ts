@@ -14,6 +14,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
+  nonRepeatingText,
   startFakeGateway,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
@@ -2096,7 +2097,7 @@ describe("fx ask hooks report the mode the turn runs under", () => {
     const dir = payloadDir(root);
     writeProjectHooks(root, modeHooks(dir, ["Stop", "PreCompact", "PostCompact"]));
 
-    const seed = await runAsk(root, "Tell me a long story.", startFakeGateway([textWithoutUsage("alpha beta gamma ".repeat(6_000))], { models }), ["--full-access"]);
+    const seed = await runAsk(root, "Tell me a long story.", startFakeGateway([textWithoutUsage(nonRepeatingText("alpha beta gamma ".length * 6_000, 0, "alpha beta gamma "))], { models }), ["--full-access"]);
     expect(seed.result.code).toBe(0);
 
     // The resumed turn compacts the story before its first request, before any tool step.

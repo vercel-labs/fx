@@ -73,6 +73,7 @@ const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
 const subagent_execution = @import("../core/subagent/execution.zig");
 const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+const subagent_tool_host = @import("../core/subagent/tool_host.zig");
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -650,6 +651,13 @@ const AcpContext = struct {
     /// lock when it starts. Null for a prompt's own context, which reads the
     /// session's: a prompt and a switch of the provider never overlap.
     route: ?*ModelRoute = null,
+    /// Author of the lead `.report` started by `runReportTurns`, cleared via
+    /// `defer` when `processAgentPrompt` returns or once the first `.model`
+    /// boundary drains trailing matching `.report` continuations via
+    /// `server.takeQueuedReportContinuations`. Leaving trailing reports in the
+    /// queue until step 0 consumes them ensures pre-step-0 cancel, error, or
+    /// OOM never drops them or emits premature updates/hooks (`RULES.md` R3.8).
+    pending_report_batch_author: ?types.MessageAuthor = null,
 
     /// What this turn reads of the session's model route.
     fn routeView(self: *const AcpContext, session: *const server.ActiveSessionState) RouteView {
@@ -1097,6 +1105,25 @@ const AcpContext = struct {
         defer out.deinit();
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .completed, text);
         try self.sendUpdate(out.writer.buffered());
+    }
+
+    fn emitReportDelivery(self: *AcpContext, entry: *const server.QueuedReport) void {
+        const call = entry.call orelse return;
+        if (call.call_id.len == 0) return;
+        self.sendReportUpdate(call.call_id, entry.prompt.prompt) catch |err| {
+            debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
+        };
+        // A hook client learns how the work ended, as it learned it began.
+        if (self.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
+            .call_id = call.call_id,
+            .child_id = call.child_id,
+            .work_id = call.work_id,
+            .phase = switch (outcome) {
+                .completed => .completed,
+                .cancelled => .cancelled,
+                .failed, .interrupted, .lost => .failed,
+            },
+        } });
     }
 
     fn sendToolCallProgressText(self: *AcpContext, tool_call_id: []const u8, text: ?[]const u8) !void {
@@ -2236,6 +2263,7 @@ const TurnSignIn = struct {
     credential_source: ?types.CredentialSource,
     account_id: ?[]u8,
     gateway_team: ?[]u8,
+    warming_epoch: u64 = 0,
 
     /// The caller owns the result and frees it with `deinit`. The three copies
     /// are one step under `subagent_authority_mutex`, which a refresh that
@@ -2261,6 +2289,7 @@ const TurnSignIn = struct {
             .credential_source = session.credential_source,
             .account_id = account_id,
             .gateway_team = gateway_team,
+            .warming_epoch = session.session_rt.warmingEpoch(),
         };
     }
 
@@ -2270,6 +2299,7 @@ const TurnSignIn = struct {
         job.credential_source = self.credential_source;
         job.account_id = self.account_id;
         job.gateway_team = self.gateway_team;
+        job.warming_epoch = self.warming_epoch;
     }
 
     fn deinit(self: *TurnSignIn, alloc: Allocator) void {
@@ -2400,11 +2430,7 @@ fn hasRerunMeta(obj: std.json.ObjectMap) bool {
     };
 }
 
-fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
-    if (session.session_rt.agent.requested_compaction != null) {
-        debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-        session.session_rt.agent.requested_compaction = null;
-    }
+fn noContextToCompactOutcome() TerminalOutcome {
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_request,
         .message = activity_status.compactionFeedbackLabel(.{ .outcome = .no_op }),
@@ -2479,9 +2505,77 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
         debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
         return;
     } orelse return;
-    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
-    // A closed client or no memory drops the note; the compaction still answers its prompt.
-    sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+    sendManualCompactionInfo(ctx, note);
+}
+
+/// `text` as an `info` Session Notice for a client that set
+/// `session.notices`, and as agent text inside the `/compact` prompt for any
+/// other. The model never reads it.
+fn sendManualCompactionInfo(ctx: *AcpContext, text: []const u8) void {
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, text) else ctx.sendNoticeAsText(ctx.operationalMessageId(), text);
+    // A closed client or no memory drops the text; the compaction still answers its prompt.
+    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {s}", .{ text.len, @errorName(err) });
+}
+
+/// How the person answered `compaction_note.local_compaction_question`.
+const LocalCompactionAnswer = enum { yes, no, cancelled };
+
+/// Asks `compaction_note.local_compaction_question` with
+/// `session/request_permission` on a card of fx's own, which this finishes
+/// with the answer. A dismissed question is No; a `session/cancel` while it
+/// waits is `cancelled`.
+fn askLocalCompaction(ctx: *AcpContext, alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !LocalCompactionAnswer {
+    const request_id = server.beginPermissionRequest(ctx.state) orelse
+        return if (server.outboundClosedOrCancelled(ctx.state)) .cancelled else error.PermissionRequestAlreadyPending;
+    errdefer {
+        server.cancelPermissionRequest(ctx.state, request_id);
+        _ = server.awaitPermissionDecision(ctx.state, request_id);
+    }
+    const card_id = try alloc.print("fx-compact-{d}", .{ctx.user_turn_id});
+    defer alloc.free(card_id);
+    const question = agent_runtime.local_compaction_question;
+
+    var card: std.Io.Writer.Allocating = .init(alloc);
+    defer card.deinit();
+    try acp_types.writeToolCall(&card.writer, card_id, "compact", question, .other, .pending, null, .{});
+    try ctx.sendUpdate(card.writer.buffered());
+
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    try params.writer.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(ctx.session_id, &params.writer);
+    try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
+    try jsonrpc.writeJsonStr(card_id, &params.writer);
+    try params.writer.writeAll(",\"title\":");
+    try jsonrpc.writeJsonStr(question, &params.writer);
+    try params.writer.writeAll(",\"kind\":\"other\",\"status\":\"pending\"},\"options\":[");
+    try writePermissionOption(&params.writer, "allow_once", agent_runtime.local_compaction_yes, "allow_once");
+    try params.writer.writeByte(',');
+    try writePermissionOption(&params.writer, "reject_once", agent_runtime.local_compaction_no, "reject_once");
+    try params.writer.writeAll("]}");
+    try ctx.state.writer.writeRequest(alloc, .{ .integer = @intCast(request_id) }, "session/request_permission", params.writer.buffered());
+
+    const decision = server.awaitPermissionDecision(ctx.state, request_id);
+    const answer: LocalCompactionAnswer = if (cancel_flag.load(.seq_cst)) .cancelled else switch (decision) {
+        .once, .always => .yes,
+        else => .no,
+    };
+    const shown: ?[]const u8 = switch (answer) {
+        .yes => agent_runtime.local_compaction_yes,
+        .no => agent_runtime.local_compaction_no,
+        .cancelled => null,
+    };
+    // A failed update costs only the card's status: the answer is decided.
+    finishLocalCompactionCard(ctx, alloc, card_id, if (answer == .cancelled) .failed else .completed, shown) catch |err|
+        debug_trace.logf("acp", "compaction question card not finished: {s}", .{@errorName(err)});
+    return answer;
+}
+
+fn finishLocalCompactionCard(ctx: *AcpContext, alloc: Allocator, card_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8) !void {
+    var finished: std.Io.Writer.Allocating = .init(alloc);
+    defer finished.deinit();
+    try acp_types.writeToolCallUpdate(&finished.writer, card_id, status, text);
+    try ctx.sendUpdate(finished.writer.buffered());
 }
 
 fn handleManualCompact(
@@ -2496,7 +2590,7 @@ fn handleManualCompact(
 ) !TerminalOutcome {
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (session.session_rt.historyLen() == 0) {
-        return noContextToCompactOutcome(session);
+        return noContextToCompactOutcome();
     }
 
     session.pending_prompt_id = msg.id;
@@ -2536,6 +2630,11 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
+    // A model whose provider writes the compaction block compacts by itself
+    // as requests go. A typed /compact there writes fx's own summary
+    // instead, so fx asks first, and the question replaces the note about
+    // saved thinking.
+    const asked = deps.agent_stream_provider.providerCompaction(session.model) != null;
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts
@@ -2576,6 +2675,26 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    // Restores the conversation's calibration, which tells the size of the
+    // last request its model took.
+    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
+    if (asked) {
+        // A /compact with nothing to compact says so, and asks nothing.
+        if (!try agent_runtime.compactionFindsTurns(arena, history, size, .{ .provider = session.provider, .model = session.model }, refold != null, .{ .turn_id = ctx.user_turn_id })) {
+            return noContextToCompactOutcome();
+        }
+        switch (try askLocalCompaction(&ctx, alloc, &session.cancel_flag)) {
+            .yes => {},
+            .no => {
+                sendManualCompactionInfo(&ctx, activity_status.compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
+                observer_outcome = .completed;
+                return .{ .stop_reason = .end_turn };
+            },
+            .cancelled => return .{ .stop_reason = .cancelled },
+        }
+    }
+
     if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
@@ -2603,17 +2722,13 @@ fn handleManualCompact(
         } };
     }
 
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
-    // Restores the conversation's calibration, which tells the size of the
-    // last request its model took.
-    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
     summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
-        .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
+        .before_summary = if (asked) null else .{ .context = &start, .run_fn = ManualCompactStart.run },
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
@@ -2625,6 +2740,7 @@ fn handleManualCompact(
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,
             .toolbox_name = toolbox.call_name,
+            .toolbox_opened = toolbox.resultKind,
             .fold_every_turn = refold != null,
         },
     }) catch |err| {
@@ -2645,7 +2761,7 @@ fn handleManualCompact(
         return .{ .stop_reason = .end_turn };
     }
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
-    return noContextToCompactOutcome(session);
+    return noContextToCompactOutcome();
 }
 
 /// `/rename <title>` names the session `title`. A bare `/rename` asks the
@@ -2800,23 +2916,26 @@ fn titleFromRecentMessages(
     if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
     const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| return titleWithoutSignIn(err);
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
-    const call = switch (acpTitleCall(state, session)) {
+    var sign_in = try TurnSignIn.capture(alloc, state, session);
+    defer sign_in.deinit(alloc);
+    const call = switch (acpTitleCall(state, session, sign_in)) {
         .ready => |ready| ready,
         .unavailable => |why| return .{ .kept = .{ .why = why } },
     };
     const outcome = try session_title_generation.run(alloc, .{
         .stream_provider = call.stream,
         .model = call.model,
-        .api_key = session.api_key,
-        .credential_source = session.credential_source,
-        .account_id = session.account_id,
-        .gateway_team = state.gateway_team,
+        .api_key = sign_in.api_key,
+        .credential_source = sign_in.credential_source,
+        .account_id = sign_in.account_id,
+        .gateway_team = sign_in.gateway_team,
         .session_id = session.sink.id(),
         .prompt_excerpt = excerpt,
         .source = .recent_messages,
         .cancel_flag = &session.cancel_flag,
-        .shared_sign_in = auth_runtime.SharedSignIn.forSource(session.credential_source, session.account_id, state.gateway_team),
+        .shared_sign_in = auth_runtime.SharedSignIn.forSource(sign_in.credential_source, sign_in.account_id, sign_in.gateway_team),
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+        .reasoning = call.reasoning,
     });
     return switch (outcome) {
         .generated => |title| .{ .title = title },
@@ -3271,7 +3390,8 @@ pub fn handlePromptWithInputId(
 
     // A turn whose completions report no tokens sends no `usage_update`.
     session.context_used.store(0, .release);
-    const deps = agentRuntimeDeps(&ctx);
+    var deps = agentRuntimeDeps(&ctx);
+    deps.cache_warmer_epoch = sign_in.warming_epoch;
     var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
     scope.dynamic_tool_arena = &dynamic_tool_arena;
     const initial_dynamic_tools = try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
@@ -3296,7 +3416,7 @@ pub fn handlePromptWithInputId(
             .rules = try types.dupePermissionRuleSet(toolbox_arena, permissions.mcpRules(ctx.permissionMode(), session.permission_rules)),
         };
     };
-    maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
+    maybeStartAcpTitleTask(state, session, sign_in, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
@@ -3406,6 +3526,7 @@ fn endPrompt(
 fn maybeStartAcpTitleTask(
     state: *server.ServerState,
     session: *server.ActiveSessionState,
+    sign_in: TurnSignIn,
     prompt_text: []const u8,
     recovery: bool,
     observer: ?*observation.Observer,
@@ -3422,25 +3543,7 @@ fn maybeStartAcpTitleTask(
     if (session.cancel_flag.load(.seq_cst)) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
-    const session_id = session.sink.id() orelse return;
-    const call = switch (acpTitleCall(state, session)) {
-        .ready => |ready| ready,
-        .unavailable => return,
-    };
-    const excerpt = session_title_generation.promptExcerpt(prompt_text) orelse return;
-    const task = session_title_generation.Task.create(.{
-        .observer = observer,
-        .session_id = session_id,
-        .model = call.model,
-        .prompt_excerpt = excerpt,
-        .api_key = if (session.api_key.len > 0) session.api_key else null,
-        .gateway_team = state.gateway_team,
-        .account_id = session.account_id,
-        .credential_source = session.credential_source,
-        .reads_shared_sign_in = true,
-        .stream_provider = call.stream,
-        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
-    }) catch return;
+    const task = createAcpTitleTask(state, session, sign_in, prompt_text, observer) orelse return;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
         task.destroy();
@@ -3449,12 +3552,44 @@ fn maybeStartAcpTitleTask(
     session.title_task = task;
 }
 
+/// Builds an unspawned ACP title task from the turn's captured sign-in so
+/// background title requests never read live session/server credential fields.
+fn createAcpTitleTask(
+    state: *server.ServerState,
+    session: *const server.ActiveSessionState,
+    sign_in: TurnSignIn,
+    prompt_text: []const u8,
+    observer: ?*observation.Observer,
+) ?*session_title_generation.Task {
+    const session_id = session.sink.id() orelse return null;
+    const call = switch (acpTitleCall(state, session, sign_in)) {
+        .ready => |ready| ready,
+        .unavailable => return null,
+    };
+    const excerpt = session_title_generation.promptExcerpt(prompt_text) orelse return null;
+    return session_title_generation.Task.create(.{
+        .observer = observer,
+        .session_id = session_id,
+        .model = call.model,
+        .prompt_excerpt = excerpt,
+        .api_key = if (sign_in.api_key.len > 0) sign_in.api_key else null,
+        .gateway_team = sign_in.gateway_team,
+        .account_id = sign_in.account_id,
+        .credential_source = sign_in.credential_source,
+        .reads_shared_sign_in = true,
+        .stream_provider = call.stream,
+        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+        .reasoning = call.reasoning,
+    }) catch null;
+}
+
 /// The model and route a title request for the ACP session takes, or why
 /// none can go.
 const AcpTitleCall = union(enum) {
     ready: struct {
         model: []const u8,
         stream: agent_stream_provider.Provider,
+        reasoning: ?types.ReasoningEffort = null,
     },
     unavailable: []const u8,
 };
@@ -3512,7 +3647,7 @@ fn providerNamesTitles(state: *server.ServerState, session: *const server.Active
     return bundle.title_model != null and bundle.agent_stream != null;
 }
 
-fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
+fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState, sign_in: TurnSignIn) AcpTitleCall {
     const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };
     const bundle = state.cfg.provider_set.select(session.provider);
     const provider_title_model = bundle.title_model orelse return no_model;
@@ -3524,10 +3659,17 @@ fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSession
         provider_title_model;
     const agent_stream = bundle.agent_stream orelse return no_model;
     // A custom connection may need no key; its adapter checks the one it gets.
-    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
+    if (sign_in.credential_source != .host_managed and sign_in.credential_source != .configured and sign_in.api_key.len == 0) {
         return .{ .unavailable = session_title_generation.needs_sign_in_text };
     }
-    return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
+    const reasoning = if (session.provider == .gateway)
+        session_title_generation.reasoningFor(
+            session.provider,
+            state.capability_resolver.available(title_model, bundle.fallbackModelCapabilities(title_model)),
+        )
+    else
+        null;
+    return .{ .ready = .{ .model = title_model, .stream = agent_stream, .reasoning = reasoning } };
 }
 
 /// Gives the title task a short grace after the turn, then installs the
@@ -3540,6 +3682,10 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
     session.title_task = null;
     defer task.destroy();
     task.joinOrCancel(&session.cancel_flag, session_title_generation.after_turn_grace_ms);
+    if (session.cancel_flag.load(.seq_cst) or task.isCancelled()) {
+        debug_trace.logf("session", "event=title_generation_apply result=dropped reason=cancelled session={s}", .{task.session_id});
+        return;
+    }
     const title = task.takeTitle() orelse return;
     defer std.heap.c_allocator.free(title);
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3662,6 +3808,7 @@ pub fn runSubagentChild(
         // The rule keeps only what this run sends: its own copy of the route.
         .route_credential = .{ .context = state, .prepare_fn = childRouteCredential },
         .credential_refresh_after_ms = route.credential_refresh_after_ms,
+        .recovery_retry_budget_ms = null,
     }, turn, message, admission, cancel);
 }
 
@@ -3774,6 +3921,7 @@ fn buildAgentConfig(
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
         .cancel_flag = &session.cancel_flag,
+        .recovery_retry_budget_ms = null,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -4323,6 +4471,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .session_log_turns = false,
         .record_usage = if (session.sink.keeps(.usage)) SessionCallbacks.replyUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.state, session),
+        .cache_warmer_epoch = session.session_rt.warmingEpoch(),
         .save_prompt_images = if (session.sink.keeps(.prompt_images)) SessionCallbacks.promptImages else null,
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
@@ -4392,6 +4541,18 @@ fn takeSteeringBoundary(
         server.releaseSteeringInterrupt(ctx.state);
         return .none;
     }
+    // Only `runReportTurns` sets `pending_report_batch_author`, and it returns
+    // early when `allowsNativeTools()` is false (constant false in libfx
+    // builds, keeping `QueuedReportBatch` out of `fx-core.wasm` and the addon).
+    if (ctx.state.cfg.allowsNativeTools()) if (kind == .model) if (ctx.pending_report_batch_author) |author| {
+        var drained = try server.takeQueuedReportContinuations(ctx.state, arena, author);
+        defer drained.batch.deinit(std.heap.c_allocator);
+        ctx.pending_report_batch_author = null;
+        if (drained.messages.len > 0) {
+            for (drained.batch.slice()) |*entry| ctx.emitReportDelivery(entry);
+            return .{ .continue_turn = drained.messages };
+        }
+    };
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4472,6 +4633,83 @@ fn takeSteeringBoundary(
         message.* = .{ .text = text, .input_id = v2_input_id };
     }
     return .{ .continue_turn = messages };
+}
+
+test "takeSteeringBoundary drains pending report continuations as intact child frames once" {
+    const agent_frame = @import("../core/shared/agent_frame.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const prompt_alloc = std.heap.c_allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.active_session.?.steering.open(alloc);
+
+    const frames = [_][]const u8{
+        agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"one\"}\n",
+        agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c2\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"two\"}\n",
+        agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c3\",\"work_id\":\"w3\",\"outcome\":\"completed\",\"output\":\"three\"}\n",
+    };
+    for (frames) |frame| {
+        const text = try prompt_alloc.dupe(u8, frame);
+        errdefer prompt_alloc.free(text);
+        try state.worker.postMail(prompt_alloc, .{
+            .prompt = text,
+            .images = &.{},
+            .model = &.{},
+            .api_key = &.{},
+            .permission_mode = .ask,
+            .history = &.{},
+            .grants = &.{},
+            .author = .child,
+            .mail = .report,
+        });
+    }
+
+    var lead = server.takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+    defer lead.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    try std.testing.expect(!state.worker.isProcessing());
+
+    const lead_sender = (try agent_frame.reportSender(alloc, lead.prompt.prompt)) orelse return error.TestExpectedReportSender;
+    defer lead_sender.deinit();
+    try std.testing.expectEqualStrings("c1", lead_sender.value.child_id);
+    try std.testing.expectEqualStrings("w1", lead_sender.value.work_id);
+
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    ctx.pending_report_batch_author = lead.prompt.author;
+    defer ctx.pending_report_batch_author = null;
+
+    for ([_]usize{ 0, 1, 2 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, takeSteeringBoundary(@ptrCast(&ctx), failing.allocator(), 0, .model));
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    }
+
+    const first = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 0, .model);
+    const messages = switch (first) {
+        .continue_turn => |items| items,
+        else => return error.TestExpectedContinueTurn,
+    };
+    try std.testing.expectEqual(@as(usize, 2), messages.len);
+    try std.testing.expectEqual(types.MessageAuthor.child, messages[0].author);
+    try std.testing.expectEqual(types.MessageAuthor.child, messages[1].author);
+    try std.testing.expect(ctx.pending_report_batch_author == null);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+
+    const second_sender = (try agent_frame.reportSender(alloc, messages[0].text)) orelse return error.TestExpectedReportSender;
+    defer second_sender.deinit();
+    try std.testing.expectEqualStrings("c2", second_sender.value.child_id);
+    try std.testing.expectEqualStrings("w2", second_sender.value.work_id);
+    const third_sender = (try agent_frame.reportSender(alloc, messages[1].text)) orelse return error.TestExpectedReportSender;
+    defer third_sender.deinit();
+    try std.testing.expectEqualStrings("c3", third_sender.value.child_id);
+    try std.testing.expectEqualStrings("w3", third_sender.value.work_id);
+
+    if (comptime !host_target.is_wasm) {
+        try std.testing.expect((try takeSteeringBoundary(@ptrCast(&ctx), alloc, 0, .model)) == .none);
+    }
 }
 
 /// The host closes steering when the user cancels the turn, and the
@@ -5317,6 +5555,7 @@ fn executeToolCall(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
 
     const acp_id = try pendingToolCallId(ctx, request.call_allocator, request.call);
+    // Best-effort progress update; a missed final update is closed at turn end.
     ctx.sendToolCallProgressText(acp_id, null) catch {};
 
     // The call's own copy of the sign-in lives in this arena, which frees it on
@@ -5489,11 +5728,13 @@ const AcpWebFetchProgressContext = struct {
 
 fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
     const progress_ctx: *AcpWebSearchProgressContext = @ptrCast(@alignCast(raw_ctx));
+    // Best-effort progress update from a void callback; the search continues.
     progress_ctx.ctx.sendWebSearchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
     const progress_ctx: *AcpWebFetchProgressContext = @ptrCast(@alignCast(raw_ctx));
+    // Best-effort progress update from a void callback; the fetch continues.
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
@@ -5791,7 +6032,7 @@ const AcpUnansweredApprovalCheck = struct {
     root_user_intent_context: []const u8,
     advertised_dynamic_tool_names: []const []const u8,
 
-    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
         defer copy.deinit();
@@ -5856,27 +6097,10 @@ fn runReportTurns(
                 continue;
             },
         }
-        const next = state.worker.takeQueuedPrompt(std.heap.c_allocator) orelse continue;
-        defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);
-        var answered = server.takeReportCall(state);
-        defer if (answered) |*call| call.deinit(std.heap.c_allocator);
-        const call_id = if (answered) |call| call.call_id else "";
-        if (answered) |call| if (call.call_id.len > 0) {
-            ctx.sendReportUpdate(call.call_id, next.prompt) catch |err| {
-                debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
-            };
-            // A hook client learns how the work ended, as it learned it began.
-            if (ctx.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
-                .call_id = call.call_id,
-                .child_id = call.child_id,
-                .work_id = call.work_id,
-                .phase = switch (outcome) {
-                    .completed => .completed,
-                    .cancelled => .cancelled,
-                    .failed, .interrupted, .lost => .failed,
-                },
-            } });
-        };
+        var lead = server.takeQueuedReport(state) orelse continue;
+        defer lead.deinit(std.heap.c_allocator);
+        const call_id = if (lead.call) |call| call.call_id else "";
+        ctx.emitReportDelivery(&lead);
         if (session.sink.keeps(.turns)) {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5898,8 +6122,8 @@ fn runReportTurns(
         sign_in.apply(&job);
         job.grants = report_grants;
         job.turn_id = 0;
-        job.prompt = next.prompt;
-        job.author = next.author;
+        job.prompt = lead.prompt.prompt;
+        job.author = lead.prompt.author;
         job.delivery = .continuation;
         job.images = &.{};
         job.authorized_image_catalog = image_catalog;
@@ -5909,8 +6133,16 @@ fn runReportTurns(
         job.unversioned_history_count = session.session_rt.unversionedHistoryEnd();
         // A report's turn is a new turn: it resumes nothing of the first one.
         job.resumed = .{};
-        debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s}", .{ @tagName(next.author), call_id });
-        const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, deps, null, .{
+        // Leave trailing matching `.report` continuations queued until step 0's
+        // first `.model` boundary drains them as intact frames so pre-step-0
+        // cancel, error, or OOM never drops them (`RULES.md` R3.8) while
+        // `job.turn_id` stays 0.
+        ctx.pending_report_batch_author = if (lead.prompt.mail == .report) lead.prompt.author else null;
+        defer ctx.pending_report_batch_author = null;
+        debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s}", .{ @tagName(lead.prompt.author), call_id });
+        var report_deps = deps.*;
+        report_deps.cache_warmer_epoch = sign_in.warming_epoch;
+        const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &report_deps, null, .{
             .view = state.lifecycle_view,
             .scope = .{
                 .kind = .acp,
@@ -6214,7 +6446,8 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
             // call of the step runs here, whatever the step.
             .working => server.noteSteeringToolsPhaseEnded(ctx.state, update.step_id),
             .thinking, .generating => server.noteSteeringPhase(ctx.state, update.step_id, .reply),
-            .running, .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
+            .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
+            .running => server.noteSteeringPhase(ctx.state, update.step_id, if (update.blocks_steering) .tools else .reply),
         },
         else => {},
     }
@@ -6295,7 +6528,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| {
             // A tool call the model announced is no reply a steer cuts short.
-            if (ctx.state.cfg.minimalKernel()) server.noteSteeringToolsPhase(ctx.state);
+            if (ctx.state.cfg.minimalKernel() and provisional.blocks_steering) server.noteSteeringToolsPhase(ctx.state);
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -6308,7 +6541,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             });
         },
         .authoritative_started => |started| {
-            if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, started.id.call_id, true);
+            // Startless streamed provider-search results open their row here; do not latch `.tools` for them.
+            if (ctx.state.cfg.minimalKernel() and !tool_presentation.isProviderSearchAlias(started.tool_name)) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
             defer arena_state.deinit();
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
@@ -6999,19 +7233,20 @@ fn finishAcpUrlElicitations(
 ) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     for (responder.accepted_url_ids.items) |id| {
+        defer responder.acp.state.alloc.free(id);
         if (outcome == .completed) {
             var params: std.Io.Writer.Allocating = .init(alloc);
             defer params.deinit();
             params.writer.writeAll("{\"elicitationId\":") catch continue;
             text_utils.writeJsonCompact(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;
+            // Best-effort completion notification; cleanup continues on write failure.
             responder.acp.state.writer.writeNotification(
                 alloc,
                 "elicitation/complete",
                 params.writer.buffered(),
             ) catch {};
         }
-        responder.acp.state.alloc.free(id);
     }
     responder.accepted_url_ids.clearRetainingCapacity();
     for (responder.accepted_legacy_urls.items) |*accepted| {
@@ -7332,6 +7567,57 @@ test "a libfx boundary that hands the turn off keeps the person's cancel" {
 
     _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
     try std.testing.expect(session.cancel_flag.load(.seq_cst));
+}
+
+test "libfx steering restores reply phase after boundary reset and skips non-blocking provisional and startless search rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Simulate WASM boundary clearing `step` to null, then non-blocking `.running` restoring `.reply`.
+    session.steering.noteBoundary();
+    try std.testing.expectEqual(@as(?u64, null), session.steering.step);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 3, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, 3), session.steering.step);
+    try std.testing.expect(session.steering.claimHostInterrupt(1, &session.cancel_flag));
+    _ = session.steering.takeInterrupt(&session.cancel_flag);
+    session.cancel_flag.store(false, .seq_cst);
+
+    // Non-blocking provisional web_search and startless authoritative_started exa_search leave `.reply`.
+    try pushToolLifecycle(&ctx, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "ws_1" },
+        .tool_name = "web_search",
+        .activity_kind = .read,
+        .provider_executed = true,
+        .blocks_steering = false,
+    } });
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "ex_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "exa_search",
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(session.steering.claimHostInterrupt(1, &session.cancel_flag));
+    _ = session.steering.takeInterrupt(&session.cancel_flag);
+    session.cancel_flag.store(false, .seq_cst);
+
+    // Blocking provisional local web_search latches `.tools`.
+    try pushToolLifecycle(&ctx, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "ws_local" },
+        .tool_name = "web_search",
+        .activity_kind = .read,
+        .provider_executed = true,
+        .blocks_steering = true,
+    } });
+    try std.testing.expect(!session.steering.claimHostInterrupt(1, &session.cancel_flag));
 }
 
 test "an MCP identity lookup that runs out of memory fails the pending tool card" {
@@ -10569,6 +10855,7 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
             .context_registry = state.cfg.context_registry,
             .context_enabled = false,
             .route_credential = .{ .context = &state, .prepare_fn = childRouteCredential },
+            .recovery_retry_budget_ms = null,
         }, &turn, message, admission, &cancel);
     } else try runSubagentChild(&state, &turn, message, admission, &cancel);
     try std.testing.expectEqual(subagent_execution.RunOutcome.completed, outcome);
@@ -11470,6 +11757,7 @@ test "ACP turn sign-in outlives a refreshed credential the server publishes" {
     refreshed.deinit(alloc);
     try std.testing.expectEqualStrings("test-api-key", job.api_key);
     try std.testing.expectEqualStrings("team_before", job.gateway_team.?);
+    try std.testing.expectEqual(@as(u64, 0), job.warming_epoch);
 
     // The report turn after it sends the published one.
     var next = try TurnSignIn.capture(alloc, &state, &state.active_session.?);
@@ -11479,6 +11767,7 @@ test "ACP turn sign-in outlives a refreshed credential the server publishes" {
     try std.testing.expectEqualStrings("refreshed-api-key", report_job.api_key);
     try std.testing.expectEqualStrings("team_after", report_job.gateway_team.?);
     try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, report_job.credential_source.?);
+    try std.testing.expectEqual(@as(u64, 1), report_job.warming_epoch);
 }
 
 /// A turn's sign-in copied beside a refresh that publishes a new credential:
@@ -11749,6 +12038,111 @@ test "a report turn that yields stops as yielded and leaves its turn open" {
     try std.testing.expect(StandIn.saw_report_text);
     // The yielded turn stays open for the host to resume.
     try std.testing.expect(!StandIn.cleared);
+}
+
+test "runReportTurns preserves trailing queued reports on pre-step-0 cancel and error" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const Case = enum { cancel, err };
+    for ([_]Case{ .cancel, .err }) |case| {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var state = try initTestAcpState(alloc, workspace, .auto);
+        defer state.deinit();
+        const Sent = struct {
+            fn write(raw: ?*anyopaque, bytes: []const u8) !void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(raw.?));
+                try out.appendSlice(std.testing.allocator, bytes);
+            }
+        };
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(alloc);
+        state.writer = jsonrpc.Writer.initCallback(&sent, Sent.write);
+        const session = &state.active_session.?;
+        session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        }) };
+
+        server.enableSubagentHost(&state);
+        try std.testing.expect(state.subagent_host != null);
+        const subagents = state.subagent_host.?;
+        const call_ids = [_][]const u8{ "call-1", "call-2", "call-3" };
+        for (call_ids) |cid| {
+            try subagents.report_sink.?.post(subagents, .{ .report = .{
+                .agent = "reviewer",
+                .child_id = "child-1",
+                .work_id = cid,
+                .call_id = cid,
+                .outcome = .completed,
+                .output = cid,
+            } });
+        }
+        try std.testing.expectEqual(@as(usize, 3), state.worker.queuedPromptCount());
+
+        const StandIn = struct {
+            var cancel_flag: ?*std.atomic.Value(bool) = null;
+
+            fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+                if (cancel_flag) |flag| flag.store(true, .seq_cst);
+                return .{ .context_window = 1_000_000, .image_input_support = .non_native };
+            }
+            fn resolveCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities {
+                return capabilities(raw_ctx, model);
+            }
+            fn failRuntimeContext(_: *anyopaque, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) anyerror!void {
+                return error.OutOfMemory;
+            }
+        };
+        StandIn.cancel_flag = if (case == .cancel) &session.cancel_flag else null;
+        defer StandIn.cancel_flag = null;
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        var deps = agentRuntimeDeps(&ctx);
+        deps.available_model_capabilities = StandIn.capabilities;
+        deps.resolve_model_capabilities = StandIn.resolveCapabilities;
+        if (case == .err) deps.append_runtime_context = StandIn.failRuntimeContext;
+
+        const agent_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+        const base: worker_runtime.QueuedPrompt = .{
+            .author = .user,
+            .prompt = &.{},
+            .images = &.{},
+            .model = @constCast("test-model"),
+            .api_key = &.{},
+            .permission_mode = .auto,
+            .history = &.{},
+            .grants = &.{},
+        };
+        var usage_total: types.Usage = .{};
+        const result = runReportTurns(&state, session, alloc, &ctx, &deps, agent_config, base, &usage_total);
+        switch (case) {
+            .cancel => try std.testing.expectEqual(@as(?TerminalOutcome, null), try result),
+            .err => try std.testing.expectError(error.OutOfMemory, result),
+        }
+        try std.testing.expect(ctx.pending_report_batch_author == null);
+        try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+        try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+        try std.testing.expect(std.mem.find(u8, sent.items, "call-1") != null);
+        try std.testing.expect(std.mem.find(u8, sent.items, "call-2") == null);
+        try std.testing.expect(std.mem.find(u8, sent.items, "call-3") == null);
+
+        var second = server.takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+        defer second.deinit(std.heap.c_allocator);
+        try std.testing.expectEqualStrings("call-2", second.call.?.call_id);
+        var third = server.takeQueuedReport(&state) orelse return error.TestExpectedQueuedReport;
+        defer third.deinit(std.heap.c_allocator);
+        try std.testing.expectEqualStrings("call-3", third.call.?.call_id);
+        try std.testing.expect(server.takeQueuedReport(&state) == null);
+    }
 }
 
 test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {
@@ -12071,15 +12465,15 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         .root_user_intent_context = "run the action",
                         .advertised_dynamic_tool_names = dynamic_names,
                     };
-                    const denied = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
-                    try std.testing.expect(denied == null);
+                    const verdict = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
+                    try std.testing.expect(verdict == .allow);
                 },
                 .approve => {
                     var tool_ctx = try ctx.toolContext(arena);
                     tool_ctx.advertised_dynamic_tool_names = dynamic_names;
                     tool_ctx.root_user_intent_context = "run the action";
-                    const denied = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
-                    try std.testing.expect(denied == null);
+                    const verdict = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
+                    try std.testing.expect(verdict == .allow);
                 },
                 .direct, .toolbox_nested => {
                     const turn_call: ToolCall = if (mode == .direct)
@@ -12788,6 +13182,7 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
         .{ .err = error.ContextCompactionUnavailable, .text = "Compaction was not started. Check authentication and try /compact again." },
         .{ .err = error.Timeout, .text = "Compaction failed. Try /compact again." },
         .{ .err = error.ContextCapacityExceeded, .text = "Context is too large to compact. Choose a model with a larger context window." },
+        .{ .err = error.SummaryUnreachable, .text = "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again." },
         .{ .err = error.NothingToCompact, .text = "No context to compact." },
         .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
         // A session write that failed with an I/O fault may still have landed.
@@ -12938,6 +13333,242 @@ test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the t
     try std.testing.expectEqualStrings("", missing.kept.detail);
     const unreadable = try titleWithoutSignIn(error.CredentialStorageUnavailable);
     try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
+}
+
+test "acpTitleCall requests none reasoning only on AI Gateway when the title model lists none" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const Caps = struct {
+        fn forModel(model: []const u8) model_capabilities.Capabilities {
+            const e = types.ReasoningEffort.literal;
+            if (std.mem.eql(u8, model, "test/title-none") or std.mem.eql(u8, model, "test/main-none")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), e("none") }) };
+            }
+            if (std.mem.eql(u8, model, "test/title-low")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+            }
+            return .{};
+        }
+    };
+    var state: server.ServerState = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    state.cfg.provider_set.gateway.title_model = "test/title-none";
+    state.cfg.provider_set.gateway.agent_stream = .{ .stream_fn = undefined };
+    state.cfg.provider_set.gateway.fallback_model_capabilities_fn = Caps.forModel;
+    state.cfg.provider_set.codex.title_model = "test/title-none";
+    state.cfg.provider_set.codex.agent_stream = .{ .stream_fn = undefined };
+    state.cfg.provider_set.codex.fallback_model_capabilities_fn = Caps.forModel;
+
+    var session: server.ActiveSessionState = .{
+        .session_id = @constCast("s1"),
+        .provider = .gateway,
+        .model = @constCast("test/main-high"),
+        .api_key = @constCast("test-key"),
+        .credential_source = .ai_gateway_api_key,
+        .mode = "ask",
+        .workspace_root = @constCast("/Users/example/work"),
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = .init(false),
+        .pending_prompt_id = null,
+    };
+
+    var sign_in = try TurnSignIn.capture(std.testing.allocator, &state, &session);
+    defer sign_in.deinit(std.testing.allocator);
+
+    const gw_none = acpTitleCall(&state, &session, sign_in);
+    try std.testing.expect(gw_none == .ready);
+    try std.testing.expect(gw_none.ready.reasoning.?.eql(.literal("none")));
+
+    // Reads the title model's capabilities, not the session's main model.
+    state.cfg.provider_set.gateway.title_model = "test/title-low";
+    session.model = @constCast("test/main-none");
+    const gw_low = acpTitleCall(&state, &session, sign_in);
+    try std.testing.expect(gw_low == .ready);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), gw_low.ready.reasoning);
+
+    session.provider = .codex;
+    const codex_none = acpTitleCall(&state, &session, sign_in);
+    try std.testing.expect(codex_none == .ready);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), codex_none.ready.reasoning);
+}
+
+test "ACP title paths keep the captured TurnSignIn when live state switches account or logs out" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const stored_login_testing = @import("../core/auth/stored_login_testing.zig");
+    const oauth_session = @import("../core/auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+
+    const acct_b_json =
+        "{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"tok-acct-b\",\"refresh_token\":\"refresh\"," ++
+        "\"expires_at_ms\":4102444800000,\"scope\":\"openid offline_access\"," ++
+        "\"token_type\":\"Bearer\",\"team_id\":\"team-shared\",\"account_id\":\"acct-b\"}";
+
+    const Helpers = struct {
+        fn adopt(
+            s: *server.ServerState,
+            a: Allocator,
+            token: []const u8,
+            account_id: ?[]const u8,
+            team_id: ?[]const u8,
+            source: types.CredentialSource,
+            refresh_after_ms: ?i64,
+        ) !void {
+            const owned_token = try a.dupe(u8, token);
+            errdefer secret.zeroAndFree(a, owned_token);
+            const owned_account = if (account_id) |v| try a.dupe(u8, v) else null;
+            errdefer if (owned_account) |v| a.free(v);
+            const owned_team = if (team_id) |v| try a.dupe(u8, v) else null;
+            var cred: credentials.Credential = .{
+                .token = owned_token,
+                .source = source,
+                .account_id = owned_account,
+                .team_id = owned_team,
+                .refresh_after_ms = refresh_after_ms,
+            };
+            defer cred.deinit(a);
+            s.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            defer s.subagent_authority_mutex.unlock(io_mod.getIo());
+            server.adoptServerCredential(s, &cred);
+        }
+
+        fn copySlot(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+    };
+
+    const Hook = struct {
+        state: *server.ServerState,
+        alloc: Allocator,
+        calls: usize = 0,
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.token_len = Helpers.copySlot(&self.token_buf, request.credential.secret());
+            self.account_len = Helpers.copySlot(&self.account_buf, request.credential.accountId());
+            self.team_len = Helpers.copySlot(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            // Switch live server/session state (zeroing and freeing Account A's
+            // live credential) and place Account B on the same team in the store.
+            try Helpers.adopt(self.state, self.alloc, "tok-acct-b", "acct-b", "team-shared", .fx_login, stored_login_testing.far_future_ms);
+            try oauth_session.seedLoginForTest(self.alloc, null, acct_b_json);
+            return .{ .failed = .{ .kind = .unauthorized } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, home.tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var store = try session_adapter.Store.open(alloc, home.home);
+    defer store.deinit(alloc);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_set.gateway.title_model = "test/title";
+
+    const session = &state.active_session.?;
+    session.provider = .gateway;
+    try session.session_rt.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("fix title auth isolation") },
+        .assistant = @constCast("done"),
+    } });
+    try Helpers.adopt(&state, alloc, "tok-acct-a", "acct-a", "team-shared", .fx_login, stored_login_testing.far_future_ms);
+
+    var hook: Hook = .{ .state = &state, .alloc = alloc };
+    state.cfg.provider_set.gateway.agent_stream = .{ .context = &hook, .stream_fn = Hook.stream };
+    const outcome = try titleFromRecentMessages(&state, alloc, session, null);
+    switch (outcome) {
+        .kept => |kept| {
+            try std.testing.expectEqualStrings(session_title_generation.failureText(.provider_failure), kept.why);
+            try std.testing.expectEqualStrings("unauthorized", kept.detail);
+        },
+        .title => |title| {
+            alloc.free(title);
+            return error.TestUnexpectedResult;
+        },
+        .cancelled => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqualStrings("tok-acct-a", hook.token_buf[0..hook.token_len]);
+    try std.testing.expectEqualStrings("acct-a", hook.account_buf[0..hook.account_len]);
+    try std.testing.expectEqualStrings("team-shared", hook.team_buf[0..hook.team_len]);
+
+    // `createAcpTitleTask` and `acpTitleCall` read the captured `TurnSignIn`,
+    // not live `session`/`state` after a switch to Account B or logout.
+    session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, workspace, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    }) };
+    try Helpers.adopt(&state, alloc, "tok-acct-a", "acct-a", "team-shared", .fx_login, stored_login_testing.far_future_ms);
+    var sign_in_a = try TurnSignIn.capture(alloc, &state, session);
+    defer sign_in_a.deinit(alloc);
+
+    try Helpers.adopt(&state, alloc, "tok-acct-b", "acct-b", "team-b", .fx_login, stored_login_testing.far_future_ms);
+    try std.testing.expect(acpTitleCall(&state, session, sign_in_a) == .ready);
+    const task_after_switch = createAcpTitleTask(&state, session, sign_in_a, "fix title auth isolation", null) orelse return error.TestUnexpectedResult;
+    defer task_after_switch.destroy();
+    try std.testing.expectEqualStrings("tok-acct-a", task_after_switch.api_key.?);
+    try std.testing.expectEqualStrings("acct-a", task_after_switch.account_id.?);
+    try std.testing.expectEqualStrings("team-shared", task_after_switch.gateway_team.?);
+
+    const logged_out: TurnSignIn = .{
+        .api_key = &.{},
+        .credential_source = .fx_login,
+        .account_id = null,
+        .gateway_team = null,
+    };
+    const unavailable = acpTitleCall(&state, session, logged_out);
+    try std.testing.expect(unavailable == .unavailable);
+    try std.testing.expectEqualStrings(session_title_generation.needs_sign_in_text, unavailable.unavailable);
+    try std.testing.expect(createAcpTitleTask(&state, session, logged_out, "fix title auth isolation", null) == null);
+
+    try Helpers.adopt(&state, alloc, "", null, null, .fx_login, null);
+    const task_after_logout = createAcpTitleTask(&state, session, sign_in_a, "fix title auth isolation", null) orelse return error.TestUnexpectedResult;
+    defer task_after_logout.destroy();
+    try std.testing.expectEqualStrings("tok-acct-a", task_after_logout.api_key.?);
+    try std.testing.expectEqualStrings("acct-a", task_after_logout.account_id.?);
+    try std.testing.expectEqualStrings("team-shared", task_after_logout.gateway_team.?);
 }
 
 test "grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

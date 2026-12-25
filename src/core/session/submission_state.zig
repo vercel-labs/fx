@@ -15,7 +15,7 @@ pub const PendingPhase = enum {
     awaiting_adoption,
     adopted,
     awaiting_auth,
-    /// The prompt is adopted and waits for a setting change's ConfigChange check to finish (RULES H3). Nothing starts
+    /// The prompt is adopted and waits for a setting change's ConfigChange check to finish (R2.1). Nothing starts
     /// until the check is applied, and the turn-start hold stays with the prompt.
     awaiting_hook_check,
     queued,
@@ -133,7 +133,7 @@ pub const PendingMcpReload = enum {
 
 /// How long a prompt waits for the skill refresh it asked for. A prompt
 /// holds the turn start while it waits, so a refresh that never finishes
-/// would hold every turn behind it (RULES D10).
+/// would hold every turn behind it (R2.3).
 pub const skill_refresh_wait_ms: i64 = 5_000;
 
 /// Whether a prompt that began to wait for its skill refresh at `started_ms`
@@ -154,8 +154,8 @@ test "a prompt waits for its skill refresh only until the limit" {
 /// How long a prompt waits for the reload of a changed MCP config, as long
 /// as it waits for a skill refresh, and counted from the start of that wait
 /// when there was one, so a prompt waits no longer for both. The reload
-/// reads the config off the terminal's thread and waits on each mod pin
-/// another fx holds, so a busy pin would otherwise hold the turn too (RULES D10).
+/// reads the config off the terminal's thread, so slow storage cannot hold
+/// the turn either (R2.3).
 pub const mcp_reload_wait_ms: i64 = skill_refresh_wait_ms;
 
 /// Whether a prompt that began to wait for an MCP reload at `started_ms`
@@ -248,11 +248,11 @@ pub const Composer = enum {
 
 /// What Enter does while a prompt waits to start.
 const PendingEnter = enum {
-    /// A command that starts no turn runs at once, whatever the prompt waits for (RULES H3).
+    /// A command that starts no turn runs at once, whatever the prompt waits for (R2.1).
     run_local_command,
     /// An empty Enter on a prompt held for a sign-in tries the sign-in again.
     retry_sign_in,
-    /// The worker does not have the waiting prompt yet, so the new prompt waits behind it in `State.held` (RULES D9).
+    /// The worker does not have the waiting prompt yet, so the new prompt waits behind it in `State.held` (R3.8).
     hold_behind,
     /// The worker has the waiting prompt, so the new prompt queues behind it there, as during a running turn.
     queue_behind,
@@ -285,7 +285,7 @@ test "a prompt sent while another waits is held behind it until the worker has t
     }
 }
 
-/// How many prompts can wait behind a prompt that has not started. One past it stays in the composer (RULES D8).
+/// How many prompts can wait behind a prompt that has not started. One past it stays in the composer (R3.7).
 pub const held_prompt_cap: usize = 64;
 
 pub const State = struct {

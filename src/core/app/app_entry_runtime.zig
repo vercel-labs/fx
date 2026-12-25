@@ -228,10 +228,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement\n");
             return .{ .exit = 1 };
         },
-        error.TerminalTooSmall => {
-            writeStderr(deps, "fx needs at least 5 terminal rows.\n");
-            return .returned;
-        },
         error.TerminalTooLarge => {
             writeStderr(deps, ui_terminal.too_large_message);
             return .returned;
@@ -326,6 +322,15 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
     }
 }
 
+fn firstFrameCommitted(comptime App: type, app: *const App) bool {
+    if (comptime @hasField(App, "shell")) {
+        if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+            return app.shell.has_committed_frame;
+        }
+    }
+    return true;
+}
+
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
     var resume_requested = launch.requested_resume != null;
     // NO_COLOR keeps the session and removes its colors. Set before
@@ -370,13 +375,17 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // first work (`app_process_runtime.startWorkerForWork`).
         if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
     // A cooperative host paints the resumed session's first frame during the
     // resume (`commitStartupResumeReplayAnchor`), so the resend queued here
     // waits for it, as the native branch's call does.
     if (comptime cooperative) {
-        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
+        if (resume_requested and @hasDecl(App, "startPendingResume") and firstFrameCommitted(App, app)) {
+            app.startPendingResume(&app.main_agent);
+        }
     }
 
     app.run() catch |err| {
@@ -414,6 +423,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
+    if (comptime !cooperative and @hasDecl(App, "hasPendingCloseSignal") and @hasDecl(App, "presentCloseSignalExit")) {
+        if (app.hasPendingCloseSignal()) {
+            app_needs_deinit = false;
+            app.presentCloseSignalExit();
+            return .returned;
+        }
+    }
     var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
@@ -2317,13 +2333,12 @@ test "app entry reports an error that ends startup in plain words, not its name"
     capture.init_error = error.UnknownHostName;
 
     try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("fx: cannot resolve host (check network)\n", capture.stderr.written());
 }
 
-test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+test "a launch in a terminal fx cannot draw says what fits and ends cleanly, with no crash report" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
-        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
             .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",

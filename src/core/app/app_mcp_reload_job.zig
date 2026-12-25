@@ -1,9 +1,8 @@
-//! The MCP config's reload off the terminal's thread (`RULES.md` H3). A reload reads the config files and pins the
-//! installed mods, and a pin that another fx's mod command holds waits up to `pins.default_lock_deadline_ms`. Only then
-//! does it hand the config to the host's owner thread. The reload runs as one `std.Io` task, so neither the terminal's
-//! thread nor the owner thread, which runs the servers' calls, waits on the files or the pins. One reload runs at a
+//! The MCP config's reload off the terminal's thread (`RULES.md` R2.1). A reload reads the config files and only then
+//! hands the config to the host's owner thread. The reload runs as one `std.Io` task, so neither the terminal's
+//! thread nor the owner thread, which runs the servers' calls, waits on the files. One reload runs at a
 //! time. `app_mcp_runtime.State` owns it: it starts it, lets it change the host, takes its outcome on a later pass of
-//! the loop, and cancels and awaits it at exit (RULES D7). The model is `tests/tla/mcp_host/ConfigEdit.tla` (`Reload`).
+//! the loop, and cancels and awaits it at exit (R3.9). The model is `tests/tla/mcp_host/ConfigEdit.tla` (`Reload`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -202,7 +201,7 @@ pub const State = struct {
     }
 
     /// At the start of exit: no reload starts from now on, and a running one changes no host once it has read the
-    /// config. It does not wait; `cancelAndAwait` ends a wait for a busy pin and awaits the reload.
+    /// config. It does not wait; `cancelAndAwait` cancels a running read and awaits the reload.
     pub fn cancel(self: *State) void {
         self.stopped = true;
         const job = self.job orelse return;
@@ -211,9 +210,8 @@ pub const State = struct {
         debug_trace.logf("shutdown", "event=mcp_reload_cancel", .{});
     }
 
-    /// At exit: cancels the reload and awaits it. The task's cancel ends a wait for a busy pin at once
-    /// (`pins.acquireSharedWithDeadline`), so exit waits for no pin. Returns how it ended, or null when none ran,
-    /// so the caller can stop a host it built that nobody took.
+    /// At exit: cancels the reload and awaits it. The task's cancel ends an in-flight read wait so exit does not
+    /// stall. Returns how it ended, or null when none ran, so the caller can stop a host it built that nobody took.
     pub fn cancelAndAwait(self: *State) ?Outcome {
         self.cancel();
         const job = self.job orelse return null;
@@ -230,7 +228,7 @@ pub const State = struct {
 
 const testing = std.testing;
 
-/// A load that waits until the test lets it go or the reload is cancelled, as a busy pin does, then waits at the
+/// A load that waits until the test lets it go or the reload is cancelled, then waits at the
 /// hook as `builtins/mcp.zig` `loadHost` does before it changes a host.
 const HeldLoad = struct {
     var release: std.atomic.Value(u32) = .init(0);
@@ -254,7 +252,7 @@ const HeldLoad = struct {
         io_mod.getIo().futexWake(u32, &started.raw, 1);
         while (release.load(.acquire) == 0) {
             io_mod.getIo().futexWait(u32, &release.raw, 0) catch |err| switch (err) {
-                // As a busy pin's wait ends on the task's cancel.
+                // As a slow read ends on the task's cancel.
                 error.Canceled => break,
             };
         }
@@ -346,12 +344,12 @@ test "a reload a prompt started reads the config at once, and changes the host o
     state.finish();
 }
 
-test "a gate opened while the reload waits on a pin closes again when a turn starts, unless a person asked for MCP" {
+test "a gate opened while the reload reads closes again when a turn starts, unless a person asked for MCP" {
     HeldLoad.reset();
     var state: State = .{};
     try state.start(testing.allocator, heldRequest(.between_turns));
     try HeldLoad.waitStarted();
-    // A pass with no turn opens the gate while the load still waits on a pin; then a prompt starts a turn.
+    // A pass with no turn opens the gate while the load is still reading; then a prompt starts a turn.
     state.gate(true);
     state.gate(false);
     HeldLoad.letGo();
@@ -371,7 +369,7 @@ test "a prompt that stops waiting closes the gate for its turn, but waits while 
     var state: State = .{};
     try state.start(testing.allocator, heldRequest(.between_turns));
     try HeldLoad.waitStarted();
-    // The prompt waits with no turn, so a pass opens the gate; then the prompt passes its limit, still on a pin.
+    // The prompt waits with no turn, so a pass opens the gate; then the prompt passes its limit while still reading.
     state.gate(true);
     try testing.expect(state.closeForTurn());
     try testing.expectEqual(gate_wait, state.job.?.gate.load(.acquire));
@@ -433,7 +431,7 @@ test "a reload that fails to load says why, and changes no host" {
     state.finish();
 }
 
-test "at exit, a reload that waits on a pin is cancelled and awaited at once, applies nothing, and none starts after" {
+test "at exit, a reload that is still reading is cancelled and awaited at once, applies nothing, and none starts after" {
     HeldLoad.reset();
     var state: State = .{};
     try state.start(testing.allocator, heldRequest(.now));

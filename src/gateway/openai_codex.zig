@@ -130,12 +130,12 @@ pub fn buildRequest(
     }
     try writer.writeByte('}');
 
-    if (request.provider_options.reasoning) |effort| {
-        const label = if (std.mem.eql(u8, effort.label(), "minimal")) "low" else effort.label();
+    if (request.provider_options.reasoning) |*effort| if (effort.gatewayValue()) |raw| {
+        const label = if (std.mem.eql(u8, raw, "minimal")) "low" else raw;
         try writer.writeAll(",\"reasoning\":{\"effort\":");
         try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
-    }
+    };
     // The ChatGPT Codex endpoint chooses the model's output limit and rejects
     // the public Responses API max_output_tokens parameter.
     try writer.writeByte('}');
@@ -308,10 +308,16 @@ pub fn streamPrepared(
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
     const extra_headers = extraHeaders(&extra_headers_buf, auth_headers.account_id, request.session_id);
 
-    const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+    const connect_clock: std.Io.Clock = if (request.deadline) |d| d.clock else .awake;
+    var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
+    if (request.deadline) |deadline| {
+        if (std.Io.Clock.Timestamp.compare(deadline, .lt, connect_deadline)) {
+            connect_deadline = deadline;
+        }
+    }
     try request.admission.admit();
     var opened = try gateway_client.openBoundedPost(request.cancel_flag, connect_deadline, .{
         .uri = uri,
@@ -326,20 +332,19 @@ pub fn streamPrepared(
     });
     defer watch.stop();
     if (http_request.connection) |connection|
-        try watch.start(request.cancel_flag, null, connection.stream_writer.stream);
+        try watch.start(request.cancel_flag, request.deadline, connection.stream_writer.stream);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [8192]u8 = undefined;
     if (!request.delivery.beginDelivery()) return error.Cancelled;
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    gateway_client.sendRequestBody(http_request, payload, &send_buffer) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "request_send_error", request.trace_ctx);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     if (watch.armHead()) |err| return err;
-    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    var response = http_request.receiveHead(&.{}) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "receive_head_error", request.trace_ctx);
     request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
@@ -351,7 +356,7 @@ pub fn streamPrepared(
         const reader = response.reader(&transfer);
         const body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "OpenAI Codex error response exceeded the local limit"),
-            else => return err,
+            else => return watch.failure(err),
         };
         const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(response.head.status), body);
         return .{
@@ -370,7 +375,8 @@ pub fn streamPrepared(
     // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err| return watch.failure(err);
+    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -559,6 +565,28 @@ test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
+}
+
+test "OpenAI Codex omits reasoning when effort is auto" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const omitted = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(omitted);
+    const auto_body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.auto },
+    });
+    defer std.testing.allocator.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+    try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
 }
 
 test "OpenAI Codex sends the instructions as one developer item first in input" {
@@ -900,6 +928,47 @@ test "OpenAI Codex wipes the error body it reads and parses, over the limit too"
         result.deinit(std.testing.allocator);
         try scan.expectWiped();
     }
+}
+
+test "OpenAI Codex unwraps truncated chunked SSE to HttpChunkTruncated" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":");
+    defer server.abandon();
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var callback_context: u8 = 0;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const streamed = agent_stream_provider.stream(alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+        .model = "gpt-5.6-sol",
+        .retry_count = 1,
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &callback_context, .emit_fn = struct {
+            fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        }.ignore },
+        .admission = .{ .context = &callback_context, .admit_fn = struct {
+            fn admit(_: *anyopaque) anyerror!void {}
+        }.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestExpectedTruncatedChunk;
+    } else |err| try std.testing.expectEqual(error.HttpChunkTruncated, err);
 }
 
 test "OpenAI Codex masks the token that a reply's error event quotes" {
@@ -1672,4 +1741,94 @@ test "a Codex Fast Talker timeout and cancel leave the main stream running" {
     try std.testing.expect(std.mem.find(u8, requests[0].body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, requests[1].body, "\"reasoning\":{\"effort\":\"low\"") != null);
     try harness.expectNoGatewayRequest();
+}
+
+test "OpenAI Codex streamPrepared honors request deadline on connect and silent response head" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const test_server = @import("responses_test_server.zig");
+    const alloc = std.testing.allocator;
+    const Callbacks = struct {
+        fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const payload = "{\"model\":\"gpt-5.6-luna\",\"input\":[]}";
+
+    // Already-expired deadline stops before connecting to the server.
+    {
+        const server = try test_server.Server.start(alloc, std.testing.io, &.{.silent});
+        defer server.stop();
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var cancelled = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var callback_context: u8 = 0;
+        const expired = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+        const streamed = streamPrepared(alloc, .{
+            .credential = .{ .direct = .{ .secret_bytes = "token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+            .model = "gpt-5.6-luna",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .required,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = 16 * 1024,
+            .deadline = expired,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &callback_context, .emit_fn = Callbacks.ignore },
+            .admission = .{ .context = &callback_context, .admit_fn = Callbacks.admit },
+            .cancel_flag = &cancelled,
+        }, payload);
+        if (streamed) |ok| {
+            var owned = ok;
+            owned.deinit(alloc);
+            return error.TestExpectedTimeout;
+        } else |err| try std.testing.expectEqual(error.Timeout, err);
+        try std.testing.expectEqual(@as(usize, 0), server.received().len);
+    }
+
+    // Active deadline aborts a connected request whose response head stays silent.
+    {
+        const server = try test_server.Server.start(alloc, std.testing.io, &.{.silent});
+        defer server.stop();
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var cancelled = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var callback_context: u8 = 0;
+        const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(200),
+        });
+        const streamed = streamPrepared(alloc, .{
+            .credential = .{ .direct = .{ .secret_bytes = "token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+            .model = "gpt-5.6-luna",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .required,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = 16 * 1024,
+            .deadline = deadline,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &callback_context, .emit_fn = Callbacks.ignore },
+            .admission = .{ .context = &callback_context, .admit_fn = Callbacks.admit },
+            .cancel_flag = &cancelled,
+        }, payload);
+        if (streamed) |ok| {
+            var owned = ok;
+            owned.deinit(alloc);
+            return error.TestExpectedTimeout;
+        } else |err| try std.testing.expectEqual(error.Timeout, err);
+        try std.testing.expectEqual(@as(usize, 1), server.received().len);
+    }
 }

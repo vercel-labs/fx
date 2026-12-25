@@ -403,9 +403,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             // Every phase change below syncs too; this catches one made elsewhere, such as a cancelled sign-in.
             pending.syncClock(wallNowMs(app));
             if (view == .on_screen and pending.phase == .awaiting_frame and sizeRefused(app)) {
-                // fx refuses a pane too small or too large to draw and commits no frame, so no frame can show
-                // the prompt's preview. Adoption writes the prompt's own card, and the first frame after the
-                // pane grows shows it with the reply, as for a band too short for the preview.
+                // fx refuses an unreadable or oversized pane and commits no frame, so no frame can show
+                // the prompt's preview. Adoption writes the prompt's own card, and the first frame after a
+                // readable size returns shows it with the reply, as for a band too short for the preview.
                 _ = pending.markFrameCommitted();
                 debug_trace.eventf(
                     "input",

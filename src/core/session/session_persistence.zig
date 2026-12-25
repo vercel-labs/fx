@@ -114,6 +114,10 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// Enter arrived before a selectable session row loaded; clears when the
+    /// list is ready, fails, or closes so the hint row explains why Enter did
+    /// not open a session without a fixed timer (R3.8).
+    enter_while_loading: bool = false,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
     /// there. Owned by the allocator `deinit` takes.
@@ -522,6 +526,7 @@ pub fn applySessionPickerCatalogPage(
     picker.has_more = page.has_more;
     picker.loading_more = false;
     picker.load_state = .ready;
+    picker.enter_while_loading = false;
     if (!append) {
         if (selected_index) |index| picker.selected = index;
         picker.selected = @min(picker.selected, picker.filteredItemCount(query) -| 1);
@@ -1765,6 +1770,9 @@ pub const TitleGenerationLoad = struct {
     /// AtMostOneTitleRequest).
     started_session_buf: [LastResult.max_session_bytes]u8 = undefined,
     started_session_len: u8 = 0,
+    /// True once turn 1 of the started session finished cleanly, so cancelling
+    /// a later turn does not drop turn 1's generated title.
+    first_turn_completed: bool = false,
 
     /// Final state of the most recent attempt, retained for diagnostics after
     /// the task itself is destroyed. `detail` is a static string borrowed from
@@ -1832,6 +1840,18 @@ pub const TitleGenerationLoad = struct {
         task.destroy();
     }
 
+    pub fn markFirstTurnCompleted(self: *TitleGenerationLoad) void {
+        self.first_turn_completed = true;
+    }
+
+    /// Cancels turn 1's title task when turn 1 is cancelled, even if its thread
+    /// has already finished (`applyGeneratedTitle` drops it on `isCancelled()`).
+    /// Leaves turn 1's title untouched once turn 1 has completed cleanly.
+    pub fn cancelForTurn(self: *TitleGenerationLoad) void {
+        if (self.first_turn_completed) return;
+        if (self.task) |task| task.cancel();
+    }
+
     pub fn requestStop(self: *TitleGenerationLoad) void {
         if (self.task) |task| task.cancel();
         if (self.rename_task) |task| task.cancel();
@@ -1866,6 +1886,7 @@ pub const TitleGenerationLoad = struct {
             dropTask(old);
         }
         self.task = task;
+        self.first_turn_completed = false;
         self.recordStarted(task.session_id);
     }
 
@@ -3173,9 +3194,14 @@ pub const Persistence = struct {
         // still runs takes the store with it (`handed_off`).
         self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
-        // Only the main conversation keeps a draft, and its exit already
-        // ended the draft's task (`flushDraftForExit`).
+        // Only the main conversation keeps a draft. At exit `flushDraftForExit`
+        // already ended its task; on `/close` of the first instance this runs on
+        // the input loop, so a draft task still in flight goes to `handed_off`
+        // instead of awaiting here (R2.1, R3.9).
         self.held_inputs.deinit(self.draft.alloc);
+        if (self.draft.takeRunningTaskForHandOff()) |task| {
+            handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
+        }
         self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended
@@ -3341,12 +3367,17 @@ const ArchiveReadTestHome = struct {
     }
 };
 
+const test_task_timeout_ms: i64 = 5_000;
+
 fn waitForArchiveRead(read: *TranscriptArchiveRead) !*TranscriptArchiveRead.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (read.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestArchiveReadTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestArchiveReadTimedOut;
 }
 
 test "a finished Ctrl+O archive read at an older generation is dropped, and one at the current generation stays" {
@@ -4029,11 +4060,14 @@ const OpenTestHome = struct {
 };
 
 fn waitForOpenStage(open: *SessionPickerOpen) !*SessionPickerOpen.Task {
-    for (0..5000) |_| {
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_task_timeout_ms;
+    while (true) {
+        const seen = hand_off.tasksEnded();
         if (open.completed()) |task| return task;
-        io_mod.sleep(std.time.ns_per_ms);
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestSessionOpenTimedOut;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
     }
-    return error.TestSessionOpenTimedOut;
 }
 
 /// A replay that counts its finalize and its free.
@@ -4428,16 +4462,17 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     try std.testing.expect(!open.holdsTheme());
 
     const HeldReplay = struct {
-        release: std.atomic.Value(bool) = .init(false),
+        release: std.Io.Event = .unset,
 
         fn finalize(state: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(state));
-            while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+            self.release.waitUncancelable(io_mod.getIo());
         }
 
         fn free(_: *anyopaque) void {}
     };
     var held: HeldReplay = .{};
+    defer held.release.set(io_mod.getIo());
     open.beginReplay().replay = .{ .state = &held, .finalize_fn = HeldReplay.finalize, .deinit_fn = HeldReplay.free };
     try std.testing.expect(open.holdsTheme());
     try open.startFinalize();
@@ -4446,7 +4481,7 @@ test "a theme change waits while the UI replays or the worker finalizes an open,
     // until it ends and the poll frees it.
     open.cancel("test");
     try std.testing.expect(open.holdsTheme());
-    held.release.store(true, .release);
+    held.release.set(io_mod.getIo());
     _ = try waitForOpenStage(&open);
     // Its worker ended, and it never installs: the theme is free before any
     // poll, which an open on a hidden instance never gets.
@@ -4621,6 +4656,7 @@ test "a session's close frees its draft saver, its folder, and its lock" {
     defer std.testing.allocator.free(folder);
 
     var persistence: Persistence = .{};
+    defer awaitHandedOffTasks(null);
     persistence.draft.alloc = std.testing.allocator;
     try persistence.draft.rebind(1, .{ .folder = folder, .kind = .saved_session }, 64, 0);
     persistence.deinit(std.testing.allocator);
@@ -4904,6 +4940,260 @@ test "joining a picker listing on the input loop is reported while it runs, and 
     try std.testing.expectEqual(reports + 1, input_loop_guard.reportCountForTest());
 }
 
+test "ending Persistence on the input loop while a draft open task still runs hands it off without awaiting" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const folder = try std.Io.Dir.path.join(alloc, &.{ root, "drafts", "workspace" });
+    defer alloc.free(folder);
+
+    CloseTestHold.arm();
+    draft_saver.test_before_run = CloseTestHold.pause;
+    defer {
+        draft_saver.test_before_run = null;
+        CloseTestHold.letGo();
+        awaitHandedOffTasks(null);
+    }
+
+    var persistence: Persistence = undefined;
+    persistence.initInto();
+    persistence.draft = .{ .alloc = alloc };
+    try persistence.draft.rebind(1, .{ .folder = folder, .kind = .new_session }, 64 * 1024, 1_000);
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    // If `deinit` blocks on the input loop, release the hold once the guard
+    // reports so the failing test finishes instead of deadlocking.
+    var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+    defer release_if_reported.cancel(io);
+    input_loop_guard.enter();
+    persistence.deinit(alloc);
+    input_loop_guard.leave();
+
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "a handed-off draft save task keeps draft.lock until it ends so another window cannot collide (R3.6)" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    // 1. .new_session: self.lock transfers to task.lock so another window gets LockBusy while the
+    //    handed-off save runs, and sees the finished draft once reaped.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(std.testing.io, "home", .default_dir);
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const folder = try std.Io.Dir.path.join(alloc, &.{ root, "home", ".fx", "drafts", "workspace" });
+        defer alloc.free(folder);
+        const place: draft_saver.Place = .{ .folder = folder, .kind = .new_session };
+
+        var persistence: Persistence = undefined;
+        persistence.initInto();
+        persistence.draft = .{ .alloc = alloc };
+        try persistence.draft.rebind(1, place, 64 * 1024, 1_000);
+        _ = persistence.draft.settleForExit();
+        try std.testing.expect(persistence.draft.ready);
+
+        // First save creates the folder and acquires draft.lock.
+        persistence.draft.note(1, "v1", &.{}, &.{}, 1_100);
+        persistence.draft.startSave("v1", &.{}, &.{}, 64 * 1024, 1_100 + draft_saver.quiet_ms);
+        _ = persistence.draft.settleForExit();
+
+        CloseTestHold.arm();
+        draft_saver.test_before_run = CloseTestHold.pause;
+        defer {
+            draft_saver.test_before_run = null;
+            CloseTestHold.letGo();
+            awaitHandedOffTasks(null);
+        }
+
+        persistence.draft.note(2, "stale from closed", &.{}, &.{}, 2_000);
+        persistence.draft.startSave("stale from closed", &.{}, &.{}, 64 * 1024, 2_000 + draft_saver.quiet_ms);
+        CloseTestHold.waitInside();
+
+        const reports = input_loop_guard.reportCountForTest();
+        var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+        defer release_if_reported.cancel(io);
+        input_loop_guard.enter();
+        persistence.deinit(alloc);
+        input_loop_guard.leave();
+
+        try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+        try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+        draft_saver.test_before_run = null;
+        var other: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer other.deinit();
+        try other.rebind(1, place, 64 * 1024, 3_000);
+        _ = other.settleForExit();
+        try std.testing.expect(!other.ready);
+
+        CloseTestHold.letGo();
+        awaitHandedOffTasks(null);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+
+        var after: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer after.deinit();
+        try after.rebind(1, place, 64 * 1024, 4_000);
+        const settled = after.settleForExit() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(after.ready);
+        try std.testing.expectEqualStrings("stale from closed", settled.text);
+    }
+
+    // 2. .saved_session: draft.lock is scoped to active disk I/O with a bounded worker wait, so a
+    //    resuming window waits for an in-flight handed-off .save instead of colliding or giving up.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const folder = try std.Io.Dir.path.join(alloc, &.{ root, "session" });
+        defer alloc.free(folder);
+        const place: draft_saver.Place = .{ .folder = folder, .kind = .saved_session };
+
+        var persistence: Persistence = undefined;
+        persistence.initInto();
+        persistence.draft = .{ .alloc = alloc };
+        try persistence.draft.rebind(1, place, 64 * 1024, 1_000);
+        _ = persistence.draft.settleForExit();
+        try std.testing.expect(persistence.draft.ready);
+        try std.testing.expect(persistence.draft.lock == null);
+
+        CloseTestHold.arm();
+        draft_saver.test_before_store = CloseTestHold.pause;
+        defer {
+            draft_saver.test_before_store = null;
+            CloseTestHold.letGo();
+            awaitHandedOffTasks(null);
+        }
+
+        persistence.draft.note(1, "stale from closed", &.{}, &.{}, 2_000);
+        persistence.draft.startSave("stale from closed", &.{}, &.{}, 64 * 1024, 2_000 + draft_saver.quiet_ms);
+        CloseTestHold.waitInside();
+
+        const reports = input_loop_guard.reportCountForTest();
+        var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+        defer release_if_reported.cancel(io);
+        input_loop_guard.enter();
+        persistence.deinit(alloc);
+        input_loop_guard.leave();
+        try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+        try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+        // Start a resuming window while the handed-off .save still holds draft.lock: its open task
+        // waits on its worker thread (never fails with LockBusy) until the write completes.
+        draft_saver.test_before_store = null;
+        var resumed: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer resumed.deinit();
+        try resumed.rebind(1, place, 64 * 1024, 3_000);
+
+        CloseTestHold.letGo();
+        while (resumed.busy()) {
+            resumed.collect();
+            std.atomic.spinLoopHint();
+        }
+        try std.testing.expect(resumed.ready);
+        const kept = resumed.takeOffered() orelse return error.TestUnexpectedResult;
+        defer kept.deinit(alloc);
+        try std.testing.expectEqualStrings("stale from closed", kept.text);
+
+        // Even before reapHandedOffTasks, the resumed window saves new work without overwrite.
+        resumed.flushForExit("new window draft", &.{}, &.{}, 64 * 1024, 4_000);
+        awaitHandedOffTasks(null);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+
+        var verify: draft_saver.DraftSaver = .{ .alloc = alloc };
+        defer verify.deinit();
+        try verify.rebind(1, place, 64 * 1024, 5_000);
+        const after = verify.settleForExit() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("new window draft", after.text);
+    }
+}
+
+test "resuming a saved session right after /close before reap restores the draft and saves later drafts (R3.4, R3.8)" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const folder = try std.Io.Dir.path.join(alloc, &.{ root, "session" });
+    defer alloc.free(folder);
+    const place: draft_saver.Place = .{ .folder = folder, .kind = .saved_session };
+
+    var persistence: Persistence = undefined;
+    persistence.initInto();
+    persistence.draft = .{ .alloc = alloc };
+    try persistence.draft.rebind(1, place, 64 * 1024, 1_000);
+    _ = persistence.draft.settleForExit();
+    try std.testing.expect(persistence.draft.ready);
+
+    CloseTestHold.arm();
+    draft_saver.test_before_run = CloseTestHold.pause;
+    defer {
+        draft_saver.test_before_run = null;
+        CloseTestHold.letGo();
+        awaitHandedOffTasks(null);
+    }
+
+    const ended_before = hand_off.tasksEnded();
+    persistence.draft.note(1, "saved before close", &.{}, &.{}, 2_000);
+    persistence.draft.startSave("saved before close", &.{}, &.{}, 64 * 1024, 2_000 + draft_saver.quiet_ms);
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    var release_if_reported = try io.concurrent(CloseTestHold.letGoOnceReported, .{reports});
+    defer release_if_reported.cancel(io);
+    input_loop_guard.enter();
+    persistence.deinit(alloc);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    // Let the handed-off .save finish writing to disk, WITHOUT calling reapHandedOffTasks() yet
+    // (the up-to-250 ms idle pre-reap window after /close).
+    draft_saver.test_before_run = null;
+    CloseTestHold.letGo();
+    while (hand_off.tasksEnded() == ended_before) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    // A second window resumes the saved session right away: it must restore
+    // "saved before close" and persist later drafts on exit.
+    var resumed: draft_saver.DraftSaver = .{ .alloc = alloc };
+    defer resumed.deinit();
+    try resumed.rebind(1, place, 64 * 1024, 3_000);
+    const offered = resumed.settleForExit() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(resumed.ready);
+    try std.testing.expectEqualStrings("saved before close", offered.text);
+    if (resumed.takeOffered()) |kept| kept.deinit(alloc);
+
+    reapHandedOffTasks();
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+
+    resumed.flushForExit("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000);
+    resumed.deinit();
+
+    var verify: draft_saver.DraftSaver = .{ .alloc = alloc };
+    defer verify.deinit();
+    try verify.rebind(1, place, 64 * 1024, 5_000);
+    const after = verify.settleForExit() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("new work in window 2", after.text);
+}
+
 fn startHeldTitleRequest() !*session_title_generation.Task {
     const task = try session_title_generation.Task.create(.{
         .session_id = "session-1",
@@ -5026,4 +5316,69 @@ test "a new title request drops the running one at once, and that request goes o
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (R3.8)" {
+    const alloc = std.testing.allocator;
+    const catalog_alloc = std.heap.c_allocator;
+    var cache: SessionPickerCatalogCache = .{};
+    defer cache.deinit();
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    try catalog.summaries.append(catalog_alloc, .{
+        .id = try catalog_alloc.dupe(u8, "s-ready"),
+        .workspace_root = try catalog_alloc.dupe(u8, "/Users/example/project"),
+        .title = try catalog_alloc.dupe(u8, "first turn"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .{},
+        .history_len = 1,
+    });
+    try cache.install(&catalog, null);
+
+    var picker: SessionPicker = .{
+        .active = true,
+        .load_state = .loading,
+        .enter_while_loading = true,
+    };
+    defer picker.deinit(alloc);
+
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/Users/example/project", "", null, 10, false);
+    try std.testing.expectEqual(session_catalog.LoadState.ready, picker.load_state);
+    try std.testing.expect(!picker.enter_while_loading);
+    try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
+}
+
+test "title generation cancel drops an already-done turn 1 task, keeps attempted, and spares turn 2" {
+    var titles: TitleGenerationLoad = .{};
+    defer titles.deinit();
+
+    const first = try session_title_generation.Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "first prompt",
+        .stream_provider = .{ .stream_fn = CloseTestHold.heldTitleStream },
+    });
+    first.done.store(true, .release);
+    titles.start(first);
+    titles.cancelForTurn();
+    try std.testing.expect(first.isCancelled());
+    try std.testing.expect(titles.startedFor("session-1"));
+    const taken_first = titles.takeCompleted().?;
+    defer taken_first.destroy();
+    try std.testing.expect(taken_first.isCancelled());
+
+    const second = try session_title_generation.Task.create(.{
+        .session_id = "session-2",
+        .model = "test/title",
+        .prompt_excerpt = "first prompt",
+        .stream_provider = .{ .stream_fn = CloseTestHold.heldTitleStream },
+    });
+    second.done.store(true, .release);
+    titles.start(second);
+    titles.markFirstTurnCompleted();
+    titles.cancelForTurn();
+    try std.testing.expect(!second.isCancelled());
+    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md R3.9).
+    titles.requestStop();
+    try std.testing.expect(second.isCancelled());
 }

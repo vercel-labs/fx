@@ -94,6 +94,18 @@ const command_output_entry_descriptor_bytes = @sizeOf(transcript_blocks.Transcri
 const command_output_source_id_descriptor_bytes = @sizeOf(u32);
 const command_output_pruned_range_descriptor_bytes = @sizeOf(CommandOutputPrunedRange);
 
+pub const OverrideRelevance = enum {
+    /// Not computed since the block's shown entries last changed.
+    unknown,
+    /// No shown entry can produce a non-command-output override.
+    none,
+    /// At least one shown entry may produce an override.
+    some,
+};
+
+/// Whether the block's ordered id lists have been checked for ascending order.
+const IdOrder = enum { unknown, ordered, unordered };
+
 pub const CommandOutputBlock = struct {
     entry_id: ?u32 = null,
     lifecycle_id: ?types.ToolLifecycleId = null,
@@ -115,6 +127,10 @@ pub const CommandOutputBlock = struct {
     /// Whether the block changed after the last sync of its entries, so the
     /// next sync must render it (`noteBlock`, `syncCommandOutputBlockEntriesAt`).
     entries_stale: bool = false,
+    /// Cached whether any shown entry can produce a non-command-output override.
+    override_relevance: OverrideRelevance = .unknown,
+    /// Cached order proof for the block's id lists (`commandBlockOwnsEntry`).
+    entry_id_order: IdOrder = .unknown,
 
     pub fn deinit(self: *CommandOutputBlock, alloc: Allocator) void {
         if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -327,12 +343,16 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
     block.entries_stale = true;
+    invalidateBlockRelevance(shell, index);
     if (ShownEntryIds.lowest(block)) |id| derived.noteRowsFromLowestEntryId(&shell.notebook, id);
 }
 
 /// In test builds, the maps `EntryIndex` built because its entries were out
 /// of order.
 pub var entry_index_maps_for_test: usize = 0;
+
+/// In test builds, the shown entry ids `ShownEntryIds.next` returned.
+pub var shown_entry_ids_walked_for_test: usize = 0;
 
 /// In test builds, the walks over the entries that `EntryIndex.init` made.
 threadlocal var entry_index_builds_for_test: usize = 0;
@@ -357,7 +377,10 @@ pub const ShownEntryIds = struct {
             }
             const index = self.index;
             self.index += 1;
-            if (self.idAt(index)) |id| return id;
+            if (self.idAt(index)) |id| {
+                if (builtin.is_test) shown_entry_ids_walked_for_test += 1;
+                return id;
+            }
         }
         return null;
     }
@@ -420,6 +443,349 @@ pub const ShownEntryIds = struct {
     }
 };
 
+const LifecycleIndexContext = struct {
+    pub fn hash(_: LifecycleIndexContext, id: types.ToolLifecycleId) u64 {
+        return id.hash();
+    }
+
+    pub fn eql(_: LifecycleIndexContext, a: types.ToolLifecycleId, b: types.ToolLifecycleId) bool {
+        return a.eql(b);
+    }
+};
+
+/// Owned lookup state for a notebook's command output blocks, when it has
+/// one: each block's newest lifecycle id and canonical entry id, and the
+/// blocks that may still produce a non-command-output override. Values are
+/// block indices. The key slices borrow the blocks' own lifecycle strings;
+/// every removal unregisters the block before it frees them.
+pub const BlockIndex = struct {
+    by_lifecycle: std.HashMapUnmanaged(
+        types.ToolLifecycleId,
+        usize,
+        LifecycleIndexContext,
+        std.hash_map.default_max_load_percentage,
+    ) = .empty,
+    by_entry: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    entry_keys: std.ArrayList(?u32) = .empty,
+    candidates: std.ArrayList(usize) = .empty,
+    blocks_len: usize = 0,
+    valid: bool = true,
+    duplicate_lifecycles: bool = false,
+    duplicate_entries: bool = false,
+
+    pub fn deinit(self: *BlockIndex, alloc: Allocator) void {
+        self.by_lifecycle.deinit(alloc);
+        self.by_entry.deinit(alloc);
+        self.entry_keys.deinit(alloc);
+        self.candidates.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn synced(self: *const BlockIndex, blocks_len: usize) bool {
+        return self.valid and self.blocks_len == blocks_len;
+    }
+
+    fn reserve(self: *BlockIndex, alloc: Allocator, capacity: usize) !void {
+        const count: u32 = @intCast(@min(capacity, std.math.maxInt(u32)));
+        try self.by_lifecycle.ensureTotalCapacityContext(alloc, count, .{});
+        try self.by_entry.ensureTotalCapacity(alloc, count);
+        try self.entry_keys.ensureTotalCapacity(alloc, capacity);
+        try self.candidates.ensureTotalCapacity(alloc, capacity);
+    }
+
+    pub fn rebuild(self: *BlockIndex, alloc: Allocator, blocks: []const CommandOutputBlock) !void {
+        self.valid = false;
+        self.duplicate_lifecycles = false;
+        self.duplicate_entries = false;
+        self.by_lifecycle.clearRetainingCapacity();
+        self.by_entry.clearRetainingCapacity();
+        self.entry_keys.clearRetainingCapacity();
+        self.candidates.clearRetainingCapacity();
+        try self.reserve(alloc, blocks.len + 1);
+        for (blocks, 0..) |block, index| {
+            if (block.lifecycle_id) |id| {
+                if (self.by_lifecycle.getContext(id, .{}) != null) self.duplicate_lifecycles = true;
+                const result = self.by_lifecycle.getOrPutAssumeCapacityContext(id, .{});
+                result.value_ptr.* = index;
+            }
+            const canonical = commandBlockEntryId(block);
+            self.entry_keys.appendAssumeCapacity(canonical);
+            if (canonical) |id| {
+                if (self.by_entry.get(id) != null) self.duplicate_entries = true;
+                self.by_entry.putAssumeCapacity(id, index);
+            }
+            if (block.override_relevance != .none) self.candidates.appendAssumeCapacity(index);
+        }
+        self.blocks_len = blocks.len;
+        self.valid = true;
+    }
+
+    fn candidatePosition(self: *const BlockIndex, block_index: usize) usize {
+        var low: usize = 0;
+        var high = self.candidates.items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.candidates.items[middle] < block_index) low = middle + 1 else high = middle;
+        }
+        return low;
+    }
+
+    fn setCandidateAssumeCapacity(self: *BlockIndex, block_index: usize, present: bool) void {
+        const position = self.candidatePosition(block_index);
+        const exists = position < self.candidates.items.len and self.candidates.items[position] == block_index;
+        if (exists) {
+            if (!present) _ = self.candidates.orderedRemove(position);
+            return;
+        }
+        if (!present) return;
+        if (self.candidates.items.len >= self.candidates.capacity) {
+            self.valid = false;
+            return;
+        }
+        self.candidates.insertAssumeCapacity(position, block_index);
+    }
+
+    fn appendBlockAssumeCapacity(self: *BlockIndex, block_index: usize, block: CommandOutputBlock) void {
+        if (!self.valid or self.blocks_len != block_index) {
+            self.valid = false;
+            return;
+        }
+        if (self.entry_keys.items.len != block_index or self.entry_keys.items.len >= self.entry_keys.capacity) {
+            self.valid = false;
+            return;
+        }
+        if (block.lifecycle_id) |id| {
+            if (self.by_lifecycle.getContext(id, .{}) != null) self.duplicate_lifecycles = true;
+            const result = self.by_lifecycle.getOrPutAssumeCapacityContext(id, .{});
+            result.value_ptr.* = block_index;
+        }
+        const canonical = commandBlockEntryId(block);
+        self.entry_keys.appendAssumeCapacity(canonical);
+        if (canonical) |id| {
+            if (self.by_entry.get(id) != null) self.duplicate_entries = true;
+            self.by_entry.putAssumeCapacity(id, block_index);
+        }
+        self.setCandidateAssumeCapacity(block_index, block.override_relevance != .none);
+        self.blocks_len += 1;
+    }
+
+    fn removeBlockAssumeCapacity(
+        self: *BlockIndex,
+        block_index: usize,
+        block: CommandOutputBlock,
+        blocks: []const CommandOutputBlock,
+    ) void {
+        if (!self.valid or self.blocks_len != self.entry_keys.items.len or block_index >= self.entry_keys.items.len) {
+            self.valid = false;
+            return;
+        }
+        // A duplicate key cannot be removed from a one-value map without
+        // hiding a surviving block; drop the index and let the next lookup
+        // scan or rebuild.
+        if (self.duplicate_lifecycles or self.duplicate_entries) {
+            self.valid = false;
+            return;
+        }
+        if (block.lifecycle_id) |id| {
+            for (blocks, 0..) |other, other_index| {
+                if (other_index == block_index) continue;
+                if (other.lifecycle_id) |other_id| {
+                    if (other_id.eql(id)) {
+                        self.valid = false;
+                        return;
+                    }
+                }
+            }
+            _ = self.by_lifecycle.removeContext(id, .{});
+        }
+        if (self.entry_keys.items[block_index]) |id| {
+            for (self.entry_keys.items, 0..) |other, other_index| {
+                if (other_index == block_index) continue;
+                if (other) |other_id| {
+                    if (other_id == id) {
+                        self.valid = false;
+                        return;
+                    }
+                }
+            }
+            if (self.by_entry.get(id)) |mapped| {
+                if (mapped == block_index) _ = self.by_entry.remove(id);
+            }
+        }
+        _ = self.entry_keys.orderedRemove(block_index);
+        var lifecycle_values = self.by_lifecycle.valueIterator();
+        while (lifecycle_values.next()) |value| {
+            if (value.* > block_index) value.* -= 1;
+        }
+        var entry_values = self.by_entry.valueIterator();
+        while (entry_values.next()) |value| {
+            if (value.* > block_index) value.* -= 1;
+        }
+        var write: usize = 0;
+        for (self.candidates.items) |candidate| {
+            if (candidate == block_index) continue;
+            self.candidates.items[write] = if (candidate > block_index) candidate - 1 else candidate;
+            write += 1;
+        }
+        self.candidates.items.len = write;
+        self.blocks_len -= 1;
+    }
+
+    fn refreshEntryKeyAssumeCapacity(self: *BlockIndex, block_index: usize, block: CommandOutputBlock) void {
+        if (!self.valid or self.blocks_len != self.entry_keys.items.len or block_index >= self.entry_keys.items.len) {
+            self.valid = false;
+            return;
+        }
+        if (self.duplicate_entries) {
+            self.valid = false;
+            return;
+        }
+        const canonical = commandBlockEntryId(block);
+        const old = self.entry_keys.items[block_index];
+        if (old == canonical) return;
+        if (old) |id| {
+            for (self.entry_keys.items, 0..) |other, other_index| {
+                if (other_index == block_index) continue;
+                if (other) |other_id| {
+                    if (other_id == id) {
+                        self.valid = false;
+                        return;
+                    }
+                }
+            }
+            if (self.by_entry.get(id)) |mapped| {
+                if (mapped == block_index) _ = self.by_entry.remove(id);
+            }
+        }
+        if (canonical) |id| {
+            if (self.by_entry.get(id) != null) {
+                self.valid = false;
+                return;
+            }
+            self.by_entry.putAssumeCapacity(id, block_index);
+        }
+        self.entry_keys.items[block_index] = canonical;
+    }
+};
+
+/// Whether the host keeps a command output block index in its notebook.
+pub fn hasBlockIndex(comptime Shell: type) bool {
+    return hasNotebookField(Shell, "command_output_index");
+}
+
+fn preparationReadOnly(shell: anytype) bool {
+    const Shell = @TypeOf(shell.*);
+    if (comptime !@hasField(Shell, "preparation_read_only")) return false;
+    return shell.preparation_read_only;
+}
+
+/// Rebuilds the block index from the blocks' scalar fields when it is out of
+/// sync. Returns false when the host has no index or a read-only preparation
+/// cannot rebuild one. Returns true when the index is synced.
+pub fn ensureBlockIndex(shell: anytype, alloc: Allocator) !bool {
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return false;
+    const blocks = shell.notebook.command_output_blocks.items;
+    const index = &shell.notebook.command_output_index;
+    if (index.synced(blocks.len)) return true;
+    if (preparationReadOnly(shell)) return false;
+    try index.rebuild(alloc, blocks);
+    return index.synced(blocks.len);
+}
+
+/// Reserves index room for one block the caller is about to append.
+pub fn prepareBlockIndexAppend(shell: anytype, alloc: Allocator) !void {
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return;
+    if (!try ensureBlockIndex(shell, alloc)) return;
+    const index = &shell.notebook.command_output_index;
+    try index.reserve(alloc, shell.notebook.command_output_blocks.items.len + 1);
+}
+
+pub fn registerAppendedBlock(shell: anytype, block_index: usize) void {
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return;
+    const index = &shell.notebook.command_output_index;
+    if (!index.valid) return;
+    if (block_index >= shell.notebook.command_output_blocks.items.len) return;
+    index.appendBlockAssumeCapacity(block_index, shell.notebook.command_output_blocks.items[block_index]);
+}
+
+/// Updates the canonical entry lookup for a block whose shown ids may have
+/// changed. Callers do this after every change to a block's id lists or
+/// `entry_id`.
+pub fn refreshBlockIndex(shell: anytype, block_index: usize) void {
+    if (preparationReadOnly(shell)) return;
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return;
+    const blocks = shell.notebook.command_output_blocks.items;
+    const index = &shell.notebook.command_output_index;
+    if (!index.synced(blocks.len) or block_index >= blocks.len) {
+        index.valid = false;
+        return;
+    }
+    index.refreshEntryKeyAssumeCapacity(block_index, blocks[block_index]);
+}
+
+/// Caches whether a block may still produce a non-command-output override,
+/// keeping the candidate list in step. A read-only preparation only reads it.
+pub fn setBlockRelevance(shell: anytype, block_index: usize, relevance: OverrideRelevance) void {
+    if (comptime !hasNotebookField(@TypeOf(shell.*), "command_output_blocks")) return;
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (block_index >= blocks.len) return;
+    if (preparationReadOnly(shell)) return;
+    blocks[block_index].override_relevance = relevance;
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return;
+    const index = &shell.notebook.command_output_index;
+    if (!index.synced(blocks.len)) return;
+    index.setCandidateAssumeCapacity(block_index, relevance != .none);
+}
+
+fn invalidateBlockRelevance(shell: anytype, block_index: usize) void {
+    if (comptime !hasNotebookField(@TypeOf(shell.*), "command_output_blocks")) return;
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (block_index >= blocks.len) return;
+    if (blocks[block_index].override_relevance != .unknown) {
+        setBlockRelevance(shell, block_index, .unknown);
+    }
+}
+
+/// Notes that an entry's class crossed the `.command_output` boundary, so a
+/// block that shows it must be checked again. Rare: entries become command
+/// output rows when they are created and are synced back by their block.
+pub fn noteEntryClassChange(shell: anytype, entry_id: u32, old_class: transcript_blocks.RawEntryClass, new_class: transcript_blocks.RawEntryClass) void {
+    if ((old_class == .command_output) == (new_class == .command_output)) return;
+    if (comptime !hasNotebookField(@TypeOf(shell.*), "command_output_blocks")) return;
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (blocks.len == 0) return;
+    if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+        const index = &shell.notebook.command_output_index;
+        if (index.synced(blocks.len)) {
+            if (index.by_entry.get(entry_id)) |block_index| {
+                if (block_index < blocks.len and commandBlockOwnsEntry(blocks[block_index], entry_id)) {
+                    invalidateBlockRelevance(shell, block_index);
+                }
+            }
+        }
+    }
+    // Several blocks can show the same entry id, so check every one.
+    for (blocks, 0..) |block, block_index| {
+        if (!commandBlockOwnsEntry(block, entry_id)) continue;
+        invalidateBlockRelevance(shell, block_index);
+    }
+}
+
+pub fn blockIndexCandidateCount(shell: anytype) ?usize {
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return null;
+    const index = &shell.notebook.command_output_index;
+    if (!index.synced(shell.notebook.command_output_blocks.items.len)) return null;
+    return index.candidates.items.len;
+}
+
+pub fn blockIndexCandidateAt(shell: anytype, position: usize) ?usize {
+    if (comptime !hasBlockIndex(@TypeOf(shell.*))) return null;
+    const index = &shell.notebook.command_output_index;
+    if (!index.synced(shell.notebook.command_output_blocks.items.len)) return null;
+    if (position >= index.candidates.items.len) return null;
+    return index.candidates.items[position];
+}
+
 /// Where each entry from `start` on is, by its id. Entries go in with rising
 /// ids, so the walk that finds the lowest id usually finds them in order, and
 /// a lookup is then a binary search; a running command's thousands of output
@@ -433,6 +799,9 @@ pub const EntryIndex = struct {
     lowest_id: u32,
     ascending: bool,
     map: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    /// The ids in `entries[start..]` whose class is not `.command_output`.
+    /// A block that shows none of them produces no override.
+    non_output_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     pub fn init(
         alloc: Allocator,
@@ -440,8 +809,30 @@ pub const EntryIndex = struct {
         start: usize,
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !EntryIndex {
+        return initInternal(alloc, entries, start, checkpoint, false);
+    }
+
+    /// Also records the ids whose class is not `.command_output`, for
+    /// `commandOutputOverridesFrom` to skip blocks that cannot add an override.
+    pub fn initForOverrides(
+        alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
+        start: usize,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !EntryIndex {
+        return initInternal(alloc, entries, start, checkpoint, true);
+    }
+
+    fn initInternal(
+        alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
+        start: usize,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+        collect_non_output: bool,
+    ) !EntryIndex {
         if (builtin.is_test) entry_index_builds_for_test += 1;
         var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
+        errdefer self.non_output_set.deinit(alloc);
         var previous: ?u32 = null;
         for (entries[start..]) |entry| {
             try build_checkpoint.tick(checkpoint);
@@ -451,13 +842,17 @@ pub const EntryIndex = struct {
             }
             previous = id;
             self.lowest_id = @min(self.lowest_id, id);
+            if (collect_non_output and derived.rawClass(entry) != .command_output) {
+                try self.non_output_set.put(alloc, id, {});
+            }
         }
         if (self.ascending) return self;
         if (builtin.is_test) entry_index_maps_for_test += 1;
         errdefer self.map.deinit(alloc);
+        try self.map.ensureTotalCapacity(alloc, @intCast(@min(entries.len - start, std.math.maxInt(u32))));
         for (entries[start..], start..) |entry, index| {
             try build_checkpoint.tick(checkpoint);
-            const result = try self.map.getOrPut(alloc, entry.id());
+            const result = self.map.getOrPutAssumeCapacity(entry.id());
             if (!result.found_existing) result.value_ptr.* = index;
         }
         return self;
@@ -465,6 +860,26 @@ pub const EntryIndex = struct {
 
     pub fn deinit(self: *EntryIndex, alloc: Allocator) void {
         self.map.deinit(alloc);
+        self.non_output_set.deinit(alloc);
+    }
+
+    /// Whether `block` shows any entry from `start` on whose class is not
+    /// `.command_output`, the only rows that can take an override.
+    pub fn blockShowsNonOutput(self: *const EntryIndex, block: CommandOutputBlock) bool {
+        if (self.non_output_set.count() == 0) return false;
+        const shown_count = 1 +
+            block.live_entry_ids.items.len +
+            block.source_entry_ids.items.len +
+            block.lines.items.len +
+            block.pruned_ranges.items.len;
+        if (block.entry_id_order == .ordered and self.non_output_set.count() < shown_count) {
+            var keys = self.non_output_set.keyIterator();
+            while (keys.next()) |id| {
+                if (commandBlockOwnsEntry(block, id.*)) return true;
+            }
+            return false;
+        }
+        return commandBlockShowsAnyIdInSet(block, &self.non_output_set);
     }
 
     pub fn get(self: *const EntryIndex, id: u32) ?usize {
@@ -474,9 +889,15 @@ pub const EntryIndex = struct {
         while (low < high) {
             const middle = low + (high - low) / 2;
             const middle_id = self.entries[middle].id();
-            if (middle_id == id) return middle;
-            if (middle_id < id) low = middle + 1 else high = middle;
+            if (middle_id == id) {
+                high = middle;
+            } else if (middle_id < id) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
         }
+        if (low < self.entries.len and self.entries[low].id() == id) return low;
         return null;
     }
 
@@ -486,14 +907,44 @@ pub const EntryIndex = struct {
     /// its render then finds no entry and adds no override.
     pub fn blockShowsAny(self: *const EntryIndex, block: *const CommandOutputBlock) bool {
         if (self.ascending) return true;
-        var ids: ShownEntryIds = .{ .block = block };
-        while (ids.next()) |id| if (self.map.contains(id)) return true;
+        const shown_count = 1 +
+            block.live_entry_ids.items.len +
+            block.source_entry_ids.items.len +
+            block.lines.items.len +
+            block.pruned_ranges.items.len;
+        if (block.entry_id_order == .ordered and self.map.count() < shown_count) {
+            var keys = self.map.keyIterator();
+            while (keys.next()) |id| {
+                if (commandBlockOwnsEntry(block.*, id.*)) return true;
+            }
+            return false;
+        }
+        if (block.entry_id) |id| if (self.map.contains(id)) return true;
+        for (block.live_entry_ids.items) |id| if (self.map.contains(id)) return true;
+        for (block.source_entry_ids.items) |id| if (self.map.contains(id)) return true;
+        for (block.lines.items) |line| {
+            const id = line.entry_id orelse continue;
+            if (self.map.contains(id)) return true;
+        }
+        for (block.pruned_ranges.items) |range| {
+            if (self.map.contains(range.anchor_entry_id)) return true;
+        }
         return false;
     }
 };
 
 pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) void {
+    if (index >= shell.notebook.command_output_blocks.items.len) return;
     noteBlock(shell, index);
+    if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+        const blocks = shell.notebook.command_output_blocks.items;
+        const block_index = &shell.notebook.command_output_index;
+        if (block_index.synced(blocks.len)) {
+            block_index.removeBlockAssumeCapacity(index, blocks[index], blocks);
+        } else {
+            block_index.valid = false;
+        }
+    }
     var block = shell.notebook.command_output_blocks.orderedRemove(index);
     block.deinit(alloc);
 
@@ -824,6 +1275,7 @@ pub fn applyDecodedCommandOutputInPlace(
     defer updates.deinit(alloc);
     applied = true;
     applyBlockEntryUpdates(shell, alloc, &updates);
+    invalidateBlockRelevance(shell, block_index);
     requestDecodedOutputPaint(shell, entry_id);
     return entry_id;
 }
@@ -897,8 +1349,21 @@ const DecodeUndo = struct {
 
     fn restore(self: *DecodeUndo, shell: anytype, alloc: Allocator) void {
         const notebook = &shell.notebook;
-        if (self.block) |saved| restoreBlock(&notebook.command_output_blocks.items[saved.index], alloc, saved);
+        if (self.block) |saved| {
+            restoreBlock(&notebook.command_output_blocks.items[saved.index], alloc, saved);
+            refreshBlockIndex(shell, saved.index);
+            setBlockRelevance(shell, saved.index, saved.fields.override_relevance);
+        }
         while (notebook.command_output_blocks.items.len > self.blocks_len) {
+            const added_index = notebook.command_output_blocks.items.len - 1;
+            if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+                const block_index = &shell.notebook.command_output_index;
+                if (block_index.synced(notebook.command_output_blocks.items.len)) {
+                    block_index.removeBlockAssumeCapacity(added_index, notebook.command_output_blocks.items[added_index], notebook.command_output_blocks.items);
+                } else {
+                    block_index.valid = false;
+                }
+            }
             var added = notebook.command_output_blocks.pop().?;
             added.deinit(alloc);
         }
@@ -931,6 +1396,8 @@ const DecodeUndo = struct {
         block.tail_trimmed = saved.fields.tail_trimmed;
         block.overflow_line_index = saved.fields.overflow_line_index;
         block.entries_stale = saved.fields.entries_stale;
+        block.override_relevance = saved.fields.override_relevance;
+        block.entry_id_order = saved.fields.entry_id_order;
     }
 };
 
@@ -1080,6 +1547,9 @@ fn applyCanonicalCommandOutputBatch(
             .bytes = prepared_record.placeholder,
             .class = .command_output,
         } });
+        const previous_live = block.live_entry_ids.last();
+        const previous_line = if (block.lines.items.len > 0) block.lines.items[block.lines.items.len - 1].entry_id else null;
+        const had_lines = block.lines.items.len > 0;
         block.lines.appendAssumeCapacity(.{
             .stream = batch.stream,
             .text = prepared_record.text,
@@ -1088,11 +1558,20 @@ fn applyCanonicalCommandOutputBatch(
             .terminated = true,
         });
         block.live_entry_ids.appendAssumeCapacity(entry_id);
+        if (block.entry_id_order == .ordered) {
+            if (previous_live) |previous| {
+                if (previous > entry_id) block.entry_id_order = .unknown;
+            }
+            if (had_lines and (previous_line == null or previous_line.? > entry_id)) {
+                block.entry_id_order = .unknown;
+            }
+        }
         block.retained_text_bytes +|= prepared_record.text.len;
         if (first_entry_id == null) first_entry_id = entry_id;
     }
     batch.records.clearRetainingCapacity();
     if (retained_count > 0) replaceable_line.end(&shell.notebook);
+    refreshBlockIndex(shell, batch.block_index);
 
     const dropped_count = batch.total_record_count - retained_count;
     block.total_lines +|= batch.total_record_count;
@@ -1355,7 +1834,10 @@ pub fn flushCommandOutputSummaryDetached(
     try finishCommandOutputBlock(shell, alloc, block_index, true, created_at_ms);
     if (was_displayed) shell.notebook.command_output_display.open_command_block = null;
     try sealCommandOutputBlock(shell, alloc, block_index);
-    if (was_displayed) shell.notebook.command_output_display = .{};
+    if (was_displayed) {
+        shell.notebook.command_output_display = .{};
+        markCommandOutputStateDirty(shell);
+    }
     // The block's entries wait for the resume's finish step to sync them.
     markCommandEntriesUnsynced(shell);
 }
@@ -1392,6 +1874,21 @@ fn commandEntriesSynced(shell: anytype) bool {
     if (comptime !hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) return false;
     const key = shell.notebook.command_entries_sync_key orelse return false;
     return key == commandEntriesSyncKey(shell);
+}
+
+pub fn commandOutputEntriesSynced(shell: anytype) bool {
+    return commandEntriesSynced(shell);
+}
+
+/// Finishes and seals a recorded command block for the in-place summary
+/// completion path. The caller holds a rollback snapshot of the block and
+/// entries; only the active block changes until the cache rebuild.
+pub fn finishCommandOutputBlockForFlush(shell: anytype, alloc: Allocator, block_index: usize) !void {
+    try finishCommandOutputBlock(shell, alloc, block_index, true, null);
+}
+
+pub fn sealCommandOutputBlockForFlush(shell: anytype, alloc: Allocator, block_index: usize) !void {
+    try sealCommandOutputBlock(shell, alloc, block_index);
 }
 
 fn finishCommandOutputBlock(
@@ -1489,6 +1986,7 @@ fn discardEmptyProvisionalRecord(
         else
             overflow_index;
     }
+    refreshBlockIndex(shell, block_index);
 }
 
 /// The ids a trim takes out of a block's two id lists: one use of each id
@@ -1607,9 +2105,13 @@ pub fn trimRetainedCommandOutputLine(
         if (empty_anchor_bytes) |bytes| {
             const entry_index = rawEntryIndex(shell, id).?;
             var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+            const class_changed = raw.class != .command_output;
             alloc.free(raw.bytes);
             raw.bytes = bytes;
-            if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
+            if (class_changed) {
+                derived.noteMoved(&shell.notebook, entry_index);
+                invalidateBlockRelevance(shell, block_index);
+            }
             raw.class = .command_output;
             empty_anchor_bytes = null;
             block.pruned_ranges.appendAssumeCapacity(.{
@@ -1625,6 +2127,10 @@ pub fn trimRetainedCommandOutputLine(
         @min(overflow_index, line_index)
     else
         line_index;
+    if (block.lines.items.len == 0 and block.pruned_ranges.items.len > 0) {
+        markCommandOutputStateDirty(shell);
+    }
+    refreshBlockIndex(shell, block_index);
     return true;
 }
 
@@ -1641,18 +2147,55 @@ fn ensureOpenCommandOutputBlock(
                 .{},
             );
         }
+        if (shell.notebook.command_output_display.open_command_block) |previous| {
+            if (previous != index) markCommandOutputStateDirty(shell);
+        }
         shell.notebook.command_output_display.open_command_block = index;
         return index;
     }
+    try prepareBlockIndexAppend(shell, alloc);
     const owned_lifecycle_id = try dupeLifecycleId(alloc, lifecycle_id);
     errdefer if (owned_lifecycle_id) |id| alloc.free(@constCast(id.call_id));
-    try shell.notebook.command_output_blocks.append(alloc, .{ .lifecycle_id = owned_lifecycle_id });
+    try shell.notebook.command_output_blocks.append(alloc, .{
+        .lifecycle_id = owned_lifecycle_id,
+        .override_relevance = .none,
+        .entry_id_order = .ordered,
+    });
     const index = shell.notebook.command_output_blocks.items.len - 1;
+    registerAppendedBlock(shell, index);
+    if (shell.notebook.command_output_display.open_command_block != null) {
+        markCommandOutputStateDirty(shell);
+    }
     shell.notebook.command_output_display.open_command_block = index;
     return index;
 }
 
-fn commandOutputBlockIndexForLifecycle(
+/// The oldest (first) block matching `lifecycle_id`. Uses the index only when
+/// it is synced and has no duplicate lifecycles; otherwise scans forward to
+/// preserve pre-index ordering.
+pub fn commandOutputFirstBlockIndexForLifecycle(
+    shell: anytype,
+    lifecycle_id: ?types.ToolLifecycleId,
+) ?usize {
+    const id = lifecycle_id orelse return null;
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+        const index = &shell.notebook.command_output_index;
+        if (index.synced(blocks.len) and !index.duplicate_lifecycles) {
+            if (index.by_lifecycle.getContext(id, .{})) |block_index| {
+                if (block_index < blocks.len and sameLifecycleId(blocks[block_index].lifecycle_id, id)) {
+                    return block_index;
+                }
+            }
+        }
+    }
+    for (blocks, 0..) |block, index| {
+        if (sameLifecycleId(block.lifecycle_id, id)) return index;
+    }
+    return null;
+}
+
+pub fn commandOutputBlockIndexForLifecycle(
     shell: anytype,
     lifecycle_id: ?types.ToolLifecycleId,
 ) ?usize {
@@ -1663,13 +2206,21 @@ fn commandOutputBlockIndexForLifecycle(
         )) return index;
     }
     if (lifecycle_id == null) return null;
-    var index = shell.notebook.command_output_blocks.items.len;
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+        const index = &shell.notebook.command_output_index;
+        if (index.synced(blocks.len) and !index.duplicate_lifecycles) {
+            if (index.by_lifecycle.getContext(lifecycle_id.?, .{})) |block_index| {
+                if (block_index < blocks.len and sameLifecycleId(blocks[block_index].lifecycle_id, lifecycle_id)) {
+                    return block_index;
+                }
+            }
+        }
+    }
+    var index = blocks.len;
     while (index > 0) {
         index -= 1;
-        if (sameLifecycleId(
-            shell.notebook.command_output_blocks.items[index].lifecycle_id,
-            lifecycle_id,
-        )) return index;
+        if (sameLifecycleId(blocks[index].lifecycle_id, lifecycle_id)) return index;
     }
     return null;
 }
@@ -1851,13 +2402,21 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                         .command_output,
                     );
                 placeholder_owned = false;
+                const previous_live = block.live_entry_ids.last();
                 try block.live_entry_ids.append(self.alloc, entry_id.?);
+                if (block.entry_id_order == .ordered) {
+                    if (previous_live) |previous| {
+                        if (previous > entry_id.?) block.entry_id_order = .unknown;
+                    }
+                }
                 if (self.first_entry_id == null) self.first_entry_id = entry_id;
             }
 
             const line_text = try self.alloc.alloc(u8, 0);
             var line_text_owned = true;
             errdefer if (line_text_owned) self.alloc.free(line_text);
+            const previous_line_entry = if (block.lines.items.len > 0) block.lines.items[block.lines.items.len - 1].entry_id else null;
+            const had_lines = block.lines.items.len > 0;
             try block.lines.append(self.alloc, .{
                 .stream = self.stream,
                 .text = line_text,
@@ -1865,10 +2424,18 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 .entry_id = entry_id,
                 .visible = false,
             });
+            if (block.entry_id_order == .ordered) {
+                if (entry_id == null) {
+                    block.entry_id_order = .unknown;
+                } else if (had_lines and previous_line_entry != null and previous_line_entry.? > entry_id.?) {
+                    block.entry_id_order = .unknown;
+                }
+            }
             if (self.descriptor_bytes_held) |held| self.descriptor_bytes_held = held +| descriptor_bytes;
             line_text_owned = false;
             const line_index = block.lines.items.len - 1;
             block.open_line_indices[stream_index] = line_index;
+            refreshBlockIndex(self.shell, self.block_index);
             return .{ .retained = line_index };
         }
 
@@ -2062,9 +2629,17 @@ fn sealCommandOutputBlock(
         firstHeldEntryId(shell, block.live_entry_ids.items) orelse
         firstHeldPrunedAnchor(shell, block.*);
     if (block.live_entry_ids.items.len > 0 or block.entry_id != entry_id) noteBlock(shell, index);
+    if (block.entry_id_order == .ordered and
+        block.source_entry_ids.items.len > 0 and
+        block.live_entry_ids.items.len > 0 and
+        block.source_entry_ids.items[block.source_entry_ids.items.len - 1] > block.live_entry_ids.items[0])
+    {
+        block.entry_id_order = .unknown;
+    }
     block.source_entry_ids.appendSliceAssumeCapacity(block.live_entry_ids.items);
     block.live_entry_ids.clearRetainingCapacity();
     block.entry_id = entry_id;
+    refreshBlockIndex(shell, index);
     if (entry_id) |id| {
         if (comptime @hasDecl(@TypeOf(shell.*), "attachCommandOutputEntryForLifecycle")) {
             shell.attachCommandOutputEntryForLifecycle(block.lifecycle_id, id);
@@ -2112,8 +2687,15 @@ fn rawEntryIndex(shell: anytype, id: u32) ?usize {
     return null;
 }
 
+fn markCommandOutputStateDirty(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_output_state_clean")) {
+        shell.notebook.command_output_state_clean = false;
+    }
+}
+
 fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) void {
     if (ids.len == 0) return;
+    markCommandOutputStateDirty(shell);
 
     var i: usize = 0;
     while (i < shell.notebook.entries.items.len) {
@@ -2143,9 +2725,83 @@ pub fn isPrunedRangeAnchor(block: CommandOutputBlock, entry_id: u32) bool {
     return false;
 }
 
+fn sortedContains(ids: []const u32, entry_id: u32) bool {
+    var low: usize = 0;
+    var high = ids.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (ids[middle] < entry_id) {
+            low = middle + 1;
+        } else if (ids[middle] > entry_id) {
+            high = middle;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn sortedLineContains(block: CommandOutputBlock, entry_id: u32) bool {
+    var low: usize = 0;
+    var high = block.lines.items.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        const middle_id = block.lines.items[middle].entry_id orelse {
+            // A known-ordered block has no null line entry; a hand-built one
+            // that claims order anyway still gets a correct linear answer.
+            for (block.lines.items) |line| {
+                if (line.entry_id) |id| if (id == entry_id) return true;
+            }
+            return false;
+        };
+        if (middle_id < entry_id) {
+            low = middle + 1;
+        } else if (middle_id > entry_id) {
+            high = middle;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether any id `block` shows is in `ids`. Used where the caller scans the
+/// block's rows once; ordered membership covers every shown field.
+fn commandBlockShowsAnyIdInSet(
+    block: CommandOutputBlock,
+    ids: *const std.AutoHashMapUnmanaged(u32, void),
+) bool {
+    if (block.entry_id) |id| if (ids.contains(id)) return true;
+    for (block.live_entry_ids.items) |id| if (ids.contains(id)) return true;
+    for (block.source_entry_ids.items) |id| if (ids.contains(id)) return true;
+    for (block.lines.items) |line| {
+        const id = line.entry_id orelse continue;
+        if (ids.contains(id)) return true;
+    }
+    for (block.pruned_ranges.items) |range| {
+        if (ids.contains(range.anchor_entry_id)) return true;
+    }
+    return false;
+}
+
+/// Whether `block` shows a line or pruned row on `entry_id`. Blocks built by
+/// the command output runtime keep their id lists ascending, so the arrays
+/// use binary search; pruned anchors stay linear because a trim can prune any
+/// record. A hand-built block whose order is not proven (`entry_id_order` not
+/// `.ordered`) falls back to walking every shown id.
 pub fn commandBlockOwnsEntry(block: CommandOutputBlock, entry_id: u32) bool {
-    var ids: ShownEntryIds = .{ .block = &block };
-    while (ids.next()) |id| if (id == entry_id) return true;
+    if (block.entry_id == entry_id) return true;
+    if (block.entry_id_order != .ordered) {
+        var ids: ShownEntryIds = .{ .block = &block };
+        while (ids.next()) |id| if (id == entry_id) return true;
+        return false;
+    }
+    if (sortedContains(block.live_entry_ids.items, entry_id)) return true;
+    if (sortedContains(block.source_entry_ids.items, entry_id)) return true;
+    if (sortedLineContains(block, entry_id)) return true;
+    for (block.pruned_ranges.items) |range| {
+        if (range.anchor_entry_id == entry_id) return true;
+    }
     return false;
 }
 
@@ -2188,6 +2844,7 @@ fn retargetCommandOutputEntryIdentity(
     noteBlock(shell, block_index);
     var block = &shell.notebook.command_output_blocks.items[block_index];
     if (block.entry_id == removed_entry_id) block.entry_id = retained_entry_id;
+    refreshBlockIndex(shell, block_index);
     const Shell = @TypeOf(shell.*);
     if (comptime hasNotebookField(Shell, "tool_details")) {
         for (shell.notebook.tool_details.items) |*detail| {
@@ -2492,11 +3149,34 @@ fn detailPresentsOnBlock(block: CommandOutputBlock, detail: transcript_blocks.To
 }
 
 /// Marks stale each block whose render can show `detail`'s process
-/// presentation, for a change to the detail that can change it.
+/// presentation, for a change to the detail that can change it. Several
+/// blocks can present the same detail (a duplicate lifecycle or a legacy
+/// block with no lifecycle that owns the output entry), so every one is
+/// checked.
 pub fn noteDetailPresentationChange(shell: anytype, detail: transcript_blocks.ToolDetailRecord) void {
-    for (shell.notebook.command_output_blocks.items) |*block| {
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (blocks.len == 0) return;
+    for (blocks) |*block| {
         if (detailPresentsOnBlock(block.*, detail)) block.entries_stale = true;
     }
+}
+
+/// The block whose canonical entry is `entry_id`, from the notebook's index
+/// when it is synced, otherwise from the canonical field alone.
+pub fn commandOutputBlockIndexForEntryId(shell: anytype, entry_id: u32) ?usize {
+    const blocks = shell.notebook.command_output_blocks.items;
+    if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+        const index = &shell.notebook.command_output_index;
+        if (index.synced(blocks.len) and !index.duplicate_entries) {
+            if (index.by_entry.get(entry_id)) |block_index| {
+                if (block_index < blocks.len and blocks[block_index].entry_id == entry_id) return block_index;
+            }
+        }
+    }
+    for (blocks, 0..) |block, index| {
+        if (block.entry_id == entry_id) return index;
+    }
+    return null;
 }
 
 /// Marks the block at `index` stale, for a change made outside this file.
@@ -3142,6 +3822,8 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     block.lines.shrinkAndFree(alloc, keep_end);
     block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
     block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
+    invalidateBlockRelevance(shell, index);
+    refreshBlockIndex(shell, index);
     // The trim changed entries' bytes only, so the index still holds.
     _ = try syncBlockEntriesAt(shell, alloc, index, &entry_index);
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
@@ -3205,7 +3887,52 @@ fn syncBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize, entry_inde
         defer block_syncs_for_test = counted;
         const builds = entry_index_builds_for_test;
         defer entry_index_builds_for_test = builds;
-        if (try syncCommandOutputBlockEntries(shell, alloc)) return error.TestOtherBlockOutOfSync;
+        const oracle_alloc: Allocator = if (builtin.is_test) std.testing.allocator else alloc;
+        const SavedBlock = struct {
+            entries_stale: bool,
+            override_relevance: OverrideRelevance,
+        };
+        const saved_blocks = try oracle_alloc.alloc(SavedBlock, blocks.len);
+        defer oracle_alloc.free(saved_blocks);
+        for (blocks, 0..) |block, block_index| {
+            saved_blocks[block_index] = .{
+                .entries_stale = block.entries_stale,
+                .override_relevance = block.override_relevance,
+            };
+        }
+        const saved_entries = try oracle_alloc.dupe(transcript_blocks.TranscriptEntry, shell.notebook.entries.items);
+        defer oracle_alloc.free(saved_entries);
+        const saved_notes = derived.savedNotes(&shell.notebook);
+        const saved_key: ?u64 = if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key"))
+            shell.notebook.command_entries_sync_key
+        else
+            null;
+        var oracle_changed = false;
+        defer {
+            for (blocks, 0..) |*block, block_index| {
+                block.entries_stale = saved_blocks[block_index].entries_stale;
+                block.override_relevance = saved_blocks[block_index].override_relevance;
+            }
+            if (!oracle_changed) {
+                for (shell.notebook.entries.items, 0..) |*entry, entry_pos| {
+                    if (entry_pos < saved_entries.len) entry.* = saved_entries[entry_pos];
+                }
+            }
+            derived.restoreNotes(&shell.notebook, saved_notes);
+            if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) {
+                shell.notebook.command_entries_sync_key = saved_key;
+            }
+            if (comptime hasBlockIndex(@TypeOf(shell.*))) {
+                const block_index_state = &shell.notebook.command_output_index;
+                if (block_index_state.synced(blocks.len)) {
+                    for (blocks, 0..) |block, block_index| {
+                        block_index_state.setCandidateAssumeCapacity(block_index, block.override_relevance != .none);
+                    }
+                }
+            }
+        }
+        oracle_changed = try syncCommandOutputBlockEntries(shell, oracle_alloc);
+        if (oracle_changed) return error.TestOtherBlockOutOfSync;
     }
     return changed;
 }
@@ -3226,14 +3953,23 @@ fn syncBlockEntries(shell: anytype, alloc: Allocator, index: usize, entry_index:
     );
     defer projection.deinit(alloc);
     var changed = false;
+    var has_non_raw = false;
     for (block.lines.items, 0..) |_, line_index| {
         const entry_id = commandOutputLineEntryId(block.*, line_index) orelse continue;
+        if (entry_index.get(entry_id)) |pos| {
+            if (shell.notebook.entries.items[pos] != .raw_bytes) has_non_raw = true;
+        }
         changed = try syncCommandOutputEntry(shell, alloc, projection, entry_id, entry_index) or changed;
     }
     for (block.pruned_ranges.items) |range| {
+        if (entry_index.get(range.anchor_entry_id)) |pos| {
+            if (shell.notebook.entries.items[pos] != .raw_bytes) has_non_raw = true;
+        }
         changed = try syncCommandOutputEntry(shell, alloc, projection, range.anchor_entry_id, entry_index) or changed;
     }
     block.entries_stale = false;
+    // Only mark `.none` when every shown entry was a raw entry synced to `.command_output`.
+    setBlockRelevance(shell, index, if (has_non_raw) .unknown else .none);
     return changed;
 }
 
@@ -3292,6 +4028,60 @@ test "a block's change notes the first entry it shows, also one only its line or
         noteBlock(&shell, index);
         try std.testing.expectEqual(first, shell.notebook.derived.floor());
     }
+}
+
+/// Builds one finished command-output block with its rows and a preceding
+/// tool-status detail, the shape `sealCommandOutputBlock` leaves. Lives here
+/// because only this module, the store, and the detail door change notebook
+/// contents; tests call it to build a long session without recorded writes.
+pub fn appendFinishedCommandBlockForTest(
+    alloc: Allocator,
+    shell: anytype,
+    block_index: usize,
+    line_count: usize,
+) !void {
+    if (!builtin.is_test) @compileError("appendFinishedCommandBlockForTest is test-only");
+    var block: CommandOutputBlock = .{
+        .entry_id_order = .ordered,
+    };
+    errdefer block.deinit(alloc);
+    const status_id = shell.notebook.next_entry_id;
+    shell.notebook.next_entry_id +%= 1;
+    try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{
+        .id = status_id,
+        .created_at_ms = 1,
+        .bytes = try alloc.print("● Ran probe command {d}\n", .{block_index}),
+        .class = .tool_status,
+    } });
+    for (0..line_count) |line_index| {
+        const entry_id = shell.notebook.next_entry_id;
+        shell.notebook.next_entry_id +%= 1;
+        const text = try alloc.print("cmd {d} output line {d} abcdefghijklmnopqrstuvwxyz\n", .{ block_index, line_index });
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = text,
+            .record_ordinal = line_index,
+            .entry_id = entry_id,
+            .terminated = true,
+        });
+        try block.source_entry_ids.append(alloc, entry_id);
+        try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .created_at_ms = 1,
+            .bytes = try alloc.dupe(u8, ""),
+            .class = .command_output,
+        } });
+        block.total_lines += 1;
+        block.retained_text_bytes += text.len;
+    }
+    block.entry_id = block.source_entry_ids.items[0];
+    try shell.notebook.tool_details.append(alloc, .{
+        .entry_id = status_id,
+        .tool_name = try alloc.dupe(u8, "shell"),
+        .captured_command = true,
+        .command_output_entry_id = block.entry_id,
+    });
+    try shell.notebook.command_output_blocks.append(alloc, block);
 }
 
 test "a block's highest shown id reads each part's last id and every pruned range" {
@@ -3355,6 +4145,49 @@ fn expectHighest(block: *const CommandOutputBlock, want: ?u32) !void {
     try std.testing.expectEqual(want, ShownEntryIds.highest(block));
 }
 
+test "a detail presentation change marks every matching block stale" {
+    const alloc = std.testing.allocator;
+    const Shell = struct {
+        notebook: struct {
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+        } = .{},
+    };
+    var shell: Shell = .{};
+    defer {
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+    }
+    const Spec = struct { lifecycle: ?[]const u8, entry_id: u32 };
+    const specs = [_]Spec{
+        .{ .lifecycle = "matching-call", .entry_id = 50 },
+        .{ .lifecycle = null, .entry_id = 12 },
+        .{ .lifecycle = "other-call", .entry_id = 12 },
+        .{ .lifecycle = "other-call", .entry_id = 13 },
+        .{ .lifecycle = null, .entry_id = 13 },
+    };
+    for (specs) |spec| {
+        var block = CommandOutputBlock{ .entry_id = spec.entry_id };
+        if (spec.lifecycle) |call_id| {
+            block.lifecycle_id = .{
+                .turn_id = 2,
+                .call_id = try alloc.dupe(u8, call_id),
+            };
+        }
+        try shell.notebook.command_output_blocks.append(alloc, block);
+    }
+    const detail = transcript_blocks.ToolDetailRecord{
+        .entry_id = 99,
+        .tool_name = @constCast("run_command"),
+        .captured_command = true,
+        .lifecycle_id = .{ .turn_id = 2, .call_id = "matching-call" },
+        .command_output_entry_id = 12,
+    };
+    noteDetailPresentationChange(&shell, detail);
+    for (shell.notebook.command_output_blocks.items, 0..) |block, index| {
+        try std.testing.expectEqual(index <= 2, block.entries_stale);
+    }
+}
+
 test "a block owns every entry it shows, also one only its line shows" {
     const alloc = std.testing.allocator;
     var block: CommandOutputBlock = .{ .entry_id = 1 };
@@ -3365,6 +4198,65 @@ test "a block owns every entry it shows, also one only its line shows" {
     try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = 5, .start_record = 0, .end_record = 1 });
     for ([_]u32{ 1, 2, 3, 4, 5 }) |id| try std.testing.expect(commandBlockOwnsEntry(block, id));
     try std.testing.expect(!commandBlockOwnsEntry(block, 6));
+}
+
+fn expectOrderedMembershipMatchesWalk(block: CommandOutputBlock, first_id: u32, last_id: u32) !void {
+    for (first_id..last_id + 1) |raw_id| {
+        const id: u32 = @intCast(raw_id);
+        var ids: ShownEntryIds = .{ .block = &block };
+        var walked = false;
+        while (ids.next()) |shown| {
+            if (shown == id) {
+                walked = true;
+                break;
+            }
+        }
+        try std.testing.expectEqual(walked, commandBlockOwnsEntry(block, id));
+    }
+}
+
+test "ordered block membership matches the full shown entry walk" {
+    const alloc = std.testing.allocator;
+    var full: CommandOutputBlock = .{
+        .entry_id = 1,
+        .entry_id_order = .ordered,
+        .override_relevance = .some,
+    };
+    defer full.deinit(alloc);
+    try full.live_entry_ids.appendSlice(alloc, &.{ 2, 5, 8 });
+    try full.source_entry_ids.appendSlice(alloc, &.{ 3, 4, 6 });
+    try full.lines.appendSlice(alloc, &.{
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 2 },
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 6 },
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 9 },
+    });
+    // Pruned anchors stay linear: a trim can prune any line, so they need
+    // not be in ascending order.
+    try full.pruned_ranges.appendSlice(alloc, &.{
+        .{ .anchor_entry_id = 12, .start_record = 0, .end_record = 1 },
+        .{ .anchor_entry_id = 10, .start_record = 1, .end_record = 2 },
+        .{ .anchor_entry_id = 11, .start_record = 2, .end_record = 3 },
+    });
+    try expectOrderedMembershipMatchesWalk(full, 0, 14);
+
+    var sparse: CommandOutputBlock = .{ .entry_id = 4, .entry_id_order = .ordered };
+    defer sparse.deinit(alloc);
+    try sparse.live_entry_ids.appendSlice(alloc, &.{ 7, 13 });
+    try sparse.source_entry_ids.appendSlice(alloc, &.{9});
+    try sparse.lines.appendSlice(alloc, &.{
+        .{ .stream = .stderr, .text = &.{}, .entry_id = 13 },
+        .{ .stream = .stderr, .text = &.{}, .entry_id = 20 },
+    });
+    try sparse.pruned_ranges.append(alloc, .{ .anchor_entry_id = 3, .start_record = 0, .end_record = 1 });
+    try expectOrderedMembershipMatchesWalk(sparse, 0, 22);
+
+    var unproven: CommandOutputBlock = .{ .entry_id = 6 };
+    defer unproven.deinit(alloc);
+    try unproven.live_entry_ids.appendSlice(alloc, &.{ 4, 9 });
+    try unproven.lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = 2 });
+    try unproven.lines.append(alloc, .{ .stream = .stdout, .text = &.{} });
+    try unproven.pruned_ranges.append(alloc, .{ .anchor_entry_id = 11, .start_record = 0, .end_record = 1 });
+    try expectOrderedMembershipMatchesWalk(unproven, 0, 12);
 }
 
 test "a block's change notes its first kept entry when the notebook dropped the one it showed first" {
@@ -4101,4 +4993,113 @@ test "a finished command's trim walks the notebook's entries once" {
         try std.testing.expect(commandEntriesSynced(&runtime));
         try std.testing.expect(!try syncCommandOutputBlockEntries(&runtime, alloc));
     }
+}
+
+test "removing a block while block index is unsynced invalidates the index" {
+    const alloc = std.testing.allocator;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            command_output_index: BlockIndex = .{},
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            next_entry_id: u32 = 1,
+            replaceable_last_line: bool = false,
+            replaceable_start: usize = 0,
+        } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{},
+    } = .{};
+    defer {
+        shell.notebook.command_output_index.deinit(alloc);
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+    }
+
+    for ([_][]const u8{ "call-a", "call-b" }) |name| {
+        const duped = try alloc.dupe(u8, name);
+        errdefer alloc.free(duped);
+        try shell.notebook.command_output_blocks.append(alloc, .{
+            .lifecycle_id = .{ .turn_id = 1, .call_id = duped },
+        });
+    }
+    try std.testing.expect(try ensureBlockIndex(&shell, alloc));
+    try std.testing.expect(shell.notebook.command_output_index.synced(2));
+
+    // Direct append leaves the index unsynced while valid stays true.
+    {
+        const call_c = try alloc.dupe(u8, "call-c");
+        errdefer alloc.free(call_c);
+        try shell.notebook.command_output_blocks.append(alloc, .{
+            .lifecycle_id = .{ .turn_id = 1, .call_id = call_c },
+        });
+    }
+    // Removing block 0 frees call-a and returns blocks.len to 2; the index
+    // must not become synced again with a dangling slice in by_lifecycle.
+    removeCommandOutputBlock(&shell, alloc, 0);
+    try std.testing.expect(!shell.notebook.command_output_index.valid);
+    try std.testing.expect(!shell.notebook.command_output_index.synced(shell.notebook.command_output_blocks.items.len));
+    // Re-syncing and looking up call-a must return null without touching freed memory.
+    try std.testing.expect(try ensureBlockIndex(&shell, alloc));
+    try std.testing.expectEqual(@as(?usize, null), commandOutputBlockIndexForLifecycle(&shell, .{ .turn_id = 1, .call_id = "call-a" }));
+    try std.testing.expectEqual(@as(?usize, 1), commandOutputBlockIndexForLifecycle(&shell, .{ .turn_id = 1, .call_id = "call-c" }));
+
+    // Same for DecodeUndo.restore popping an unsynced appended block.
+    var undo = DecodeUndo.capture(&shell, null, .stdout);
+    {
+        const call_d = try alloc.dupe(u8, "call-d");
+        errdefer alloc.free(call_d);
+        try shell.notebook.command_output_blocks.append(alloc, .{
+            .lifecycle_id = .{ .turn_id = 1, .call_id = call_d },
+        });
+    }
+    undo.finish(&shell, alloc, false);
+    try std.testing.expect(!shell.notebook.command_output_index.valid);
+}
+
+test "syncBlockEntries keeps override_relevance non-none for non-raw entries" {
+    const alloc = std.testing.allocator;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            command_output_index: BlockIndex = .{},
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            derived: derived.Derived = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{},
+    } = .{};
+    defer {
+        shell.notebook.command_output_index.deinit(alloc);
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+        shell.notebook.derived.deinit();
+    }
+
+    try shell.notebook.entries.append(alloc, .{ .semantic_notice = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .topic = "info",
+        .tone = .neutral,
+        .body = "kept notice",
+        .visibility = .full_only,
+        .detail = "",
+        .detail_visibility = .full_only,
+        .pending_replacement = false,
+    } });
+    {
+        var block: CommandOutputBlock = .{ .entry_id = 1, .total_lines = 1, .override_relevance = .unknown };
+        errdefer block.deinit(alloc);
+        {
+            const text = try alloc.dupe(u8, "line\n");
+            errdefer alloc.free(text);
+            try block.lines.append(alloc, .{ .stream = .stdout, .text = text, .entry_id = 1, .terminated = true });
+        }
+        try shell.notebook.command_output_blocks.append(alloc, block);
+    }
+
+    _ = try syncCommandOutputBlockEntriesAt(&shell, alloc, 0);
+    try std.testing.expect(shell.notebook.command_output_blocks.items[0].override_relevance != .none);
 }

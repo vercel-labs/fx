@@ -97,9 +97,12 @@
 # must pass. Each quiet-relay-mutation-*.cfg plants one defect, and the rule it
 # names must catch it:
 #
-#   relay-late-notice  a later notice in the same spell is relayed     OnePerSpell
-#   relay-after-close  a note for a closed subagent is posted          NoRelayAfterClose
-#   silent-drop        a note the full mailbox refuses is not logged   EveryCrossingAccounted
+#   relay-late-notice   a later notice in the same spell is relayed     OnePerSpell
+#   relay-after-close   a note for a closed subagent is posted          NoRelayAfterClose
+#   relay-report-never  a note for report="never" is posted             NoRelayWhenReportNever
+#   relay-user-turn     a note for started_by="user" is posted          NoRelayOnUserTurn
+#   relay-active        a note for an active command is posted          NoRelayWhileActive
+#   silent-drop         a note the full mailbox refuses is not logged   EveryCrossingAccounted
 #   no-cap             a note is posted past the mailbox bound         MailboxBounded
 #   check-first        the wait checks the mailbox before it registers NoSleepOnMail
 #
@@ -257,6 +260,10 @@
 #   refuse-first  main's stop refuses the request before it cancels
 #                 the subagent's turn, as fx did before, so the
 #                 subagent can save the call as refused              StopSavesCancelled
+#   reload-cancel-first
+#                 ACP reload cancels the prompt and denies pending
+#                 approvals before interruptApprovalWaits stops the
+#                 waiting children                                   ReloadStopsWaiting
 #
 # No trace driver runs fx along it yet. The inline tests "a stop cancels the
 # child's turn before it refuses the request the child waits on" and "a close
@@ -367,6 +374,9 @@ QuietRelay quiet-relay -
 QuietRelay quiet-relay-deep -
 QuietRelay quiet-relay-mutation-relay-late-notice OnePerSpell
 QuietRelay quiet-relay-mutation-relay-after-close NoRelayAfterClose
+QuietRelay quiet-relay-mutation-relay-report-never NoRelayWhenReportNever
+QuietRelay quiet-relay-mutation-relay-user-turn NoRelayOnUserTurn
+QuietRelay quiet-relay-mutation-relay-active NoRelayWhileActive
 QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
@@ -392,6 +402,7 @@ ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
 ParentApproval parent-approval-mutation-refuse-first StopSavesCancelled
+ParentApproval parent-approval-mutation-reload-cancel-first ReloadStopsWaiting
 QuestionRoute question-route -
 QuestionRoute question-route-deep -
 QuestionRoute question-route-today NoChildAsksUser

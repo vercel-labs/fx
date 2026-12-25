@@ -10,6 +10,7 @@ const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const response_language = @import("../agent/runtime/response_language.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -177,6 +178,12 @@ const SurfaceFrameShell = struct {
     ) !void {
         try self.invalidation_owner.recordFrameInvalidation(range);
     }
+
+    pub fn provisionalLaunchState(
+        self: *SurfaceFrameShell,
+    ) ?*?render_engine.terminal_diff.ProvisionalRelativeState {
+        return self.output.provisionalLaunchState();
+    }
 };
 
 const RenderReconciliation = union(enum) {
@@ -271,18 +278,23 @@ fn pendingCardLeadingAdvanceRows(cursor_col: u16) u16 {
     );
 }
 
+fn pendingPromptAwaitingPresentation(comptime App: type, app: *const App) bool {
+    if (comptime !agents.hasAgentField(App, "submission")) return false;
+    const pending = agents.screenAgentOf(app).submission.pending orelse return false;
+    return switch (pending.phase) {
+        .awaiting_frame, .awaiting_adoption => true,
+        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => false,
+    };
+}
+
 fn buildPendingCardProjection(
     comptime App: type,
     app: *App,
     presentation_shell: *const transcript_runtime.TranscriptRuntime,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !?PendingCardProjection {
-    if (comptime !agents.hasAgentField(App, "submission")) return null;
-    const pending = agents.screenAgentOf(app).submission.pending orelse return null;
-    switch (pending.phase) {
-        .awaiting_frame, .awaiting_adoption => {},
-        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => return null,
-    }
+    if (!pendingPromptAwaitingPresentation(App, app)) return null;
+    const pending = agents.screenAgentOf(app).submission.pending.?;
 
     const spans = pending.draft.skill_display_spans;
     const skill_tokens: []registered_entities.SkillTokenSpan = if (spans.len == 0)
@@ -338,7 +350,14 @@ fn buildPendingCardProjection(
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
 /// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
 /// shows there whichever kind it is.
+fn orphanDiscardHintShown(app: anytype) bool {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "terminal_input_runtime")) return false;
+    return app.terminal_input_runtime.orphanDiscardHintActive();
+}
+
 fn statusNoteText(app: anytype) []const u8 {
+    if (orphanDiscardHintShown(app)) return app.terminal_input_runtime.orphanDiscardHintText();
     const App = @TypeOf(app.*);
     if (comptime !@hasField(App, "status_note")) return "";
     const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
@@ -542,6 +561,14 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             trigger: VisualEpochResetTrigger,
         ) !bool {
+            return resetVisualEpochBefore(app, trigger, null);
+        }
+
+        pub fn resetVisualEpochBefore(
+            app: *App,
+            trigger: VisualEpochResetTrigger,
+            hide_before_entry_id: ?u32,
+        ) !bool {
             const welcome = try ui_render.welcomeMessage(app.alloc);
             defer app.alloc.free(welcome);
 
@@ -563,9 +590,18 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(failure)},
                 );
             };
-            app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            const keep_live_stream_pacer = trigger == .native_clear_probe and
+                hide_before_entry_id != null and
+                (if (comptime agents.hasAgentField(App, "stream")) agents.screenAgentOf(app).stream.active else false);
+            if (!keep_live_stream_pacer) {
+                app.pacer.discardDeferredPresentationForVisualEpoch(app.alloc);
+            }
 
-            try app.shell.resetVisualEpoch(app.alloc, welcome);
+            if (hide_before_entry_id) |floor_id| {
+                try app.shell.resetVisualEpochBefore(app.alloc, welcome, floor_id);
+            } else {
+                try app.shell.resetVisualEpoch(app.alloc, welcome);
+            }
             if (unpainted_save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, "visual_epoch");
             }
@@ -589,10 +625,19 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            try applyThemeUpdateWithOrigin(app, light, rgb, false);
+        }
+
+        pub fn applyThemeUpdateWithOrigin(
+            app: *App,
+            light: bool,
+            rgb: ?ui_render.TerminalRgb,
+            from_launch_probe: bool,
+        ) !void {
             const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
             if (!needs_update) return;
-            _ = try redrawInTheme(app, light, rgb);
+            _ = try redrawInThemeFromWithOrigin(app, light, rgb, shared_theme.currentSource(), false, from_launch_probe);
         }
 
         /// Applies a `theme` setting value now, as `/theme` does: `light` or
@@ -670,14 +715,17 @@ pub fn Runtime(comptime App: type) type {
                 .waiting => {},
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
-                    app.terminal.requestThemeBackground() catch |err| {
+                    if (app.terminal.requestThemeBackground()) |_| {
+                        monitor.noteDa1SentWithProbes(app.terminal_input_runtime.terminal_cursor_probe.probes_started);
+                    } else |err| {
                         debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
+                        monitor.noteDa1WriteUncertain();
                         monitor.failQuery(now_ms);
-                    };
+                    }
                 },
             }
             if (!may_ask) {
-                // A reply would go into the paste or the probe (RULES D9), so fx
+                // A reply would go into the paste or the probe (R3.8), so fx
                 // writes no theme byte now. Once they end, the loop turns the
                 // notifications on and asks for the color scheme, and then
                 // writes the read's query (`main.zig` `collectThemeFacts`).
@@ -700,7 +748,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether fx writes no theme byte now: a paste or the native clear
         /// probe holds its input, and a reply would go into the held bytes
-        /// (RULES D9), as would tmux's color-scheme report, which follows the
+        /// (R3.8), as would tmux's color-scheme report, which follows the
         /// background a frame sets. The loop asks nothing then either
         /// (`main.zig` `collectThemeFacts`).
         pub fn themeWritesHeld(app: *const App) bool {
@@ -770,21 +818,26 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Resolves the configured theme for a `light` or dark terminal and
-        /// redraws the transcript in it. Returns whether a named theme took
-        /// effect; false means fx's own theme for that mode is showing.
-        pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
-            return redrawInThemeFrom(app, light, rgb, shared_theme.currentSource(), false);
+        /// redraws the transcript in it after a switch from `prior_source`,
+        /// which a failed redraw puts back with the prior theme. A `switching`
+        /// redraw, as `/theme` and the `theme` setting make, finds the theme's
+        /// source again, so a file added, fixed, or removed since the last
+        /// switch applies, and a switch away from a named theme lets its source
+        /// go. The new source replaces the app's only once the redraw holds, so
+        /// a failed switch keeps the prior theme's files. The terminal's light
+        /// and dark flips keep the source.
+        fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
+            return redrawInThemeFromWithOrigin(app, light, rgb, prior_source, switching, false);
         }
 
-        /// `redrawInTheme` after a switch from `prior_source`, which a failed
-        /// redraw puts back with the prior theme. A `switching` redraw, as
-        /// `/theme` and the `theme` setting make, finds the theme's source
-        /// again, so a file added, fixed, or removed since the last switch
-        /// applies, and a switch away from a named theme lets its mod pin go.
-        /// The new source replaces the app's only once the redraw holds, so a
-        /// failed switch keeps the prior theme's files and mod pin. The
-        /// terminal's light and dark flips keep the source.
-        fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
+        fn redrawInThemeFromWithOrigin(
+            app: *App,
+            light: bool,
+            rgb: ?ui_render.TerminalRgb,
+            prior_source: shared_theme.Source,
+            switching: bool,
+            from_launch_probe: bool,
+        ) !bool {
             const has_source = comptime @hasField(App, "theme_source");
             var picked: if (has_source) @FieldType(App, "theme_source") else void = if (has_source) .{} else {};
             var picked_taken = false;
@@ -801,8 +854,8 @@ pub fn Runtime(comptime App: type) type {
             // even when FX_THEME names one.
             if (shared_theme.sourceName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
-                // builtin fallback, same rule as startup, keeping the mod pin
-                // taken at startup so mid-session updates never mix versions.
+                // builtin fallback, same rule as startup, keeping the source
+                // recorded at startup.
                 // The theme resolves into a scratch arena, and the session
                 // keeps one copy of each theme it applies. An app without
                 // that store keeps the theme in its own allocator.
@@ -861,6 +914,19 @@ pub fn Runtime(comptime App: type) type {
             // Each hidden agent keeps its own transcript and paced text.
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
+            }
+            if (from_launch_probe and !switching and comptime @hasDecl(@TypeOf(app.shell), "repaintInlineInActiveStyles")) {
+                // A late launch background probe reply must never emit
+                // `ESC[2J ESC[3J` and wipe pre-fx shell scrollback: repaint
+                // the visible viewport inline in the new styles instead.
+                app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
+                    debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason=launch_theme_probe", .{@errorName(err)});
+                };
+                if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
+                    @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
+                }
+                app.shell.repaintInlineInActiveStyles();
+                return resolved_target != null;
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
             return resolved_target != null;
@@ -1275,6 +1341,7 @@ pub fn Runtime(comptime App: type) type {
                         .refused = question.refused,
                     } else null,
                     .rest_loading = agent.session_persistence.pickerListingRest(),
+                    .enter_while_loading = agent.session_persistence.session_picker.enter_while_loading,
                     .marker_phase = shimmer_pos,
                 } else .{},
                 .fork_menu = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -1315,7 +1382,13 @@ pub fn Runtime(comptime App: type) type {
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
                 .status_note = statusNoteText(app),
-                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
+                .status_note_warns = if (orphanDiscardHintShown(app))
+                    false
+                else if (comptime @hasField(App, "status_note"))
+                    app.status_note.warns()
+                else
+                    false,
+                .status_note_replaces_hint = orphanDiscardHintShown(app),
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1384,7 +1457,193 @@ pub fn Runtime(comptime App: type) type {
             return columns.speedSelection(columns.speedInUse(app)).?;
         }
 
+        const max_exit_transcript_replay_frames: usize = 64;
+        const max_exit_transcript_replay_ms: i64 = 1_000;
+
+        /// Resolves any assistant text still held by the response-language gate
+        /// when the process exits (`/exit`, `/quit`, `SIGTERM`, `SIGHUP`, etc.):
+        /// accepted or undecidable text commits once through the live markdown
+        /// renderer (preserving control escaping) so the exit replay loop below
+        /// prints it before the resume hint; rejected wrong-language text is
+        /// dropped cleanly.
+        fn releaseHeldLanguageTextForExit(app: *App) bool {
+            if (comptime !@hasDecl(App, "screenAgent") or !@hasDecl(App, "pacerEmit")) return false;
+            const agent = app.screenAgent();
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "takeHeldLanguageText")) return false;
+            const held = agent.worker.takeHeldLanguageText(app.alloc) orelse return false;
+            defer app.alloc.free(held.text);
+            if (held.text.len == 0) return false;
+            const actual = response_language.evidence(held.text).script;
+            if (held.expected != null and actual != null and actual.? != held.expected.?) return false;
+            app_session_runtime.Runtime(App).writeAssistantHistoryMarkdown(app, held.text) catch return false;
+            return true;
+        }
+
+        /// Writes any transcript rows still owed to the primary screen or
+        /// scrollback before process exit takes owed notices, hands the
+        /// terminal back, and prints the resume hint (UI-7.1, R1.8). Leaves
+        /// `Ctrl+O` through the same `closeFullTranscript` + `flow_unwritten` /
+        /// `historyCatchupPending` replay that interactive close uses, routed
+        /// through the single `flush_frame` coordinator and bounded in frames
+        /// and time so exit stays instant on busy terminals (R2.5).
+        pub fn flushOwedTranscriptForExit(
+            app: *App,
+            flush_frame: *const fn (*App) anyerror!void,
+        ) void {
+            flushOwedTranscriptForExitWithClock(app, flush_frame, io_mod.awakeMilliTimestamp);
+        }
+
+        fn flushOwedTranscriptForExitWithClock(
+            app: *App,
+            flush_frame: *const fn (*App) anyerror!void,
+            now_ms_fn: *const fn () i64,
+        ) void {
+            if (comptime !@hasField(App, "terminal")) return;
+            if (!app.shell.has_committed_frame and
+                !app.shell.footer_viewport.has_frame and
+                app.terminal.alternate_screen_owner == .none)
+            {
+                return;
+            }
+            if (app.shell.terminal_dimensions_invalid or
+                app.shell.layout.rows == 0 or
+                app.shell.layout.cols == 0)
+            {
+                return;
+            }
+            const replay_deadline_ms = now_ms_fn() + max_exit_transcript_replay_ms;
+            if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) {
+                debug_trace.logf(
+                    "shutdown",
+                    "exit_transcript_flush frames=0 flow_unwritten={} catchup={} owed_bytes={d}",
+                    .{ app.shell.flow_unwritten, app.shell.historyCatchupPending(), app.shell.totalOwedBytes() },
+                );
+                return;
+            }
+            if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            var froze_held_block = false;
+            if (app.shell.hasHeldBlock()) {
+                app.shell.freezeAssistantTail(app.alloc, "exit") catch {};
+                froze_held_block = true;
+            }
+
+            if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
+                // Composable exit release for response-language-held assistant text:
+                // run before the owed-rows guard so Ctrl+O closes and replays if
+                // held prose or a frozen held block is the only owed primary work.
+                const released_held_language = releaseHeldLanguageTextForExit(app);
+                if (!froze_held_block and !released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
+                // Best effort: if closing the alternate screen fails on exit,
+                // `shutdownInteractiveShellForProcessExit` still restores modes.
+                app_lifecycle.closeFullTranscript(
+                    app.alloc,
+                    &app.terminal,
+                    &app.shell,
+                    &app.metrics,
+                ) catch return;
+            } else if (app.terminal.alternate_screen_owner != .none) {
+                return;
+            } else {
+                // Composable exit release for response-language-held assistant text:
+                // decides held text using the same rule as cancel (accepted/undecidable
+                // renders and commits once, escaped, before the exit frame replay;
+                // rejected wrong-language text is dropped).
+                const released_held_language = releaseHeldLanguageTextForExit(app);
+                if (app.shell.terminal_reset_pending or
+                    (!froze_held_block and
+                        !released_held_language and
+                        !app.shell.flow_unwritten and
+                        !app.shell.historyCatchupPending() and
+                        app.shell.tail_block_previews.pausedBlock() == null))
+                {
+                    return;
+                }
+            }
+
+            app.shell.releaseHistoryFillHold();
+
+            // Process exit ends all live streaming; freeze any already-shown
+            // provisional tail and release finality-held rows into scrollback
+            // before handing the terminal back (UI-7.1, R1.8).
+            if (!froze_held_block) {
+                app.shell.freezeAssistantTail(app.alloc, "exit") catch {};
+            }
+            app.shell.notebook.transcript_release.policy = .append_only;
+            app.shell.notebook.transcript_release.assistant_tail_writable = false;
+            app.shell.render_requests.input_awaits_frame = false;
+            if (!app.shell.render_requests.hasPending()) {
+                app.shell.render_requests.request(.transcript);
+            }
+            var frames: usize = 0;
+            while (frames < max_exit_transcript_replay_frames) : (frames += 1) {
+                if (now_ms_fn() >= replay_deadline_ms) break;
+                if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) break;
+                if (app.terminal.alternate_screen_owner != .none) break;
+
+                const before_diag = app.shell.transcriptCommitDiagnostic();
+                const before_unwritten = app.shell.flow_unwritten;
+                const before_dirty = app.shell.transcript_band_dirty;
+                const before_catchup = app.shell.historyCatchupPending();
+
+                if (!before_unwritten and
+                    !before_dirty and
+                    !before_catchup and
+                    !app.shell.render_requests.hasPending())
+                {
+                    break;
+                }
+
+                // Best effort: a write failure or hangup during exit stops the
+                // flush immediately so terminal restore still runs (R2.5).
+                flush_frame(app) catch break;
+
+                if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) break;
+                const after_diag = app.shell.transcriptCommitDiagnostic();
+                if (!app.shell.flow_unwritten and
+                    !app.shell.transcript_band_dirty and
+                    !app.shell.historyCatchupPending())
+                {
+                    break;
+                }
+
+                const progressed = before_unwritten != app.shell.flow_unwritten or
+                    before_dirty != app.shell.transcript_band_dirty or
+                    before_catchup != app.shell.historyCatchupPending() or
+                    before_diag.state != after_diag.state or
+                    before_diag.history_visual_offset != after_diag.history_visual_offset or
+                    before_diag.visual_offset != after_diag.visual_offset;
+                if (!progressed) break;
+
+                if (!app.shell.render_requests.hasPending()) {
+                    app.shell.render_requests.request(.transcript);
+                }
+            }
+            debug_trace.logf(
+                "shutdown",
+                "exit_transcript_flush frames={d} flow_unwritten={} catchup={} owed_bytes={d}",
+                .{ frames, app.shell.flow_unwritten, app.shell.historyCatchupPending(), app.shell.totalOwedBytes() },
+            );
+        }
+
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // Apply any launch background probe reply that arrived during the
+            // first pass's input read before painting frame 1.
+            if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+                if (!app.shell.has_committed_frame) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        if (!ui_render.themeInputLocked()) {
+                            if (app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
+                                debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
+                                    if (update.light) "true" else "false",
+                                    if (update.rgb == null) "fallback" else "terminal",
+                                });
+                                try applyThemeUpdateWithOrigin(app, update.light, update.rgb, update.from_launch_probe);
+                            }
+                        }
+                    }
+                }
+            }
             // A frame kept the terminal's background for a read or a hold
             // that no longer needs it, so the theme's goes out now, also when
             // the read's answer changes nothing.
@@ -1446,6 +1705,7 @@ pub fn Runtime(comptime App: type) type {
                 noteApprovalOnTerminal(app, null);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
+                    // Best-effort cleanup while recovering from the failed frame attempt; the original error is returned.
                     _ = app_lifecycle.closeFullTranscriptIfActive(
                         app.alloc,
                         &app.terminal,
@@ -1624,7 +1884,13 @@ pub fn Runtime(comptime App: type) type {
 
         fn transcriptBuildCheckpoint(app: *App) ?build_checkpoint.BuildCheckpoint {
             if (comptime !@hasField(App, "terminal")) return null;
+            if (comptime @hasField(App, "should_exit")) {
+                if (app.should_exit) return null;
+            }
             if (comptime @hasField(App, "shell")) {
+                if (comptime @hasField(@TypeOf(app.shell), "suppress_input_pending_abort")) {
+                    if (app.shell.suppress_input_pending_abort) return null;
+                }
                 const render_requests = activeRenderRequests(app);
                 if (!render_requests.permitsInputPendingAbort()) {
                     debug_trace.logf(
@@ -1739,10 +2005,12 @@ pub fn Runtime(comptime App: type) type {
             defer app.shell.frame_checkpoint = null;
             // Frame-fresh producer fact for the finality floor: the trailing
             // assistant entry stays non-final while the stream is open or
-            // the pacer still holds undelivered output.
+            // the pacer still holds undelivered output, unless process exit
+            // is flushing the final transcript rows.
+            const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
             set_transcript_assistant_tail_writable(
                 &app.shell,
-                agent.stream.active or app.pacer.hasPending(),
+                !exiting and (agent.stream.active or app.pacer.hasPending()),
             );
             // A terminal reset clears the screen and replays the transcript,
             // so the entries the transcript window kept only because a row of
@@ -1781,17 +2049,32 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal.alternate_frame_layout
             else
                 app.shell.committed_frame_layout;
-            var pending_card = if (!render_reconciliation.alternate_screen_owns_rendering)
+            const pending_prompt_awaiting_frame = presentation_commits_transcript and
+                pendingPromptAwaitingPresentation(App, app);
+            var pending_card = if (pending_prompt_awaiting_frame)
                 try buildPendingCardProjection(App, app, presentation_shell, checkpoint)
             else
                 null;
             const pending_submission_card = pending_card != null;
-            if (pending_card == null and !render_reconciliation.alternate_screen_owns_rendering) {
+            if (pending_card == null and !pending_prompt_awaiting_frame and presentation_commits_transcript) {
                 pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering, checkpoint);
             }
             defer if (pending_card) |*card| card.deinit(app.alloc);
 
             var attempt_invalidations = snapshot.invalidations;
+            if (render_reconciliation.terminal_transition == .restore_normal_screen and
+                !presentation_shell.footer_viewport.has_frame and
+                presentation_shell.layout.rows > 0)
+            {
+                const reanchor_top = @min(@max(presentation_shell.owned_top_row, 1), presentation_shell.layout.rows);
+                // Best effort: the set is bounded, and if full already carries
+                // an invalidation that forces a repaint.
+                attempt_invalidations.append(.{
+                    .reason = .viewport_reanchor,
+                    .top = reanchor_top,
+                    .bottom = presentation_shell.layout.rows,
+                }) catch {};
+            }
             presentation_shell.normalizeFrameInvalidations(&attempt_invalidations);
             var frame_redraw = snapshot.reasons.count() > 0 or !attempt_invalidations.isEmpty();
 
@@ -1898,9 +2181,13 @@ pub fn Runtime(comptime App: type) type {
             defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
+            const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)
+                1
+            else
+                presentation_shell.owned_top_row;
             var scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
                 presentation_shell.layout.rows,
-                presentation_shell.owned_top_row,
+                frame_owned_top,
             );
             var planned_scroll_next_start_line: usize = 0;
             {
@@ -1986,7 +2273,7 @@ pub fn Runtime(comptime App: type) type {
                     &fixed_point_ctx,
                     .{
                         .terminal = presentation_shell.layout,
-                        .owned_top = presentation_shell.owned_top_row,
+                        .owned_top = frame_owned_top,
                         .footer = neutral_footer,
                         .transcript = transcript_preview,
                         .activity = frame_activity,
@@ -2243,10 +2530,6 @@ pub fn Runtime(comptime App: type) type {
                 )
             else
                 null;
-            // A band too short for the preview below the flow endpoint defers it
-            // the same way: adoption writes the real card.
-            const pending_preview_deferred = pending_submission_card and
-                prepared_transcript != null and pending_paint_ctx == null;
             if (pending_paint_ctx) |paint_ctx| switch (transcript_body) {
                 .paint => {},
                 .retain => |retained_source| {
@@ -2290,9 +2573,13 @@ pub fn Runtime(comptime App: type) type {
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
-                app.terminal_input_runtime.paste_events_enabled
+                app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
                 true;
+            const paste_events_transition = if (comptime @hasField(App, "terminal_input_runtime"))
+                app.terminal_input_runtime.pendingPasteEventsTransition(io_mod.getenv("TMUX"))
+            else
+                .none;
             const screen_theme = if (comptime @hasField(App, "theme_preview"))
                 (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
             else
@@ -2304,6 +2591,13 @@ pub fn Runtime(comptime App: type) type {
                 paste_events_enabled,
             );
             const keep_terminal_background = keepsTerminalBackground(app);
+            if (comptime @hasDecl(App, "maybeProbeNativeClearBeforeFrame")) {
+                app.maybeProbeNativeClearBeforeFrame(
+                    render_reconciliation.alternate_screen_owns_rendering,
+                    footer_frame.paint.reset_terminal,
+                    footer_ctx.stream.active,
+                );
+            }
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2316,6 +2610,7 @@ pub fn Runtime(comptime App: type) type {
                     .scroll_plan = scroll_plan,
                     .document_append = document_append,
                     .terminal_transition = render_reconciliation.terminal_transition,
+                    .paste_events_transition = paste_events_transition,
                     .proven_clear_floor = if (transcript_transition) |*transition| transition.clear_floor else 0,
                     .body_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintBody },
                     .transcript_tail_painter = if (pending_paint_ctx) |*paint_ctx| .{
@@ -2379,8 +2674,16 @@ pub fn Runtime(comptime App: type) type {
                     render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
                 // The full transcript commits here, not in `commitSurfaceFooterFrame`.
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+                    }
+                }
             }
             if (result.is_committed()) {
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
+                }
                 switch (render_reconciliation.terminal_transition) {
                     .none => {},
                     .restore_normal_screen => app_lifecycle.commitApprovalInlineRestore(
@@ -2388,10 +2691,19 @@ pub fn Runtime(comptime App: type) type {
                         &app.shell,
                     ),
                 }
+            } else if ((paste_events_transition == .disable or paste_events_transition == .fence_only) and result.bytes_written > 0) {
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                }
             }
             if (result.is_committed() and presentation_commits_transcript) {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted(io_mod.milliTimestamp());
+                    }
+                }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
                 // The transcript this frame committed, the screen agent's, holds every notice written to it before.
                 if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
@@ -2413,6 +2725,7 @@ pub fn Runtime(comptime App: type) type {
                     &footer_frame,
                     if (footer_measurement) |*measurement| measurement else null,
                 );
+                presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
                 presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
@@ -2432,9 +2745,12 @@ pub fn Runtime(comptime App: type) type {
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
-                // The committed pending UI permits adoption even when its preview
-                // would overwrite the flow endpoint. Adoption writes the real card.
-                .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                // Any committed inline frame permits adoption while a prompt
+                // awaits presentation, even when its preview cannot be painted
+                // (mid-line endpoint, short or empty transcript band, or width
+                // under 3 columns where the card rail and text do not fit).
+                // Adoption stores the canonical turn and wider frames render it.
+                .pending_prompt_presented = pending_prompt_awaiting_frame,
                 .approval_receipt = if (result.is_committed())
                     inlineApprovalReceipt(
                         visible_approval,
@@ -2534,18 +2850,86 @@ pub fn Runtime(comptime App: type) type {
                 request.file != null or screen.document_scrollable,
             ) catch |err| return failApprovalScreen(app, agent, request.id, err);
 
+            const paste_events_transition = if (comptime @hasField(App, "terminal_input_runtime"))
+                app.terminal_input_runtime.pendingPasteEventsTransition(io_mod.getenv("TMUX"))
+            else
+                .none;
+            const orphan_hint = if (orphanDiscardHintShown(app))
+                app.terminal_input_runtime.orphanDiscardHintText()
+            else
+                "";
+
+            var wrapped_bytes: std.ArrayList(u8) = .empty;
+            defer wrapped_bytes.deinit(app.alloc);
+            const ui_terminal = @import("../../ui/terminal/terminal.zig");
+            const fence_prefix_len: usize = switch (paste_events_transition) {
+                .disable => ui_terminal.paste_events_disable_with_fence_sequence.len,
+                .fence_only => ui_terminal.theme_response_fence_query.len,
+                .none, .enable => 0,
+            };
+            const attaches_fence = fence_prefix_len > 0;
+            const screen_bytes: []const u8 = if (attaches_fence or
+                (orphan_hint.len > 0 and app.shell.layout.rows > 0))
+            blk: {
+                if (paste_events_transition == .disable) {
+                    wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                } else if (paste_events_transition == .fence_only) {
+                    wrapped_bytes.appendSlice(app.alloc, ui_terminal.theme_response_fence_query) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                }
+                wrapped_bytes.appendSlice(app.alloc, screen.bytes) catch |err|
+                    return failApprovalScreen(app, agent, request.id, err);
+                if (orphan_hint.len > 0 and app.shell.layout.rows > 0) {
+                    var row_buf: [256]u8 = undefined;
+                    const suffix = std.mem.print(
+                        &row_buf,
+                        "\x1b[{d};1H{s}  {s}{s}\x1b[K",
+                        .{ app.shell.layout.rows, ui_render.dim_style, orphan_hint, ui_render.reset_style },
+                    ) catch "";
+                    wrapped_bytes.appendSlice(app.alloc, suffix) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                }
+                break :blk wrapped_bytes.items;
+            } else screen.bytes;
+
             // The paint is a frame: a busy terminal that takes only part of
             // it is owed its cleanup, and the rows it did not take go out
             // once it takes bytes again (`writeScreenFrame`), so a screen
             // larger than one write still reaches it whole. The request
-            // stays open: a busy terminal never decides it (RULES D9).
-            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen.bytes) catch |err|
+            // stays open: a busy terminal never decides it (R3.8).
+            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err| {
+                if (attaches_fence) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                    }
+                }
                 return failApprovalScreen(app, agent, request.id, err);
-            if (painted == .cut) return .{
-                .shadow_state = .terminal_partial_write,
-                .animation_visible = false,
             };
-            app_lifecycle.feedLifecycleShadow(&app.shell, screen.bytes);
+            if (painted == .cut) {
+                // Wire-accurate DA1 accounting on WouldBlock (`RULES.md` R4.1):
+                // - If the entire fence prefix crossed the PTY before the cut
+                //   (`last_screen_write_accepted_bytes >= fence_prefix_len`),
+                //   commit it now so the ledger stays exact and later resumed
+                //   or resized paints do not send a duplicate DA1.
+                // - If fewer than `fence_prefix_len` bytes crossed (including
+                //   0 bytes on a full PTY, or a split before the final `'c'`),
+                //   no DA1 reached the terminal: keep the transition pending so
+                //   the next complete paint re-sends it cleanly.
+                if (attaches_fence and app.shell.last_screen_write_accepted_bytes >= fence_prefix_len) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
+                    }
+                }
+                return .{
+                    .shadow_state = .terminal_partial_write,
+                    .animation_visible = false,
+                };
+            }
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
+            }
+            app_lifecycle.feedLifecycleShadow(&app.shell, screen_bytes);
             surface_frame.noteShownSurface(&app.shell, surface_frame.approvalSurface(request));
 
             app.shell.ui_observer.observeAlternateScreen(app.alloc, .{
@@ -2601,7 +2985,7 @@ pub fn Runtime(comptime App: type) type {
             };
             // The screen can show a request a subagent lent it, and that
             // request waits on the subagent's worker, so the deny goes to the
-            // worker that owns it (RULES A4, `tests/tla/subagent/TuiParentApproval.tla`
+            // worker that owns it (R1.8, `tests/tla/subagent/TuiParentApproval.tla`
             // NoAnswerToNonOwner).
             const worker = if (comptime @hasDecl(App, "approvalWorker"))
                 app.approvalWorker(agent)
@@ -2631,12 +3015,12 @@ pub fn Runtime(comptime App: type) type {
                     agent.approval_prompt.clearWithReason(app.alloc, "screen_failure");
                     app.approval_screen.clear();
                     // The answered request's registry binding goes with it, as
-                    // the key path's does (RULES A4), so main's later answer reads
+                    // the key path's does (R1.8), so main's later answer reads
                     // that it no longer waits instead of answering a binding
                     // whose worker is gone (`tests/tla/subagent/TuiParentApproval.tla`
                     // AnswerOnce).
                     if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
-                        app.withdrawAnsweredApproval(agent);
+                        app.withdrawAnsweredApproval(agent, request_id);
                     }
                     // An accepted answer clears the prompt, so no frame retries
                     // this screen and the notice shows once.
@@ -2792,6 +3176,7 @@ pub fn Runtime(comptime App: type) type {
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
                 .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
+                .close_signal_pending = if (comptime @hasDecl(App, "loopCloseSignalPending")) App.loopCloseSignalPending else null,
             };
         }
     };
@@ -3424,7 +3809,7 @@ fn SourceTestApp(comptime retint_fails: bool) type {
 }
 
 /// A home, set as HOME, whose `~/.fx/themes` holds the person's `mytheme`
-/// and `other`, and whose mods folder holds mod `alpha` with `modtheme`.
+/// and `other`.
 const ThemeTestHome = struct {
     tmp: std.testing.TmpDir,
     path: []u8,
@@ -3438,19 +3823,8 @@ const ThemeTestHome = struct {
         try self.tmp.dir.createDirPath(io, ".fx/themes");
         try self.tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/mytheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00FF00\"}}" });
         try self.tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/other.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#0000FF\"}}" });
-        try self.tmp.dir.createDirPath(io, ".fx/mods");
-        try self.tmp.dir.createDirPath(io, "src-alpha/themes");
-        try self.tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
-        try self.tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/themes/modtheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#FF0000\"}}" });
         self.path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
         errdefer alloc.free(self.path);
-        {
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const mods_dir = try @import("../shared/profile_paths.zig").modsDir(arena.allocator(), self.path);
-            const source_dir = try io_mod.dirRealpathAlloc(arena.allocator(), self.tmp.dir, "src-alpha");
-            try std.testing.expect((try @import("../mods/mods.zig").add(arena.allocator(), mods_dir, "alpha", source_dir)) == .ok);
-        }
         self.env = std.process.Environ.Map.init(alloc);
         errdefer self.env.deinit();
         try self.env.put("HOME", self.path);
@@ -3534,33 +3908,30 @@ test "a pick of another named theme watches its files once it shows" {
     try std.testing.expectEqual(stamp, app.theme_sync.files_stamp);
 }
 
-test "a switch from a theme file or a mod's theme to colors fx draws lets its source and pin go" {
+test "a switch from a theme file to colors fx draws lets its source go" {
     var home: ThemeTestHome = undefined;
     try home.setUp();
     defer home.tearDown();
     defer ui_render.initTheme(false, null);
     const App = SourceTestApp(false);
+    const name = "mytheme";
     for ([_][]const u8{ "fx", "off", "light", "dark" }) |value| {
-        for ([_][]const u8{ "mytheme", "modtheme" }) |name| {
-            var app: App = .{};
-            defer app.deinit();
-            try app.show(name);
-            try std.testing.expect(app.theme_source.filesStamp(name) != null);
-            try std.testing.expectEqual(std.mem.eql(u8, name, "modtheme"), app.theme_source.pin != null);
-            try std.testing.expectEqualStrings(name, app.theme_sync.files_for_buf[0..app.theme_sync.files_for_len]);
-            try std.testing.expectEqual(app.theme_source.filesStamp(name), app.theme_sync.files_stamp);
+        var app: App = .{};
+        defer app.deinit();
+        try app.show(name);
+        try std.testing.expect(app.theme_source.filesStamp(name) != null);
+        try std.testing.expectEqualStrings(name, app.theme_sync.files_for_buf[0..app.theme_sync.files_for_len]);
+        try std.testing.expectEqual(app.theme_source.filesStamp(name), app.theme_sync.files_stamp);
 
-            // The switch stops watching the file it left.
-            _ = try Runtime(App).applyThemeSetting(&app, value);
-            try std.testing.expect(app.theme_source.filesStamp(name) == null);
-            try std.testing.expect(app.theme_source.pin == null);
-            try std.testing.expectEqual(@as(usize, 0), app.theme_sync.files_for_len);
-            try std.testing.expect(app.theme_sync.files_stamp == null);
-        }
+        // The switch stops watching the file it left.
+        _ = try Runtime(App).applyThemeSetting(&app, value);
+        try std.testing.expect(app.theme_source.filesStamp(name) == null);
+        try std.testing.expectEqual(@as(usize, 0), app.theme_sync.files_for_len);
+        try std.testing.expect(app.theme_sync.files_stamp == null);
     }
 }
 
-test "a failed switch from a mod's theme to fx's own keeps its source and pin" {
+test "a failed switch from a theme file to fx's own keeps its source" {
     var home: ThemeTestHome = undefined;
     try home.setUp();
     defer home.tearDown();
@@ -3568,14 +3939,12 @@ test "a failed switch from a mod's theme to fx's own keeps its source and pin" {
     const App = SourceTestApp(true);
     var app: App = .{};
     defer app.deinit();
-    try app.show("modtheme");
-    const stamp = app.theme_source.filesStamp("modtheme");
-    try std.testing.expect(app.theme_source.pin != null);
+    try app.show("mytheme");
+    const stamp = app.theme_source.filesStamp("mytheme");
 
     _ = try Runtime(App).applyThemeSetting(&app, "fx");
-    try std.testing.expectEqualStrings("modtheme", shared_theme.sourceName().?);
-    try std.testing.expect(app.theme_source.pin != null);
-    try std.testing.expectEqual(stamp, app.theme_source.filesStamp("modtheme"));
+    try std.testing.expectEqualStrings("mytheme", shared_theme.sourceName().?);
+    try std.testing.expectEqual(stamp, app.theme_source.filesStamp("mytheme"));
 }
 
 test "a theme switch whose redraw fails puts the theme and its source back" {
@@ -3748,6 +4117,73 @@ const RetintRecordingShell = struct {
     pub fn requestTerminalReset(_: *RetintRecordingShell, _: anytype) !void {}
 };
 
+test "late launch theme reply after scrollback repaints inline without requesting a terminal reset" {
+    const saved = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = ui_render.activeTerminalBackground();
+    const saved_light = ui_render.is_light;
+    defer {
+        shared_theme.restoreSource(saved_source);
+        ui_render.applyTheme(saved, saved_bg);
+        ui_render.is_light = saved_light;
+    }
+
+    const alloc = std.testing.allocator;
+    shared_theme.setSource(null, .none);
+    ui_render.initTheme(false, null);
+
+    var shell = transcript_runtime.TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{ .top_row = 1, .bottom_row = 20, .start_line = 10, .partial_skip_rows = 0, .line_count = 20 },
+        .visual_offset = 10,
+        .history_visual_offset = 10,
+        .total_visual_rows = 30,
+        .flow = &.{},
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+    } };
+    shell.detached_commit_alloc = alloc;
+
+    const LaunchThemeApp = struct {
+        alloc: std.mem.Allocator,
+        shell: transcript_runtime.TranscriptRuntime,
+        metrics: types.Metrics = .{},
+        pacer: struct {
+            pub fn retintForTheme(_: *@This(), _: std.mem.Allocator, _: shared_theme.Theme, _: shared_theme.Theme) !void {}
+        } = .{},
+    };
+    var app = LaunchThemeApp{ .alloc = alloc, .shell = shell };
+    // Avoid double-deinit of the moved struct; `app.shell` now owns it.
+    shell = .{};
+    defer app.shell.deinit(alloc);
+
+    try Runtime(LaunchThemeApp).applyThemeUpdateWithOrigin(
+        &app,
+        true,
+        .{ .r = 0xff, .g = 0xff, .b = 0xff },
+        true,
+    );
+    try std.testing.expect(ui_render.is_light);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+}
+
 /// Answers the background read a switch out of a pinned theme wrote:
 /// `replies` (the background reply, a report, or none) with the fence, then
 /// the query's deadline. Applies what settles, as the app does (`main.zig`
@@ -3823,7 +4259,7 @@ const PinExitTestApp = struct {
 test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
     // A settings change that leaves a pin during a bracketed paste holds the
     // theme notifications and the color-scheme request, so the terminal's
-    // `CSI ?997;1n` never goes into the paste (RULES D9).
+    // `CSI ?997;1n` never goes into the paste (R3.8).
     // After the paste the loop sends what the switch held, and then the read's
     // query, so the read's guess waits for the report.
     const alloc = std.testing.allocator;
@@ -3842,7 +4278,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.on = true,
-            .probe => try probe.begin(alloc, 1, 'x'),
+            .probe => probe.begin(.{ .expected_row = 1 }),
         }
 
         try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
@@ -3852,7 +4288,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
 
         switch (hold) {
             .paste => app.input_runtime.paste.on = false,
-            .probe => _ = probe.settle(),
+            .probe => probe.settle(),
         }
         // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
         // what the switch held first, and then the read.
@@ -4320,6 +4756,194 @@ test "pending prompt projection waits for a paintable terminal width" {
     )).?;
     defer projection.deinit(alloc);
     try std.testing.expect(projection.paint_row_count > 0);
+}
+
+test "pending prompt commits at narrow widths and renders after resize" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 1, .rows = 24 },
+        .{ .cols = 2, .rows = 24 },
+        .{ .cols = 1, .rows = 5 },
+        .{ .cols = 2, .rows = 5 },
+        .{ .cols = 80, .rows = 5 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "pending-narrow-width.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = .{
+                    .cols = case.cols,
+                    .rows = case.rows,
+                    .content_bottom = case.rows - 4,
+                    .divider_top_row = case.rows - 3,
+                    .input_row = case.rows - 2,
+                    .divider_bottom_row = case.rows - 1,
+                    .hint_row = case.rows,
+                },
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+        const prompt = "NARROW_PROMPT_TEXT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        // Adoption stores the canonical UserTurn even when the card is hidden
+        // at 1-2 columns; a subsequent reply streams cleanly and resizing back
+        // to 80x24 restores both prompt and reply in the rendered view.
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "NARROW_REPLY_TEXT";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        // Once adopted, later frames do not fire notePendingFrameCommitted again.
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(&app.shell, &app.metrics, .{
+            .cols = 80,
+            .rows = 24,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        }, true);
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
+}
+
+test "launch at 1 to 4 rows draws composer, commits prompts, and restores full view on resize" {
+    const ui_terminal = @import("../../ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 80, .rows = 1 },
+        .{ .cols = 80, .rows = 2 },
+        .{ .cols = 80, .rows = 3 },
+        .{ .cols = 80, .rows = 4 },
+        .{ .cols = 1, .rows = 1 },
+        .{ .cols = 2, .rows = 2 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "short-rows.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        const layout = try ui_terminal.layoutFromSize(case.rows, case.cols, 4);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = layout,
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+        const first_view = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(first_view);
+        // Composer rail is drawn first even at 1 row.
+        try std.testing.expect(std.mem.find(u8, first_view, "┃") != null);
+
+        const prompt = "SHORT_HEIGHT_PROMPT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "SHORT_HEIGHT_REPLY";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(
+            &app.shell,
+            &app.metrics,
+            try ui_terminal.layoutFromSize(24, 80, 4),
+            true,
+        );
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
 }
 
 test "pending steering cards preserve feedback order and tool waiting placement" {
@@ -4853,7 +5477,7 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
         const third = (try findGridRow(alloc, &physical, "┋ the third")) orelse return error.HeldPromptNotPainted;
         try std.testing.expect(card < second);
         try std.testing.expectEqual(second + 1, third);
-        // The escape shows as text instead of reaching the terminal (RULES S8).
+        // The escape shows as text instead of reaching the terminal (R4.6).
         try std.testing.expectEqual(@as(?u16, third), try findGridRow(alloc, &physical, "[31mprompt"));
     }
 }
@@ -6307,6 +6931,7 @@ const CoordinatorTestApp = struct {
     file_completion_calls: usize = 0,
     capability_reads: usize = 0,
     pending_frame_commits: usize = 0,
+    should_exit: bool = false,
 
     pub fn notePendingFrameCommitted(self: *CoordinatorTestApp, _: anytype) void {
         self.pending_frame_commits += 1;
@@ -6525,6 +7150,7 @@ const ApprovalScreenFailureTestApp = struct {
     pub fn withdrawAnsweredApproval(
         self: *ApprovalScreenFailureTestApp,
         agent: *ApprovalScreenFailureAgent,
+        _: u64,
     ) void {
         const child = self.hosted_child orelse return;
         if (agent != child) return;
@@ -7753,6 +8379,7 @@ const RewritePublicationCase = enum { command_retention, status_retention, statu
 
 const PublicationRetry = struct {
     accepted_bytes: ?usize = null,
+    observed_frame_bytes: ?*usize = null,
     mutate_before_frame: bool = false,
     mutate_before_retry: bool = false,
     resize_cols: ?u16 = null,
@@ -7986,10 +8613,13 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.layout.cols = cols;
         app.shell.render_requests.request(.resize);
     }
-    for (0..8) |_| {
+    for (0..8) |attempt| {
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
+        if (attempt == 0) if (retry.observed_frame_bytes) |out_len| {
+            out_len.* = next.len;
+        };
         try feedRewritePublicationFrame(alloc, &physical, &exported, next);
         if (app.shell.transcript_commit_state == .stable and
             !app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending and
@@ -8074,8 +8704,11 @@ test "rewrite publication retains finalized rows across mutations before the nex
 }
 
 test "rewrite publication retries accepted prefixes without duplicating finalized rows" {
-    for ([_]usize{ 0, 1, 16, 64, 128, 256 }) |cut| {
-        errdefer std.debug.print("publication cut={d}\n", .{cut});
+    var frame_len: usize = 0;
+    try checkRewritePublicationRetry(.removed_conversation, .{ .observed_frame_bytes = &frame_len });
+    try std.testing.expect(frame_len > 128);
+    for ([_]usize{ 0, 1, 16, 64, 128, frame_len - 1 }) |cut| {
+        errdefer std.debug.print("publication cut={d} frame_len={d}\n", .{ cut, frame_len });
         try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = cut, .mutate_before_retry = true, .drain = true });
     }
 }
@@ -8109,6 +8742,34 @@ test "rewrite publication replaces a still mutable status after the drop" {
 test "rewrite publication does not delay explicit clear or resume" {
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .clear });
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .session_resume });
+}
+
+test "core.app_render_runtime flushStartupResumeAnchorFrame commits first frame even when launch replies sit in stdin" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "resume-anchor.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    var app = try initCoordinatorProjectionTestApp(alloc, file);
+    defer app.deinit();
+    app.terminal_client.source_running = false;
+    try app.shell.initViewport(&app.metrics, 1);
+
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
+    defer projection.deinit();
+    _ = try projection.appendRawClassified("RESUMED_LINE_1\nRESUMED_LINE_2", .unknown_raw);
+    try projection.finalize();
+    projection.install(&app.shell);
+
+    // Simulate unread terminal bytes waiting in stdin/decoder during App.init.
+    app.terminal_input_runtime.terminal_action_decoder.stage = 2;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.suppress_input_pending_abort = true;
+    defer app.shell.suppress_input_pending_abort = false;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.has_committed_frame);
+    try std.testing.expect(!app.shell.flow_unwritten);
+    try std.testing.expect((try file.length(std.testing.io)) > 0);
 }
 
 test "core.app_render_runtime a resumed history keeps the rows above fx's start row and writes every owed row through the coordinator" {
@@ -10867,4 +11528,425 @@ test "the waiting row runs on a switch's clock only while no prompt waits, so th
     app.main_agent.stream.active = false;
     app.auth.started_ms = null;
     try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+}
+
+test "flushOwedTranscriptForExit still replays primary rows after closing Ctrl+O sets terminal_reset_pending" {
+    const FakeExitApp = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        flush_calls: usize = 0,
+        terminal: shell_runtime.TerminalState = .{},
+        shell: transcript_runtime.TranscriptRuntime = .{},
+
+        fn flushFrame(self: *@This()) !void {
+            self.flush_calls += 1;
+            self.shell.terminal_reset_pending = false;
+            self.shell.flow_unwritten = false;
+            self.shell.transcript_band_dirty = false;
+            self.shell.render_requests = .{};
+        }
+    };
+
+    const layout: types.Layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+    const R = Runtime(FakeExitApp);
+    // 1. Exiting from Ctrl+O when primary rows are owed must close Ctrl+O and still flush primary rows
+    // even though closeFullTranscript sets terminal_reset_pending = true.
+    {
+        var app: FakeExitApp = .{ .alloc = std.testing.allocator };
+        defer app.shell.deinit(std.testing.allocator);
+        app.shell.has_committed_frame = true;
+        app.shell.layout = layout;
+        app.shell.full_transcript.depth = .full;
+        app.shell.flow_unwritten = true;
+        app.shell.transcript_band_dirty = true;
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 1), app.flush_calls);
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expect(!app.shell.flow_unwritten);
+    }
+    // 2. On primary screen (not closing Ctrl+O), terminal_reset_pending still skips the exit replay.
+    {
+        var app: FakeExitApp = .{ .alloc = std.testing.allocator };
+        defer app.shell.deinit(std.testing.allocator);
+        app.shell.has_committed_frame = true;
+        app.shell.layout = layout;
+        app.shell.flow_unwritten = true;
+        app.shell.terminal_reset_pending = true;
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 0), app.flush_calls);
+    }
+}
+
+test "tiny terminal scrollback: flushOwedTranscriptForExit freezes provisional tail and flushes held rows on 30x8" {
+    const alloc = std.testing.allocator;
+    const assistant_presentation = @import("../agent/assistant_presentation.zig");
+    const ExitFlushApp = struct {
+        alloc: std.mem.Allocator,
+        should_exit: bool = false,
+        stream_active: bool = true,
+        terminal: shell_runtime.TerminalState = .{},
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        metrics: types.Metrics = .{},
+        flushes: usize = 0,
+
+        fn flushFrame(self: *@This()) !void {
+            self.flushes += 1;
+            const area = render_engine.frame_layout.FrameRect{ .top = 1, .bottom = self.shell.layout.content_bottom };
+            var source = try self.shell.prepareTranscriptSource(self.alloc, null);
+            defer source.deinit(self.alloc);
+            var prepared = try self.shell.prepareTranscriptSurfacePaintFromSourceForArea(
+                self.alloc,
+                &self.metrics,
+                &source,
+                area,
+            );
+            defer prepared.deinit(self.alloc);
+            const facts = try self.shell.prepareTranscriptScrollFactsForFrame(self.alloc, &prepared, false, false);
+            const footer_top = self.shell.layout.content_bottom + 1;
+            var plan = render_engine.paint_plan.PaintPlan{
+                .layout = self.shell.layout,
+                .viewport = prepared.selection,
+                .footer = .{
+                    .top = footer_top,
+                    .top_divider = footer_top,
+                    .banner = footer_top,
+                    .banner_active = false,
+                    .input_base = @min(footer_top + 1, self.shell.layout.rows),
+                    .picker_divider = @min(footer_top + 2, self.shell.layout.rows),
+                    .picker_start = self.shell.layout.rows,
+                    .bottom_divider = @min(footer_top + 2, self.shell.layout.rows),
+                    .hint = self.shell.layout.rows,
+                    .total_rows = self.shell.layout.rows - footer_top + 1,
+                },
+                .activity = .none,
+                .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
+                .transcript_band = .{
+                    .top = self.shell.owned_top_row,
+                    .bottom = self.shell.layout.content_bottom,
+                    .owner = .transcript,
+                },
+                .activity_band = render_engine.paint_plan.FrameBand.empty(.activity),
+                .footer_band = .{
+                    .top = footer_top,
+                    .bottom = self.shell.layout.rows,
+                    .owner = .footer,
+                },
+                .invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+                .footer_clean_allowed = true,
+                .synchronized_update = true,
+                .cursor_target = .{ .row = prepared.selection.bottom_row, .col = 1, .visible = true },
+                .bottom_reserved_rows = 0,
+                .preserve_scrollback = true,
+            };
+            const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
+            const scroll_plan = render_engine.frame_scroll_plan.merge(
+                self.shell.layout.rows,
+                self.shell.owned_top_row,
+                0,
+                facts.planned_rows,
+            );
+            var transition = try self.shell.finalizeTranscriptTransitionForFrame(
+                self.alloc,
+                &source,
+                &prepared,
+                target_layout,
+                &plan,
+                scroll_plan,
+                false,
+                false,
+            );
+            defer transition.deinit(self.alloc);
+            self.shell.consumeTranscriptTransition(self.alloc, &transition, .{
+                .bytes_written = 1,
+                .changed_cells = 1,
+                .full_repaint = true,
+                .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+                .document_append_committed = !transition.document_append.isEmpty(),
+                .committed_cursor_row = transition.cursor_row,
+                .committed_cursor_col = transition.cursor_col,
+                .shadow_state = .committed,
+                .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+            });
+            self.shell.transcript_band_dirty = false;
+            self.shell.render_requests = .{};
+        }
+    };
+
+    var app = ExitFlushApp{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    app.shell.layout = .{
+        .rows = 8,
+        .cols = 30,
+        .content_bottom = 2,
+        .divider_top_row = 3,
+        .input_row = 6,
+        .divider_bottom_row = 7,
+        .hint_row = 8,
+    };
+    app.shell.owned_top_row = 1;
+    app.shell.has_committed_frame = true;
+
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "STREAM-LINE-A first\nSTREAM-LINE-B second\n");
+    try app.flushFrame();
+
+    const tail_events = try alloc.alloc(assistant_presentation.Event, 1);
+    tail_events[0] = .{ .text = try alloc.dupe(u8, "STREAM-PARTIAL-MID one two three four five six seven eight nine ten WRAPTAIL") };
+    const staged_id = app.shell.stageAssistantTail(alloc, tail_events);
+    app.shell.applyStagedAssistantTail(alloc, staged_id);
+
+    // Frame 2: provisional assistant_tail grows taller than the 2-row viewport on 30x8,
+    // leaving held rows above the viewport (`history_visual_offset < visual_offset`).
+    try app.flushFrame();
+    const before = app.shell.transcriptCommitDiagnostic();
+    try std.testing.expect(before.visual_offset > before.history_visual_offset);
+    try std.testing.expect(app.shell.historyCatchupPending());
+
+    // Process exit mid-stream must freeze the provisional tail and flush every held row into scrollback.
+    app.should_exit = true;
+    Runtime(ExitFlushApp).flushOwedTranscriptForExit(&app, ExitFlushApp.flushFrame);
+
+    const after = app.shell.transcriptCommitDiagnostic();
+    try std.testing.expectEqual(@as(usize, 0), app.shell.assistant_tail.items.len);
+    try std.testing.expectEqual(after.visual_offset, after.history_visual_offset);
+    try std.testing.expect(!app.shell.historyCatchupPending());
+}
+
+test "flushOwedTranscriptForExit finishes owed history rows after a scheduling stall between frame 0 and frame 1" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "exit-ctrlo-stall.out", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "┃ stream then ctrl-d from ctrl-o\n", .unknown_raw);
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "CTRLD_LINE_01\n");
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    // Enter Ctrl+O, then simulate job-control suspend/resume reanchor.
+    try app_lifecycle.openFullTranscript(alloc, &app.terminal, &app.shell, &app.metrics);
+    try app.shell.reanchorAfterJobControlResume(&app.metrics, 20);
+    app.terminal.alternate_screen_owner = .full_transcript;
+
+    // Stream lines 2..40 while Ctrl+O stays open.
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (2..41) |n| {
+        var line_buf: [32]u8 = undefined;
+        try body.appendSlice(alloc, try std.mem.print(&line_buf, "CTRLD_LINE_{d:0>2}\n", .{n}));
+    }
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, body.items);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  0s (↑4 ↓40)\n", .turn_summary);
+    const before_exit_wire_len = try file.length(std.testing.io);
+
+    const StallClock = struct {
+        var now_ms: i64 = 1_000;
+        var flushed: usize = 0;
+
+        fn now() i64 {
+            return now_ms;
+        }
+
+        fn flush(target: *CoordinatorTestApp) !void {
+            try Runtime(CoordinatorTestApp).flushRequestedFrame(target, target.agent());
+            flushed += 1;
+            // Simulate a 300 ms OS/VM scheduling pause during Frame 0.
+            if (flushed == 1) now_ms += 300;
+        }
+    };
+    StallClock.now_ms = 1_000;
+    StallClock.flushed = 0;
+    app.should_exit = true;
+    Runtime(CoordinatorTestApp).flushOwedTranscriptForExitWithClock(&app, StallClock.flush, StallClock.now);
+
+    try std.testing.expect(!app.shell.flow_unwritten);
+    try std.testing.expect(!app.shell.historyCatchupPending());
+    const all_wire = try readApprovalTestWire(alloc, file);
+    defer alloc.free(all_wire);
+    const pre_exit_wire = all_wire[0..before_exit_wire_len];
+    const exit_wire = all_wire[before_exit_wire_len..];
+    // `CTRLD_LINE_01` was already committed on the primary screen before the
+    // job-control reanchor and stays there without being duplicated on exit,
+    // while `CTRLD_LINE_02..40` streamed under Ctrl+O and must all flush in
+    // `exit_wire` (`RULES.md` R1.8; pinned by `ui/resize_tests.zig` "job-control
+    // suspend and resume in a short session keeps rows readable without
+    // duplicating them").
+    try std.testing.expect(std.mem.find(u8, pre_exit_wire, "CTRLD_LINE_01") != null);
+    try std.testing.expect(std.mem.find(u8, exit_wire, "CTRLD_LINE_01") == null);
+    for (2..41) |n| {
+        var needle_buf: [32]u8 = undefined;
+        const needle = try std.mem.print(&needle_buf, "CTRLD_LINE_{d:0>2}", .{n});
+        try std.testing.expect(std.mem.find(u8, exit_wire, needle) != null);
+    }
+}
+
+test "flushOwedTranscriptForExit logs dropped owed bytes and exit_transcript_flush on stalled terminal" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "exit-stalled-drop.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal,shutdown");
+
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer reader.close(std.testing.io);
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(std.testing.io);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = writer,
+            .layout = .{ .rows = 80, .cols = 120, .content_bottom = 76, .divider_top_row = 77, .input_row = 78, .divider_bottom_row = 79, .hint_row = 80 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+    // Commit frame 1 while the pipe has space, then fill the non-blocking pipe
+    // and free one 4 KiB page (so POLLOUT is ready) before painting a >8 KiB
+    // frame that writes partially and queues real owed bytes.
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    var drain_buf: [4096]u8 = undefined;
+    while (std.c.read(reader.handle, &drain_buf, drain_buf.len) > 0) {}
+
+    const filler: [1024]u8 = @splat('x');
+    while (true) {
+        if (std.c.write(writer.handle, &filler, filler.len) <= 0) break;
+    }
+    var partial_room: [4096]u8 = undefined;
+    _ = std.c.read(reader.handle, &partial_room, partial_room.len);
+    var chunk: std.ArrayList(u8) = .empty;
+    defer chunk.deinit(alloc);
+    for (0..120) |_| {
+        try chunk.appendSlice(alloc, "STALLED_EXIT_TAIL_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n");
+    }
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, chunk.items);
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const owed_len = app.shell.totalOwedBytes();
+    try std.testing.expect(owed_len > 0);
+
+    const FastDeadlineClock = struct {
+        var calls: usize = 0;
+        fn now() i64 {
+            calls += 1;
+            // First call sets replay_deadline_ms = 1000 + 1000 = 2000;
+            // second call inside drainOwedBytesUntilWithClock is already past deadline.
+            return if (calls == 1) 1_000 else 2_000;
+        }
+        fn noopFlush(_: *CoordinatorTestApp) !void {}
+    };
+    FastDeadlineClock.calls = 0;
+    app.should_exit = true;
+    Runtime(CoordinatorTestApp).flushOwedTranscriptForExitWithClock(&app, FastDeadlineClock.noopFlush, FastDeadlineClock.now);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+
+    var drop_buf: [64]u8 = undefined;
+    const drop_needle = try std.mem.print(&drop_buf, "owed bytes dropped: deadline owed={d}", .{owed_len});
+    try std.testing.expect(std.mem.find(u8, trace, drop_needle) != null);
+
+    var flush_buf: [128]u8 = undefined;
+    const flush_needle = try std.mem.print(
+        &flush_buf,
+        "exit_transcript_flush frames=0 flow_unwritten={} catchup={} owed_bytes={d}",
+        .{ app.shell.flow_unwritten, app.shell.historyCatchupPending(), owed_len },
+    );
+    try std.testing.expect(std.mem.find(u8, trace, flush_needle) != null);
+}
+
+test "renderFrameAttempt clears assistant_tail_writable when should_exit is set even while stream or pacer is active" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "exit-tail-writable.out", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "partial reply\n");
+
+    // While running with an active stream, assistant_tail_writable stays true.
+    app.main_agent.stream.active = true;
+    app.should_exit = false;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.notebook.transcript_release.assistant_tail_writable);
+
+    // Once should_exit is set, even with stream.active == true, assistant_tail_writable is cleared.
+    app.should_exit = true;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(!app.shell.notebook.transcript_release.assistant_tail_writable);
+
+    // Same when stream is inactive but the pacer still holds pending text.
+    app.main_agent.stream.active = false;
+    app.pacer.pending = true;
+    try std.testing.expect(app.pacer.hasPending());
+    app.should_exit = false;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.notebook.transcript_release.assistant_tail_writable);
+
+    app.should_exit = true;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(!app.shell.notebook.transcript_release.assistant_tail_writable);
 }

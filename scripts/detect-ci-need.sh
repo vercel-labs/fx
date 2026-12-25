@@ -72,7 +72,9 @@
 # driver in tests/tla/drivers/turn_cancel/, the session log's reserve in
 # src/core/session_manager/log.zig and storage.zig, the batch writes in
 # src/core/session_manager/session.zig that the accepted-input and turn
-# cancel models check, the shared code in
+# cancel models check, src/core/execution/managed_execution_contract.zig and
+# src/tools/shell/ (shell wait behavior used by the quiet-relay driver), the
+# shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
 # tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts,
@@ -83,7 +85,9 @@
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
 # and a built fx along the model. A pull request runs it only when it touches
 # src/core/execution/quiet_notice.zig,
-# src/core/execution/managed_execution.zig, src/tools/shell/, that model, its
+# src/core/execution/managed_execution.zig,
+# src/core/execution/managed_execution_contract.zig, src/tools/shell/, that
+# model, its
 # drivers in tests/tla/drivers/managed_execution/, the shared code in
 # tests/tla/lib/, tests/tla/drivers/lib/, and tests/tla/drivers/graph.mjs, or
 # the helpers those drivers load: tests/e2e/tmux-helpers.ts and
@@ -291,8 +295,11 @@ while IFS= read -r -d '' path; do
       require_transcript_window "$path: transcript window code changed" ;;
     tests/tla/transcript_window/*)
       require_transcript_window "$path: transcript window model changed" ;;
-    src/core/execution/quiet_notice.zig | src/core/execution/managed_execution.zig | src/tools/shell/*)
+    src/core/execution/quiet_notice.zig | src/core/execution/managed_execution.zig)
       require_managed_execution "$path: shell quiet notice code changed" ;;
+    src/core/execution/managed_execution_contract.zig | src/tools/shell/*)
+      require_managed_execution "$path: shell quiet notice code changed"
+      require_subagent "$path: shell wait behavior used by subagent quiet-relay driver changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
     src/core/auth/*)

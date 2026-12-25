@@ -13,6 +13,7 @@ const domain = @import("domain.zig");
 const live_metrics = @import("live_metrics.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -24,6 +25,9 @@ const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Test builds: set right after `markNoted` runs for an approval request.
+var test_approval_noted = std.atomic.Value(?*std.Io.Event).init(null);
 
 /// What a child reads when its approval request could not be announced.
 const unannounced_approval_feedback = "fx could not tell your parent about this request, so it was refused.";
@@ -386,6 +390,8 @@ pub const TurnContext = struct {
     /// This child's event queue, which only the main loop drains.
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
+    /// True when this turn completed after at least one automatic retry.
+    recovered_from_retry: bool = false,
     committed: bool = false,
     /// Where the child's workspace captures go while
     /// `experimental.workspace_capture` is on; null when it is off. A hosted
@@ -663,7 +669,12 @@ pub const TurnContext = struct {
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;
                 }
-                if (self.turn.approval_registry) |registry| registry.markNoted(&self.stable_id);
+                if (self.turn.approval_registry) |registry| {
+                    registry.markNoted(&self.stable_id);
+                    if (comptime builtin.is_test) {
+                        if (test_approval_noted.load(.acquire)) |event| event.set(io_mod.getIo());
+                    }
+                }
             }
         }
     };
@@ -1339,20 +1350,15 @@ test "a request is not counted as noted while its note is being posted" {
     // An answer is accepted only while the worker runs a turn.
     _ = turn.worker.beginDirectProcessing(1);
     defer turn.worker.finishProcessing();
+    var noted: std.Io.Event = .unset;
+    test_approval_noted.store(&noted, .release);
+    defer test_approval_noted.store(null, .release);
     var response: ?permission_request.OwnedPermissionResponse = null;
     var done: std.Io.Event = .unset;
     const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
 
     // Once the note returned, its mark is visible to the fallback.
-    var marked_seen = false;
-    var attempts: usize = 0;
-    while (attempts < 500) : (attempts += 1) {
-        if (approvals.allPendingNoted(parent.parent.id())) {
-            marked_seen = true;
-            break;
-        }
-        io_mod.sleep(10 * std.time.ns_per_ms);
-    }
+    const marked_seen = testing_event.setInTime(&noted) and approvals.allPendingNoted(parent.parent.id());
     var pending = (try approvals.firstPendingForChild(alloc, "child-1")) orelse {
         thread.join();
         return error.TestUnexpectedResult;

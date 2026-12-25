@@ -72,6 +72,8 @@ pub const EndFacts = struct {
     /// never began, as for a start that failed or that the child's worker
     /// refused; null for a work whose turn began.
     unrun_messages: ?usize = null,
+    /// True when a completed work experienced at least one automatic retry.
+    recovered_from_retry: bool = false,
 };
 
 pub const ActiveWork = struct {
@@ -422,12 +424,16 @@ pub const Registry = struct {
         child_id: []const u8,
         active: ActiveWork,
     ) !void {
+        const owned_id = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(owned_id);
+        var cloned_active = try active.clone(alloc);
+        errdefer cloned_active.deinit(alloc);
         try self.appendChild(alloc, .{
-            .id = try alloc.dupe(u8, child_id),
+            .id = owned_id,
             .kind = .one_off,
             .phase = .running,
             .work_generation = 1,
-            .active = try active.clone(alloc),
+            .active = cloned_active,
         });
     }
 
@@ -449,17 +455,20 @@ pub const Registry = struct {
         else
             try alloc.dupe(u8, instructions);
         errdefer if (owned_instructions.len > 0) alloc.free(owned_instructions);
-        var persistent = PersistentIdentity{
+        const persistent = PersistentIdentity{
             .agent = owned_agent,
             .instructions = owned_instructions,
         };
-        errdefer persistent.deinit(alloc);
+        const owned_id = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(owned_id);
+        var cloned_active = try active.clone(alloc);
+        errdefer cloned_active.deinit(alloc);
         try self.appendChild(alloc, .{
-            .id = try alloc.dupe(u8, child_id),
+            .id = owned_id,
             .kind = .{ .persistent = persistent },
             .phase = .running,
             .work_generation = 1,
-            .active = try active.clone(alloc),
+            .active = cloned_active,
         });
     }
 
@@ -1320,6 +1329,8 @@ const FinishData = struct {
     cause: ?json_decode.Text = null,
     /// `EndFacts.unrun_messages`. Older fx ignores it.
     unrun: ?usize = null,
+    /// `EndFacts.recovered_from_retry`. Older fx ignores it.
+    recovered: ?bool = null,
     /// The child is closed for good (`closeLines`). Older fx ignores it.
     closed: ?bool = null,
     /// The report rule the work ended under, when a message changed it while
@@ -1452,10 +1463,11 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: ChildDataBuffer = undefined;
-    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
+    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null, recovered: ?bool = null };
     const wire = parseChildData(Wire, .string, &buf, bytes) orelse return .{};
     var end = endFactsOf(wire.by, wire.cause);
     end.unrun_messages = wire.unrun;
+    end.recovered_from_retry = wire.recovered orelse false;
     return end;
 }
 
@@ -1546,6 +1558,7 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
             .by = if (report_owed and end.started_by != .parent) .{ .text = @tagName(end.started_by) } else null,
             .cause = if (!report_owed) null else if (end.cause) |cause| .{ .text = @tagName(cause) } else null,
             .unrun = if (report_owed) end.unrun_messages else null,
+            .recovered = if (report_owed and end.recovered_from_retry) true else null,
             .rule = if (rule) |value| .{ .text = @tagName(value) } else null,
         },
         .{ .emit_null_optional_fields = false },
@@ -1574,6 +1587,44 @@ test "a finish whose work never began saves its failure and how many messages ne
     const longest: [types.ModelFailureDiagnostic.max_bytes]u8 = @splat(0x01);
     const escaped = (try finishData(arena, &longest, true, .{}, null)).?;
     try std.testing.expectEqual(longest.len, finishFailure(escaped).?.view().len);
+}
+
+test "childFromFolded rejects failure on non-failed outcome and masks failure on failed outcome" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const fingerprint: [64]u8 = @splat('0');
+    const work: ActiveWork = .{ .id = @constCast("w1"), .message = @constCast(""), .created_at_ms = 0 };
+    const spawn = try spawnData(arena_state.allocator(), "worker", &fingerprint, null, .final, .parent, null, null, work);
+    var entry: session_adapter.Child = .{
+        .id = @constCast("c1"),
+        .work_id = @constCast("w1"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = @constCast(spawn),
+        .finish_data = @constCast("{\"failure\":\"stale boom\",\"report\":false}"),
+        .seq = 1,
+    };
+    try std.testing.expectError(error.InvalidState, childFromFolded(std.testing.allocator, entry));
+    entry.outcome = .failed;
+    entry.finish_data = @constCast("{\"failure\":\"HTTP 401 Bearer sk-proj-SyntheticFixtureSecret9876543210abcdef\",\"report\":true}");
+    var child = try childFromFolded(std.testing.allocator, entry);
+    defer child.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?Outcome, .failed), child.last_outcome);
+    const loaded = child.last_failure.?.view();
+    try std.testing.expect(std.mem.find(u8, loaded, "HTTP 401") != null);
+    try std.testing.expect(std.mem.find(u8, loaded, "SyntheticFixture") == null);
+}
+
+test "finishData persists recovered_from_retry only when a report is owed and defaults false on old records" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const owed = (try finishData(arena, null, true, .{ .recovered_from_retry = true }, null)).?;
+    try std.testing.expect(std.mem.find(u8, owed, "\"recovered\":true") != null);
+    try std.testing.expect(finishEndFacts(owed).recovered_from_retry);
+    try std.testing.expect(try finishData(arena, null, false, .{ .recovered_from_retry = true }, null) == null);
+    try std.testing.expect(!finishEndFacts("{\"report\":true}").recovered_from_retry);
+    try std.testing.expect(!finishEndFacts("{\"report\":true,\"recovered\":\"yes\"}").recovered_from_retry);
 }
 
 /// The most bytes of a child line's data that the session keeps, so the most
@@ -1726,7 +1777,8 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const causes = std.enums.values(Cause);
     const cause_index = smith.index(causes.len + 1);
     const unrun: ?usize = if (smith.value(bool)) smith.value(usize) else null;
-    const end: EndFacts = .{ .started_by = started_by, .cause = if (cause_index < causes.len) causes[cause_index] else null, .unrun_messages = unrun };
+    const recovered_from_retry = smith.value(bool);
+    const end: EndFacts = .{ .started_by = started_by, .cause = if (cause_index < causes.len) causes[cause_index] else null, .unrun_messages = unrun, .recovered_from_retry = recovered_from_retry };
     var failure_buffer: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
     const failure_bytes = failure_buffer[0..smith.slice(&failure_buffer)];
     const owed = smith.value(bool);
@@ -1735,7 +1787,8 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const outcome_index = smith.index(outcomes.len + 1);
     const outcome: ?session_adapter.ChildOutcome = if (outcome_index < outcomes.len) outcomes[outcome_index] else null;
     // fx saves a failure only for a work that failed.
-    const failure: ?[]const u8 = if (outcome == .failed and failure_bytes.len > 0) failure_bytes else null;
+    const failure_diag: ?types.ModelFailureDiagnostic = if (outcome == .failed and failure_bytes.len > 0) types.ModelFailureDiagnostic.init(failure_bytes) else null;
+    const failure: ?[]const u8 = if (failure_diag) |*diag| diag.view() else null;
     // The rule a message set while the work ran, which its finish names. On
     // open work it is the finish of the work before, which fold keeps.
     const finish_rule_index = smith.index(rules.len + 1);
@@ -1845,6 +1898,8 @@ test "every saved child line's data reads without a crash on fuzzed bytes, and w
             "{\"failure\":\"start_failed: ReceiverRestarting\",\"report\":true,\"unrun\":2}",
             "{\"report\":true,\"by\":\"user\",\"cause\":\"user_stop\"}",
             "{\"report\":true,\"by\":\"child\",\"cause\":\"fx_quit\",\"unrun\":0}",
+            "{\"report\":true,\"recovered\":true}",
+            "{\"report\":true,\"recovered\":\"yes\"}",
             "{\"failure\":\"model refused\",\"report\":false}",
             "{\"closed\":true}",
             "{\"by\":[\"user\"],\"cause\":7,\"unrun\":-1}",
@@ -1872,9 +1927,9 @@ const fuzz_child_fact_seeds = seeds: {
     const seed = @import("fuzz_seed");
     const no_bytes = [_]seed.Read{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "" }, seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) };
     break :seeds [_][]const u8{
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, variantRead(reports.Rule, .every_turn), variantRead(reports.StartedBy, .child), .{ .bytes = "w1" }, variantRead(Cause, .fx_quit), seed.value(bool, true), seed.value(usize, 3), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .failed) })),
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, null), variantRead(reports.StartedBy, .user), .{ .bytes = "" }, variantRead(Cause, null), seed.value(bool, false), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) })),
-        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, .final), variantRead(reports.StartedBy, .parent), .{ .bytes = "\x1d" }, variantRead(Cause, .user_close), seed.value(bool, true), seed.value(usize, 0), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .lost) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, variantRead(reports.Rule, .every_turn), variantRead(reports.StartedBy, .child), .{ .bytes = "w1" }, variantRead(Cause, .fx_quit), seed.value(bool, true), seed.value(usize, 3), seed.value(bool, false), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .failed) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, null), variantRead(reports.StartedBy, .user), .{ .bytes = "" }, variantRead(Cause, null), seed.value(bool, false), seed.value(bool, true), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .ok) })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, variantRead(reports.Rule, .final), variantRead(reports.StartedBy, .parent), .{ .bytes = "\x1d" }, variantRead(Cause, .user_close), seed.value(bool, true), seed.value(usize, 0), seed.value(bool, true), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), variantRead(session_adapter.ChildOutcome, .lost) })),
     };
 };
 
@@ -2474,7 +2529,10 @@ test "a work without the admission fields writes its spawn line as before" {
 
 /// What the profile of folded child `entry` set when it started, from its
 /// newest spawn line, in `alloc`. Null when the line has none, which is a
-/// child from before it was saved or one whose profile did not fit. A block fx
+/// child from before it was saved or one whose profile did not fit. A block
+/// from the retired `mod` source returns `error.InvalidState` so the child is
+/// left out instead of dropping its saved restrictions and reloading a
+/// same-named profile from another source (R4.2, R4.3). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.
@@ -2482,6 +2540,10 @@ fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter
     const spawn = entry.spawn_data orelse return null;
     switch (try started_with_mod.read(scratch, spawn)) {
         .none => return null,
+        .retired => {
+            debug_trace.logf("subagent", "saved profile retired child={s} profile={s} reason=retired_source", .{ entry.id, profile orelse "" });
+            return error.InvalidState;
+        },
         .invalid => {
             debug_trace.logf("subagent", "saved profile ignored child={s} profile={s} reason=unreadable", .{ entry.id, profile orelse "" });
             return null;
@@ -2650,7 +2712,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .last_work_id = work_id,
         .last_request_fingerprint = fingerprint,
         .last_outcome = last_outcome,
-        .last_failure = finishFailure(entry.finish_data),
+        .last_failure = if (last_outcome == .failed) finishFailure(entry.finish_data) else null,
         .last_report_owed = owed.owed,
         .last_end = if (owed.owed) owed.end else .{},
         .report_rule = rule,
@@ -2845,6 +2907,32 @@ pub fn isDiscoveredManagedChildSession(
     };
 }
 
+/// `isDiscoveredManagedChildSession` reusing an already-opened session dir.
+/// When `check_subagent_dir` is false, the caller already observed `subagent`
+/// is absent in this directory snapshot.
+pub fn isDiscoveredManagedChildSessionInDir(
+    sessions: session_store.Store,
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+    subagent_child: ?bool,
+    check_subagent_dir: bool,
+) !bool {
+    if (subagent_child == true) return true;
+    if (check_subagent_dir) {
+        var capability = try sessions.openListedSubagentControlReadOnlyInDir(alloc, session_dir, session_id);
+        defer if (capability) |*value| value.deinit();
+        if (capability) |*value| {
+            if (try capabilityHasManagedChildMarker(alloc, value)) return true;
+        }
+    }
+    if (subagent_child) |identity| return identity;
+    return session_store.Store.loadListedLegacyChildIdentityInDir(session_dir, alloc) catch |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+}
+
 pub fn capabilityHasManagedChildMarker(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -2948,21 +3036,28 @@ fn parseChild(alloc: Allocator, value: std.json.Value, version: u64) !Child {
     else
         return error.InvalidState;
     errdefer if (active) |*item| item.deinit(alloc);
+    const owned_id = try alloc.dupe(u8, id_value);
+    errdefer alloc.free(owned_id);
+    const work_generation = try unsigned(source, "work_generation");
+    const last_work_id = try optionalStringAlloc(alloc, source, "last_work_id");
+    errdefer if (last_work_id) |id| alloc.free(id);
+    const last_request_fingerprint = if (try optionalString(source, "last_request_fingerprint")) |raw|
+        try parseFingerprint(raw)
+    else
+        null;
+    const last_outcome = if (try optionalString(source, "last_outcome")) |raw|
+        std.meta.stringToEnum(Outcome, raw) orelse return error.InvalidState
+    else
+        null;
     return .{
-        .id = try alloc.dupe(u8, id_value),
+        .id = owned_id,
         .kind = kind,
         .phase = phase,
-        .work_generation = try unsigned(source, "work_generation"),
+        .work_generation = work_generation,
         .active = active,
-        .last_work_id = try optionalStringAlloc(alloc, source, "last_work_id"),
-        .last_request_fingerprint = if (try optionalString(source, "last_request_fingerprint")) |raw|
-            try parseFingerprint(raw)
-        else
-            null,
-        .last_outcome = if (try optionalString(source, "last_outcome")) |raw|
-            std.meta.stringToEnum(Outcome, raw) orelse return error.InvalidState
-        else
-            null,
+        .last_work_id = last_work_id,
+        .last_request_fingerprint = last_request_fingerprint,
+        .last_outcome = last_outcome,
         .last_failure = failure,
     };
 }
@@ -3006,17 +3101,25 @@ fn parseActive(alloc: Allocator, value: std.json.Value) !ActiveWork {
     if (evidence != .bool) return error.InvalidState;
     const created = source.get("created_at_ms") orelse return error.InvalidState;
     if (created != .integer) return error.InvalidState;
+    const id = try alloc.dupe(u8, try string(source, "id"));
+    errdefer alloc.free(id);
+    const request_fingerprint = try parseFingerprint(try string(source, "request_fingerprint"));
+    const message = try alloc.dupe(u8, try string(source, "message"));
+    errdefer alloc.free(message);
+    const root_user_intent_context = try alloc.dupe(u8, try string(source, "root_user_intent_context"));
+    errdefer alloc.free(root_user_intent_context);
+    const permission_mode = std.meta.stringToEnum(
+        types.PermissionMode,
+        try string(source, "permission_mode"),
+    ) orelse return error.InvalidState;
     return .{
-        .id = try alloc.dupe(u8, try string(source, "id")),
-        .request_fingerprint = try parseFingerprint(try string(source, "request_fingerprint")),
-        .message = try alloc.dupe(u8, try string(source, "message")),
-        .root_user_intent_context = try alloc.dupe(u8, try string(source, "root_user_intent_context")),
+        .id = id,
+        .request_fingerprint = request_fingerprint,
+        .message = message,
+        .root_user_intent_context = root_user_intent_context,
         .root_user_messages = messages,
         .root_user_evidence_complete = evidence.bool,
-        .permission_mode = std.meta.stringToEnum(
-            types.PermissionMode,
-            try string(source, "permission_mode"),
-        ) orelse return error.InvalidState,
+        .permission_mode = permission_mode,
         .created_at_ms = created.integer,
     };
 }
@@ -4495,6 +4598,40 @@ test "a spawn line saves what the profile set only when there is something to sa
         .seq = 1,
     };
     try std.testing.expectError(error.InvalidState, childFromFolded(alloc, repeated));
+
+    // A block from the retired `mod` source fails closed so a resumed child
+    // never drops its saved restrictions and reloads a same-named workspace
+    // profile; sibling children stay in the registry and it goes to `unread`.
+    const retired_mod: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0003"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\"]}}"),
+        .finish_data = null,
+        .seq = 1,
+    };
+    const sibling: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0004"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, saved),
+        .finish_data = null,
+        .seq = 2,
+    };
+    try std.testing.expectError(error.InvalidState, childFromFolded(alloc, retired_mod));
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var reg = try registryFromChildren(alloc, "parent", &.{ retired_mod, sibling }, &unread);
+    defer reg.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), reg.children.len);
+    try std.testing.expectEqualStrings(sibling.id, reg.children[0].id);
+    try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+    try std.testing.expectEqualStrings(retired_mod.id, unread.items[0].id);
 
     // A block over its budget is left out of the line, not cut.
     var long: [40][]const u8 = undefined;

@@ -6,6 +6,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { ignoresFileModes } from "./file-modes";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
@@ -220,7 +221,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(monitorRequests(profile)[0]).not.toContain("Subagent message");
   expect(await shell.session.capturePane()).toContain("from poll");
   // The next event waits out the gap and holds what came meanwhile.
-  await shell.session.waitForText("SAW_SECOND_EVENT", 40_000);
+  await shell.session.waitForReplyAndTurnEnd("SAW_SECOND_EVENT", 40_000);
   expect(Date.now() - firstAt).toBeGreaterThanOrEqual(9_000);
   const second = monitorRequests(profile)[1]!;
   expect(second).toContain("tick-6");
@@ -391,7 +392,7 @@ scenario("a crash restarts the v2 snapshot's monitor on reopen with the same id,
   ]);
   const first = await profile.launch({ env: TRACED });
   await first.session.sendText("Watch the quiet job.");
-  await first.session.waitForText("QUIET_STARTED", 30_000);
+  await first.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
   const id = first.current()!;
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const record = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
@@ -499,7 +500,7 @@ scenario("a crashed v2 session opened from /resume picker restarts its monitor, 
   ]);
   const first = await profile.launch({ env: TRACED });
   await first.session.sendText("Watch the quiet job.");
-  await first.session.waitForText("QUIET_STARTED", 30_000);
+  await first.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
   const id = first.current()!;
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const oldPid = await pidOf(profile);
@@ -994,14 +995,14 @@ scenario("a monitor start asks like a shell run, and a refused start runs nothin
   // The prompt shows the command, as it does for the shell tool.
   expect(pane).toContain(QUIET);
   await shell.session.sendKeys("3");
-  await shell.session.waitForText("START_REFUSED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("START_REFUSED", 30_000);
   expect(existsSync(join(profile.workspace, "pid.txt"))).toBe(false);
   expect(monitorTrace(profile, "event=start")).toHaveLength(0);
 
   await shell.session.sendText("Try the job again.");
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   await shell.session.sendKeys("1");
-  await shell.session.waitForText("START_ALLOWED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("START_ALLOWED", 30_000);
   expect(processAlive(await pidOf(profile))).toBe(true);
   expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
   await shell.quit();
@@ -1342,7 +1343,7 @@ scenario("the shell tool refuses to read or stop a monitor's command", async (pr
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the quiet job.");
-  await shell.session.waitForText("QUIET_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
   const pid = await pidOf(profile);
   await shell.session.sendText("Poke the monitor with the shell.");
   await shell.session.waitForText("POKED", 30_000);
@@ -4020,7 +4021,10 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   await fourth.quit();
 });
 
-test.skipIf(!tmuxAvailable())("monitor recovery refuses false stop success on read-only snapshot with two reminders across slash, menu, and tool stops", async () => {
+if (tmuxAvailable() && ignoresFileModes()) {
+  console.log("tui-monitor: this process ignores file permissions, so the read-only snapshot stop test skips");
+}
+test.skipIf(!tmuxAvailable() || ignoresFileModes())("monitor recovery refuses false stop success on read-only snapshot with two reminders across slash, menu, and tool stops", async () => {
   const profile = new Profile("monitor-recovery-ro-stop", FX_BIN);
   let passed = false;
   let readOnlyFile: string | null = null;
@@ -4207,7 +4211,8 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
   // 3. Crash while a stream runs -> it restarts on reopen, and its saved
   //    last line keeps the repeat from waking the agent.
   const pid1File = join(profile.workspace, "stream1.pid");
-  const stream1Cmd = `echo $$ > '${pid1File}'; echo crash_stream_line; sleep 600`;
+  const stream1Gate = join(profile.workspace, "go-stream1");
+  const stream1Cmd = `echo $$ > '${pid1File}'; while [ ! -e '${stream1Gate}' ]; do sleep 0.1; done; echo crash_stream_line; sleep 600`;
   profile.script("Start crash stream.", [
     () => fakeGatewayToolCall("st1", "monitor", { action: "start", command: stream1Cmd, label: "crash-stream" }),
     () => fakeGatewayFinalText("CRASH_STREAM_STARTED"),
@@ -4216,6 +4221,8 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
   await s4.session.sendText("Start crash stream.");
   await s4.session.waitForReplyAndTurnEnd("CRASH_STREAM_STARTED", 30_000);
   const pid1 = await pidWrittenTo(pid1File);
+  writeFileSync(stream1Gate, "");
+  await s4.session.waitForReplyAndTurnEnd("SAW_CRASH_STREAM", 30_000);
   await waitFor(() => {
     if (!existsSync(file)) return false;
     try {
@@ -4351,22 +4358,26 @@ test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule 
     expect(profile.gateway.requests.length).toBe(reqsBefore2);
 
     // Failed save on user start: lock file 0444 and start mon-4 -> explicit temporary-only warning, no false durability.
-    const snapshotBeforeRoStart = readFileSync(file, "utf8");
-    chmodSync(file, 0o444);
-    readOnlyFile = file;
-    profile.script("Start temporary reminder on read-only store.", [
-      () => fakeGatewayToolCall("o4", "monitor", { action: "start", every: "30d", prompt: "Temporary only", label: "temp-rem" }),
-      () => fakeGatewayFinalText("TEMP_START_DONE"),
-    ]);
-    await third.session.sendText("Start temporary reminder on read-only store.");
-    await third.session.waitForReplyAndTurnEnd("TEMP_START_DONE", 30_000);
-    const startRes = toolResult(profile, "o4");
-    expect(startRes).toContain("AccessDenied");
-    expect(startRes).toContain("temporary");
-    expect(readFileSync(file, "utf8")).toBe(snapshotBeforeRoStart);
+    if (!ignoresFileModes()) {
+      const snapshotBeforeRoStart = readFileSync(file, "utf8");
+      chmodSync(file, 0o444);
+      readOnlyFile = file;
+      profile.script("Start temporary reminder on read-only store.", [
+        () => fakeGatewayToolCall("o4", "monitor", { action: "start", every: "30d", prompt: "Temporary only", label: "temp-rem" }),
+        () => fakeGatewayFinalText("TEMP_START_DONE"),
+      ]);
+      await third.session.sendText("Start temporary reminder on read-only store.");
+      await third.session.waitForReplyAndTurnEnd("TEMP_START_DONE", 30_000);
+      const startRes = toolResult(profile, "o4");
+      expect(startRes).toContain("AccessDenied");
+      expect(startRes).toContain("temporary");
+      expect(readFileSync(file, "utf8")).toBe(snapshotBeforeRoStart);
 
-    chmodSync(file, 0o644);
-    readOnlyFile = null;
+      chmodSync(file, 0o644);
+      readOnlyFile = null;
+    } else {
+      console.log("tui-monitor: this process ignores file permissions, so the read-only store temporary-start check skips");
+    }
     await third.quit();
     expect(processAlive(pid3)).toBe(false);
     passed = true;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const lifecycle_hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -45,6 +46,42 @@ pub fn persistInterruptedTurnOnce(
         terminal_materializing,
         null,
         null,
+        &.{},
+        .turn,
+    );
+}
+
+/// Persists a turn cancelled mid-step along with the remaining queued sibling
+/// calls that never ran (`finishPendingCancelledCalls`).
+pub fn persistInterruptedTurnWithPendingOnce(
+    hooks: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    partial_assistant: ?[]const u8,
+    active_tool_call: ?ToolCall,
+    completed_tool_names: [][]u8,
+    persisted: *bool,
+    trace_ctx: TraceContext,
+    current_turn_messages: []const types.ChatMessage,
+    retained_candidate: ?[]const u8,
+    terminal_materializing: *bool,
+    cancelled_pending_calls: []const ToolCall,
+) !void {
+    return persistInterruptedTurnWithPresentation(
+        hooks,
+        finalization,
+        job,
+        partial_assistant,
+        active_tool_call,
+        completed_tool_names,
+        persisted,
+        trace_ctx,
+        current_turn_messages,
+        retained_candidate,
+        terminal_materializing,
+        null,
+        null,
+        cancelled_pending_calls,
         .turn,
     );
 }
@@ -78,6 +115,7 @@ pub fn persistCancelledTurnOnce(
         terminal_materializing,
         null,
         null,
+        &.{},
         origin,
     );
 }
@@ -95,6 +133,7 @@ pub fn persistInterruptedCommandTurnOnce(
     retained_candidate: ?[]const u8,
     terminal_materializing: *bool,
     cancelled_command: ?types.CancelledCommandPresentation,
+    cancelled_pending_calls: []const ToolCall,
 ) !void {
     return persistInterruptedTurnWithPresentation(
         hooks,
@@ -110,6 +149,7 @@ pub fn persistInterruptedCommandTurnOnce(
         terminal_materializing,
         cancelled_command,
         null,
+        cancelled_pending_calls,
         .turn,
     );
 }
@@ -130,6 +170,7 @@ pub fn persistInterruptedWaitTurnOnce(
     retained_candidate: ?[]const u8,
     terminal_materializing: *bool,
     cancelled_wait: types.CancelledWaitPresentation,
+    cancelled_pending_calls: []const ToolCall,
 ) !void {
     return persistInterruptedTurnWithPresentation(
         hooks,
@@ -145,6 +186,7 @@ pub fn persistInterruptedWaitTurnOnce(
         terminal_materializing,
         null,
         cancelled_wait,
+        cancelled_pending_calls,
         .turn,
     );
 }
@@ -152,8 +194,33 @@ pub fn persistInterruptedWaitTurnOnce(
 /// What the person's cancel of this turn decided its "Cancelled" line asks,
 /// so the saved turn shows the same line on resume.
 fn cancelQuestion(hooks: *const AgentRuntimeDeps, finalization: *const TurnFinalizationGuard) types.CancelQuestion {
+    // libfx's kernel leaves `cancel_question` null (`src/acp/prompt.zig`).
+    if (comptime build_options.libfx_kernel) return .ask;
     const decided = hooks.cancel_question orelse return .ask;
     return decided(hooks.ctx, finalization.turn_id);
+}
+
+fn dupePendingCancelledCalls(
+    alloc: Allocator,
+    calls: []const ToolCall,
+    active_tool_call: ?ToolCall,
+) ![]ToolCall {
+    if (calls.len == 0) return &.{};
+    var out: std.ArrayList(ToolCall) = .empty;
+    errdefer {
+        for (out.items) |call| types.freeToolCall(alloc, call);
+        out.deinit(alloc);
+    }
+    for (calls) |call| {
+        if (call.provenance == .provider_executed and call.provider_result != null) continue;
+        if (active_tool_call) |active| if (std.mem.eql(u8, active.id, call.id)) continue;
+        try out.append(alloc, try execution_memory_helpers.dupePersistedToolCall(alloc, call));
+    }
+    if (out.items.len == 0) {
+        out.deinit(alloc);
+        return &.{};
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 fn persistInterruptedTurnWithPresentation(
@@ -170,6 +237,7 @@ fn persistInterruptedTurnWithPresentation(
     terminal_materializing: *bool,
     cancelled_command: ?types.CancelledCommandPresentation,
     cancelled_wait: ?types.CancelledWaitPresentation,
+    cancelled_pending_calls: []const ToolCall,
     cancellation_origin: types.CancellationOrigin,
 ) !void {
     if (persisted.*) return;
@@ -184,14 +252,35 @@ fn persistInterruptedTurnWithPresentation(
     defer if (durable_active_tool_call) |call| {
         types.freeToolCall(std.heap.c_allocator, call);
     };
-    const full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
+    const durable_pending_calls = try dupePendingCancelledCalls(
+        std.heap.c_allocator,
+        cancelled_pending_calls,
+        active_tool_call,
+    );
+    defer types.freeToolCallSlice(std.heap.c_allocator, durable_pending_calls);
+    var full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
         std.heap.c_allocator,
         current_turn_messages,
         active_tool_call,
     );
     defer types.freeExecutionMemory(std.heap.c_allocator, full_execution);
+    var effective_partial_assistant: ?[]const u8 = if (runtime_execution_memory.interruptedStepPersistedAssistant(
+        current_turn_messages,
+        active_tool_call,
+        partial_assistant,
+    )) null else partial_assistant;
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
+    if (comptime !build_options.libfx) {
+        if (finalization.hasRecordedSearches()) {
+            const folded = try finalization.foldRecordedSearches(std.heap.c_allocator, &full_execution, full_execution);
+            if (folded.consumed_prefix.len > 0) if (effective_partial_assistant) |partial| {
+                if (std.mem.startsWith(u8, partial, folded.consumed_prefix)) {
+                    effective_partial_assistant = if (partial.len == folded.consumed_prefix.len) null else partial[folded.consumed_prefix.len..];
+                }
+            };
+        }
+    }
     const execution = try finalization.persistedExecution(projection_arena.allocator(), full_execution);
     terminal_materializing.* = true;
 
@@ -203,7 +292,7 @@ fn persistInterruptedTurnWithPresentation(
         const assistant = try runtime_finalization.stopTerminalText(
             std.heap.c_allocator,
             candidate,
-            partial_assistant,
+            effective_partial_assistant,
         );
         defer if (assistant.presentation) |text| std.heap.c_allocator.free(text);
         const turn: HistoryTurn = .{ .interrupted = .{
@@ -214,6 +303,7 @@ fn persistInterruptedTurnWithPresentation(
             .execution = execution,
             .cancelled_command = cancelled_command,
             .cancelled_wait = cancelled_wait,
+            .cancelled_pending_calls = durable_pending_calls,
             .steering_handoff = handed_off,
             .cancellation_origin = cancellation_origin,
             .cancel_question = cancelQuestion(hooks, finalization),
@@ -256,12 +346,13 @@ fn persistInterruptedTurnWithPresentation(
     persisted.* = true;
     const turn: HistoryTurn = .{ .interrupted = .{
         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-        .assistant = if (partial_assistant) |text| if (text.len > 0) @constCast(text) else null else null,
+        .assistant = if (effective_partial_assistant) |text| if (text.len > 0) @constCast(text) else null else null,
         .tool_call = durable_active_tool_call,
         .completed_tool_names = completed_tool_names,
         .execution = execution,
         .cancelled_command = cancelled_command,
         .cancelled_wait = cancelled_wait,
+        .cancelled_pending_calls = durable_pending_calls,
         .steering_handoff = handed_off,
         .cancellation_origin = cancellation_origin,
         .cancel_question = cancelQuestion(hooks, finalization),
@@ -591,4 +682,317 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=interrupt_persisted ") != null);
     try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=aborted_tool_persisted ") != null);
     try std.testing.expect(std.mem.find(u8, interrupt_trace, "[agent]") == null);
+}
+
+test "mid-step cancel does not duplicate step prose onto interrupted.assistant when sibling calls completed" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 1,
+        .prompt = @constCast("run mixed cancel"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
+
+    const c1: ToolCall = .{ .id = @constCast("c1"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo ok\"}") };
+    const c2: ToolCall = .{ .id = @constCast("c2"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"false\"}") };
+    const c3: ToolCall = .{ .id = @constCast("c3"), .name = @constCast("shell"), .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"sleep 8\"}") };
+    const step_calls = [_]ToolCall{ c1, c2, c3 };
+
+    // 1. Sibling calls c1 and c2 completed; cancelling c3 must not duplicate "Mixed cancel.".
+    {
+        const messages = [_]types.ChatMessage{
+            .{ .role = .assistant, .content = "Mixed cancel.", .tool_calls = &step_calls },
+            .{ .role = .tool, .tool_call_id = "c1", .tool_name = "shell", .content = "ok", .tool_result_status = .success },
+            .{ .role = .tool, .tool_call_id = "c2", .tool_name = "shell", .content = "exit 1", .tool_result_status = .failure },
+        };
+        var guard = TurnFinalizationGuard.init(&deps, 1, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "Mixed cancel.", c3, &.{}, &persisted, .{}, &messages, null, &materializing);
+        const turn = fake.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Mixed cancel.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expect(turn.assistant == null);
+    }
+
+    // 2. First call cancelled with zero completed siblings: prose stays on interrupted.assistant.
+    {
+        const messages = [_]types.ChatMessage{
+            .{ .role = .assistant, .content = "Starting.", .tool_calls = &.{c3} },
+        };
+        var guard = TurnFinalizationGuard.init(&deps, 2, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "Starting.", c3, &.{}, &persisted, .{}, &messages, null, &materializing);
+        const turn = fake.history_turns.items[1].interrupted;
+        try std.testing.expectEqual(@as(usize, 0), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Starting.", turn.assistant.?);
+    }
+
+    // 3. Step 0 completed with prose; Step 1 cancelled on its first call keeps Step 1's prose.
+    {
+        const messages = [_]types.ChatMessage{
+            .{ .role = .assistant, .content = "Step 0.", .tool_calls = &.{c1} },
+            .{ .role = .tool, .tool_call_id = "c1", .tool_name = "shell", .content = "ok", .tool_result_status = .success },
+            .{ .role = .assistant, .content = "Step 1.", .tool_calls = &.{c3} },
+        };
+        var guard = TurnFinalizationGuard.init(&deps, 3, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "Step 1.", c3, &.{}, &persisted, .{}, &messages, null, &materializing);
+        const turn = fake.history_turns.items[2].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Step 0.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqualStrings("Step 1.", turn.assistant.?);
+    }
+}
+
+test "recorded provider searches fold once across cancel, compaction, retained candidate, handoff, and command interruption" {
+    const support = @import("tests/support.zig");
+    const json_depth = @import("../../shared/json_depth.zig");
+    const alloc = std.testing.allocator;
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 1,
+        .prompt = @constCast("search and run"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
+
+    // 1. Over-depth arguments clamp to "{}" / .malformed_json; duplicate call_id is skipped;
+    //    uncommitted preparation frees cleanly; noteEmittedAssistants clears prefixes.
+    {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var guard = TurnFinalizationGuard.init(&deps, 1, lc);
+        guard.lease_allocator = alloc;
+        defer guard.deinit();
+
+        const depth = json_depth.stringify_max_depth + 4;
+        const deep_args = try alloc.alloc(u8, depth * 2);
+        defer alloc.free(deep_args);
+        @memset(deep_args[0..depth], '[');
+        @memset(deep_args[depth..], ']');
+        const e1: ToolCall = .{
+            .id = "s1",
+            .name = "exa_search",
+            .arguments_json = deep_args,
+            .provider_result = "Tool exa_search failed: rate_limited",
+            .provenance = .provider_executed,
+        };
+        var discarded = (try guard.prepareRecordedSearch(e1, "Discarded")).?;
+        discarded.deinit(alloc);
+        try std.testing.expect(!guard.hasRecordedSearches());
+
+        var p1 = (try guard.prepareRecordedSearch(e1, "Checking")).?;
+        guard.commitRecordedSearch(&p1);
+        try std.testing.expect((try guard.prepareRecordedSearch(e1, "Dup")) == null);
+
+        // Emitting one assistant clears "Checking" so e2 keeps its own identical prefix.
+        var one_step = [_]types.ToolExecutionStep{.{ .assistant = @constCast("Checking") }};
+        guard.noteEmittedAssistants(.{ .tool_steps = &one_step });
+        const e2: ToolCall = .{
+            .id = "s2",
+            .name = "exa_search",
+            .arguments_json = "{\"q\":\"ok\"}",
+            .provider_result = "{\"results\":[\"hit\"]}",
+            .provenance = .provider_executed,
+        };
+        var p2 = (try guard.prepareRecordedSearch(e2, "Checking")).?;
+        guard.commitRecordedSearch(&p2);
+
+        var persisted = false;
+        var materializing = false;
+        try persistCancelledTurnOnce(&deps, &guard, job, "Checking tail", .compaction, &.{}, &persisted, .{}, &.{}, null, &materializing);
+        const turn = fake.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+        const saved_e1 = turn.execution.tool_steps[0];
+        try std.testing.expect(saved_e1.assistant == null);
+        try std.testing.expectEqualStrings("{}", saved_e1.tool_calls[0].arguments_json);
+        try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, saved_e1.tool_calls[0].argument_integrity);
+        try std.testing.expectEqual(types.PersistedToolStatus.failure, saved_e1.tool_results[0].status);
+        const saved_e2 = turn.execution.tool_steps[1];
+        try std.testing.expectEqualStrings("Checking", saved_e2.assistant.?);
+        try std.testing.expectEqual(types.PersistedToolStatus.success, saved_e2.tool_results[0].status);
+        try std.testing.expectEqualStrings(" tail", turn.assistant.?);
+    }
+
+    // 2. retained_candidate trims consumed prefix and hook:explicit_cancel fires strictly once.
+    {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.steering_detached_explicit_cancel = true;
+        const deps = fake.deps();
+        var guard = TurnFinalizationGuard.init(&deps, 2, lc);
+        guard.lease_allocator = alloc;
+        defer guard.deinit();
+        const e1: ToolCall = .{
+            .id = "s1",
+            .name = "exa_search",
+            .arguments_json = "{\"q\":\"a\"}",
+            .provider_result = "{\"results\":[\"ok\"]}",
+            .provenance = .provider_executed,
+        };
+        var p1 = (try guard.prepareRecordedSearch(e1, "Intro.")).?;
+        guard.commitRecordedSearch(&p1);
+        var persisted = false;
+        var materializing = false;
+        try persistCancelledTurnOnce(&deps, &guard, job, "Intro.Tail", .turn, &.{}, &persisted, .{}, &.{}, "Earlier.", &materializing);
+        const turn = fake.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        try std.testing.expectEqualStrings("Intro.", turn.execution.tool_steps[0].assistant.?);
+        try std.testing.expect(std.mem.find(u8, turn.assistant.?, "Tail") != null);
+        try std.testing.expect(std.mem.find(u8, turn.assistant.?, "Intro.") == null);
+        var explicit_calls: usize = 0;
+        for (fake.log.items) |entry| {
+            if (std.mem.eql(u8, entry, "hook:explicit_cancel")) explicit_calls += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), explicit_calls);
+    }
+
+    // 3. Steering handoff and mid-command cancel both keep e1, deduplicated when already represented.
+    {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        fake.steering_handoff = true;
+        fake.steering_take_at = 0;
+        const deps = fake.deps();
+        const e1: ToolCall = .{
+            .id = "s1",
+            .name = "exa_search",
+            .arguments_json = "{\"q\":\"cmd\"}",
+            .provider_result = "{\"results\":[\"hit\"]}",
+            .provenance = .provider_executed,
+        };
+        const sh: ToolCall = .{ .id = "sh1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
+
+        // Handoff without e1 in messages folds e1 once.
+        {
+            var guard = TurnFinalizationGuard.init(&deps, 3, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, null)).?;
+            guard.commitRecordedSearch(&p1);
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedTurnOnce(&deps, &guard, job, null, null, &.{}, &persisted, .{}, &.{}, null, &materializing);
+            const turn = fake.history_turns.items[0].interrupted;
+            try std.testing.expect(turn.steering_handoff);
+            try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+        }
+
+        // Command cancelled with [shell, e1] (e1 not yet appended to messages) folds e1 once.
+        {
+            var guard = TurnFinalizationGuard.init(&deps, 4, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, "Run")).?;
+            guard.commitRecordedSearch(&p1);
+            const calls = [_]ToolCall{ sh, e1 };
+            const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "Run", .tool_calls = &calls }};
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
+            const turn = fake.history_turns.items[1].interrupted;
+            try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[0].tool_calls[0].id);
+            try std.testing.expectEqual(@as(usize, 0), turn.cancelled_pending_calls.len);
+            try std.testing.expect(turn.assistant == null);
+        }
+
+        // Command cancelled with [e1, shell] (e1 already has a tool result) does not duplicate e1.
+        {
+            var guard = TurnFinalizationGuard.init(&deps, 5, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, "Run")).?;
+            guard.commitRecordedSearch(&p1);
+            const calls = [_]ToolCall{ e1, sh };
+            const messages = [_]types.ChatMessage{
+                .{ .role = .assistant, .content = "Run", .tool_calls = &calls },
+                .{ .role = .tool, .tool_call_id = "s1", .tool_name = "exa_search", .content = "{\"results\":[\"hit\"]}", .tool_result_status = .success },
+            };
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{});
+            const turn = fake.history_turns.items[2].interrupted;
+            try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[0].tool_calls[0].id);
+        }
+
+        // Mixed-batch cancels [read_file, shell, e1] and [e1, shell, e2] clear stale prefixes
+        // already persisted on step 0 instead of duplicating prose onto step 1.
+        {
+            const rf: ToolCall = .{ .id = "rf1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+            var guard = TurnFinalizationGuard.init(&deps, 6, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, "Run")).?;
+            guard.commitRecordedSearch(&p1);
+            const calls = [_]ToolCall{ rf, sh, e1 };
+            const messages = [_]types.ChatMessage{
+                .{ .role = .assistant, .content = "Run", .tool_calls = &calls },
+                .{ .role = .tool, .tool_call_id = "rf1", .tool_name = "read_file", .content = "ok", .tool_result_status = .success },
+            };
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
+            const turn = fake.history_turns.items[3].interrupted;
+            try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("Run", turn.execution.tool_steps[0].assistant.?);
+            try std.testing.expect(turn.execution.tool_steps[1].assistant == null);
+            try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[1].tool_calls[0].id);
+            try std.testing.expect(turn.assistant == null);
+        }
+        {
+            const e2: ToolCall = .{
+                .id = "s2",
+                .name = "exa_search",
+                .arguments_json = "{\"q\":\"cmd2\"}",
+                .provider_result = "{\"results\":[\"hit2\"]}",
+                .provenance = .provider_executed,
+            };
+            var guard = TurnFinalizationGuard.init(&deps, 7, lc);
+            guard.lease_allocator = alloc;
+            defer guard.deinit();
+            var p1 = (try guard.prepareRecordedSearch(e1, "Run")).?;
+            guard.commitRecordedSearch(&p1);
+            var p2 = (try guard.prepareRecordedSearch(e2, "Run more")).?;
+            guard.commitRecordedSearch(&p2);
+            const calls = [_]ToolCall{ e1, sh, e2 };
+            const messages = [_]types.ChatMessage{
+                .{ .role = .assistant, .content = "Run more", .tool_calls = &calls },
+                .{ .role = .tool, .tool_call_id = "s1", .tool_name = "exa_search", .content = "{\"results\":[\"hit\"]}", .tool_result_status = .success },
+            };
+            var persisted = false;
+            var materializing = false;
+            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run more", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e2});
+            const turn = fake.history_turns.items[4].interrupted;
+            try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("Run more", turn.execution.tool_steps[0].assistant.?);
+            try std.testing.expect(turn.execution.tool_steps[1].assistant == null);
+            try std.testing.expectEqualStrings("s2", turn.execution.tool_steps[1].tool_calls[0].id);
+            try std.testing.expect(turn.assistant == null);
+        }
+    }
 }

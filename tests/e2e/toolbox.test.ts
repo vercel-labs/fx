@@ -2,8 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
+import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
 
@@ -53,7 +54,7 @@ afterEach(() => {
 
 function createRoot(): Root {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -873,7 +874,7 @@ describe("toolbox", () => {
     // A search finds the built-in tools behind toolbox too, and doesn't say
     // it found nothing.
     const wrapped = JSON.parse(toolResultText(body(raws[1]!), "find_glob")) as { value?: string };
-    const found = JSON.parse(wrapped.value ?? "{}") as { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
+    const found = parseToolResultJson<{ tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string }>(wrapped.value ?? "{}");
     expect((found.tools ?? []).map((tool) => tool.name)).toContain("glob_files");
     expect(found.counts?.tools).toBe(found.tools?.length);
     expect(found.state).not.toBe("no_match");
@@ -904,7 +905,7 @@ describe("toolbox", () => {
     const last = body(modelRequests(active).at(-1)!);
     type Found = { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
     for (const [id, args] of searches) {
-      const found = JSON.parse(resultValue(last, id)) as Found;
+      const found = parseToolResultJson<Found>(resultValue(last, id));
       expect({ search: args.search, tools: found.tools, counts: found.counts?.tools, state: found.state }).toEqual({
         search: args.search,
         tools: undefined,
@@ -913,7 +914,7 @@ describe("toolbox", () => {
       });
     }
     // A search that names what install_skill does still finds it.
-    const related = JSON.parse(resultValue(last, "related")) as Found;
+    const related = parseToolResultJson<Found>(resultValue(last, "related"));
     expect((related.tools ?? []).map((tool) => tool.name)).toEqual(["install_skill"]);
     expect(related.state).toBeUndefined();
   }, 40_000);
@@ -967,7 +968,7 @@ describe("toolbox", () => {
     expect(menu).not.toContain("- monitor:");
     const last = body(raws.at(-1)!);
     expect(resultValue(last, "open_monitor")).not.toContain("Watch CI, PRs, logs, or deploys");
-    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    const found = parseToolResultJson<{ tools?: Array<{ name: string }> }>(resultValue(last, "find_monitor") || "{}");
     expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
   }, 40_000);
 
@@ -1051,7 +1052,7 @@ describe("toolbox", () => {
     // Search, run, answer: no open in between.
     const raws = modelRequests(active);
     expect(raws.length).toBe(3);
-    const found = JSON.parse(resultValue(body(raws[1]!), "find_echo")) as { mcp_tools?: SearchRow[] };
+    const found = parseToolResultJson<{ mcp_tools?: SearchRow[] }>(resultValue(body(raws[1]!), "find_echo"));
     const echo = (found.mcp_tools ?? []).find((tool) => tool.name === MCP_TOOL);
     expect(echo?.arguments?.properties).toHaveProperty("text");
     expect(echo?.arguments?.required).toEqual(["text"]);
@@ -1082,7 +1083,7 @@ describe("toolbox", () => {
     expect(result.stdout).toContain("TOOLBOX_ONE_WORD_DONE");
     const last = body(modelRequests(active).at(-1)!);
     const found = (id: string) =>
-      JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string };
+      parseToolResultJson<{ skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string }>(resultValue(last, id));
 
     // The skill named by the word comes first, then the one whose description holds it.
     expect(found("skill_word").skills.map((skill) => skill.name)).toEqual(["changelog", "demo-release"]);
@@ -1115,7 +1116,7 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_ANY_SCRIPT_DONE");
     const last = body(modelRequests(active).at(-1)!);
-    const skills = (id: string) => (JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string; description: string }> }).skills;
+    const skills = (id: string) => parseToolResultJson<{ skills: Array<{ name: string; description: string }> }>(resultValue(last, id)).skills;
     for (const id of ["japanese_words", "japanese_one_word", "japanese_wide_space"]) {
       expect(skills(id).map((skill) => skill.name)).toEqual(["order-history"]);
     }
@@ -1139,7 +1140,7 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_SCOPED_NAME_DONE");
     const last = body(modelRequests(active).at(-1)!);
-    const found = (id: string) => JSON.parse(resultValue(last, id)) as { mcp_tools: Array<{ name: string }>; state?: string };
+    const found = (id: string) => parseToolResultJson<{ mcp_tools: Array<{ name: string }>; state?: string }>(resultValue(last, id));
     expect(found("name_and_nonsense").mcp_tools).toEqual([]);
     expect(found("name_and_nonsense").state).toBe("no_match");
     expect(found("name_and_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
@@ -1155,7 +1156,7 @@ describe("toolbox", () => {
       config.mcp[big] = { type: "http", url: many.url(0) };
       writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
       const pageOf = (raw: string, id: string) =>
-        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string };
+        parseToolResultJson<{ mcp_tools?: SearchRow[]; next_cursor?: string }>(resultValue(body(raw), id) || "{}");
       gateway = startDynamicFakeGateway((raw) => {
         if (!raw.includes('"toolCallId":"open_small"')) return fakeGatewayToolCall("open_small", "toolbox", { open: "fixture" });
         if (!raw.includes('"toolCallId":"open_big"')) return fakeGatewayToolCall("open_big", "toolbox", { open: big });
@@ -1179,7 +1180,7 @@ describe("toolbox", () => {
       const last = raws.at(-1)!;
 
       // One tool: it opens whole, with its arguments, ready to run.
-      const small = resultValue(body(last), "open_small");
+      const small = stripCarriedContextNotes(resultValue(body(last), "open_small"));
       expect(small).toContain("Tools of MCP server fixture, each with its arguments");
       const smallPage = JSON.parse(small.slice(small.indexOf("{"), small.lastIndexOf("}") + 1)) as { tools: SearchRow[] };
       expect(smallPage.tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
@@ -1223,7 +1224,7 @@ describe("toolbox", () => {
       config.mcp[big] = { type: "http", url: many.url(0) };
       writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
       const pageOf = (raw: string, id: string) =>
-        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } };
+        parseToolResultJson<{ mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } }>(resultValue(body(raw), id) || "{}");
 
       // A page too small for one row: none, and no cursor that would give it again.
       gateway = startFakeGateway([
@@ -1296,11 +1297,11 @@ describe("toolbox", () => {
           expect({ limit, id, error: JSON.parse(toolResultText(last, id)).type }).toEqual({ limit, id, error: "text" });
           expect({ limit, id, bytes: Buffer.byteLength(value) <= limit }).toEqual({ limit, id, bytes: true });
         }
-        const everyServer = JSON.parse(resultValue(last, "every_server")) as Page;
+        const everyServer = parseToolResultJson<Page>(resultValue(last, "every_server"));
         // Both built-in tools were found, and the rows that fit are counted.
         expect(everyServer.total_matches?.tools).toBe(2);
         expect(everyServer.counts?.tools).toBe(everyServer.tools?.length);
-        if (limit >= 1300) expect((JSON.parse(resultValue(last, "one_server")) as Page).mcp_tools?.length).toBeGreaterThan(0);
+        if (limit >= 1300) expect(parseToolResultJson<Page>(resultValue(last, "one_server")).mcp_tools?.length).toBeGreaterThan(0);
         gateway.stop();
         gateway = null;
       }
@@ -1481,7 +1482,7 @@ describe("MCP tool names", () => {
   // which the fixture's description holds. Each run gives its calls ids of
   // their own: fx renames an id a session already holds.
   function searchedNames(request: Body, callId: string): Record<string, string> {
-    const page = JSON.parse(resultValue(request, callId)) as { mcp_tools: Array<{ name: string; description: string }> };
+    const page = parseToolResultJson<{ mcp_tools: Array<{ name: string; description: string }> }>(resultValue(request, callId));
     return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
   }
 

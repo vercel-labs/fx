@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -24,7 +25,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
@@ -45,6 +46,7 @@ import {
   droppedPath,
   shellQuote,
   answeredToolRun,
+  nonRepeatingText,
   ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
@@ -65,8 +67,8 @@ const fileModesIgnored = ignoresFileModes();
 
 type Fixture = { root: string; home: string; workspace: string };
 
-function createFixture(prefix: string): Fixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createFixture(_prefix: string): Fixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -1952,7 +1954,7 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
 
 test("a blob that went missing stops resume as damage, not as a missing session", async () => {
   const fixture = createFixture("fx-v2-lost-blob-");
-  const big = "LOST_BLOB_START " + "blob-body ".repeat(30_000) + "LOST_BLOB_END";
+  const big = "LOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 1, "blob-body ") + "LOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -2946,11 +2948,24 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     };
     const before = await listed();
     expect(before.map((entry: any) => entry.title)).toEqual(titles);
-    const ages = before.map((entry: any) => ({ title: entry.title, age: `${Math.floor((Date.now() - entry.updated) / DAY_MS)}d` }));
-    const showsTheList = (pane: string) => JSON.stringify(pickerRows(pane, titles)) === JSON.stringify(ages);
+    const startedAt = Date.now();
+    const ageDaysAt = (updated: number, now: number) => `${Math.floor((now - updated) / DAY_MS)}d`;
+    const showsTheList = (openedAt: number) => (pane: string) => {
+      const rows = pickerRows(pane, titles);
+      if (rows.length !== before.length) return false;
+      const now = Date.now();
+      return before.every((entry: any, index: number) => {
+        const row = rows[index]!;
+        return (
+          row.title === entry.title &&
+          (row.age === ageDaysAt(entry.updated, openedAt) || row.age === ageDaysAt(entry.updated, now))
+        );
+      });
+    };
 
     const stderrPath = join(fixture.root, "picker-stderr.log");
     const openPicker = async () => {
+      const openedAt = Date.now();
       writeFileSync(stderrPath, "");
       picker = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} -r`,
@@ -2960,13 +2975,13 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
         width: 120,
         height: 30,
       });
-      return picker;
+      return { session: picker, openedAt };
     };
 
     // The oldest, converted one, then the one still in the old format.
     for (const title of ["CONV_FIRST 1", "CONV_FIRST remembered"]) {
-      const session = await openPicker();
-      await session.waitForPane(showsTheList, TIMEOUT);
+      const { session, openedAt } = await openPicker();
+      await session.waitForPane(showsTheList(openedAt), TIMEOUT);
       await session.sendLiteralText(title);
       await session.waitForPane((pane) => pickerRows(pane, titles).map((row) => row.title).join() === title, TIMEOUT);
       await session.sendKeys("Enter");
@@ -2981,11 +2996,13 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     }
 
     // Each keeps the age of its last turn and its place below newer ones.
-    const again = await openPicker();
-    await again.waitForPane(showsTheList, TIMEOUT);
+    const { session: again, openedAt: reopenedAt } = await openPicker();
+    await again.waitForPane(showsTheList(reopenedAt), TIMEOUT);
     const after = await listed();
     expect(after.map((entry: any) => entry.title)).toEqual(titles);
-    for (const [index, entry] of after.entries()) expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Number.parseInt(ages[index]!.age));
+    for (const [index, entry] of after.entries()) {
+      expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Math.floor((startedAt - before[index]!.updated) / DAY_MS));
+    }
     expect(after.find((entry: any) => entry.title === "CONV_FIRST 1").updated).toBe(before.find((entry: any) => entry.title === "CONV_FIRST 1").updated);
     expect(gateway.requests).toHaveLength(0);
   } finally {
@@ -4435,19 +4452,19 @@ test.skipIf(!tmuxAvailable())("a copy of a subagent whose turn runs across the f
   const typed = ["Long prompt one.", "Long prompt two."];
   const releases: Array<() => void> = [];
   let held = false;
+  let resolveHeld!: () => void;
+  const heldReady = new Promise<void>((resolve) => { resolveHeld = resolve; });
   const gateway = startDynamicFakeGateway((body) => {
     if (isAppChildRequest(body, typed)) {
       held = true;
+      resolveHeld();
       return new Promise<Response>((resolve) => releases.push(() => resolve(fakeGatewayFinalText("LONG_CHILD_DONE"))));
     }
     if (isReportTurn(body)) return fakeGatewayFinalText("LONG_REPORT");
     // The first turn ends once runner's turn is open, so the fork point
     // falls inside it.
     if (answeredCall(body) === "long-one") {
-      return (async () => {
-        while (!held) await Bun.sleep(10);
-        return fakeGatewayFinalText("LONG_PARENT_ONE");
-      })();
+      return heldReady.then(() => fakeGatewayFinalText("LONG_PARENT_ONE"));
     }
     const latest = latestUserText(body);
     if (latest.includes("Long prompt one.")) return delegate("long-one", "runner", "Work on LONG_TASK for a long time.");
@@ -4493,6 +4510,7 @@ test.skipIf(!tmuxAvailable())("a copy of a subagent whose turn runs across the f
     app = undefined;
     for (const id of savedSessionIds(fixture.home)) expectWholeLog(fixture, id);
   } finally {
+    resolveHeld();
     for (const release of releases) release();
     await app?.session.kill();
     gateway.stop();
@@ -5302,8 +5320,6 @@ function notedImagePaths(body: string): string[] {
   }
   return paths;
 }
-
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 test("fx ask saves an image as its session's blob, names it to the model, and resume sends it again (D89)", async () => {
   const fixture = createFixture("fx-v2-image-");
@@ -7628,7 +7644,7 @@ function shellOutput(bodies: string[], call: string): string | undefined {
     for (const message of JSON.parse(body).prompt ?? []) {
       if (message.role !== "tool" || !Array.isArray(message.content)) continue;
       for (const part of message.content) {
-        if (part.toolCallId === call) return JSON.parse(part.output.value).output_delta;
+        if (part.toolCallId === call) return parseToolResultJson(part.output).output_delta;
       }
     }
   }
@@ -8551,7 +8567,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
 
 test("doctor reports a session whose blob went missing, and recover copies the turns before it", async () => {
   const fixture = createFixture("fx-v2-lost-blob-recover-");
-  const big = "RECOVER_BLOB_START " + "blob-body ".repeat(30_000) + "RECOVER_BLOB_END";
+  const big = "RECOVER_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 2, "blob-body ") + "RECOVER_BLOB_END";
   const gateway = startFakeGateway([
     fakeGatewayFinalText("RECOVER_TURN_ONE"),
     fakeGatewayFinalText(big),
@@ -8597,7 +8613,7 @@ test("doctor reports a session whose blob went missing, and recover copies the t
 
 test("plain doctor only checks that each blob is there, --deep reads it, and the time limit is reported", async () => {
   const fixture = createFixture("fx-v2-doctor-deep-");
-  const big = "DEEP_BLOB_START " + "blob-body ".repeat(30_000) + "DEEP_BLOB_END";
+  const big = "DEEP_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 3, "blob-body ") + "DEEP_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("DEEP_TURN_TWO")]);
   try {
     const id = JSON.parse((await ask(fixture, gateway, ["Deep question one."])).stdout).session_id;
@@ -8643,7 +8659,7 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
 
 test("fx ask keeps a piece over 256 KB as a blob, and resume sends it whole", async () => {
   const fixture = createFixture("fx-v2-blob-");
-  const big = "BLOB_PIECE_START " + "blob-body ".repeat(30_000) + "BLOB_PIECE_END";
+  const big = "BLOB_PIECE_START " + nonRepeatingText("blob-body ".length * 30_000, 4, "blob-body ") + "BLOB_PIECE_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("AFTER_BLOB_RESUME")]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -9321,7 +9337,7 @@ test.skipIf(fileModesIgnored)("ACP refuses a damaged or read-only session and le
 
 test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went missing as damaged, not missing", async () => {
   const fixture = createFixture("fx-v2-lost-blob-hosts-");
-  const big = "HOST_BLOB_START " + "blob-body ".repeat(30_000) + "HOST_BLOB_END";
+  const big = "HOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 5, "blob-body ") + "HOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   let client: AcpRpc | undefined;
   try {
@@ -9851,7 +9867,7 @@ const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost,
 };
 
 /// A first reply over the blob limit, so every base session has a blob.
-const GRID_BIG = `GRID_BIG_START ${"grid-body ".repeat(30_000)}GRID_BIG_END`;
+const GRID_BIG = `GRID_BIG_START ${nonRepeatingText("grid-body ".length * 30_000, 6, "grid-body ")}GRID_BIG_END`;
 
 /// One saved home per exit and host, made once and copied into every case.
 /// The first turn is always `fx ask`'s; the app's `-c` continues only a

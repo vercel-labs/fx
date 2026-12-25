@@ -9,6 +9,7 @@ const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
+const tool_group_projection = @import("tool_group_projection.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const resume_projection = @import("resume_projection.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -76,7 +77,10 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     );
     defer alloc.free(plain_full);
 
-    try std.testing.expectEqualDeep(full, resumed);
+    try std.testing.expectEqual(full.flow_prefix.len, resumed.flow_prefix.len);
+    var expected = full;
+    expected.flow_prefix = resumed.flow_prefix;
+    try std.testing.expectEqualDeep(expected, resumed);
     try std.testing.expectEqualStrings(plain_full, plain);
     return resumable;
 }
@@ -318,6 +322,38 @@ fn prepare(alloc: Allocator, runtime: *TranscriptRuntime) !void {
     source.deinit(alloc);
 }
 
+fn installStableFlowForTest(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    var source = try source_preparation.prepareRetentionSource(runtime, alloc);
+    defer source.deinit(alloc);
+    const flow = try alloc.dupe(u8, source.bytes);
+    var flow_handed = false;
+    errdefer if (!flow_handed) alloc.free(flow);
+    var identity = try source_preparation.RetentionIdentity.capture(runtime, alloc, &source);
+    var identity_handed = false;
+    errdefer if (!identity_handed) identity.deinit(alloc);
+    std.debug.assert(runtime.transcript_commit_state == .invalid);
+    runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = flow,
+        .retention_identity = identity,
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = if (source.transcript_visual_row_offsets.len > 0)
+            source.transcript_visual_row_offsets[source.transcript_visual_row_offsets.len - 1]
+        else
+            0,
+        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = runtime.layout.content_bottom, .partial_skip_rows = 0, .line_count = 1 },
+        .cursor_row = 1,
+        .cursor_col = 1,
+        .occupied_last_row = 1,
+        .occupied_last_row_blank = false,
+        .layout_id = 0,
+    } };
+    flow_handed = true;
+    identity_handed = true;
+}
+
 /// The entries of the running turn's newest step.
 fn runningStepLength(runtime: *const TranscriptRuntime) usize {
     const entries = runtime.notebook.entries.items;
@@ -412,7 +448,7 @@ test "a new tool row rebuilds only the running step" {
     try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
 }
 
-test "a streamed tool group across assistant text still projects as one group" {
+test "a streamed tool group across assistant text splits into separate groups" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
     defer runtime.deinit(alloc);
@@ -444,7 +480,10 @@ test "a streamed tool group across assistant text still projects as one group" {
     }
     const text = try preparedText(alloc, &runtime);
     defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "Read before.txt, after.txt") != null);
+    const before_pos = std.mem.find(u8, text, "Read before.txt") orelse return error.TestUnexpectedResult;
+    const prose_pos = std.mem.find(u8, text, "Checking the next file.") orelse return error.TestUnexpectedResult;
+    const after_pos = std.mem.find(u8, text, "Read after.txt") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(before_pos < prose_pos and prose_pos < after_pos);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
@@ -1061,4 +1100,1382 @@ test "a trimmed output line whose entry had another class reaches its tool group
     try std.testing.expectEqual(.command_output, transcript_store.rawEntryClass(&runtime, anchor).?);
     try prepare(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "reply finish: incremental assistant turn wrap reuses completed prefix on stream append and turn summary" {
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    // Include a preceding user prompt card so the first preparation captures a
+    // frozen prefix before the trailing assistant turn (`capture_at < entries.len`).
+    const prompt = try alloc.dupe(u8, "explain the system");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..400) |i| {
+        try reply.print(alloc, "Line {d}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+
+    const first_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const first_steps = assistant_wrap.test_wrap_steps - first_before;
+    try std.testing.expect(first_steps > 400);
+
+    // Appending one more line during streaming wraps only the newly appended line.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Final streamed line.\n");
+    const stream_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const stream_steps = assistant_wrap.test_wrap_steps - stream_before;
+    try std.testing.expect(stream_steps < first_steps / 10);
+
+    // Appending the turn summary at turn end reuses the wrapped assistant turn without re-wrapping it.
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 500 });
+    const summary_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const summary_steps = assistant_wrap.test_wrap_steps - summary_before;
+    try std.testing.expectEqual(@as(usize, 0), summary_steps);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+fn shellAddFinishedTurns(
+    alloc: Allocator,
+    runtime: *TranscriptRuntime,
+    metrics: *types.Metrics,
+    turns: usize,
+    with_turn_ends: bool,
+) !void {
+    for (0..turns) |turn| {
+        var buffer: [96]u8 = undefined;
+        const text = try alloc.dupe(u8, try std.mem.print(&buffer, "Finished prompt {d}", .{turn}));
+        defer alloc.free(text);
+        _ = try runtime.writeUserPromptCard(
+            alloc,
+            metrics,
+            .{ .text = text },
+            runtime.notebook.entries.items.len > 0,
+            &.{},
+        );
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read finished.txt\n", .tool_status);
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, metrics, "Finished answer.\n");
+        if (with_turn_ends) _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1000 });
+    }
+}
+
+fn shellWritePrompt(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, text: []const u8) !void {
+    const owned = try alloc.dupe(u8, text);
+    defer alloc.free(owned);
+    _ = try runtime.writeUserPromptCard(
+        alloc,
+        metrics,
+        .{ .text = owned },
+        runtime.notebook.entries.items.len > 0,
+        &.{},
+    );
+}
+
+fn shellCurrentTurnAllowance(runtime: *const TranscriptRuntime, turn_start: usize) usize {
+    return (runtime.notebook.entries.items.len -| turn_start) * 4 + 8;
+}
+
+fn shellExpectAtMost(actual: usize, limit: usize, what: []const u8) !void {
+    if (actual > limit) {
+        std.debug.print("{s}: actual={d}, limit={d}\n", .{ what, actual, limit });
+        try std.testing.expectEqual(@as(usize, 0), @intFromBool(actual > limit));
+    }
+}
+
+fn shellExpectAtLeast(actual: usize, minimum: usize, what: []const u8) !void {
+    if (actual < minimum) {
+        std.debug.print("{s}: actual={d}, minimum={d}\n", .{ what, actual, minimum });
+        try std.testing.expectEqual(@as(usize, 1), @intFromBool(actual >= minimum));
+    }
+}
+
+test "a shadow reuses a screen projection with live_rows and no pending request" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 8, true);
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run make");
+    const group = types.ToolPresentationGroupId{ .turn_id = 100, .anchor_step_id = 1 };
+    const running = types.ToolLifecycleId{ .turn_id = 100, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = runtime.layout.content_bottom;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(source_preparation.liveToolRows(&runtime) != null);
+
+    const entries_before = runtime.notebook.entries.items.len;
+    const builds = Builds.start();
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+    const read = builds.entriesRead();
+    try shellExpectAtLeast(read, 1, "shadow live_rows reuse built something");
+    try shellExpectAtMost(read, 12, "shadow live_rows reuse entriesRead");
+    try shellExpectAtLeast(entries_before, 13, "history entries before shadow");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a queued call and a changed live_rows budget rebuild from its turn" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 6, true);
+    const turn_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run two commands");
+    const group = types.ToolPresentationGroupId{ .turn_id = 200, .anchor_step_id = 1 };
+    const pending = types.ToolLifecycleId{ .turn_id = 200, .call_id = "pending" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = pending,
+        .presentation_group_id = group,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"sleep 1\"}",
+    } });
+    const running = types.ToolLifecycleId{ .turn_id = 200, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = 20;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(source_preparation.liveToolRows(&runtime) != null);
+    // The pending request is not the last tool detail, and the footer change
+    // still changes live_rows.
+    runtime.tail_preview_max_rows = 8;
+    const footer_total = runtime.notebook.entries.items.len;
+    const footer_builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try shellExpectAtLeast(footer_builds.entriesRead(), 1, "pending footer change built something");
+    try shellExpectAtMost(footer_builds.entriesRead(), footer_total - turn_start + 4, "pending footer change entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+    runtime.tail_preview_max_rows = null;
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+
+    // A shadow has no live_rows; it rebuilds the queued row from its group.
+    const shadow_builds = Builds.start();
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running next\n");
+    const shadow_total = runtime.notebook.entries.items.len;
+    try shellExpectAtLeast(shadow_builds.entriesRead(), 1, "pending shadow built something");
+    try shellExpectAtMost(shadow_builds.entriesRead(), shadow_total - turn_start + 4, "pending shadow entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "queued calls in two groups and a call outside the last group rebuild from the turn" {
+    // Assert the start entry: only the last open group reads the budget.
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 6, true);
+    const turn_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Queue calls");
+    const first = types.ToolLifecycleId{ .turn_id = 500, .call_id = "first" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = first,
+        .presentation_group_id = .{ .turn_id = 500, .anchor_step_id = 1 },
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    const first_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
+    const third = types.ToolLifecycleId{ .turn_id = 502, .call_id = "third" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = third,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    const second = types.ToolLifecycleId{ .turn_id = 501, .call_id = "second" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = second,
+        .presentation_group_id = .{ .turn_id = 501, .anchor_step_id = 1 },
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = 20;
+    try prepare(alloc, &runtime);
+    var first_index: usize = 0;
+    for (runtime.notebook.entries.items, 0..) |entry, index| {
+        if (entry.id() == first_id) first_index = index;
+    }
+    const queued = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(first_index, queued.first);
+    runtime.tail_preview_max_rows = 8;
+    const total = runtime.notebook.entries.items.len;
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    const queued_again = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(first_index, queued_again.first);
+    try shellExpectAtLeast(builds.entriesRead(), 1, "two groups built something");
+    try shellExpectAtMost(builds.entriesRead(), total - turn_start + 4, "two groups entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+    const fourth = types.ToolLifecycleId{ .turn_id = 503, .call_id = "fourth" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = fourth,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    runtime.tail_preview_max_rows = 8;
+    try prepare(alloc, &runtime);
+    if (runtime.notebook.derived.memo.queued != null) return error.ExpectedNoQueuedBudget;
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a queued row moved to the end keeps the lowest entry index" {
+    // Assert the start entry: the moved row changes the lowest index, not the row text.
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 6, true);
+    try shellWritePrompt(alloc, &runtime, &metrics, "Move a queued row");
+    const first = types.ToolLifecycleId{ .turn_id = 600, .call_id = "first" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = first,
+        .presentation_group_id = .{ .turn_id = 600, .anchor_step_id = 1 },
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    const first_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
+    const second = types.ToolLifecycleId{ .turn_id = 601, .call_id = "second" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = second,
+        .presentation_group_id = .{ .turn_id = 601, .anchor_step_id = 1 },
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    const second_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
+    try std.testing.expect(try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, first_id, "● Queued moved\n"));
+    var first_index: usize = 0;
+    var second_index: usize = 0;
+    for (runtime.notebook.entries.items, 0..) |entry, index| {
+        if (entry.id() == first_id) first_index = index;
+        if (entry.id() == second_id) second_index = index;
+    }
+    try std.testing.expect(first_index > second_index);
+    runtime.tail_preview_max_rows = 20;
+    try prepare(alloc, &runtime);
+    const queued = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(second_index, queued.first);
+    runtime.tail_preview_max_rows = 8;
+    try prepare(alloc, &runtime);
+    const queued_after = runtime.notebook.derived.memo.queued orelse return error.MissingQueuedCalls;
+    try std.testing.expectEqual(second_index, queued_after.first);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "replacing the pending last row rebuilds only the current turn" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 8, true);
+    const turn_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run make");
+    const group = types.ToolPresentationGroupId{ .turn_id = 300, .anchor_step_id = 1 };
+    const id = types.ToolLifecycleId{ .turn_id = 300, .call_id = "pending" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .presentation_group_id = group,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try prepare(alloc, &runtime);
+
+    _ = try runtime.appendSemanticNotice(alloc, .{
+        .topic = "permissions",
+        .tone = .success,
+        .body = "Auto agent approved this request: Running command.",
+        .visibility = .full_only,
+    });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+        .place_after_current_transcript = true,
+    } });
+
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    const total = runtime.notebook.entries.items.len;
+    try shellExpectAtLeast(builds.entriesRead(), 1, "pending replacement built something");
+    try shellExpectAtMost(builds.entriesRead(), total - turn_start + 4, "pending replacement entriesRead");
+    try shellExpectAtMost(total - turn_start + 4, shellCurrentTurnAllowance(&runtime, turn_start), "pending replacement allowance");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+const ShellCommitShape = enum { turn_ends, user_messages_only };
+const ShellLateCommit = enum { drop, replace_at_end, insert_placed_at_end };
+
+fn shellExpectLateCommit(alloc: Allocator, shape: ShellCommitShape, kind: ShellLateCommit) !void {
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    try shellAddFinishedTurns(alloc, &runtime, &metrics, 8, shape == .turn_ends);
+    const turn_start = runtime.notebook.entries.items.len;
+    try shellWritePrompt(alloc, &runtime, &metrics, "Run the long job");
+    const group = types.ToolPresentationGroupId{ .turn_id = 400, .anchor_step_id = 1 };
+    var marker: u32 = 0;
+    var pinned: u32 = 0;
+    const pending = types.ToolLifecycleId{ .turn_id = 400, .call_id = "pending" };
+    if (kind == .insert_placed_at_end) {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+            .id = pending,
+            .presentation_group_id = group,
+            .tool_name = "run_command",
+            .activity_kind = .command,
+            .arguments_json = "{\"command\":\"make\"}",
+        } });
+        _ = try runtime.appendSemanticNotice(alloc, .{
+            .topic = "permissions",
+            .tone = .success,
+            .body = "Auto agent approved this request: Running command.",
+            .visibility = .full_only,
+        });
+        try prepare(alloc, &runtime);
+    } else {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read current.txt\n", .tool_status);
+        pinned = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+        marker = try runtime.appendRawTranscriptEntryClassified(alloc, "marker\n", .unknown_raw);
+        try prepare(alloc, &runtime);
+    }
+
+    const builds = Builds.start();
+    const committed: bool = switch (kind) {
+        .drop => try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{marker}),
+        .replace_at_end => try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, pinned, "● Replaced at end\n"),
+        .insert_placed_at_end => blk: {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = pending,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "run_command",
+                .activity_kind = .command,
+                .arguments_json = "{\"command\":\"make\"}",
+                .place_after_current_transcript = true,
+            } });
+            break :blk true;
+        },
+    };
+    try std.testing.expect(committed);
+    try prepare(alloc, &runtime);
+    const allowance = shellCurrentTurnAllowance(&runtime, turn_start);
+    try shellExpectAtMost(builds.entriesRead(), allowance, "late commit entriesRead");
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a late drop does not rebuild finished turns with or without turn ends" {
+    for ([_]ShellCommitShape{ .turn_ends, .user_messages_only }) |shape| {
+        try shellExpectLateCommit(std.testing.allocator, shape, .drop);
+    }
+}
+
+test "a late replace does not rebuild finished turns with or without turn ends" {
+    for ([_]ShellCommitShape{ .turn_ends, .user_messages_only }) |shape| {
+        try shellExpectLateCommit(std.testing.allocator, shape, .replace_at_end);
+    }
+}
+
+test "a late insert does not rebuild finished turns with or without turn ends" {
+    for ([_]ShellCommitShape{ .turn_ends, .user_messages_only }) |shape| {
+        try shellExpectLateCommit(std.testing.allocator, shape, .insert_placed_at_end);
+    }
+}
+
+test "memo covered returns the longest common id prefix" {
+    const alloc = std.testing.allocator;
+    var memo: derived.Memo = .{};
+    defer memo.deinit();
+    const key: derived.Key = .{ .cols = 80 };
+    const entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "", .class = .tool_status } },
+    };
+    var projection: tool_group_projection.Projection = .{};
+    defer projection.deinit(alloc);
+    try projection.entry_actions.appendNTimes(alloc, .keep, 4);
+    var overrides: std.ArrayList(derived.Override) = .empty;
+    defer derived.freeOverrides(alloc, &overrides);
+    try memo.replaceFrom(alloc, key, 0, 0, &entries, &projection, &overrides, null, null);
+    try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
+    const changed = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 9, .bytes = "", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 5, .bytes = "", .class = .tool_status } },
+    };
+    try std.testing.expectEqual(@as(usize, 2), memo.covered(alloc, key, &changed));
+    try std.testing.expectEqual(@as(usize, 3), memo.covered(alloc, key, entries[0..3]));
+}
+
+test "reply finish: newline-only assistant entry after thematic rule wraps in linear work" {
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    const prompt = try alloc.dupe(u8, "draw rule then blank lines");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    _ = try runtime.appendAssistantThematicRule(alloc);
+
+    const newline_count: usize = 200_000;
+    const newlines = try alloc.alloc(u8, newline_count);
+    defer alloc.free(newlines);
+    @memset(newlines, '\n');
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, newlines);
+
+    const scan_before = assistant_wrap.test_checkpoint_scan_bytes;
+    try prepare(alloc, &runtime);
+    const scanned = assistant_wrap.test_checkpoint_scan_bytes - scan_before;
+    try std.testing.expect(scanned <= newline_count);
+    try std.testing.expectEqual(@as(usize, 0), runtime.borrowedFrozenPrefix().assistant_wrap_cache.checkpoint_source_end);
+    _ = try expectSameAsFull(alloc, &runtime);
+
+    // Once non-newline output arrives after the blank prefix, a reusable
+    // checkpoint is recorded and later appends wrap only the delta.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "first visible line\n");
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.borrowedFrozenPrefix().assistant_wrap_cache.checkpoint_source_end > newline_count);
+    _ = try expectSameAsFull(alloc, &runtime);
+
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "second visible line\n");
+    const delta_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(assistant_wrap.test_wrap_steps - delta_before < 100);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+fn swapAddRows(alloc: Allocator, runtime: *TranscriptRuntime, prefix: []const u8, count: usize) !void {
+    var buf: [128]u8 = undefined;
+    for (0..count) |i| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "● {s} {d}\n", .{ prefix, i }), .tool_status);
+    }
+}
+
+test "whole-history swaps with the same ids rebuild from entry zero" {
+    const alloc = std.testing.allocator;
+    var first = testRuntime();
+    defer first.deinit(alloc);
+    var second = testRuntime();
+    defer second.deinit(alloc);
+    try swapAddRows(alloc, &first, "first", 4);
+    try swapAddRows(alloc, &second, "second", 4);
+    try prepare(alloc, &first);
+    try prepare(alloc, &second);
+    transcript_store.swapNotebookLists(&first, &second);
+    try prepare(alloc, &first);
+    _ = try expectSameAsFull(alloc, &first);
+
+    var painted = testRuntime();
+    defer painted.deinit(alloc);
+    try swapAddRows(alloc, &painted, "painted", 4);
+    try prepare(alloc, &painted);
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &painted, 42, 1);
+    defer projection.deinit();
+    _ = try projection.appendUserTurn(.{ .text = @constCast("other prompt") });
+    _ = try projection.appendToolStatus(.completed, "Read a different row");
+    try projection.appendAssistantText("A different answer.");
+    try projection.finalize();
+    projection.install(&painted);
+    try prepare(alloc, &painted);
+    _ = try expectSameAsFull(alloc, &painted);
+
+    var epoch = testRuntime();
+    defer epoch.deinit(alloc);
+    try swapAddRows(alloc, &epoch, "before-clear", 4);
+    try prepare(alloc, &epoch);
+    try epoch.resetVisualEpoch(alloc, "● Welcome after clear\n");
+    try prepare(alloc, &epoch);
+    _ = try expectSameAsFull(alloc, &epoch);
+
+    var cleared = testRuntime();
+    defer cleared.deinit(alloc);
+    try swapAddRows(alloc, &cleared, "before-new", 4);
+    try prepare(alloc, &cleared);
+    cleared.clearTranscript(alloc);
+    try swapAddRows(alloc, &cleared, "after-new", 4);
+    try prepare(alloc, &cleared);
+    _ = try expectSameAsFull(alloc, &cleared);
+
+    var source = testRuntime();
+    defer source.deinit(alloc);
+    try swapAddRows(alloc, &source, "split", 4);
+    try prepare(alloc, &source);
+    var taken = testRuntime();
+    defer taken.deinit(alloc);
+    try taken.takeTranscriptFrom(alloc, &source, .{ .entry_id = 2, .text_offset = 0 });
+    try prepare(alloc, &taken);
+    _ = try expectSameAsFull(alloc, &taken);
+
+    var main = testRuntime();
+    defer main.deinit(alloc);
+    var child = testRuntime();
+    defer child.deinit(alloc);
+    try swapAddRows(alloc, &main, "main", 4);
+    try swapAddRows(alloc, &child, "child", 4);
+    try prepare(alloc, &main);
+    try prepare(alloc, &child);
+    var hidden: runtime_mod.TranscriptSlot = .{};
+    defer TranscriptRuntime.deinitSlot(&hidden, alloc);
+    child.swapSlot(&hidden);
+    main.swapSlot(&hidden);
+    try prepare(alloc, &main);
+    _ = try expectSameAsFull(alloc, &main);
+}
+
+test "a recorded write over a long command-output session copies and re-renders only the changed part" {
+    var counting = testing_allocator.Counting{};
+    const alloc = counting.allocator();
+    var runtime = testRuntime();
+    runtime.detached_commit_alloc = alloc;
+    runtime.committed_frame_layout = .{ .terminal_cols = runtime.layout.cols, .terminal_rows = runtime.layout.rows };
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    const prompt = try alloc.dupe(u8, "Run the long job");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    for (0..80) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, block_index, 100);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
+    try prepare(alloc, &runtime);
+    try installStableFlowForTest(alloc, &runtime);
+    const retained = transcript_store.retainedStructuredBytes(&runtime);
+    try std.testing.expect(retained > 1024 * 1024);
+
+    const alloc_before = counting.requested_bytes;
+    try runtime.writeTranscriptClassified(alloc, &metrics, "● probe tool row\n", true, .tool_status);
+    const write_alloc = counting.requested_bytes - alloc_before;
+    if (write_alloc * 2 > retained) {
+        std.debug.print("recorded write allocated {d} bytes over {d} retained bytes\n", .{ write_alloc, retained });
+        return error.RecordedWriteCopiesWholeTranscript;
+    }
+
+    const first_row = for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.class == .command_output) break entry.id();
+    } else return error.NoCommandOutputRow;
+    _ = (try runtime.insertRawBytesEntryClassifiedAfter(alloc, first_row, try alloc.dupe(u8, "[image]\n"), .unknown_raw)).?;
+    runtime.resetTranscriptAnchor("test_after_insert");
+    try installStableFlowForTest(alloc, &runtime);
+
+    const rendered_before = source_preparation.override_blocks_rendered_for_test;
+    try runtime.writeTranscriptClassified(alloc, &metrics, "● probe row after insert\n", true, .tool_status);
+    const rendered = source_preparation.override_blocks_rendered_for_test - rendered_before;
+    if (rendered > 2) {
+        std.debug.print("recorded write after insert rendered {d} command blocks\n", .{rendered});
+        return error.RecordedWriteRendersAllCommandBlocks;
+    }
+}
+
+test "a completed command-output block is found without walking every earlier command's entries" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    for (0..80) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, block_index, 100);
+
+    const final_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "final-command" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = final_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf final\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, final_id, .stdout, "final output\n", true);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, final_id, true);
+    const walked_before = command_output_runtime.shown_entry_ids_walked_for_test;
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = final_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf final" },
+        .command_artifact_handle = "fx-command-probe.log",
+    } });
+    const walked = command_output_runtime.shown_entry_ids_walked_for_test - walked_before;
+    if (walked > 256) {
+        std.debug.print("command completion walked {d} shown entry ids\n", .{walked});
+        return error.CommandCompletionWalksEveryCommandOutputEntry;
+    }
+}
+
+test "a command-output summary completion over a long session copies no retained blocks" {
+    var counting = testing_allocator.Counting{};
+    const alloc = counting.allocator();
+    var runtime = testRuntime();
+    runtime.detached_commit_alloc = alloc;
+    runtime.committed_frame_layout = .{ .terminal_cols = runtime.layout.cols, .terminal_rows = runtime.layout.rows };
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    for (0..80) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, block_index, 100);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+    try prepare(alloc, &runtime);
+    try installStableFlowForTest(alloc, &runtime);
+    const retained = transcript_store.retainedStructuredBytes(&runtime);
+    try std.testing.expect(retained > 1024 * 1024);
+
+    const final_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "measure-command" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = final_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf final\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, final_id, .stdout, "final output\n", true);
+
+    const flush_before = counting.requested_bytes;
+    const clones_before = transcript_store.entries_cloned_for_test;
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, final_id, true);
+    const flush_alloc = counting.requested_bytes - flush_before;
+    const flush_clones = transcript_store.entries_cloned_for_test - clones_before;
+    if (flush_alloc > 256 * 1024 or flush_clones != 0) {
+        std.debug.print("flush allocated {d} bytes and cloned {d} entries over {d} retained bytes\n", .{ flush_alloc, flush_clones, retained });
+        return error.FlushCopiesRetainedCommandBlocks;
+    }
+    switch (runtime.transcript_commit_state) {
+        .stable => |anchor| try std.testing.expect(std.mem.startsWith(u8, runtime.notebook.transcript.items, anchor.flow)),
+        else => return error.TestExpectedStableTranscript,
+    }
+    var reference_view = transcript_store.readOnlyPreparationView(&runtime, false);
+    const reference_message = try source_preparation.renderCompactTranscriptBytes(&reference_view, std.testing.allocator);
+    defer std.testing.allocator.free(reference_message);
+    try std.testing.expectEqualStrings(reference_message, runtime.notebook.transcript.items);
+
+    const terminal_before = counting.requested_bytes;
+    const terminal_clones = transcript_store.entries_cloned_for_test;
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = final_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf final" },
+        .command_artifact_handle = "fx-command-probe.log",
+    } });
+    const terminal_alloc = counting.requested_bytes - terminal_before;
+    const cloned_terminal = transcript_store.entries_cloned_for_test - terminal_clones;
+    if (terminal_alloc > 256 * 1024 or cloned_terminal != 0) {
+        std.debug.print("terminal allocated {d} bytes and cloned {d} entries over {d} retained bytes\n", .{ terminal_alloc, cloned_terminal, retained });
+        return error.TerminalCopiesRetainedCommandBlocks;
+    }
+}
+
+const ControlledAllocator = struct {
+    fail_at: ?usize = null,
+    op_index: usize = 0,
+
+    fn allocator(self: *ControlledAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn failNow(self: *ControlledAllocator) bool {
+        if (self.fail_at) |limit| {
+            if (self.op_index == limit) {
+                self.op_index += 1;
+                return true;
+            }
+        }
+        self.op_index += 1;
+        return false;
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ControlledAllocator = @ptrCast(@alignCast(ctx));
+        if (self.failNow()) return null;
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ControlledAllocator = @ptrCast(@alignCast(ctx));
+        if (self.failNow()) return false;
+        return std.testing.allocator.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ControlledAllocator = @ptrCast(@alignCast(ctx));
+        if (self.failNow()) return null;
+        return std.testing.allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+};
+
+fn prepareResumedRenderFixture(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    runtime.* = testRuntime();
+    var metrics: types.Metrics = .{};
+    for (0..4) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    try prepare(alloc, runtime);
+}
+
+fn addActiveCommandFlush(alloc: Allocator, runtime: *TranscriptRuntime, call_id: []const u8) !types.ToolLifecycleId {
+    var metrics: types.Metrics = .{};
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf final\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, id, .stdout, "final output\n", true);
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    return id;
+}
+
+test "resumed compact render rejects stale memo and style changes" {
+    const alloc = std.testing.allocator;
+    var style_runtime = testRuntime();
+    defer style_runtime.deinit(alloc);
+    try prepareResumedRenderFixture(alloc, &style_runtime);
+    style_runtime.command_output_render.styles.dim_style = "\x1b[2m";
+    var style_view = transcript_store.readOnlyPreparationView(&style_runtime, false);
+    try std.testing.expect((try source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&style_view, alloc)) == null);
+    const style_full = try source_preparation.renderCompactTranscriptBytes(&style_view, alloc);
+    defer alloc.free(style_full);
+
+    var memo_runtime = testRuntime();
+    defer memo_runtime.deinit(alloc);
+    try prepareResumedRenderFixture(alloc, &memo_runtime);
+    const boundary = frozen_prefix.boundary(memo_runtime.notebook.entries.items);
+    try std.testing.expect(boundary > 1);
+    memo_runtime.notebook.derived.memo.projection.entry_actions.items.len = 1;
+    var memo_view = transcript_store.readOnlyPreparationView(&memo_runtime, false);
+    try std.testing.expect((try source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&memo_view, alloc)) == null);
+}
+
+test "resumed compact render does not split a tool group at the assistant boundary" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const first_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "group-before.txt" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = first_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"before.txt\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = first_id,
+        .outcome = .{ .kind = .completed, .summary = "Read before.txt" },
+    } });
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Checking the next file.\n");
+    try prepare(alloc, &runtime);
+
+    const second_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "group-after.txt" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = second_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"after.txt\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = second_id,
+        .outcome = .{ .kind = .completed, .summary = "Read after.txt" },
+    } });
+    var view = transcript_store.readOnlyPreparationView(&runtime, false);
+    const resumed = try source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&view, alloc);
+    if (resumed) |bytes| {
+        defer alloc.free(bytes);
+        const full = try source_preparation.renderCompactTranscriptBytes(&view, alloc);
+        defer alloc.free(full);
+        try std.testing.expectEqualStrings(full, bytes);
+    }
+}
+
+test "resumed compact render keeps an override for a block crossing the prefix boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var runtime = testRuntime();
+    var metrics: types.Metrics = .{};
+    const status_id = try runtime.appendRawBytesEntryClassified(alloc, "Running command\n", .unknown_raw);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Working.\n");
+    try prepare(alloc, &runtime);
+    const output_id = try runtime.appendRawBytesEntryClassified(alloc, "out\n", .command_output);
+    var block: command_output_runtime.CommandOutputBlock = .{
+        .entry_id = output_id,
+        .override_relevance = .unknown,
+        .entry_id_order = .ordered,
+    };
+    try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "block status\n"), .entry_id = status_id, .terminated = true });
+    try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "out\n"), .entry_id = output_id, .terminated = true });
+    try block.source_entry_ids.append(alloc, output_id);
+    try runtime.notebook.command_output_blocks.append(alloc, block);
+    const output_index = runtime.notebook.entries.items.len - 1;
+    derived.noteRowsAt(&runtime.notebook, output_index);
+    var view = transcript_store.readOnlyPreparationView(&runtime, false);
+    const resumed_cross = try source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&view, alloc);
+    if (resumed_cross) |bytes| alloc.free(bytes);
+    try std.testing.expect(resumed_cross == null);
+    derived.noteRowsAt(&runtime.notebook, 0);
+    const full = try source_preparation.renderCompactTranscriptBytes(&view, alloc);
+    defer alloc.free(full);
+    try std.testing.expect(std.mem.find(u8, full, "block status") != null);
+}
+
+test "resumed compact render allocation failures leave live state unchanged" {
+    var controlled: ControlledAllocator = .{};
+    const alloc = controlled.allocator();
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    try prepareResumedRenderFixture(alloc, &runtime);
+    _ = try addActiveCommandFlush(alloc, &runtime, "resumed-alloc");
+    const entries_before = runtime.notebook.entries.items.len;
+    const blocks_before = runtime.notebook.command_output_blocks.items.len;
+    const transcript_before = try alloc.dupe(u8, runtime.notebook.transcript.items);
+    defer alloc.free(transcript_before);
+    var view = transcript_store.readOnlyPreparationView(&runtime, false);
+    var fail_index: usize = 0;
+    while (fail_index < 4096) : (fail_index += 1) {
+        controlled.fail_at = fail_index;
+        controlled.op_index = 0;
+        const attempt = source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&view, alloc) catch |err| switch (err) {
+            error.OutOfMemory => {
+                if (entries_before != runtime.notebook.entries.items.len or
+                    blocks_before != runtime.notebook.command_output_blocks.items.len or
+                    !std.mem.eql(u8, transcript_before, runtime.notebook.transcript.items))
+                {
+                    return error.ResumedRenderMutatedState;
+                }
+                continue;
+            },
+            else => return err,
+        };
+        const bytes = attempt orelse return error.TestExpectedResumedRender;
+        controlled.fail_at = null;
+        alloc.free(bytes);
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+fn addWaitingCall(alloc: Allocator, runtime: *TranscriptRuntime, turn_id: u64, call_id: []const u8) !types.ToolLifecycleId {
+    const group = types.ToolPresentationGroupId{ .turn_id = turn_id, .anchor_step_id = 1 };
+    const pending = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = call_id };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = pending,
+        .presentation_group_id = group,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"sleep 1\"}",
+    } });
+    const running = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = "running-next" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    return pending;
+}
+
+test "resumed compact render rebuilds a pending request after a budget change and shorter id prefix" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    try prepareResumedRenderFixture(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.queued == null);
+    _ = try addWaitingCall(alloc, &runtime, 700, "waiting-render");
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.queued == null);
+
+    var view = transcript_store.readOnlyPreparationView(&runtime, false);
+    view.tail_preview_max_rows = 8;
+    const resumed = (try source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&view, alloc)) orelse
+        return error.TestExpectedResumedRender;
+    defer alloc.free(resumed);
+    const full = try source_preparation.renderCompactTranscriptBytes(&view, alloc);
+    defer alloc.free(full);
+    try std.testing.expectEqualStrings(full, resumed);
+
+    const last = runtime.notebook.entries.items.len - 1;
+    const old_id = runtime.notebook.entries.items[last].raw_bytes.id;
+    runtime.notebook.entries.items[last].raw_bytes.id = runtime.notebook.next_entry_id;
+    runtime.notebook.next_entry_id +%= 1;
+    try std.testing.expect(runtime.notebook.entries.items[last].raw_bytes.id != old_id);
+    const shorter_covered = runtime.notebook.derived.memo.covered(
+        alloc,
+        runtime.notebook.derived.memo.key,
+        runtime.notebook.entries.items,
+    );
+    try std.testing.expectEqual(last, shorter_covered);
+    var shorter_view = transcript_store.readOnlyPreparationView(&runtime, false);
+    shorter_view.tail_preview_max_rows = 8;
+    const resumed_shorter = (try source_preparation.renderCompactTranscriptBytesFromResumedPrefix(&shorter_view, alloc)) orelse
+        return error.TestExpectedShorterResumedRender;
+    defer alloc.free(resumed_shorter);
+    const full_shorter = try source_preparation.renderCompactTranscriptBytes(&shorter_view, alloc);
+    defer alloc.free(full_shorter);
+    try std.testing.expectEqualStrings(full_shorter, resumed_shorter);
+}
+
+fn setupWaitingFlushFixture(alloc: Allocator, runtime: *TranscriptRuntime) !struct {
+    active: types.ToolLifecycleId,
+    pending_entry_id: u32,
+} {
+    runtime.* = testRuntime();
+    var metrics: types.Metrics = .{};
+    for (0..2) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    const pending = try addWaitingCall(alloc, runtime, 800, "waiting-flush");
+    const active = types.ToolLifecycleId{ .turn_id = 801, .call_id = "active-flush" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = active,
+        .presentation_group_id = .{ .turn_id = 801, .anchor_step_id = 1 },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf final\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, active, .stdout, "final output\n", true);
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    runtime.tail_preview_max_rows = 8;
+    try prepare(alloc, runtime);
+    return .{
+        .active = active,
+        .pending_entry_id = runtime.toolActivityRecord(pending).?.entry_id,
+    };
+}
+
+test "in-place command flush with a pending request matches the shadow path" {
+    const alloc = std.testing.allocator;
+    var in_place = testRuntime();
+    defer in_place.deinit(alloc);
+    const fixture = try setupWaitingFlushFixture(alloc, &in_place);
+    in_place.tail_preview_max_rows = 20;
+    try std.testing.expect(in_place.notebook.command_output_state_clean);
+    try std.testing.expect(command_output_runtime.commandOutputEntriesSynced(&in_place));
+
+    var shadow = testRuntime();
+    defer shadow.deinit(alloc);
+    const shadow_fixture = try setupWaitingFlushFixture(alloc, &shadow);
+    shadow.tail_preview_max_rows = 20;
+    shadow.notebook.command_output_state_clean = false;
+
+    var metrics: types.Metrics = .{};
+    const clones_before = transcript_store.entries_cloned_for_test;
+    try in_place.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, fixture.active, true);
+    try std.testing.expectEqual(clones_before, transcript_store.entries_cloned_for_test);
+    try std.testing.expect(in_place.notebook.derived.memo.queued != null);
+    try shadow.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, shadow_fixture.active, true);
+    try std.testing.expectEqualStrings(shadow.notebook.transcript.items, in_place.notebook.transcript.items);
+    try std.testing.expectEqual(shadow.notebook.entries.items.len, in_place.notebook.entries.items.len);
+    for (shadow.notebook.entries.items, in_place.notebook.entries.items) |a, b| try std.testing.expectEqual(a.id(), b.id());
+}
+
+test "in-place command flush restores the transcript and notes on allocation failure" {
+    var controlled: ControlledAllocator = .{};
+    const alloc = controlled.allocator();
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    const fixture = try setupWaitingFlushFixture(alloc, &runtime);
+    runtime.tail_preview_max_rows = 20;
+    var metrics: types.Metrics = .{};
+
+    const expected_ids = try std.testing.allocator.dupe(u32, blk: {
+        var ids: [256]u32 = undefined;
+        for (runtime.notebook.entries.items, 0..) |entry, index| ids[index] = entry.id();
+        break :blk ids[0..runtime.notebook.entries.items.len];
+    });
+    defer std.testing.allocator.free(expected_ids);
+    const expected_rendered = try transcript_blocks.renderEntriesToBytes(
+        std.testing.allocator,
+        runtime.notebook.entries.items,
+        runtime.layout.cols,
+        runtime.command_output_render.styles,
+    );
+    defer std.testing.allocator.free(expected_rendered);
+    const expected_transcript = try std.testing.allocator.dupe(u8, runtime.notebook.transcript.items);
+    defer std.testing.allocator.free(expected_transcript);
+    const expected_notes = runtime.notebook.derived.currentFloors();
+    const expected_queued = runtime.notebook.derived.memo.queued;
+    const expected_next = runtime.notebook.next_entry_id;
+
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (fail_index < 4096) : (fail_index += 1) {
+        controlled.fail_at = fail_index;
+        controlled.op_index = 0;
+        runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, fixture.active, true) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {
+                failures += 1;
+                try std.testing.expectEqual(expected_ids.len, runtime.notebook.entries.items.len);
+                for (expected_ids, runtime.notebook.entries.items) |id, entry| try std.testing.expectEqual(id, entry.id());
+                const after = try transcript_blocks.renderEntriesToBytes(
+                    std.testing.allocator,
+                    runtime.notebook.entries.items,
+                    runtime.layout.cols,
+                    runtime.command_output_render.styles,
+                );
+                defer std.testing.allocator.free(after);
+                try std.testing.expectEqualStrings(expected_rendered, after);
+                try std.testing.expectEqualStrings(expected_transcript, runtime.notebook.transcript.items);
+                try std.testing.expectEqualDeep(expected_notes, runtime.notebook.derived.currentFloors());
+                try std.testing.expectEqual(expected_queued, runtime.notebook.derived.memo.queued);
+                try std.testing.expectEqual(expected_next, runtime.notebook.next_entry_id);
+                continue;
+            },
+            else => return err,
+        };
+        controlled.fail_at = null;
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+    try std.testing.expect(failures > 0);
+    try std.testing.expectEqual(expected_ids.len, runtime.notebook.entries.items.len);
+}
+
+fn installStableFlowWithoutLiveRows(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    var view = transcript_store.readOnlyPreparationView(runtime, false);
+    var source = try source_preparation.prepareRetentionSource(&view, alloc);
+    defer source.deinit(alloc);
+    const flow = try alloc.dupe(u8, source.bytes);
+    var flow_handed = false;
+    errdefer if (!flow_handed) alloc.free(flow);
+    var identity = try source_preparation.RetentionIdentity.capture(runtime, alloc, &source);
+    var identity_handed = false;
+    errdefer if (!identity_handed) identity.deinit(alloc);
+    std.debug.assert(runtime.transcript_commit_state == .invalid);
+    runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = flow,
+        .retention_identity = identity,
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = if (source.transcript_visual_row_offsets.len > 0)
+            source.transcript_visual_row_offsets[source.transcript_visual_row_offsets.len - 1]
+        else
+            0,
+        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = runtime.layout.content_bottom, .partial_skip_rows = 0, .line_count = 1 },
+        .cursor_row = 1,
+        .cursor_col = 1,
+        .occupied_last_row = 1,
+        .occupied_last_row_blank = false,
+        .layout_id = 0,
+    } };
+    flow_handed = true;
+    identity_handed = true;
+}
+
+fn setupWaitingAppendFixture(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    runtime.* = testRuntime();
+    var metrics: types.Metrics = .{};
+    for (0..2) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    _ = try addWaitingCall(alloc, runtime, 900, "waiting-append");
+    runtime.tail_preview_max_rows = 8;
+    try prepare(alloc, runtime);
+    try installStableFlowWithoutLiveRows(alloc, runtime);
+    runtime.tail_preview_max_rows = 20;
+}
+
+test "in-place append with a pending request matches the shadow path" {
+    const alloc = std.testing.allocator;
+    var in_place = testRuntime();
+    defer in_place.deinit(alloc);
+    try setupWaitingAppendFixture(alloc, &in_place);
+    var shadow = testRuntime();
+    defer shadow.deinit(alloc);
+    try setupWaitingAppendFixture(alloc, &shadow);
+    shadow.notebook.command_output_state_clean = false;
+
+    var metrics: types.Metrics = .{};
+    const clones_before = transcript_store.entries_cloned_for_test;
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&in_place, alloc, &metrics, "● Pending notice\n", .tool_status);
+    try std.testing.expectEqual(clones_before, transcript_store.entries_cloned_for_test);
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&shadow, alloc, &metrics, "● Pending notice\n", .tool_status);
+    try std.testing.expectEqualStrings(shadow.notebook.transcript.items, in_place.notebook.transcript.items);
+    try std.testing.expectEqual(shadow.notebook.entries.items.len, in_place.notebook.entries.items.len);
+}
+
+test "in-place append restores staged entry and notes on allocation failure" {
+    var controlled: ControlledAllocator = .{};
+    const alloc = controlled.allocator();
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    try setupWaitingAppendFixture(alloc, &runtime);
+    var metrics: types.Metrics = .{};
+
+    const ids_before = try std.testing.allocator.dupe(u32, blk: {
+        var ids: [256]u32 = undefined;
+        for (runtime.notebook.entries.items, 0..) |entry, index| ids[index] = entry.id();
+        break :blk ids[0..runtime.notebook.entries.items.len];
+    });
+    defer std.testing.allocator.free(ids_before);
+    const transcript_before = try std.testing.allocator.dupe(u8, runtime.notebook.transcript.items);
+    defer std.testing.allocator.free(transcript_before);
+    const notes_before = runtime.notebook.derived.currentFloors();
+    const queued_before = runtime.notebook.derived.memo.queued;
+    const next_before = runtime.notebook.next_entry_id;
+
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (fail_index < 4096) : (fail_index += 1) {
+        controlled.fail_at = fail_index;
+        controlled.op_index = 0;
+        _ = transcript_store.writeRecordedTranscriptClassifiedAtomic(&runtime, alloc, &metrics, "● Pending notice\n", .tool_status) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {
+                failures += 1;
+                try std.testing.expectEqual(ids_before.len, runtime.notebook.entries.items.len);
+                for (ids_before, runtime.notebook.entries.items) |id, entry| try std.testing.expectEqual(id, entry.id());
+                try std.testing.expectEqualStrings(transcript_before, runtime.notebook.transcript.items);
+                try std.testing.expectEqualDeep(notes_before, runtime.notebook.derived.currentFloors());
+                try std.testing.expectEqual(queued_before, runtime.notebook.derived.memo.queued);
+                try std.testing.expectEqual(next_before, runtime.notebook.next_entry_id);
+                continue;
+            },
+            else => return err,
+        };
+        controlled.fail_at = null;
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+    try std.testing.expect(failures > 0);
+    try std.testing.expectEqual(ids_before.len + 1, runtime.notebook.entries.items.len);
+}
+
+fn setupPausedPreviewFlushFixture(alloc: Allocator, runtime: *TranscriptRuntime) !types.ToolLifecycleId {
+    runtime.* = testRuntime();
+    var metrics: types.Metrics = .{};
+    for (0..2) |block_index| try command_output_runtime.appendFinishedCommandBlockForTest(alloc, runtime, block_index, 2);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Commands finished.\n");
+    const code = try alloc.dupe(u8, "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\n");
+    defer alloc.free(code);
+    var events = [_]assistant_presentation.Event{.{ .code_block = .{
+        .language = @constCast("python"),
+        .code = code,
+    } }};
+    transcript_store.setAssistantTail(runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    runtime.tail_preview_max_rows = 20;
+    try prepare(alloc, runtime);
+    runtime.tail_preview_max_rows = 1;
+    try prepare(alloc, runtime);
+    return addActiveCommandFlush(alloc, runtime, "paused-preview");
+}
+
+fn previewCode(entry: ?transcript_blocks.TranscriptEntry) ?[]const u8 {
+    const value = entry orelse return null;
+    return switch (value) {
+        .assistant_code_block => |block| block.block.code,
+        else => null,
+    };
+}
+
+test "in-place command flush ignores live paused previews and matches the shadow path" {
+    const alloc = std.testing.allocator;
+    var in_place = testRuntime();
+    defer in_place.deinit(alloc);
+    const id = try setupPausedPreviewFlushFixture(alloc, &in_place);
+    const paused_before = in_place.tail_block_previews.pausedBlock();
+    try std.testing.expect(paused_before != null);
+    const slot_index = paused_before.?.index;
+    const before_code = previewCode(in_place.tail_block_previews.slotAt(slot_index).?.preview_entry);
+    const code_copy = try alloc.dupe(u8, before_code orelse return error.TestExpectedPreview);
+    defer alloc.free(code_copy);
+    const slots_before = in_place.tail_block_previews.slots.items.len;
+
+    var shadow = testRuntime();
+    defer shadow.deinit(alloc);
+    const shadow_id = try setupPausedPreviewFlushFixture(alloc, &shadow);
+    shadow.notebook.command_output_state_clean = false;
+    const clone_before = transcript_store.entries_cloned_for_test;
+    try std.testing.expect(in_place.notebook.command_output_state_clean);
+    try std.testing.expect(command_output_runtime.commandOutputEntriesSynced(&in_place));
+
+    var metrics: types.Metrics = .{};
+    try in_place.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, id, true);
+    try std.testing.expectEqual(clone_before, transcript_store.entries_cloned_for_test);
+    try std.testing.expectEqual(slots_before, in_place.tail_block_previews.slots.items.len);
+    const paused_after = in_place.tail_block_previews.pausedBlock();
+    try std.testing.expect(paused_after != null);
+    try std.testing.expectEqual(slot_index, paused_after.?.index);
+    const after_code = previewCode(in_place.tail_block_previews.slotAt(slot_index).?.preview_entry);
+    try std.testing.expectEqualStrings(code_copy, after_code orelse return error.TestExpectedPreview);
+
+    try shadow.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, shadow_id, true);
+    try std.testing.expectEqualStrings(shadow.notebook.transcript.items, in_place.notebook.transcript.items);
+    try std.testing.expectEqual(shadow.notebook.command_output_blocks.items.len, in_place.notebook.command_output_blocks.items.len);
+}
+
+test "zero-column command-output flush matches the shadow path" {
+    const alloc = std.testing.allocator;
+    var transcripts: [2]?[]u8 = @splat(null);
+    defer for (transcripts) |maybe| if (maybe) |bytes| alloc.free(bytes);
+    for (0..2) |case| {
+        var runtime = testRuntime();
+        runtime.layout.cols = 0;
+        runtime.detached_commit_alloc = alloc;
+        defer runtime.deinit(alloc);
+        var metrics: types.Metrics = .{};
+        _ = try runtime.writeTranscript(alloc, &metrics, "existing transcript\n", true);
+        try command_output_runtime.appendFinishedCommandBlockForTest(alloc, &runtime, 0, 2);
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, &metrics, "Done.\n");
+        _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "zero-columns" };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"command\":\"printf zero\"}",
+        } });
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, id, .stdout, "final output\n", true);
+        _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+        try installStableFlowForTest(alloc, &runtime);
+        try std.testing.expect(runtime.transcript_commit_state == .stable);
+        try std.testing.expect(runtime.notebook.transcript.items.len > 0);
+        if (case == 1) runtime.notebook.command_output_state_clean = false;
+        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, id, true);
+        try std.testing.expect(runtime.transcript_commit_state == .invalid);
+        transcripts[case] = try alloc.dupe(u8, runtime.notebook.transcript.items);
+        try std.testing.expect(runtime.notebook.command_output_blocks.items.len > 0);
+        try std.testing.expect(runtime.notebook.command_output_blocks.items[runtime.notebook.command_output_blocks.items.len - 1].entry_id != null);
+    }
+    try std.testing.expectEqualStrings(transcripts[1].?, transcripts[0].?);
+}
+
+test "pruned-range-only block flush matches the shadow path" {
+    const alloc = std.testing.allocator;
+    var transcripts: [2]?[]u8 = @splat(null);
+    defer for (transcripts) |maybe| if (maybe) |bytes| alloc.free(bytes);
+    for (0..2) |case| {
+        var runtime = testRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: types.Metrics = .{};
+        _ = try runtime.writeTranscript(alloc, &metrics, "existing\n", true);
+        const anchor_id = try runtime.appendRawBytesEntryClassified(alloc, try alloc.dupe(u8, "anchor\n"), .command_output);
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "pruned-range-only" };
+        const block: command_output_runtime.CommandOutputBlock = .{
+            .entry_id = anchor_id,
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = try alloc.dupe(u8, id.call_id) },
+            .override_relevance = .none,
+            .entry_id_order = .ordered,
+            .pruned_ranges = .empty,
+        };
+        var owned = block;
+        try owned.pruned_ranges.append(alloc, .{ .anchor_entry_id = anchor_id, .start_record = 0, .end_record = 1 });
+        try runtime.notebook.command_output_blocks.append(alloc, owned);
+        _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+        runtime.notebook.command_output_state_clean = case != 1;
+        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, id, true);
+        try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+        for (runtime.notebook.entries.items) |entry| {
+            try std.testing.expect(entry.id() != anchor_id);
+        }
+        transcripts[case] = try alloc.dupe(u8, runtime.notebook.transcript.items);
+    }
+    try std.testing.expectEqualStrings(transcripts[1].?, transcripts[0].?);
+}
+
+test "empty command-output block flush matches the shadow path" {
+    const alloc = std.testing.allocator;
+    var transcripts: [2][]u8 = undefined;
+    defer for (transcripts) |bytes| alloc.free(bytes);
+    for (0..2) |case| {
+        var runtime = testRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: types.Metrics = .{};
+        _ = try runtime.writeTranscript(alloc, &metrics, "existing\n", true);
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "empty-command" };
+        const block: command_output_runtime.CommandOutputBlock = .{
+            .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = try alloc.dupe(u8, id.call_id) },
+            .override_relevance = .none,
+            .entry_id_order = .ordered,
+        };
+        try runtime.notebook.command_output_blocks.append(alloc, block);
+        runtime.notebook.command_output_state_clean = case == 0;
+        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, id, true);
+        try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+        transcripts[case] = try alloc.dupe(u8, runtime.notebook.transcript.items);
+    }
+    try std.testing.expectEqualStrings(transcripts[1], transcripts[0]);
+}
+
+test "command-output flush allocation is not a transcript copy near the transcript cap" {
+    var counting = testing_allocator.Counting{};
+    const alloc = counting.allocator();
+    var runtime = testRuntime();
+    runtime.notebook.max_transcript_bytes = 64 * 1024;
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const line = "row abcdefghijklmnopqrstuvwxyz 0123456789 abcdefghijklmnopqrstuvwxyz\n";
+    for (0..900) |_| _ = try runtime.writeTranscriptClassified(alloc, &metrics, line, true, .unknown_raw);
+    _ = try runtime.appendAssistantTurnEntry(alloc);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Done.\n");
+    try prepare(alloc, &runtime);
+    const id = try addActiveCommandFlush(alloc, &runtime, "capped-flush");
+    const live_len = runtime.notebook.transcript.items.len;
+    try std.testing.expect(live_len > 48 * 1024);
+    const clones_before = transcript_store.entries_cloned_for_test;
+    const before = counting.requested_bytes;
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, id, true);
+    const flush_alloc = counting.requested_bytes - before;
+    try std.testing.expectEqual(clones_before, transcript_store.entries_cloned_for_test);
+    if (flush_alloc > live_len * 9 / 2) {
+        std.debug.print("flush allocated {d} bytes with a {d} byte transcript\n", .{ flush_alloc, live_len });
+        return error.FlushCopiesTranscriptBuffer;
+    }
 }
