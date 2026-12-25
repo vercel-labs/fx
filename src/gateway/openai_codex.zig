@@ -48,6 +48,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // keep it only after the exact messages it was written after.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.openaiImageLimits,
 };
 
 fn validateModel(model: []const u8) !void {

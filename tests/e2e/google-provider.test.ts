@@ -12,6 +12,7 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { waitForNewTraceReport } from "./trace-report";
 
@@ -618,6 +619,49 @@ describe("Google provider (Gemini API key)", () => {
       expect(result.stderr).not.toContain(TEST_API_KEY);
     }
   }, TIMEOUT);
+  test("sends 21 oversized and 101 small attached images directly to Gemini without the 20-image cliff or 100-image cap", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("ALL_SEEN"));
+    const wideBase = solidPng(3420, 2224);
+    const widePaths = Array.from({ length: 21 }, (_, index) => {
+      const path = join(f.workspace, `wide-${index + 1}.png`);
+      writeFileSync(path, paddedPng(wideBase, index + 1));
+      return path;
+    });
+    const tinyBase = solidPng(64, 64);
+    const tinyPaths = Array.from({ length: 101 }, (_, index) => {
+      const path = join(f.workspace, `tiny-${index + 1}.png`);
+      writeFileSync(path, paddedPng(tinyBase, index + 1));
+      return path;
+    });
+
+    const imageCount = (body: { input: Array<{ content?: unknown }> }) =>
+      body.input
+        .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []) as Array<{ type?: string }>)
+        .filter((part) => part.type === "image").length;
+
+    const wide = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", ...widePaths.flatMap((p) => ["--image", p]), "Count these wide images."],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(wide.code, wide.stdout + wide.stderr).toBe(0);
+    const tiny = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", ...tinyPaths.flatMap((p) => ["--image", p]), "Count these small images."],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(tiny.code, tiny.stdout + tiny.stderr).toBe(0);
+    expect(f.requests).toHaveLength(2);
+    expect({
+      wide: imageCount(f.requests[0]!.body),
+      wideCliffNotice: /(?:2000|3000) per side/.test(f.requests[0]!.rawBody),
+      tiny: imageCount(f.requests[1]!.body),
+      tinyNotSent: f.requests[1]!.rawBody.includes("not sent"),
+    }).toEqual({
+      wide: 21,
+      wideCliffNotice: false,
+      tiny: 101,
+      tinyNotSent: false,
+    });
+  }, TIMEOUT * 2);
 
   test("with no model named, asks gemini-helium at the named effort with the attached image", async () => {
     const f = createGeminiFixture(() => textTurnResponse("A small logo."), { modelList: HELIUM_LIST });

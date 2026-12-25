@@ -9609,6 +9609,12 @@ fn loweredRequestByteLimit(rejected_bytes: usize) usize {
     return rejected_bytes / 4 * 3;
 }
 
+const ProjectedAttemptMessages = struct {
+    messages: []const ChatMessage,
+    block_sizes: []const usize = &.{},
+    prebuild_for_bytes: bool = false,
+};
+
 fn projectAttemptMessages(
     attempt_arena: Allocator,
     attachment_cache_alloc: Allocator,
@@ -9621,8 +9627,12 @@ fn projectAttemptMessages(
     current_user_message_index: usize,
     image_choice: image_route.Decision,
     request_unwrap: bool,
+    provider_limits: image_data.ImageLimits,
+    image_refusals: *const request_image_budget.ImageRefusals,
+    step_images: *const request_image_budget.StepImages,
+    learned_request_bytes: ?usize,
     step_ctx: TraceContext,
-) ![]const ChatMessage {
+) !ProjectedAttemptMessages {
     const selection: model_provider.ProviderSelection = .{ .provider = job.provider, .model = gateway_model };
     const projected_request_messages = blk: {
         // The core fails a request whose images attached this turn
@@ -9693,30 +9703,61 @@ fn projectAttemptMessages(
         request_unwrap,
         subagent_request_messages,
     ));
+    // Synthesize `Saved images:` before materialization, projection, and
+    // eviction notices so live and resumed requests match without duplicating handles.
+    const saved_notice_messages = try runtime_execution_memory.projectSavedImagesNotice(attempt_arena, result_request_messages);
+    // Saved turns keep steering without its envelope; rewrap before
+    // `withholdRefused` / `projectNativeImages` / `noteAttachmentLocations`
+    // so prepended `[Image #N not sent...]` notes never hide `isBareSteering`
+    // or `parent_steering_label`.
+    const steering_messages = try runtime_execution_memory.projectUserMessages(
+        attempt_arena,
+        saved_notice_messages,
+        config.origin == .root and job.agent_settings.respond_style_short,
+    );
+    var block_sizes: []const usize = &.{};
+    var prebuild_for_bytes = false;
     const materialized_messages = if (image_choice.route == .native) native: {
-        const loaded_messages = try runtime_execution_memory.materializeToolImages(attempt_arena, config, job.agent_settings.max_tool_result_bytes, result_request_messages);
-        const max_dimension = image_data.requestMaxDimension(image_data.countRequestImages(loaded_messages));
-        const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(attempt_arena, loaded_messages, max_dimension, job.agent_settings.max_tool_result_bytes);
-        const projection = try image_attachments.withholdOversizedAttachments(
+        const loaded_messages = try runtime_execution_memory.materializeToolImages(attempt_arena, config, job.agent_settings.max_tool_result_bytes, steering_messages);
+        // Images a provider refused or the step doubts stay out before
+        // absolute-cap, prebuild, and cliff (`withholdRefused`).
+        const refused = try request_image_budget.withholdRefused(
+            attempt_arena,
+            loaded_messages,
+            image_refusals,
+            step_images,
+            job.agent_settings.max_tool_result_bytes,
+        );
+        if (refused.withheld > 0) {
+            debug_trace.eventf("images", "refused_images_withheld", step_ctx, "reason=refused count={d} withheld={d}", .{ refused.withheld, refused.withheld });
+        }
+        const projected = try request_image_budget.projectNativeImages(
             attempt_arena,
             attachment_cache_alloc,
             attachment_dimensions,
-            safe_tool_messages,
-            max_dimension,
+            refused.messages,
+            provider_limits,
+            learned_request_bytes,
+            job.agent_settings.max_tool_result_bytes,
         );
-        break :native projection.messages;
-    } else result_request_messages;
+        for (std.meta.tags(request_image_budget.AbsoluteCapReason), projected.absolute_withheld) |reason, count| {
+            if (count > 0) debug_trace.eventf("images", "images_withheld", step_ctx, "reason={s} count={d}", .{ @tagName(reason), count });
+        }
+        if (projected.cliff_withheld > 0) {
+            debug_trace.eventf("images", "images_withheld", step_ctx, "reason={s} count={d}", .{ @as([]const u8, "dimension_cliff"), projected.cliff_withheld });
+        }
+        if (projected.prebuild_withheld > 0) {
+            const pre_reason: request_image_budget.EvictionReason = if (projected.prebuild_for_bytes) .size else .count;
+            debug_trace.eventf("images", "request_images_withheld_before_build", step_ctx, "reason={s} count={d} withheld={d}", .{ pre_reason.traceReason(), projected.prebuild_withheld, projected.prebuild_withheld });
+        }
+        block_sizes = projected.block_sizes;
+        prebuild_for_bytes = projected.prebuild_for_bytes;
+        break :native projected.messages;
+    } else steering_messages;
     const image_projection = try runtime_gateway_step.projectToolImageMessages(attempt_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
-    // Saved turns keep steering without its envelope; the model gets it
-    // back as the live update it saw when the turn took it.
-    const steering_messages = try runtime_execution_memory.projectUserMessages(
-        attempt_arena,
-        image_projection.messages,
-        config.origin == .root and job.agent_settings.respond_style_short,
-    );
-    // After the steering rewrap, which recognizes a parent's steering
-    // by how its text starts.
-    const located_messages = try image_attachments.noteAttachmentLocations(attempt_arena, steering_messages);
+    // After steering rewrap and pre-build image withholding so evicted
+    // attachments do not receive a duplicate saved-path note.
+    const located_messages = try image_attachments.noteAttachmentLocations(attempt_arena, image_projection.messages);
     // The one place context notes join their tool results, before
     // anything measures, observes, or sends the request (D93).
     const noted_messages = try agent_stream_provider.carryContextNotes(attempt_arena, located_messages);
@@ -9724,57 +9765,11 @@ fn projectAttemptMessages(
     if (request_messages.ptr != noted_messages.ptr) {
         debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
     }
-    return request_messages;
-}
-
-fn fitAndBuildRequest(
-    attempt_arena: Allocator,
-    provider: agent_stream_provider.Provider,
-    request_data: *agent_stream_provider.RequestData,
-    image_refusals: *const request_image_budget.ImageRefusals,
-    step_images: *const request_image_budget.StepImages,
-    largest_request_bytes: usize,
-    image_limits: request_image_budget.Limits,
-    max_tool_result_bytes: usize,
-    step_ctx: TraceContext,
-) !?[]const u8 {
-    // Images a provider refused stay out of every later request.
-    const refused = try request_image_budget.withholdRefused(
-        attempt_arena,
-        request_data.messages,
-        image_refusals,
-        step_images,
-        max_tool_result_bytes,
-    );
-    if (refused.withheld > 0) {
-        debug_trace.eventf("images", "refused_images_withheld", step_ctx, "withheld={d}", .{refused.withheld});
-        request_data.messages = refused.messages;
-    }
-    // The request re-sends every image the session keeps, and
-    // building it whole would hold all of them, encoded, at once.
-    // Images that pass every limit by their own size leave before the
-    // build; `fitRequestImages` fits the rest to this model's limit,
-    // and `holdImagesToBlocks` rounds what it left out to a block.
-    const request_image_sizes = try request_image_budget.imageSizes(attempt_arena, request_data.messages);
-    const past_limit = try request_image_budget.withholdImagesPastLimit(
-        attempt_arena,
-        request_data.messages,
-        largest_request_bytes,
-        max_tool_result_bytes,
-    );
-    if (past_limit.withheld > 0) {
-        debug_trace.eventf("images", "request_images_withheld_before_build", step_ctx, "withheld={d}", .{past_limit.withheld});
-        request_data.messages = past_limit.messages;
-    }
-    return buildFittedRequest(
-        attempt_arena,
-        provider,
-        request_data,
-        request_image_sizes,
-        image_limits,
-        max_tool_result_bytes,
-        step_ctx,
-    );
+    return .{
+        .messages = request_messages,
+        .block_sizes = block_sizes,
+        .prebuild_for_bytes = prebuild_for_bytes,
+    };
 }
 
 /// Measures the uncalibrated token count of the post-compaction request for a
@@ -9809,9 +9804,10 @@ const RebuiltRequestMeasurer = struct {
     takes_tools: bool,
     configured_first_tool_choice_pending: bool,
     template_request: agent_stream_provider.RequestData,
+    provider_limits: image_data.ImageLimits,
     image_refusals: *const request_image_budget.ImageRefusals,
     step_images: *const request_image_budget.StepImages,
-    largest_request_bytes: usize,
+    learned_request_bytes: ?usize,
     image_limits: request_image_budget.Limits,
     step_ctx: TraceContext,
 
@@ -9896,7 +9892,7 @@ const RebuiltRequestMeasurer = struct {
         });
         const vision_mode = visionToolMode(image_choice.mode);
         var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
-        const request_messages = try projectAttemptMessages(
+        const projected_attempt = try projectAttemptMessages(
             arena,
             arena,
             &attachment_dimensions,
@@ -9908,6 +9904,10 @@ const RebuiltRequestMeasurer = struct {
             provider_prompt.current_user_index,
             image_choice,
             request_unwrap_eligible(vision_mode),
+            self.provider_limits,
+            self.image_refusals,
+            self.step_images,
+            self.learned_request_bytes,
             self.step_ctx,
         );
         var provider_opts = self.base_provider_options;
@@ -9916,7 +9916,7 @@ const RebuiltRequestMeasurer = struct {
         };
         var next_request = self.template_request;
         next_request.instructions = provider_prompt.instructions.items;
-        next_request.messages = request_messages;
+        next_request.messages = projected_attempt.messages;
         next_request.current_turn_messages = suffix.items;
         next_request.tool_choice = if (!self.takes_tools or self.recovery_strategy == .reconcile_tool)
             .none
@@ -9926,14 +9926,13 @@ const RebuiltRequestMeasurer = struct {
             .auto;
         next_request.vision_mode = vision_mode;
         next_request.provider_options = provider_opts;
-        const body = (try fitAndBuildRequest(
+        const body = (try buildFittedRequest(
             arena,
             self.deps.agent_stream_provider,
             &next_request,
-            self.image_refusals,
-            self.step_images,
-            self.largest_request_bytes,
+            projected_attempt.block_sizes,
             self.image_limits,
+            projected_attempt.prebuild_for_bytes,
             self.job.agent_settings.max_tool_result_bytes,
             self.step_ctx,
         )) orelse return null;
@@ -9948,18 +9947,20 @@ const RebuiltRequestMeasurer = struct {
 /// body carries. Null when the provider builds no body. Each build can see
 /// the cancel, so the caller handles `error.Cancelled` from all of them in
 /// one place.
-fn buildFittedRequest(
+noinline fn buildFittedRequest(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
     request: *agent_stream_provider.RequestData,
     sizes: []const usize,
     limits: request_image_budget.Limits,
+    prebuild_for_bytes: bool,
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) !?[]const u8 {
     const built = (try provider.buildRequest(arena, request.*)) orelse return null;
-    const fitted = try fitRequestImages(arena, provider, request, built, limits, tool_text_limit, trace_ctx);
-    return try holdImagesToBlocks(arena, provider, request, fitted, sizes, limits, tool_text_limit, trace_ctx);
+    var evicted_for_bytes = prebuild_for_bytes;
+    const fitted = try fitRequestImages(arena, provider, request, built, limits, &evicted_for_bytes, tool_text_limit, trace_ctx);
+    return try holdImagesToBlocks(arena, provider, request, fitted, sizes, limits, evicted_for_bytes, tool_text_limit, trace_ctx);
 }
 
 /// Leaves the oldest images out of `request` until its serialized body fits
@@ -9971,6 +9972,7 @@ fn fitRequestImages(
     request: *agent_stream_provider.RequestData,
     first_body: []const u8,
     limits: request_image_budget.Limits,
+    evicted_for_bytes: *bool,
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) ![]const u8 {
@@ -9978,10 +9980,14 @@ fn fitRequestImages(
     while (true) {
         const projection = try request_image_budget.withholdOldestImages(arena, request.messages, body.len, limits, tool_text_limit);
         if (projection.withheld == 0) return body;
+        evicted_for_bytes.* = evicted_for_bytes.* or projection.for_bytes;
+        const reason: request_image_budget.EvictionReason = if (projection.for_bytes) .size else .count;
         var smaller = request.*;
         smaller.messages = projection.messages;
         const rebuilt = (try provider.buildRequest(arena, smaller)) orelse return body;
-        debug_trace.eventf("images", "request_images_withheld", trace_ctx, "withheld={d} request_bytes_before={d} request_bytes_after={d} limit_bytes={d}", .{
+        debug_trace.eventf("images", "request_images_withheld", trace_ctx, "reason={s} count={d} withheld={d} request_bytes_before={d} request_bytes_after={d} limit_bytes={d}", .{
+            reason.traceReason(),
+            projection.withheld,
             projection.withheld,
             body.len,
             rebuilt.len,
@@ -10005,6 +10011,7 @@ fn holdImagesToBlocks(
     body: []const u8,
     sizes: []const usize,
     limits: request_image_budget.Limits,
+    evicted_for_bytes: bool,
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) ![]const u8 {
@@ -10012,7 +10019,9 @@ fn holdImagesToBlocks(
     const cut = sizes.len -| kept;
     const rounded_cut = request_image_budget.blockCut(sizes, cut, limits);
     if (rounded_cut <= cut) return body;
-    const projection = try request_image_budget.withhold(arena, request.messages, rounded_cut - cut, tool_text_limit);
+    const extra = rounded_cut - cut;
+    const reason: request_image_budget.EvictionReason = if (evicted_for_bytes) .size else .count;
+    const projection = try request_image_budget.withhold(arena, request.messages, extra, reason, tool_text_limit);
     var rounded = request.*;
     rounded.messages = projection.messages;
     const rebuilt = (try provider.buildRequest(arena, rounded)) orelse return body;
@@ -10025,7 +10034,10 @@ fn holdImagesToBlocks(
         });
         return body;
     }
-    debug_trace.eventf("images", "request_images_withheld_to_block", trace_ctx, "cut={d} block_cut={d} request_bytes_before={d} request_bytes_after={d}", .{
+    debug_trace.eventf("images", "request_images_withheld_to_block", trace_ctx, "reason={s} count={d} withheld={d} cut={d} block_cut={d} request_bytes_before={d} request_bytes_after={d}", .{
+        reason.traceReason(),
+        extra,
+        extra,
         cut,
         rounded_cut,
         body.len,
@@ -10087,9 +10099,10 @@ test "a session past its size limit leaves images out a block at a time" {
         };
         const sizes = try request_image_budget.imageSizes(arena, request.messages);
         const first = (try provider.buildRequest(arena, request)).?;
-        const fitted = try fitRequestImages(arena, provider, &request, first, limits, 4096, .{});
+        var evicted_for_bytes = false;
+        const fitted = try fitRequestImages(arena, provider, &request, first, limits, &evicted_for_bytes, 4096, .{});
         const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
-        const body = try holdImagesToBlocks(arena, provider, &request, fitted, sizes, limits, 4096, .{});
+        const body = try holdImagesToBlocks(arena, provider, &request, fitted, sizes, limits, evicted_for_bytes, 4096, .{});
         const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
 
         try std.testing.expect(body.len <= limits.max_request_bytes);
@@ -10106,6 +10119,83 @@ test "a session past its size limit leaves images out a block at a time" {
     // limit, seven of these images, so the cut changes every seventh.
     try std.testing.expect(minimal_changes >= 10);
     try std.testing.expect(cut_changes * 4 <= minimal_changes);
+}
+
+test "Gemini 200 images hitting size limit keeps more than 100 via buildFittedRequest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Builder = struct {
+        fn build(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+            var len: usize = 100;
+            for (request.messages) |message| {
+                const text: []const u8 = message.content orelse "";
+                len += text.len;
+                if (message.tool_result_memory) |memory| {
+                    for (memory.tool_images) |image| len += image.data.len;
+                }
+            }
+            const body = try alloc.alloc(u8, len);
+            @memset(body, 'x');
+            return body;
+        }
+        fn stream(_: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            return error.TestUnexpectedStream;
+        }
+        fn geminiLimits(_: []const u8) image_data.ImageLimits {
+            return .{ .max_images = 3000, .cliff = null };
+        }
+    };
+    const provider = agent_stream_provider.Provider{
+        .stream_fn = Builder.stream,
+        .build_request_fn = Builder.build,
+        .image_limits_fn = Builder.geminiLimits,
+    };
+    const provider_limits = provider.imageLimits("google/gemini-2.5-pro");
+    try std.testing.expectEqual(@as(usize, 3000), provider_limits.max_images);
+    // 200 * 4000 = 800_000 bytes of images against 700_000 byte cap: size-limit
+    // trim + byte-quarter block cut must keep > 100 images (never fall back to 100).
+    const limits = request_image_budget.Limits{
+        .max_request_bytes = 700_000,
+        .max_images = provider_limits.max_images,
+    };
+    var messages: [200]types.ChatMessage = undefined;
+    const payload = try arena.alloc(u8, 4000);
+    @memset(payload, 'A');
+    for (&messages, 0..) |*message, index| {
+        const images = try arena.alloc(types.ToolImage, 1);
+        images[0] = .{ .data = payload, .mime_type = @constCast("image/png") };
+        message.* = .{
+            .role = .tool,
+            .content = try arena.print("<path>g-{d}.png</path>", .{index}),
+            .tool_result_memory = .{ .tool_images = images },
+        };
+    }
+    var request: agent_stream_provider.RequestData = .{
+        .model = "google/gemini-2.5-pro",
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const sizes = try request_image_budget.imageSizes(arena, request.messages);
+    const body = (try buildFittedRequest(arena, provider, &request, sizes, limits, false, 4096, .{})).?;
+    try std.testing.expect(body.len <= limits.max_request_bytes);
+    const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
+    try std.testing.expect(kept > 100 and kept < 200);
+    try std.testing.expect(std.mem.find(u8, request.messages[0].content.?, "the provider's size limit") != null);
+    try std.testing.expect(std.mem.find(u8, request.messages[0].content.?, "the provider's image limit") == null);
+    // Count-only block rounding retains "image limit" wording.
+    var count_req: agent_stream_provider.RequestData = .{
+        .model = "anthropic/claude-haiku-4.5",
+        .messages = messages[0..100],
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const count_sizes: [101]usize = @splat(16);
+    const count_limits = request_image_budget.Limits{ .max_request_bytes = 10_000_000, .max_images = 100 };
+    _ = try holdImagesToBlocks(arena, provider, &count_req, "ok", &count_sizes, count_limits, false, 4096, .{});
+    try std.testing.expectEqual(@as(usize, 76), (try request_image_budget.imageSizes(arena, count_req.messages)).len);
+    try std.testing.expect(std.mem.find(u8, count_req.messages[0].content.?, "the provider's image limit") != null);
 }
 
 test "size rejections retry with fewer images only while images remain" {
@@ -15487,7 +15577,11 @@ fn processQueuedPromptLoop(
                 },
             );
             const request_unwrap = request_unwrap_eligible(vision_mode);
-            const request_messages = try projectAttemptMessages(
+            // What this conversation learned for this provider and model.
+            const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
+            const learned_request_bytes = agent.requestByteLimit(attempt_route);
+            const provider_limits = deps.agent_stream_provider.imageLimits(gateway_model);
+            const projected_attempt = try projectAttemptMessages(
                 attempt_arena,
                 arena,
                 &attachment_dimensions,
@@ -15499,8 +15593,13 @@ fn processQueuedPromptLoop(
                 current_user_message_index,
                 image_choice,
                 request_unwrap,
+                provider_limits,
+                &agent.image_refusals,
+                &step_images,
+                learned_request_bytes,
                 step_ctx,
             );
+            const request_messages = projected_attempt.messages;
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
             const base_provider_options = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, job.agent_settings.effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
             var provider_opts = base_provider_options;
@@ -15585,26 +15684,25 @@ fn processQueuedPromptLoop(
                 .max_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens),
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
-            // What this conversation learned for this provider and model.
-            const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
-            const largest_request_bytes = request_image_budget.largestRequestBytes(agent.requestByteLimit(attempt_route));
             var prepared_request_body: ?[]const u8 = null;
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
-            const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
-                agent.requestByteLimit(attempt_route),
-                deps.agent_stream_provider.max_request_bytes,
-            ) };
+            const image_limits: request_image_budget.Limits = .{
+                .max_request_bytes = request_image_budget.maxRequestBytes(
+                    learned_request_bytes,
+                    deps.agent_stream_provider.max_request_bytes,
+                ),
+                .max_images = provider_limits.max_images,
+            };
             // A build that sees the cancel ends the step at the attempt's
             // start, as a cancel seen before the build does.
-            if (fitAndBuildRequest(
+            if (buildFittedRequest(
                 attempt_arena,
                 deps.agent_stream_provider,
                 &request_data,
-                &agent.image_refusals,
-                &step_images,
-                largest_request_bytes,
+                projected_attempt.block_sizes,
                 image_limits,
+                projected_attempt.prebuild_for_bytes,
                 job.agent_settings.max_tool_result_bytes,
                 step_ctx,
             ) catch |err| {
@@ -15811,9 +15909,10 @@ fn processQueuedPromptLoop(
                         .takes_tools = takes_tools,
                         .configured_first_tool_choice_pending = configured_first_tool_choice_pending,
                         .template_request = request_data,
+                        .provider_limits = provider_limits,
                         .image_refusals = &agent.image_refusals,
                         .step_images = &step_images,
-                        .largest_request_bytes = largest_request_bytes,
+                        .learned_request_bytes = learned_request_bytes,
                         .image_limits = image_limits,
                         .step_ctx = step_ctx,
                     };
@@ -15824,7 +15923,7 @@ fn processQueuedPromptLoop(
                         .instructions = pre_compact.instructions,
                         .compactor = .{
                             .history = compaction_history,
-                            .append_messages = session_runtime.appendHistoryChatMessages,
+                            .append_messages = runtime_execution_memory.appendCompactionHistoryMessages,
                             .active = active_prefix,
                             .size = size,
                             .measure_rebuilt = rebuilt_measurer.interface(),
@@ -17681,7 +17780,13 @@ fn processQueuedPromptLoop(
             }
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(step_images.refused);
-                agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(attempt_arena, request_data.messages));
+                const record_err: ?Allocator.Error = if (request_image_budget.imageKeys(attempt_arena, request_data.messages)) |keys|
+                    if (agent.image_refusals.noteAccepted(lifecycle.outcome_allocator, attempt_route, keys)) null else |err| err
+                else |err|
+                    err;
+                if (record_err) |err| {
+                    debug_trace.eventf("images", "accepted_images_not_recorded", step_ctx, "err={s}", .{@errorName(err)});
+                }
                 if (request_cost_for_attempt) |taken| {
                     const refused_here: ?usize = if (unknown_window_refusal) |refusal|
                         (if (std.mem.eql(u8, refusal.route, attempt_route)) refusal.estimated_tokens else null)
