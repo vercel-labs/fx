@@ -6741,6 +6741,55 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     TIMEOUT,
   );
 
+  async function warmTurnAndSettleNativeClearProbe(
+    pty: PtySession,
+    tracePath: string,
+    warmReply: string,
+  ) {
+    // Run a short warm-up turn so Turn-1 cold-start work (skill refresh, worker/session
+    // init, first gateway connection) never consumes the 400 ms native-clear probe window
+    // on the real approval turn under CI load (`RULES.md` R7.3).
+    const mark = readTrace(tracePath).length;
+    pty.write("warm\r");
+    const afterProbe = await waitForTraceAfter(
+      tracePath,
+      mark,
+      "native_clear_probe requested target=primary",
+    );
+    const probeMatch = [
+      ...afterProbe
+        .slice(mark)
+        .matchAll(/native_clear_probe requested target=primary trigger=\S+ expected_row=(\d+)/g),
+    ].at(-1);
+    if (probeMatch) {
+      const row = probeMatch[1]!;
+      const replyMark = afterProbe.length;
+      pty.write(`\x1b[${row};1R\x1b[${row};2R`);
+      await waitForTraceAfter(tracePath, replyMark, "native_clear_probe ");
+    }
+    expect(
+      await pty.waitForOutput((out) => stripAnsi(out).includes(warmReply), TIMEOUT),
+    ).toBe(true);
+    // Settle any autonomous streaming/paint probe emitted during the warm-up reply so
+    // the approval turn starts cleanly with no pending probe or late-response window.
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const trace = readTrace(tracePath);
+      const requests = [
+        ...trace.matchAll(/native_clear_probe requested target=primary trigger=\S+ expected_row=(\d+)/g),
+      ];
+      const settledCount = (
+        trace.match(
+          /native_clear_probe (?:match|mismatch) target=primary|native_clear_probe_timeout/g,
+        ) ?? []
+      ).length;
+      if (requests.length <= settledCount) break;
+      const row = requests[requests.length - 1]![1]!;
+      const replyMark = trace.length;
+      pty.write(`\x1b[${row};1R\x1b[${row};2R`);
+      await waitForTraceAfter(tracePath, replyMark, "native_clear_probe ");
+    }
+  }
+
   test(
     "timed-out native-clear CSI prefix invalidated by Ctrl+C or non-reply byte on file and shell approvals never approves on Enter",
     async () => {
@@ -6774,6 +6823,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           const root = createIsolatedRoot("ask");
           const tracePath = join(root.root, `timed-out-cpr-${surface.kind}-${mode}.log`);
           const gateway = startFakeGateway([
+            outerText("warm cpr ok"),
             surface.call(),
             outerText(`timed-out cpr ${surface.kind} ${mode} denied`),
           ]);
@@ -6799,21 +6849,24 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
           });
           try {
             await settleDirectPtyLaunchForCprFence(pty, tracePath);
+            await warmTurnAndSettleNativeClearProbe(pty, tracePath, "warm cpr ok");
 
-            // Open approval with an active native-clear cursor probe.
+            // Open approval with an active native-clear cursor probe on a warm session.
+            const turnMark = readTrace(tracePath).length;
             pty.write("Run the approval fixture.\r");
             expect(
               await pty.waitForOutput((out) => stripAnsi(out).includes(surface.promptText), TIMEOUT),
             ).toBe(true);
-            await waitForInputTrace(tracePath, "decision_fence_started");
-            await waitForInputTrace(tracePath, "cpr_fence_started");
+            await waitForTraceAfter(tracePath, turnMark, "decision_fence_started");
+            await waitForTraceAfter(tracePath, turnMark, "cpr_fence_started");
 
             // Clear the decision fence while the native-clear CPR probe is still waiting,
             // then stall a non-paste CSI prefix (`ESC[3`) across the 400 ms probe timeout.
             pty.write("\x1b[?5522;2$y\x1b[?62;22c");
-            await waitForInputTrace(tracePath, "decision_fence_cleared");
+            const afterFence = await waitForTraceAfter(tracePath, turnMark, "decision_fence_cleared");
+            expect(afterFence.slice(turnMark)).not.toContain("native_clear_probe_timeout");
             pty.write("\x1b[3");
-            await waitForInputTrace(tracePath, "native_clear_probe_timeout");
+            await waitForTraceAfter(tracePath, turnMark, "native_clear_probe_timeout");
 
             if (mode === "ctrl_c") {
               // Fresh Ctrl+C must deny immediately (matching main) rather than being
@@ -6864,7 +6917,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     async () => {
       const root = createIsolatedRoot("ask");
       const tracePath = join(root.root, "late-cpr-esc-trace.log");
-      const gateway = startFakeGateway([outerCommandCall()]);
+      const gateway = startFakeGateway([outerText("warm esc ok"), outerCommandCall()]);
       gateways.push(gateway);
       const ptyDir = join(root.root, "pty");
       mkdirSync(ptyDir, { recursive: true });
@@ -6886,24 +6939,27 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
         }),
       });
       try {
-        // 1. Settle launch probes, first committed frame, and launch DA1.
+        // 1. Settle launch probes, first committed frame, and launch DA1, then warm Turn 1.
         await settleDirectPtyLaunchForCprFence(pty, tracePath);
+        await warmTurnAndSettleNativeClearProbe(pty, tracePath, "warm esc ok");
 
         // 2. Submit a prompt (starting a native-clear CPR probe whose reply will
         //    arrive 600 ms late) and wait for the approval card; answer DA1 immediately.
+        const turnMark = readTrace(tracePath).length;
         pty.write("Run the generic approval fixture.\r");
         expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
-        await waitForInputTrace(tracePath, "cpr_fence_started");
+        await waitForTraceAfter(tracePath, turnMark, "cpr_fence_started");
         pty.write("\x1b[?62;22c");
-        await waitForInputTrace(tracePath, "cpr_fence_cleared");
+        const afterFence = await waitForTraceAfter(tracePath, turnMark, "cpr_fence_cleared");
+        expect(afterFence.slice(turnMark)).not.toContain("native_clear_probe_timeout");
 
         // 3. Press Esc once while the CPR reply is still in flight (~600 ms late).
         //    After the 400 ms probe timeout, the single Esc must cancel the approval
         //    cleanly with no misleading "terminal data" / dropped-input hint.
         const escSentAt = Date.now();
         pty.write("\x1b");
-        await waitForInputTrace(tracePath, "native_clear_probe_timeout");
-        await waitForInputTrace(tracePath, "cancel approval operation");
+        await waitForTraceAfter(tracePath, turnMark, "native_clear_probe_timeout");
+        await waitForTraceAfter(tracePath, turnMark, "cancel approval operation");
         expect(await pty.waitForOutput((out) => out.includes("Cancelled"), TIMEOUT)).toBe(true);
         expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
         expect(pty.output()).not.toContain("Ignoring terminal data");
