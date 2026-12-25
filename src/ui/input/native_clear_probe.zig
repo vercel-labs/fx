@@ -57,6 +57,8 @@ pub const Runtime = struct {
     focus_in_stage: u8 = 0,
     is_disabled: bool = false,
     late_response_pending: bool = false,
+    job_control_suspended: bool = false,
+    suspend_drain_timed_out: bool = false,
 
     pub fn deinit(_: *Runtime, _: Allocator) void {}
 
@@ -82,6 +84,7 @@ pub const Runtime = struct {
     /// pre-frame probe.
     pub fn canQueue(self: Runtime) bool {
         return !self.is_disabled and
+            !self.job_control_suspended and
             !self.late_response_pending and
             self.pending == null and
             !self.probed_before_frame;
@@ -203,6 +206,8 @@ pub const Runtime = struct {
     /// discard guard so any unread pre-suspend CPR bytes never leak into input.
     pub fn suspendForJobControl(self: *Runtime) bool {
         const had_pending = self.pending != null;
+        self.job_control_suspended = true;
+        self.suspend_drain_timed_out = false;
         self.pending = null;
         self.probed_before_frame = false;
         self.event_probe_owed = false;
@@ -211,13 +216,28 @@ pub const Runtime = struct {
         return had_pending;
     }
 
+    /// Records that draining an in-flight probe during job-control suspend
+    /// timed out without a reply, so post-`fg` resume keeps exponential backoff
+    /// active instead of re-blocking every subsequent `Ctrl+Z` (`RULES.md` R2.1).
+    pub fn noteSuspendDrainTimeout(self: *Runtime, now_ms: i64) void {
+        self.noteTimeout(now_ms);
+        if (self.consecutive_timeouts < 2) self.consecutive_timeouts = 2;
+        self.suspend_drain_timed_out = true;
+    }
+
     /// Re-arms probing after job-control resume (`SIGCONT` / `fg`) by clearing
     /// any prior timeout backoff and marking a post-resume check owed once any
-    /// late-response discard window settles.
+    /// late-response discard window settles. When the pre-suspend drain itself
+    /// timed out on a silent terminal, preserve backoff across `fg`.
     pub fn resumeAfterJobControl(self: *Runtime) void {
+        self.job_control_suspended = false;
         self.pending = null;
         self.probed_before_frame = false;
         self.focus_in_stage = 0;
+        if (self.suspend_drain_timed_out) {
+            self.suspend_drain_timed_out = false;
+            return;
+        }
         self.backoff_until_ms = null;
         self.consecutive_timeouts = 0;
         self.noteEventOwed();
