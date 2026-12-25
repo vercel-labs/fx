@@ -2550,6 +2550,98 @@ OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29:
             )["prolog_helpers"],
         )
 
+        # Mach-O mid-function non-local label preceded by conditional `b.<cond>`
+        # or unconditional terminators (`b`, `br`, `brk`, `udf`) inside the same
+        # function before `; -- End function` must fail closed.
+        for label, before_label in (
+            ("b.eq", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n"),
+            ("b.ne", "\tcmp\tx0, #0\n\tb.ne\t_mid_inline_label_{i}\n"),
+            ("b", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tadd\tsp, sp, #32\n\tb\t_epilog\n"),
+            ("br", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tbr\tx8\n"),
+            ("brk", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tbrk\t#1\n"),
+            ("udf", "\tcmp\tx0, #0\n\tb.eq\t_mid_inline_label_{i}\n\tudf\t#0\n"),
+        ):
+            with self.subTest(macos_mid_label=label):
+                case_funcs = []
+                for i in range(6):
+                    case_funcs.append(
+                        f"_c{i}:\n"
+                        "\tstp\tx29, x30, [sp, #-16]!\n"
+                        "\tbl\t_OUTLINED_FUNCTION_PROLOG_safe\n"
+                        "\tsub\tsp, sp, #32\n"
+                        + before_label.format(i=i)
+                        + f"_mid_inline_label_{i}:\n"
+                        "\tstr\tx30, [sp, #8]\n"
+                        "\tadd\tsp, sp, #32\n"
+                        "\tb\t_epilog\n"
+                        "\t; -- End function\n"
+                    )
+                case_asm = (
+                    "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+                    + "".join(case_funcs)
+                    + "_OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+                    + "\t; -- End function\n"
+                    + ".subsections_via_symbols\n"
+                )
+                in_case = self.root / f"mid_mac_{label.replace('.', '_')}.s"
+                out_case = self.root / f"mid_mac_{label.replace('.', '_')}.out.s"
+                in_case.write_text(case_asm, encoding="utf-8")
+                summary = outliner_suffix.rewrite_assembly(
+                    in_case, out_case, is_macos=True, ir_path=mac_ir
+                )
+                self.assertEqual(0, summary["prolog_helpers"], label)
+                self.assertEqual(0, summary["prolog_rewritten_sites"], label)
+
+        # Conditional `b.eq` directly before a known IR function symbol without
+        # `; -- End function` falls through into the next symbol and must fail closed.
+        fallthrough_funcs = []
+        for i in range(6):
+            fallthrough_funcs.append(
+                f"_c{i}:\n"
+                "\tstp\tx29, x30, [sp, #-16]!\n"
+                "\tbl\t_OUTLINED_FUNCTION_PROLOG_safe\n"
+                "\tsub\tsp, sp, #32\n"
+                "\tcmp\tx0, #0\n"
+                "\tb.eq\t_epilog\n"
+            )
+        fallthrough_asm = (
+            "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+            + "".join(fallthrough_funcs)
+            + "_OUTLINED_FUNCTION_PROLOG_safe:\n\tstp\tx20, x19, [sp, #16]\n\tret\n"
+            + ".subsections_via_symbols\n"
+        )
+        in_ft = self.root / "mid_mac_beq_fallthrough.s"
+        out_ft = self.root / "mid_mac_beq_fallthrough.out.s"
+        in_ft.write_text(fallthrough_asm, encoding="utf-8")
+        with self.subTest(macos_beq_fallthrough=True):
+            self.assertEqual(
+                0,
+                outliner_suffix.rewrite_assembly(
+                    in_ft, out_ft, is_macos=True, ir_path=mac_ir
+                )["prolog_helpers"],
+            )
+
+        # PAC HINT encodings for pacia1716/pacib1716/autia1716/autib1716 read/write x16/x17.
+        for label, insn in (
+            ("hint_8", "\thint\t#8\n"),
+            ("hint_10", "\thint\t#10\n"),
+            ("hint_12", "\thint\t#12\n"),
+            ("hint_14", "\thint\t#14\n"),
+            ("hint_0x8", "\thint\t#0x8\n"),
+            ("hint_0xa", "\thint\t#0xa\n"),
+            ("hint_0xc", "\thint\t#0xc\n"),
+            ("hint_0xe", "\thint\t#0xe\n"),
+            ("hint_0xA", "\thint\t#0xA\n"),
+        ):
+            with self.subTest(pac_hint_body=label):
+                self.assertEqual(0, self._run_prolog_case(insn)["prolog_helpers"], label)
+            with self.subTest(pac_hint_helper=label):
+                self.assertEqual(
+                    0,
+                    self._run_prolog_case("\tnop\n", prolog_body=f"{insn}\tret\n")["prolog_helpers"],
+                    label,
+                )
+
     def test_emit_candidate_object_passes_ir_path_on_aarch64_linux_for_guarded_symbols(self) -> None:
         from scripts.pgso import linux
 

@@ -113,12 +113,12 @@ _BARE_RET_RE = re.compile(r"^ret$", re.IGNORECASE)
 _PAC_RE = re.compile(
     r"\b(?:autia\w*|autib\w*|autda\w*|autdb\w*|pacia\w*|pacib\w*|pacga|"
     r"retaa|retab|braa\w*|brab\w*|blraa\w*|blrab\w*|xpaci|xpacd|xpaclri|"
-    r"hint\s+#(?:7|2[4-9]|3[01])|hint\s+#0x(?:7|1[89a-f]))\b",
+    r"hint\s+#(?:7|8|10|12|14|2[4-9]|3[01])|hint\s+#0x0*(?:7|8|a|c|e|1[89a-f]))\b",
     re.IGNORECASE,
 )
 _TRAP_OR_SYSCALL_RE = re.compile(r"^(?:svc|hvc|smc)\b", re.IGNORECASE)
 _UNCONDITIONAL_TERM_RE = re.compile(
-    r"^(?:b|br|braa\w*|brab\w*|ret\w*|eret\w*|brk|udf)\b",
+    r"^(?:b|br|braa\w*|brab\w*|ret\w*|eret\w*|brk|udf)(?=\s|$)",
     re.IGNORECASE,
 )
 _BRANCH_OR_CALL_OP_RE = re.compile(
@@ -258,18 +258,19 @@ def _parse_ir_define(line: str) -> tuple[list[str], str, list[str]]:
 
 def _parse_ir_functions(
     ir_path: pathlib.Path, *, is_macos: bool, stop_if_non_aarch64: bool = False,
-) -> tuple[str | None, set[str], set[str]]:
-    """Return `(triple, cold_symbols, guarded_symbols)` from textual LLVM IR.
+) -> tuple[str | None, set[str], set[str], set[str]]:
+    """Return `(triple, cold_symbols, guarded_symbols, defined_symbols)` from textual LLVM IR.
 
     `cold_symbols` contains exact `cold` defined functions. `guarded_symbols`
     contains defined functions marked `hot`, `naked`, or `nooutline`.
+    `defined_symbols` contains every non-`available_externally` defined IR function.
     """
     raw = _read_raw_bytes(ir_path, "profile-use IR")
     text = raw.decode("latin-1")
     triple_match = _IR_TRIPLE_RE.search(text[:8192])
     triple = triple_match.group(1) if triple_match is not None else None
     if stop_if_non_aarch64 and triple is not None and not triple.startswith(_AARCH64_TRIPLE_PREFIXES):
-        return triple, set(), set()
+        return triple, set(), set(), set()
     cold_groups: set[str] = set()
     guarded_groups: set[str] = set()
     for match in _IR_ATTR_GROUP_RE.finditer(text):
@@ -280,6 +281,7 @@ def _parse_ir_functions(
             guarded_groups.add(match.group(1))
     cold_symbols: set[str] = set()
     guarded_symbols: set[str] = set()
+    defined_symbols: set[str] = set()
     for line_number, raw_line in enumerate(raw.splitlines(), start=1):
         if not raw_line.startswith(b"define "):
             continue
@@ -290,11 +292,12 @@ def _parse_ir_functions(
         if "available_externally" in linkage:
             continue
         sym = (("l_" if "private" in linkage else "_") + name) if is_macos else name
+        defined_symbols.add(sym)
         if "cold" in attributes or any(t.startswith("#") and t[1:] in cold_groups for t in attributes):
             cold_symbols.add(sym)
         if any(t in _GUARDED_IR_ATTRS or (t.startswith("#") and t[1:] in guarded_groups) for t in attributes):
             guarded_symbols.add(sym)
-    return triple, cold_symbols, guarded_symbols
+    return triple, cold_symbols, guarded_symbols, defined_symbols
 
 
 def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
@@ -990,6 +993,7 @@ def _scan_cold_patterns(
     is_macos: bool,
     cold_symbols: set[str],
     guarded_symbols: set[str],
+    defined_symbols: set[str],
     order_symbols: set[str],
     safe_prologs: set[str],
     loh_labels: set[str],
@@ -1041,11 +1045,20 @@ def _scan_cold_patterns(
             prev_had_no_insn = cur_fn is not None and not cur_fn.saw_insn
             if not prev_had_no_insn:
                 pending_noncold_label = False
+            known_macos_boundary = (
+                is_macos
+                and cur_fn is not None
+                and cur_fn.last_was_terminator
+                and (
+                    symbol in defined_symbols
+                    or symbol.startswith(("_OUTLINED_FUNCTION_", "OUTLINED_FUNCTION_"))
+                )
+            )
             if (
                 cur_fn is not None
                 and cur_fn.saw_insn
                 and cur_fn.prolog_candidate is not None
-                and (not is_macos or not cur_fn.last_was_terminator)
+                and not known_macos_boundary
             ):
                 cur_fn.has_unsafe_after_entry = True
             flush_fn()
@@ -1399,8 +1412,9 @@ def rewrite_assembly(
     ir_triple: str | None = None
     cold_symbols: set[str] = set()
     guarded_symbols: set[str] = set()
+    defined_symbols: set[str] = set()
     if ir_path is not None:
-        ir_triple, cold_symbols, guarded_symbols = _parse_ir_functions(
+        ir_triple, cold_symbols, guarded_symbols, defined_symbols = _parse_ir_functions(
             ir_path, is_macos=is_macos, stop_if_non_aarch64=True,
         )
         if ir_triple is not None and not ir_triple.startswith(_AARCH64_TRIPLE_PREFIXES):
@@ -1442,6 +1456,7 @@ def rewrite_assembly(
         is_macos=is_macos,
         cold_symbols=cold_symbols,
         guarded_symbols=guarded_symbols,
+        defined_symbols=defined_symbols,
         order_symbols=order_set,
         safe_prologs=safe_prologs,
         loh_labels=references.loh_labels,
