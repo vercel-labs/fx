@@ -236,7 +236,8 @@
     },
     "tla-gateway-charge": {
       "covers": [
-        "src/gateway/gateway_charge.zig"
+        "src/gateway/gateway_charge.zig",
+        "src/gateway/client.zig"
       ],
       "own": [
         "tests/tla/gateway_charge/",

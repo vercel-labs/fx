@@ -176,6 +176,7 @@
         "tests/e2e/mcp-auth.test.ts",
         "tests/e2e/mcp-shared.test.ts",
         "tests/e2e/oauth-keychain-migration.test.ts",
+        "tests/e2e/process-alive.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
         "tests/e2e/session-usage-sync.test.ts",
@@ -1332,6 +1333,19 @@
         "zig-test": "gateway_json_decode"
       },
       "why": "Fuzz target gateway_json_decode covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_replay_metadata": {
+      "covers": [
+        "src/gateway/vercel_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_replay_metadata/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_replay_metadata"
+      },
+      "why": "Fuzz target gateway_replay_metadata covering src/gateway/vercel_protocol.zig."
     },
     "fuzz:gateway_team_display": {
       "covers": [

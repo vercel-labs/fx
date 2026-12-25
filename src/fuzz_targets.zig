@@ -37,6 +37,7 @@ test {
     _ = @import("core/agent/runtime/imitated_turn.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
+    _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/response_language.zig");
@@ -54,6 +55,7 @@ test {
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
+    _ = @import("core/session/session_commands.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/upgrade/update_target.zig");

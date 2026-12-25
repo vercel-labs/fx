@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const observation = @import("observation.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -48,6 +49,7 @@ pub const StepBatchState = struct {
 const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
+    escalate: bool = true,
     record_completion: bool = false,
     status: ?types.PersistedToolStatus = null,
     /// The tool ran, so the user's post-tool hooks see this result.
@@ -127,13 +129,16 @@ pub fn appendToolResultContent(
     // final output, so a hook's replacement keeps the escalation text.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
-            const failure_count = try escalation.observe(arena, tool_call, accounting.increment_error);
-            if (failure_count >= 2) {
-                content = try runtime_tool_admission.appendIdenticalFailureEscalation(
-                    arena,
-                    content,
-                    failure_count,
-                );
+            const record_failure = accounting.increment_error and accounting.escalate;
+            if (record_failure or result_status == .success) {
+                const failure_count = try escalation.observe(arena, tool_call, record_failure, if (record_failure) content else "");
+                if (failure_count >= 2) {
+                    content = try runtime_tool_admission.appendIdenticalFailureEscalation(
+                        arena,
+                        content,
+                        failure_count,
+                    );
+                }
             }
         }
     }
@@ -257,6 +262,15 @@ pub fn prepareParallelPrecomputed(
     return prepared;
 }
 
+// libfx artifacts start no subagent host, so live-authority rejections never occur there.
+const live_tool_authority_built = !build_options.libfx;
+
+pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
+    if (comptime !live_tool_authority_built) return false;
+    return execution.failure_kind == .denied and
+        std.mem.eql(u8, execution.model_output, types.deferred_tool_result_output);
+}
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
@@ -273,6 +287,7 @@ pub fn assembleParallelToolResults(
     parallel_attempts: []const runtime_parallel_execution.ParallelToolAttempt,
     parallel_status_started: []const bool,
     parallel_status_terminalized: []const bool,
+    precomputed_skip_escalation: []const bool,
     turn_id: u64,
     advertised_dynamic_tool_names: []const []const u8,
     step_ctx: TraceContext,
@@ -394,7 +409,19 @@ pub fn assembleParallelToolResults(
         for (execution.context_notices) |notice| {
             try hooks.pushContextNotice(notice);
         }
+        if (execution.system_notice) |notice| {
+            try appendToolNotice(arena, batch, notice);
+        }
+        if (execution.interactive_notice) |notice| {
+            if (hooks.push_interactive_notice) |push_notice| {
+                try push_notice(hooks.ctx, notice);
+            } else {
+                try hooks.push_system_notice(hooks.ctx, notice.body);
+            }
+        }
         debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
+        // Subsumes `isLiveAuthorityNotExecuted` (also `.failure_kind == .denied`).
+        const is_denied = precomputed != null and execution.failure_kind == .denied;
         try appendToolResultContent(
             arena,
             within_turn_suffix,
@@ -403,7 +430,11 @@ pub fn assembleParallelToolResults(
             original_call,
             safe_tool_output,
             prepared.memory,
-            .{
+            if (is_denied) .{
+                .increment_total = false,
+                .increment_error = false,
+                .status = .failure,
+            } else .{
                 .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
                 .record_completion = execution.status == .success,
                 .post_hook = precomputed == null,
@@ -411,6 +442,7 @@ pub fn assembleParallelToolResults(
                     execution.status,
                     safe_tool_output,
                 ),
+                .escalate = precomputed == null or !precomputed_skip_escalation[original_index],
             },
         );
     }
@@ -967,4 +999,42 @@ test "prepareParallelResult copies tool images once and keeps store scratch off 
     try std.testing.expect(unsaved.memory.tool_image_handle == null);
     try std.testing.expectEqual(@as(usize, 1), unsaved.memory.tool_images.len);
     try std.testing.expect(unsaved.memory.tool_images[0].data.ptr != encoded.ptr);
+}
+
+test "identical failure escalation: denials, deferrals, and escalate=false preserve streak while success and changed error reset it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed: std.ArrayList([]u8) = .empty;
+    var escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    defer escalation.deinit(alloc);
+    var batch: StepBatchState = .{ .identical_failure_escalation = &escalation };
+    const call: ToolCall = .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{ .increment_error = true });
+    try std.testing.expectEqualStrings("err-a", suffix.items[0].content.?);
+    // Denials and deferrals carry increment_error=false with status=.failure and do not reset or escalate.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "denied", null, .{ .increment_total = false, .status = .failure });
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "deferred", null, .{ .increment_total = false, .status = .failure });
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "invalid args", null, .{ .increment_error = true, .escalate = false });
+    try std.testing.expectEqualStrings("denied", suffix.items[1].content.?);
+    try std.testing.expectEqualStrings("deferred", suffix.items[2].content.?);
+    try std.testing.expectEqualStrings("invalid args", suffix.items[3].content.?);
+    // Next matching failure still escalates to 2.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{ .increment_error = true });
+    try std.testing.expect(std.mem.find(u8, suffix.items[4].content.?, "already failed 2 times this turn") != null);
+    // A different error output resets the count to 1.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-b", null, .{ .increment_error = true });
+    try std.testing.expectEqualStrings("err-b", suffix.items[5].content.?);
+    // Success clears the tracked entry.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "ok", null, .{});
+    try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-b", null, .{ .increment_error = true });
+    try std.testing.expectEqualStrings("err-b", suffix.items[7].content.?);
+    // Shell JSON timing jitter preserves the streak.
+    const sh: ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, sh, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":4,\"output_delta\":\"fail\\n\"}", null, .{ .increment_error = true });
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, sh, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":91,\"output_delta\":\"fail\\n\"}", null, .{ .increment_error = true });
+    try std.testing.expect(std.mem.find(u8, suffix.items[9].content.?, "already failed 2 times this turn") != null);
 }

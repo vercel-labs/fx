@@ -3645,11 +3645,11 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// A `$skill` prompt typed while a reply streams after a provider-run search cannot join the turn, so it runs next. The
-// finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the search's tools
-// phase asked the turn to stop for the prompt, and that cancel must not stop the hook.
+// A `$skill` prompt typed while a reply streams after provider code execution cannot join the turn, so it runs next.
+// The finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the tool's
+// tools phase asked the turn to stop for the prompt, and that cancel must not stop the hook.
 test.skipIf(!tmuxAvailable())(
-  "a `$skill` prompt typed while a reply streams after a provider-run search runs next, and the reply's Stop hook still runs",
+  "a `$skill` prompt typed while a reply streams after provider code execution runs next, and the reply's Stop hook still runs",
   async () => {
     const fixture = makeFixture();
     const skillDir = join(fixture.home, ".fx", "skills", STEER_SKILL);
@@ -3672,12 +3672,12 @@ test.skipIf(!tmuxAvailable())(
       if (turnBodies.length > 1) return fakeGatewayFinalText("SKILL_AFTER_SEARCH_DONE");
       return new Response(new ReadableStream({
         async start(controller) {
-          const id = "provider_search", input = { query: "SKILL_SEARCH_QUERY" };
-          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+          const id = "provider_code", input = { code: "print(1)" };
+          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "code_execution", providerExecuted: true }));
           controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
           controller.enqueue(frame({ type: "tool-input-end", id }));
-          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
-          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } }));
+          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "code_execution", input, providerExecuted: true }));
+          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "code_execution", result: { stdout: "1" } }));
           controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH " }));
           await released;
           controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "SEARCH_REPLY_DONE" }));
