@@ -32080,6 +32080,66 @@ test(
   TIMEOUT,
 );
 
+for (const clear of [true, false]) {
+  test(
+    `ACP Google leaves an image out of later turns only after a refusal that names it (${clear ? "named" : "unclear"})`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-google-image-");
+      const sent: boolean[] = [];
+      const google = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (request.method === "GET") return new Response("list down", { status: 500 });
+          const body = await request.text();
+          if (body.includes("Generate a short title")) return geminiText("gemini-3.5-flash-lite", "int_title", "Image chat");
+          const image = body.includes('"type":"image"');
+          sent.push(image);
+          if (!image) return geminiText("gemini-4-hydrogen", `int_${sent.length}`, `IMAGE_TURN_${sent.length}`);
+          const message = clear ? "Image input modality is not enabled for this model." : "Request contains an invalid argument.";
+          return Response.json({ error: { code: "invalid_request", message } }, { status: 400 });
+        },
+      });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          args: ["acp", "--provider", "google", "--model", "gemini-4-hydrogen"],
+          env: {
+            HOME: root.home,
+            GEMINI_API_KEY: "AIza-acp-image-test",
+            FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${google.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_E2E_DISABLE_DOTENV: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+          },
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        const data = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")).toString("base64");
+        const first = await client.request("session/prompt", {
+          sessionId: created.result.sessionId,
+          prompt: [{ type: "text", text: "What is this?" }, { type: "image", data, mimeType: "image/png" }],
+        }, 3) as any;
+        expect(first.result.stopReason).toBe("end_turn");
+        expect(sent).toEqual([true, false]);
+        const second = await runPrompt(client, "And now?", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        // A named refusal keeps the image out; an unclear one tries it again.
+        expect(sent.slice(2)).toEqual(clear ? [false] : [true, false]);
+      } finally {
+        await client?.close();
+        google.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
 test(
   "ACP Google direct provider switch preserves saved alias and rejects models absent from live catalog",
   async () => {
