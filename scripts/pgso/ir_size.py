@@ -257,6 +257,7 @@ PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
 ATOMIC_ORDERING_ACQUIRE = 4
 INT_EQ = 32
+INT_ULT = 36
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 EXTRACT_ELEMENT, INSERT_ELEMENT, SHUFFLE_VECTOR = 50, 51, 52
 EXTRACT_VALUE, INSERT_VALUE = 53, 54
@@ -1911,6 +1912,15 @@ def _entry_reads(
     )
 
 
+def _earliest_in_block(llvm: Llvm, block, targets: set):
+    inst = llvm.FirstInstruction(block)
+    while inst:
+        if inst in targets:
+            return inst
+        inst = llvm.NextInstruction(inst)
+    raise _Skip("error name entry used other than by reading it")
+
+
 def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
     """For selects reading an error-name entry (and/or its +8 length field),
     verifies they all sit in one block under one (condition, polarity) and
@@ -1928,12 +1938,7 @@ def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
         if c != cond or pt != picks_true or llvm.InstParent(sel) != block:
             raise _Skip("error name entry used other than by reading it")
         select_set.add(sel)
-    inst = llvm.FirstInstruction(block)
-    while inst:
-        if inst in select_set:
-            return inst, cond, picks_true
-        inst = llvm.NextInstruction(inst)
-    raise _Skip("error name entry used other than by reading it")
+    return _earliest_in_block(llvm, block, select_set), cond, picks_true
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
@@ -2019,7 +2024,9 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
         )
         llvm.PositionAtEnd(builder, lookup_bb)
     index = llvm.GetParam(fn, 0)
-    start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(index), 1, b"")
+    in_bounds = llvm.BuildICmp(builder, INT_ULT, index, llvm.ConstInt(i64, len(names), 0), b"")
+    safe_index = llvm.BuildSelect(builder, in_bounds, index, llvm.ConstInt(i64, 0, 0), b"")
+    start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(safe_index), 1, b"")
     end_at = llvm.BuildGEP2(builder, width, start_at, (P * 1)(llvm.ConstInt(i64, 1, 0)), 1, b"")
     start = llvm.BuildCast(builder, ZEXT, llvm.BuildLoad2(builder, width, start_at, b""), i64, b"")
     end = llvm.BuildCast(builder, ZEXT, llvm.BuildLoad2(builder, width, end_at, b""), i64, b"")
@@ -2471,18 +2478,73 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         needs_slot = bool(gep_phis or gep_calls or gep_length_phis or gep_length_calls)
         slot_align = _slot_alignment(llvm, table, gep, reads) if needs_slot else 0
         spill_slot = new_slot(gep, slot_align) if needs_slot else None
-        llvm.PositionBefore(builder, gep)
-        call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
-        name = llvm.BuildExtractValue(builder, call, 0, b"")
-        length = llvm.BuildExtractValue(builder, call, 1, b"")
-        for load in name_loads:
-            llvm.ReplaceAllUses(load, name)
-            llvm.Erase(load)
-        for load in length_loads:
-            llvm.ReplaceAllUses(load, length)
-            llvm.Erase(load)
-        if spill_slot is not None:
+        if not gep_phis and not gep_length_phis:
+            blocks: dict[int, tuple[list, list, list, list]] = {}
+            for load in name_loads:
+                blocks.setdefault(llvm.InstParent(load), ([], [], [], []))[0].append(load)
+            for load in length_loads:
+                blocks.setdefault(llvm.InstParent(load), ([], [], [], []))[1].append(load)
+            for passing in gep_calls:
+                blocks.setdefault(llvm.InstParent(passing), ([], [], [], []))[2].append(passing)
+            for passing, lf in gep_length_calls:
+                blocks.setdefault(llvm.InstParent(passing), ([], [], [], []))[3].append((passing, lf))
+            for block, (b_names, b_lengths, b_calls, b_lcalls) in blocks.items():
+                targets = set(b_names) | set(b_lengths) | set(b_calls) | {p for p, _ in b_lcalls}
+                llvm.PositionBefore(builder, _earliest_in_block(llvm, block, targets))
+                call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
+                name = llvm.BuildExtractValue(builder, call, 0, b"") if (b_names or b_calls or b_lcalls) else None
+                length = llvm.BuildExtractValue(builder, call, 1, b"") if (b_lengths or b_calls or b_lcalls) else None
+                if b_calls or b_lcalls:
+                    length_at = store_pair(spill_slot, name, length, slot_align)
+                    for passing in b_calls:
+                        for k in range(llvm.NumOperands(passing) - 1):
+                            if llvm.GetOperand(passing, k) == gep:
+                                llvm.SetOperand(passing, k, spill_slot)
+                        _clear_tail_call(llvm, passing)
+                    for passing, lf in b_lcalls:
+                        for k in range(llvm.NumOperands(passing) - 1):
+                            if llvm.GetOperand(passing, k) == lf:
+                                llvm.SetOperand(passing, k, length_at)
+                        _clear_tail_call(llvm, passing)
+                for load in b_names:
+                    llvm.ReplaceAllUses(load, name)
+                    llvm.Erase(load)
+                for load in b_lengths:
+                    llvm.ReplaceAllUses(load, length)
+                    llvm.Erase(load)
+            if spill_slot is not None:
+                summary["spilled_reads"] += 1
+        else:
+            anchor = gep
+            if not name_loads and not length_loads and not gep_calls and not gep_length_calls:
+                in_blocks = {
+                    llvm.IncomingBlock(phi, k)
+                    for phi in gep_phis
+                    for k in range(llvm.CountIncoming(phi))
+                    if llvm.IncomingValue(phi, k) == gep
+                } | {
+                    llvm.IncomingBlock(lphi, k)
+                    for lphi, lf in gep_length_phis
+                    for k in range(llvm.CountIncoming(lphi))
+                    if llvm.IncomingValue(lphi, k) == lf
+                }
+                if len(in_blocks) == 1:
+                    (in_block,) = in_blocks
+                    if in_block != llvm.InstParent(gep):
+                        term = llvm.BlockTerminator(in_block)
+                        if term and not _is_eh_pad(llvm, term) and llvm.NumSuccessors(term) == 1:
+                            anchor = term
+            llvm.PositionBefore(builder, anchor)
+            call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
+            name = llvm.BuildExtractValue(builder, call, 0, b"")
+            length = llvm.BuildExtractValue(builder, call, 1, b"")
             length_at = store_pair(spill_slot, name, length, slot_align)
+            for load in name_loads:
+                llvm.ReplaceAllUses(load, name)
+                llvm.Erase(load)
+            for load in length_loads:
+                llvm.ReplaceAllUses(load, length)
+                llvm.Erase(load)
             for phi in gep_phis:
                 for k in range(llvm.CountIncoming(phi)):
                     if llvm.IncomingValue(phi, k) == gep:

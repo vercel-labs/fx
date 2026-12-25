@@ -2845,6 +2845,200 @@ class CompactErrorNameTests(LlvmCase):
                 self.assertIn("@__zig_error_name_table = internal", ir)
                 self.assertNotIn("pgso.error_name", ir)
 
+    def test_hoisted_gep_before_guard_branch_places_call_at_load_and_does_not_speculate(self) -> None:
+        decls = []
+        entries = ["{ ptr, i64 } undef"]
+        for i in range(1, 25):
+            text = f"SessionStoreUnavailableError_{i:02d}"
+            decls.append(f'@e{i} = internal unnamed_addr constant [{len(text) + 1} x i8] c"{text}\\00", align 1\n')
+            entries.append(f"{{ ptr, i64 }} {{ ptr @e{i}, i64 {len(text)} }}")
+        hoisted = (
+            "@inflate_calls = internal global i64 0, align 8\n"
+            "@alt_text = private unnamed_addr constant [5 x i8] c\"Alt!\\00\", align 1\n"
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define void @__pgso_inflate_once(ptr %state, ptr %dst, i64 %dst_len, ptr %src, i64 %src_len) {\n"
+            "  %n = load i64, ptr @inflate_calls, align 8\n"
+            "  %n1 = add i64 %n, 1\n"
+            "  store i64 %n1, ptr @inflate_calls, align 8\n"
+            "  store atomic i8 2, ptr %state release, align 1\n"
+            "  ret void\n"
+            "}\n"
+            + "".join(decls)
+            + f"@__zig_error_name_table = internal unnamed_addr constant [25 x {{ ptr, i64 }}] [{', '.join(entries)}], align 8\n"
+            + "define internal i64 @read_entry(ptr %p) {\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %p, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define internal i64 @guarded_load(i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  br i1 %is_err, label %err, label %ok\n"
+            "err:\n"
+            "  %name = load ptr, ptr %slot, align 8\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  %ok_ptr = icmp ne ptr %name, null\n"
+            "  %bump = zext i1 %ok_ptr to i64\n"
+            "  %sum = add i64 %len, %bump\n"
+            "  ret i64 %sum\n"
+            "ok:\n"
+            "  ret i64 11\n"
+            "}\n"
+            "define internal i64 @guarded_call(i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br i1 %is_err, label %err, label %ok\n"
+            "err:\n"
+            "  %name = load ptr, ptr %slot, align 8\n"
+            "  %ok_ptr = icmp ne ptr %name, null\n"
+            "  %bump = zext i1 %ok_ptr to i64\n"
+            "  %len = call i64 @read_entry(ptr %slot)\n"
+            "  %sum = add i64 %len, %bump\n"
+            "  ret i64 %sum\n"
+            "ok:\n"
+            "  ret i64 13\n"
+            "}\n"
+            "define internal i64 @guarded_phi(i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br i1 %is_err, label %err, label %ok\n"
+            "err:\n"
+            "  br label %join\n"
+            "ok:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %slot, %err ], [ @alt_pair, %ok ]\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @guarded_load(i1 false, i64 1000000000)\n"
+            "  %b = call i64 @guarded_call(i1 false, i64 -1)\n"
+            "  %c = call i64 @guarded_phi(i1 false, i64 1000000000)\n"
+            "  %inflated = load i64, ptr @inflate_calls, align 8\n"
+            "  %d = call i64 @guarded_load(i1 true, i64 2)\n"
+            "  %e = call i64 @guarded_call(i1 true, i64 1)\n"
+            "  %f = call i64 @guarded_phi(i1 true, i64 3)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %s3 = add i64 %s2, %d\n"
+            "  %s4 = add i64 %s3, %e\n"
+            "  %s5 = add i64 %s4, %f\n"
+            "  %penalty = mul i64 %inflated, 100\n"
+            "  %total = add i64 %s5, %penalty\n"
+            "  %res = trunc i64 %total to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("hoisted_guard", hoisted)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        for fn_name in ("guarded_load", "guarded_call", "guarded_phi"):
+            body = ir.split(f"define internal i64 @{fn_name}(", 1)[1].split("\n}\n", 1)[0]
+            entry_part = body.split("br i1 %is_err", 1)[0]
+            self.assertNotIn(
+                "@pgso.error_name(",
+                entry_part,
+                f"{fn_name} entry block must not speculatively call @pgso.error_name before guard branch:\n{body}",
+            )
+            err_part = body.split("\nerr:", 1)[1].split("\nok:", 1)[0]
+            self.assertIn("@pgso.error_name(", err_part)
+        # 11 + 13 + 4 + (31 + 1) + (31 + 1) + 31 = 123, with 0 premature inflate calls.
+        self.assertEqual(123, self.exit_code(source))
+        self.assertEqual(123, self.exit_code(output))
+
+    def test_error_name_helper_clamps_out_of_bounds_indices(self) -> None:
+        # A hoisted GEP whose PHI arrives from a conditional predecessor keeps
+        # the call before the branch; @pgso.error_name must clamp OOB indices
+        # to entry 0 rather than reading pgso.error_name_offsets OOB.
+        cond_phi = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @cond_edge(i1 %take_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br i1 %take_err, label %join, label %alt\n"
+            "alt:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %slot, %entry ], [ @alt_pair, %alt ]\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @cond_edge(i1 false, i64 4)\n"
+            "  %b = call i64 @cond_edge(i1 false, i64 1000000000)\n"
+            "  %c = call i64 @cond_edge(i1 false, i64 -1)\n"
+            "  %d = call i64 @cond_edge(i1 true, i64 2)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %s3 = add i64 %s2, %d\n"
+            "  %res = trunc i64 %s3 to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("clamp_oob", ERROR_NAMES + cond_phi)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        helper = ir.split("define internal { ptr, i64 } @pgso.error_name(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("icmp ult i64 %0, 4", helper)
+        self.assertIn("select i1", helper)
+        # 4 + 4 + 4 + 6 = 18.
+        self.assertEqual(18, self.exit_code(source))
+        self.assertEqual(18, self.exit_code(output))
+
+    def test_hoisted_gep_with_loads_in_separate_blocks_and_dead_gep(self) -> None:
+        split_loads = (
+            "define internal i64 @split(i1 %want_name, i1 %is_err, i64 %e) {\n"
+            "entry:\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %dead = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 999999999\n"
+            "  br i1 %is_err, label %pick, label %ok\n"
+            "pick:\n"
+            "  br i1 %want_name, label %read_name, label %read_len\n"
+            "read_name:\n"
+            "  %ptr = load ptr, ptr %slot, align 8\n"
+            "  %ch = load i8, ptr %ptr, align 1\n"
+            "  %v = zext i8 %ch to i64\n"
+            "  ret i64 %v\n"
+            "read_len:\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  ret i64 %len\n"
+            "ok:\n"
+            "  ret i64 5\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @split(i1 true, i1 false, i64 1000000000)\n"
+            "  %b = call i64 @split(i1 true, i1 true, i64 1)\n"
+            "  %c = call i64 @split(i1 false, i1 true, i64 2)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %res = trunc i64 %s2 to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("split_loads", ERROR_NAMES + split_loads)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        body = ir.split("define internal i64 @split(", 1)[1].split("\n}\n", 1)[0]
+        entry_part = body.split("br i1 %is_err", 1)[0]
+        self.assertNotIn("@pgso.error_name(", entry_part)
+        self.assertEqual(2, body.count("call { ptr, i64 } @pgso.error_name("))
+        # 5 + 'F' (70) + len("BarBaz") (6) = 81.
+        self.assertEqual(81, self.exit_code(source))
+        self.assertEqual(81, self.exit_code(output))
+
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
 class ColdMemopsTests(LlvmCase):
