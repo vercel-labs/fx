@@ -485,21 +485,29 @@ jobs:
             "$RUNNER_TEMP"/fx-pgso-benchmark-relinks/*/heavy/*/external-control/* \
             "$RUNNER_TEMP"/fx-pgso-benchmark-relinks/*/heavy/*/candidate/*-bench
 
-      - name: Setup pinned Hyperfine
+      - name: Setup pinned Hyperfine and Bun
         id: setup
         uses: ./.github/actions/setup-pgso
         with:
           hyperfine: "true"
+          bun: "true"
+
+      - name: Install E2E dependencies
+        if: matrix.interactive != ''
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
 
       - name: Measure each same-runner control and candidate pair
         run: |
           python3 -m scripts.pgso.distributed measure \
             --startup "${{ matrix.startup }}" \
             --heavy "${{ matrix.heavy }}" \
+            --interactive "${{ matrix.interactive }}" \
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
             --benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks" \
             --output-dir "$RUNNER_TEMP/fx-pgso-measure-${{ matrix.id }}" \
             --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" \
+            --bun "${{ steps.setup.outputs.bun-bin }}" \
             --samples 50
 
       - name: Upload startup evidence
@@ -529,6 +537,22 @@ jobs:
             ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/failure.json
             ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/measurements/logs
             ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/driver-logs
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload interactive-workload evidence
+        if: always() && matrix.interactive != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-interactive-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/failure.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/interactive/*/manifest.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/interactive/*/failure.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/interactive/*/measurements/interactive-evidence.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/interactive/*/measurements/logs
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/interactive/*/driver-logs
           if-no-files-found: error
           retention-days: 14
 
@@ -649,6 +673,12 @@ jobs:
           pattern: pgso-heavy-${{ github.sha }}-*
           path: ${{ runner.temp }}/fx-pgso-heavy
 
+      - name: Download interactive-workload evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pgso-interactive-${{ github.sha }}-*
+          path: ${{ runner.temp }}/fx-pgso-interactive
+
       - name: Restore executable mode
         run: chmod +x "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"
 
@@ -662,6 +692,7 @@ jobs:
             --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
+            --interactive-dir "$RUNNER_TEMP/fx-pgso-interactive" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
 
       - name: Upload aggregate evidence

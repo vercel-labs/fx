@@ -618,7 +618,7 @@ class WorkflowContractTests(unittest.TestCase):
         # one could overwrite another attempt's artifact.
         workflow = (pathlib.Path(__file__).resolve().parents[3] / ".github/workflows/pgso-macos-arm64.yml").read_text()
         measure = _job(workflow, "measure")
-        self.assertEqual(2, len(upload_steps(measure)))
+        self.assertEqual(3, len(upload_steps(measure)))
         second = upload_steps(measure)[1]
         for broken_step, problem in (
             (second.replace("          overwrite: true\n", "", 1), "upload 2: no overwrite: true"),
@@ -1516,7 +1516,7 @@ class ShardAggregationTests(unittest.TestCase):
     def test_one_imported_measurement_makes_the_entire_aggregate_diagnostic(self) -> None:
         from scripts.pgso.__main__ import load_read_only_manifest
 
-        for imported in (None, "startup", "heavy"):
+        for imported in (None, "startup", "heavy", "interactive"):
             with self.subTest(imported=imported), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 fx = root / "fx"
@@ -1526,7 +1526,7 @@ class ShardAggregationTests(unittest.TestCase):
                 args = distributed._parser().parse_args([
                     "aggregate", "--output-dir", str(output), "--candidate-dir", str(root),
                     "--behavior-dir", str(root / "behavior"), "--startup-dir", str(root / "startup"),
-                    "--heavy-dir", str(root / "heavy"),
+                    "--heavy-dir", str(root / "heavy"), "--interactive-dir", str(root / "interactive"),
                 ])
                 evidence = {
                     "profile": {"sha256": "a" * 64, "supplements": {p.selector: {} for p in distributed.BENCHMARK_PLANS}},
@@ -1540,11 +1540,22 @@ class ShardAggregationTests(unittest.TestCase):
                     if phase == imported:
                         (root / phase / "native").mkdir()
                         (root / phase / "native/manifest.json").write_text("{}")
+                (root / "interactive").mkdir()
+                for idx, wname in enumerate(distributed.INTERACTIVE_WORKLOADS):
+                    d = root / "interactive" / wname
+                    d.mkdir()
+                    row: dict[str, object] = {
+                        "shard_id": wname,
+                        "aa_noise": {"samples": 20, "p50_change": 0.0, "p95_change": 0.0},
+                    }
+                    if imported == "interactive" and idx == 0:
+                        row["diagnostic_run_id"] = "example-1"
+                    (d / "manifest.json").write_text(json.dumps(row))
                 with (unittest.mock.patch.object(distributed, "_load_candidate", return_value=candidate),
                       unittest.mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}),
                       unittest.mock.patch.object(distributed, "aggregate_measurement_shards", return_value=[]) as check):
                     manifest = json.loads(distributed.run_aggregate(args).read_bytes())
-                self.assertEqual(2, check.call_count)
+                self.assertEqual(3, check.call_count)
                 self.assertIs(manifest["eligible"], imported is None)
                 if imported:
                     with self.assertRaisesRegex(PgsoError, "not eligible"):
@@ -1565,6 +1576,65 @@ class ShardAggregationTests(unittest.TestCase):
             ["startup-help", "startup-sessions"],
             [item["name"] for item in measurements],
         )
+
+    def test_interactive_measurement_plan_and_aggregation_enforces_exact_sample_counts(self) -> None:
+        plan = distributed.run_plan("measure", "aarch64-macos", distributed.DEFAULT_CORPUS, distributed.DEFAULT_WEIGHTS)
+        planned_interactive = [
+            name
+            for row in plan["include"]
+            for name in (row["interactive"].split(",") if row["interactive"] else ())
+        ]
+        self.assertEqual(set(distributed.INTERACTIVE_WORKLOADS), set(planned_interactive))
+
+        def interactive_doc(name: str, samples: int, passed: bool = True) -> dict[str, object]:
+            return {
+                "schema_version": 1,
+                "status": "passed" if passed else "failed",
+                "phase": "interactive",
+                "shard_id": name,
+                "identity": dataclasses.asdict(self.identity),
+                "artifact_sha256": "e" * 64,
+                "aa_noise": {"samples": samples, "p50_change": 0.0, "p95_change": 0.0},
+                "measurement": {
+                    "name": name,
+                    "argv": [],
+                    "requested_samples": samples,
+                    "control_samples": [0.01] * samples,
+                    "candidate_samples": [0.01] * samples,
+                    "control_failures": 0,
+                    "candidate_failures": 0,
+                    "errors": [],
+                    "comparison": {"p50_change": 0.0, "p95_change": 0.0, "passed": passed},
+                    "passed": passed,
+                },
+            }
+
+        docs = tuple(
+            interactive_doc(name, distributed.interactive_workload_samples(name))
+            for name in distributed.INTERACTIVE_WORKLOADS
+        )
+        agg = aggregate_measurement_shards(
+            docs,
+            phase="interactive",
+            expected_names=distributed.INTERACTIVE_WORKLOADS,
+            expected_identity=self.identity,
+            expected_artifact_sha256="e" * 64,
+        )
+        self.assertEqual(list(distributed.INTERACTIVE_WORKLOADS), [item["name"] for item in agg])
+
+        # Old 10-round ask evidence must be rejected now that INTERACTIVE_ASK_ROUNDS = 30.
+        bad_docs = tuple(
+            interactive_doc(name, 10 if name == "ask-streaming-tools" else distributed.interactive_workload_samples(name))
+            for name in distributed.INTERACTIVE_WORKLOADS
+        )
+        with self.assertRaisesRegex(PgsoError, "requires exactly 30 samples: ask-streaming-tools"):
+            aggregate_measurement_shards(
+                bad_docs,
+                phase="interactive",
+                expected_names=distributed.INTERACTIVE_WORKLOADS,
+                expected_identity=self.identity,
+                expected_artifact_sha256="e" * 64,
+            )
 
     def test_measurement_aggregate_rejects_failed_gate(self) -> None:
         with self.assertRaisesRegex(PgsoError, "startup measurement shard did not pass"):
@@ -1812,6 +1882,7 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
             "--behavior-dir", "/tmp/beh",
             "--startup-dir", "/tmp/start",
             "--heavy-dir", "/tmp/heavy",
+            "--interactive-dir", "/tmp/interactive",
             "--output-dir", "/tmp/agg",
         ])
         self.assertEqual(pathlib.Path("/tmp/brelinks"), agg_args.benchmarks_dir)
@@ -2132,6 +2203,15 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
             hv_dir = root / "heavy"
             hv_dir.mkdir()
             (hv_dir / "manifest.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+            inter_dir = root / "interactive"
+            inter_dir.mkdir()
+            for wname in distributed_module.INTERACTIVE_WORKLOADS:
+                wd = inter_dir / wname
+                wd.mkdir()
+                (wd / "manifest.json").write_text(
+                    json.dumps({"schema_version": 1, "shard_id": wname, "aa_noise": {"samples": 20, "p50_change": 0.0, "p95_change": 0.0}}),
+                    encoding="utf-8",
+                )
             cand_doc = json.loads((cand_dir / "manifest.json").read_text())
             cand_doc["evidence"]["artifacts"]["cold_pre_minsize"] = {
                 "fx": {"applied": True, "fallback": False, "attempts": 3, "marked_cold": 100},
@@ -2152,6 +2232,7 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
                 "--behavior-dir", str(beh_dir),
                 "--startup-dir", str(st_dir),
                 "--heavy-dir", str(hv_dir),
+                "--interactive-dir", str(inter_dir),
                 "--output-dir", str(agg_out),
             ])
             fake_corpus = mock.Mock(
@@ -2571,6 +2652,15 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                 }
 
             (diff_dir / "manifest.json").write_text(json.dumps(make_diff(("direct-help", "verify-toolbox"))), encoding="utf-8")
+            inter_dir = root / "interactive"
+            inter_dir.mkdir()
+            for wname in distributed.INTERACTIVE_WORKLOADS:
+                wd = inter_dir / wname
+                wd.mkdir()
+                (wd / "manifest.json").write_text(
+                    json.dumps({"schema_version": 1, "shard_id": wname, "aa_noise": {"samples": 20, "p50_change": 0.0, "p95_change": 0.0}}),
+                    encoding="utf-8",
+                )
             out_dir = root / "agg-ok"
             args = distributed._parser().parse_args([
                 "aggregate",
@@ -2579,6 +2669,7 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                 "--differential-dir", str(diff_dir),
                 "--startup-dir", str(st_dir),
                 "--heavy-dir", str(hv_dir),
+                "--interactive-dir", str(inter_dir),
                 "--output-dir", str(out_dir),
             ])
             with (
@@ -2591,6 +2682,7 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
             self.assertEqual("passed", manifest["status"])
             self.assertEqual(2, manifest["evidence"]["differential"]["passed"])
             self.assertEqual(2, manifest["evidence"]["corpus"]["candidate"]["passed"])
+            self.assertEqual(set(distributed.INTERACTIVE_WORKLOADS), set(manifest["evidence"]["aa_noise"]["interactive"].keys()))
 
             # Missing the verification scenario in differential must still fail closed.
             (diff_dir / "manifest.json").write_text(json.dumps(make_diff(("direct-help",))), encoding="utf-8")
@@ -2601,6 +2693,7 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                 "--differential-dir", str(diff_dir),
                 "--startup-dir", str(st_dir),
                 "--heavy-dir", str(hv_dir),
+                "--interactive-dir", str(inter_dir),
                 "--output-dir", str(root / "agg-missing"),
             ])
             with (

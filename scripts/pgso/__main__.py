@@ -38,6 +38,7 @@ from scripts.pgso.qualify import (
     REQUIRED_EVIDENCE,
     build_profile_linked_benchmarks,
     measure_heavy_workloads,
+    measure_interactive_workloads,
     measure_startup,
     measurement_payload,
     profile_linked_benchmark_evidence,
@@ -728,6 +729,30 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             {"heavy_workloads": measurement_payload(heavy_results)},
         )
         require_measurements_passed("heavy workload", heavy_results)
+
+        stage = "interactive-workloads"
+        recorder.stage(stage, "running")
+        interactive_results, interactive_aa = measure_interactive_workloads(
+            repo_root=REPO_ROOT,
+            control_binary=control,
+            candidate_binary=paths.candidate_binary,
+            output_dir=paths.root / "measurements" / "interactive",
+            bun=arguments.bun,
+        )
+        interactive_payload = measurement_payload(interactive_results)
+        for item in interactive_payload:
+            item_name = str(item.get("name"))
+            if item_name in interactive_aa:
+                item["aa_noise"] = interactive_aa[item_name]
+        recorder.stage(
+            stage,
+            "passed" if all(r.passed for r in interactive_results) else "failed",
+            {
+                "interactive_workloads": interactive_payload,
+                "aa_noise": {"interactive": interactive_aa},
+            },
+        )
+        require_measurements_passed("interactive", interactive_results)
 
         recorder.complete()
         return recorder.path

@@ -38,12 +38,7 @@ DEFAULT_ARCHIVE_RATCHET = REPO_ROOT / "scripts" / "release-archive-ratchet.json"
 PGSO_TARGETS = ("aarch64-linux", "x86_64-linux", "aarch64-macos")
 ALL_RELEASE_TARGETS = (*PGSO_TARGETS, "x86_64-macos")
 RELEASE_MODES = ("full", "fast")
-FAST_INTERACTIVE_WORKLOADS = (
-    "ff-bare",
-    "ff-pop",
-    "ask-streaming-tools",
-    "ask-file-search-edits",
-)
+FAST_INTERACTIVE_WORKLOADS = qualify.INTERACTIVE_WORKLOADS
 FAST_REQUIRED_EVIDENCE = (
     "identity",
     "runtime",
@@ -56,10 +51,10 @@ FAST_REQUIRED_EVIDENCE = (
     "interactive_workloads",
     "aa_noise",
 )
-FAST_FIRST_FRAME_RUNS = 20
-FAST_FIRST_FRAME_WARMUP = 2
-FAST_ASK_ROUNDS = 10
-FAST_ASK_WARMUP = 1
+FAST_FIRST_FRAME_RUNS = qualify.INTERACTIVE_FIRST_FRAME_RUNS
+FAST_FIRST_FRAME_WARMUP = qualify.INTERACTIVE_FIRST_FRAME_WARMUP
+FAST_ASK_ROUNDS = qualify.INTERACTIVE_ASK_ROUNDS
+FAST_ASK_WARMUP = qualify.INTERACTIVE_ASK_WARMUP
 FAST_STARTUP_AA_SAMPLES = 50
 FAST_HEAVY_AA_SAMPLES = 10
 
@@ -948,6 +943,29 @@ def verify_manifest(
     heavy_names = tuple(w.name for plan in qualify.BENCHMARK_PLANS for w in plan.workloads)
     errors.extend(_check_measurements_section(evidence.get("startup"), "startup", startup_names, label))
     errors.extend(_check_measurements_section(evidence.get("heavy_workloads"), "heavy_workloads", heavy_names, label))
+    errors.extend(
+        _check_measurements_section(
+            evidence.get("interactive_workloads"),
+            "interactive_workloads",
+            FAST_INTERACTIVE_WORKLOADS,
+            label,
+        )
+    )
+    if mode == "full":
+        aa_noise = evidence.get("aa_noise")
+        if aa_noise is not None:
+            if not isinstance(aa_noise, dict) or not isinstance(aa_noise.get("interactive"), dict):
+                errors.append(f"{label}: evidence.aa_noise.interactive is missing")
+            else:
+                errors.extend(
+                    _check_aa_noise_section(
+                        {"startup": {}, "heavy_workloads": {}, "interactive": aa_noise["interactive"]},
+                        startup_names=(),
+                        heavy_names=(),
+                        interactive_names=FAST_INTERACTIVE_WORKLOADS,
+                        label=label,
+                    )
+                )
     if mode == "fast":
         artifacts_ev = evidence.get("artifacts")
         control_ev = artifacts_ev.get("control") if isinstance(artifacts_ev, dict) else None
@@ -963,14 +981,6 @@ def verify_manifest(
             if cand_sha is not None and ctrl_sha == cand_sha:
                 errors.append(f"{label}: artifacts.control.sha256 must differ from candidate.sha256")
         errors.extend(_check_profile_supplements(evidence.get("profile"), label))
-        errors.extend(
-            _check_measurements_section(
-                evidence.get("interactive_workloads"),
-                "interactive_workloads",
-                FAST_INTERACTIVE_WORKLOADS,
-                label,
-            )
-        )
         errors.extend(
             _check_aa_noise_section(
                 evidence.get("aa_noise"),
@@ -1276,149 +1286,17 @@ def _measure_first_frame_case(
     runs: int = FAST_FIRST_FRAME_RUNS,
     warmup: int = FAST_FIRST_FRAME_WARMUP,
 ) -> tuple[qualify.MeasurementResult, dict[str, object]]:
-    home = work_dir / f"{name}-home"
-    ws = work_dir / f"{name}-ws"
-    home.mkdir(parents=True, exist_ok=True)
-    ws.mkdir(parents=True, exist_ok=True)
-    env = _sanitized_fast_env(home)
-    env["FX_TEST_SKIP_ONBOARDING"] = "1"
-    if is_bare:
-        env.pop("FX_HOME", None)
-    if not is_bare:
-        fixture = child_process.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "benchmarks" / "session_list_fixture.py"),
-                "--home",
-                str(home),
-                "--workspace",
-                str(ws),
-                "--sessions",
-                "40",
-                "--log-size",
-                "4096",
-            ],
-            cwd=REPO_ROOT,
-            env=env,
-            text=True,
-            timeout_s=60.0,
-        )
-        if fixture.returncode != 0:
-            raise ReleaseGuardError(f"{name}: session fixture failed: {fixture.stderr[:300]}")
-        fx_dir = home / ".fx"
-        fx_dir.mkdir(parents=True, exist_ok=True)
-        (fx_dir / "settings.json").write_text(
-            json.dumps({
-                "auto_upgrade": False,
-                "effort": "high",
-                "model": "anthropic/claude-opus-4.7",
-                "permission_mode": "auto",
-                "workspaces": {str(ws): {"effort": "medium", "model": "openai/gpt-5.4"}},
-            }) + "\n",
-            encoding="utf-8",
-        )
-        (fx_dir / "mcp.json").write_text(
-            json.dumps({
-                "mcpServers": {
-                    "local_tool": {"command": "echo", "args": ["ok"]},
-                    "remote_docs": {"url": "http://127.0.0.1:9/mcp"},
-                }
-            }) + "\n",
-            encoding="utf-8",
-        )
-        (ws / ".fx.json").write_text(
-            json.dumps({"mcpServers": {"workspace_tool": {"command": "echo", "args": ["ws"]}}}) + "\n",
-            encoding="utf-8",
-        )
-        skill_dir = fx_dir / "skills" / "startup-probe-skill"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        (skill_dir / "SKILL.md").write_text(
-            "---\nname: startup-probe-skill\ndescription: Synthetic skill.\n---\nBody.\n",
-            encoding="utf-8",
-        )
-
-    aa_record: dict[str, object] = {}
-
-    def attempt(attempt_logs: pathlib.Path) -> qualify.MeasurementResult:
-        attempt_logs.mkdir(parents=True, exist_ok=True)
-        jout = attempt_logs / f"{name}.json"
-        ff_argv: list[str] = [
-            sys.executable,
-            str(REPO_ROOT / "benchmarks" / "first_frame.py"),
-            "--cwd",
-            str(home if is_bare else ws),
-            "--runs",
-            str(runs),
-            "--warmup",
-            str(warmup),
-            "--window",
-            "0.25",
-            "--json",
-            str(jout),
-            "--binary",
-            str(control_binary),
-            "--binary",
-            str(aa_control_binary),
-            "--binary",
-            str(candidate_binary),
-        ]
-        if is_bare:
-            ff_argv.append("--isolated-home")
-            ff_argv.extend(["--env", "FX_TEST_SKIP_ONBOARDING=1"])
-        else:
-            for key in ("HOME", "FX_HOME", "FX_AUTO_UPGRADE", "FX_DISABLE_KEYCHAIN", "FX_SOUND", "FX_TEST_SKIP_ONBOARDING"):
-                if key in env:
-                    ff_argv.extend(["--env", f"{key}={env[key]}"])
-        proc = child_process.run(ff_argv, cwd=REPO_ROOT, env=env, text=True, timeout_s=300.0)
-        if proc.returncode != 0 or not model.checked_is_file(jout):
-            raise ReleaseGuardError(f"{name}: first_frame.py failed (exit {proc.returncode}): {proc.stderr[:300]}")
-        doc = _load_json(jout, f"{name} first_frame output")
-        raw_samples = doc.get("samples")
-        if not isinstance(raw_samples, dict):
-            raise ReleaseGuardError(f"{name}: first_frame.py missing samples")
-
-        def extract(path: pathlib.Path) -> list[float]:
-            rows = raw_samples.get(os.path.abspath(str(path))) or raw_samples.get(str(path))
-            if not isinstance(rows, list):
-                raise ReleaseGuardError(f"{name}: missing first_frame samples for {path}")
-            vals = [float(r["first_frame_ms"]) / 1000.0 for r in rows if isinstance(r, dict) and r.get("first_frame_ms") is not None]
-            if len(vals) < runs:
-                raise ReleaseGuardError(f"{name}: incomplete first_frame samples for {path}: {len(vals)}/{runs}")
-            return vals
-
-        ctrl_s = extract(control_binary)
-        aa_s = extract(aa_control_binary)
-        cand_s = extract(candidate_binary)
-        comp = qualify.compare_samples(
-            ctrl_s,
-            cand_s,
-            minimum_samples=runs,
-            maximum_regression=qualify.MAXIMUM_REGRESSION,
-        )
-        aa_comp = qualify.compare_samples(
-            ctrl_s,
-            aa_s,
-            minimum_samples=runs,
-            maximum_regression=qualify.MAXIMUM_REGRESSION,
-        )
-        aa_record.clear()
-        aa_record.update(dataclasses.asdict(aa_comp))
-        aa_record["samples"] = len(ctrl_s)
-        return qualify.MeasurementResult(
-            name=name,
-            argv=(),
-            requested_samples=runs,
-            control_samples=tuple(ctrl_s),
-            candidate_samples=tuple(cand_s),
-            control_failures=0,
-            candidate_failures=0,
-            errors=(),
-            comparison=comp,
-            passed=comp.passed,
-        )
-
-    result = qualify._measure_with_one_retry(attempt, work_dir / "logs" / name)
-    return result, aa_record
+    return qualify._measure_first_frame_case(
+        repo_root=REPO_ROOT,
+        name=name,
+        control_binary=control_binary,
+        aa_control_binary=aa_control_binary,
+        candidate_binary=candidate_binary,
+        work_dir=work_dir,
+        is_bare=is_bare,
+        runs=runs,
+        warmup=warmup,
+    )
 
 
 def _measure_fast_interactive(
@@ -1428,81 +1306,13 @@ def _measure_fast_interactive(
     output_dir: pathlib.Path,
     bun: pathlib.Path | str,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, object]]]:
-    model.make_folder(output_dir, "fast interactive speed folder")
-    aa_copy = output_dir / "binaries" / "control_aa"
-    model.make_folder(aa_copy.parent, "fast A/A control folder")
-    model.copy_executable(control_binary, aa_copy, "control binary", "A/A control copy")
-
-    results: list[qualify.MeasurementResult] = []
-    aa_noise: dict[str, dict[str, object]] = {}
-
-    for name, is_bare in (("ff-bare", True), ("ff-pop", False)):
-        res, aa_rec = _measure_first_frame_case(
-            name=name,
-            control_binary=control_binary,
-            aa_control_binary=aa_copy,
-            candidate_binary=candidate_binary,
-            work_dir=output_dir / name,
-            is_bare=is_bare,
-        )
-        results.append(res)
-        aa_noise[name] = aa_rec
-
-    workloads_dir = REPO_ROOT / "scripts" / "pgso" / "workloads"
-    wl_env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "AI_GATEWAY_", "TMUX"))}
-    wl_env["FX_SOUND"] = "0"
-    for name, script in (
-        ("ask-streaming-tools", "./streaming-tools.ts"),
-        ("ask-file-search-edits", "./file-search-edits.ts"),
-    ):
-        aa_rec: dict[str, object] = {}
-
-        def run_ask(attempt_logs: pathlib.Path, _name: str = name, _script: str = script, _aa: dict[str, object] = aa_rec) -> qualify.MeasurementResult:
-            attempt_logs.mkdir(parents=True, exist_ok=True)
-            arms = (("control", control_binary), ("aa", aa_copy), ("candidate", candidate_binary))
-            for _ in range(FAST_ASK_WARMUP):
-                for _lbl, b in arms:
-                    _time_command([str(bun), "run", _script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
-            bucket: dict[str, list[float]] = {lbl: [] for lbl, _ in arms}
-            for r in range(FAST_ASK_ROUNDS):
-                shift = r % len(arms)
-                for lbl, b in arms[shift:] + arms[:shift]:
-                    bucket[lbl].append(
-                        _time_command([str(bun), "run", _script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
-                    )
-            comp = qualify.compare_samples(
-                bucket["control"],
-                bucket["candidate"],
-                minimum_samples=FAST_ASK_ROUNDS,
-                maximum_regression=qualify.MAXIMUM_REGRESSION,
-            )
-            aa_comp = qualify.compare_samples(
-                bucket["control"],
-                bucket["aa"],
-                minimum_samples=FAST_ASK_ROUNDS,
-                maximum_regression=qualify.MAXIMUM_REGRESSION,
-            )
-            _aa.clear()
-            _aa.update(dataclasses.asdict(aa_comp))
-            _aa["samples"] = len(bucket["control"])
-            return qualify.MeasurementResult(
-                name=_name,
-                argv=(),
-                requested_samples=FAST_ASK_ROUNDS,
-                control_samples=tuple(bucket["control"]),
-                candidate_samples=tuple(bucket["candidate"]),
-                control_failures=0,
-                candidate_failures=0,
-                errors=(),
-                comparison=comp,
-                passed=comp.passed,
-            )
-
-        res = qualify._measure_with_one_retry(run_ask, output_dir / "logs" / name)
-        results.append(res)
-        aa_noise[name] = aa_rec
-
-    qualify.require_measurements_passed("interactive", results)
+    results, aa_noise = qualify.measure_interactive_workloads(
+        repo_root=REPO_ROOT,
+        control_binary=control_binary,
+        candidate_binary=candidate_binary,
+        output_dir=output_dir,
+        bun=bun,
+    )
     payload = qualify.measurement_payload(results)
     for item in payload:
         item_name = str(item.get("name"))
@@ -1732,12 +1542,6 @@ def fast_verify(
         if saved_secret is not None:
             os.environ["FX_GOOGLE_OAUTH_CLIENT_SECRET"] = saved_secret
 
-    staged_bin = output_dir / "candidate" / "fx"
-    model.make_folder(staged_bin.parent, "fast release candidate folder")
-    model.copy_executable(candidate_src, staged_bin, "trained candidate", "fast release candidate")
-    if model.sha256_file(staged_bin) != actual_sha:
-        raise ReleaseGuardError(f"{target}: staged candidate SHA-256 mismatch after copy")
-
     fast_evidence = dict(evidence)
     fast_evidence["corpus"] = {
         "manifest_path": str(corpus.manifest_path),
@@ -1764,12 +1568,66 @@ def fast_verify(
     fast_evidence["startup"] = qualify.measurement_payload(startup_results)
     fast_evidence["heavy_workloads"] = qualify.measurement_payload(heavy_results)
     fast_evidence["interactive_workloads"] = interactive_payload
-    fast_evidence["aa_noise"] = {
+    aa_noise_payload: dict[str, dict[str, dict[str, object]]] = {
         "startup": startup_aa,
         "heavy_workloads": heavy_aa,
         "interactive": interactive_aa,
     }
+    fast_evidence["aa_noise"] = aa_noise_payload
     fast_evidence["fast_verify_timings_seconds"] = fast_timings
+
+    aa_summary = qualify.format_aa_noise_summary(aa_noise_payload)
+    if aa_summary:
+        show(sys.stderr, aa_summary + "\n")
+
+    failed_interactive = [
+        item for item in interactive_payload if not isinstance(item, dict) or item.get("passed") is not True
+    ]
+    staged_manifest = output_dir / "manifest.json"
+    if failed_interactive:
+        failed_parts: list[str] = []
+        for item in failed_interactive:
+            wname = str(item.get("name", "?")) if isinstance(item, dict) else repr(item)
+            comp = item.get("comparison") if isinstance(item, dict) else None
+            if isinstance(comp, dict):
+                p50 = comp.get("p50_change")
+                p95 = comp.get("p95_change")
+                p50_txt = f"{float(p50):+.1%}" if isinstance(p50, (int, float)) else "?"
+                p95_txt = f"{float(p95):+.1%}" if isinstance(p95, (int, float)) else "?"
+                aa = interactive_aa.get(wname)
+                if isinstance(aa, dict) and isinstance(aa.get("p50_change"), (int, float)):
+                    aa_txt = f", aa_noise p50={float(aa['p50_change']):+.1%} p95={float(aa.get('p95_change', 0.0)):+.1%}"
+                else:
+                    aa_txt = ""
+                failed_parts.append(f"{wname} (p50 {p50_txt}, p95 {p95_txt}{aa_txt})")
+            else:
+                failed_parts.append(wname)
+        failure_msg = f"{target}: interactive qualification failed: {', '.join(failed_parts)}"
+        failed_manifest = {
+            "schema_version": 1,
+            "command": "fast-train",
+            "status": "failed",
+            "stage": "interactive-speed",
+            "fast_release": True,
+            "eligible": False,
+            "error": failure_msg,
+            "configuration": train_manifest.get("configuration"),
+            "stages": train_manifest.get("stages"),
+            "evidence": fast_evidence,
+        }
+        model.write_text_replacing(
+            staged_manifest,
+            json.dumps(failed_manifest, indent=2, sort_keys=True) + "\n",
+            "failed fast release manifest",
+        )
+        raise ReleaseGuardError(failure_msg)
+
+    staged_bin = output_dir / "candidate" / "fx"
+    model.make_folder(staged_bin.parent, "fast release candidate folder")
+    model.copy_executable(candidate_src, staged_bin, "trained candidate", "fast release candidate")
+    if model.sha256_file(staged_bin) != actual_sha:
+        raise ReleaseGuardError(f"{target}: staged candidate SHA-256 mismatch after copy")
+
     fast_manifest = {
         "schema_version": 1,
         "command": "fast-train",
@@ -1782,7 +1640,6 @@ def fast_verify(
         "stages": train_manifest.get("stages"),
         "evidence": fast_evidence,
     }
-    staged_manifest = output_dir / "manifest.json"
     model.write_text_replacing(
         staged_manifest,
         json.dumps(fast_manifest, indent=2, sort_keys=True) + "\n",
