@@ -3185,6 +3185,14 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
+            if (comptime @hasDecl(App, "writeDomainNotice") and @hasField(App, "main_agent") and agents.hasAgentField(App, "session_persistence")) {
+                var lines = std.mem.splitScalar(u8, app.main_agent.session_persistence.startup_config_warnings, '\n');
+                while (lines.next()) |line| {
+                    if (line.len == 0) continue;
+                    // Best-effort re-display after the picked session replaces the transcript; startup already showed it.
+                    app.writeDomainNotice(.{ .topic = "config", .tone = .warning, .body = line }, true) catch {};
+                }
+            }
             // The launch's first prompt goes in the launch's own session; any
             // other session the person opened gets it in its composer, unsent
             // (D112), as a picker that opens none does. A plain launch's
