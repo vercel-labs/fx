@@ -1134,11 +1134,7 @@ fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
     const text = textOf("{s} · in {s} (try {d})", .{ reasonText(state), next.slice(), state.attempt +| 1 });
-    return .{
-        .kind = .waiting,
-        .text = text,
-        .cause_len = leadingCauseLen(&text, causeName(state)),
-    };
+    return .{ .kind = .waiting, .text = text, .cause_len = leadingCauseLen(&text, causeName(state)) };
 }
 
 fn retryingStatus(state: *const State, now_ms: u64) Status {

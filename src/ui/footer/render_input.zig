@@ -520,18 +520,7 @@ pub const BackgroundWork = struct {
 
 /// Sliced parts of the idle "waiting on ..." activity row so narrow rows drop
 /// hint, clock, cause, and prefix cleanly without cutting mid-clause.
-pub const WaitLabel = struct {
-    base: []const u8 = "",
-    retrying_count: usize = 0,
-    cause: []const u8 = "",
-    after: []const u8 = "",
-    clock: []const u8 = "",
-    hint: []const u8 = "",
-
-    pub fn isEmpty(self: WaitLabel) bool {
-        return self.base.len == 0;
-    }
-};
+pub const WaitLabel = struct { base: []const u8 = "", retrying_count: usize = 0, cause: []const u8 = "", after: []const u8 = "", clock: []const u8 = "", hint: []const u8 = "" };
 
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
@@ -1126,102 +1115,57 @@ pub fn frameOwnedActivityProjection(
     }
     if (compaction != .none) return compaction;
     const turn = turnActivityProjection(buf, shell, ctx);
-    if (turn == .none and !ctx.subagent_wait.isEmpty()) {
-        return fitWaitStatusLabel(buf, ctx.subagent_wait, shell.layout.cols);
-    }
+    if (turn == .none and ctx.subagent_wait.base.len > 0) return fitWaitStatusLabel(buf, ctx.subagent_wait, shell.layout.cols);
     return turn;
 }
+
+const WaitFmt = struct { prefix: bool = true, cause: []const u8 = "", ellipsis: bool = false, clock: bool = false, hint: bool = false };
 
 fn balanceParensPrefix(text: []const u8) []const u8 {
     var trimmed = std.mem.trimEnd(u8, text, " ");
     while (trimmed.len > 0) {
-        var open: usize = 0;
-        var close: usize = 0;
-        for (trimmed) |c| {
-            if (c == '(') open += 1 else if (c == ')') close += 1;
-        }
-        if (open == close) return trimmed;
-        const ch: u8 = if (open > close) '(' else ')';
-        const cut = std.mem.findScalarLast(u8, trimmed, ch) orelse break;
-        trimmed = std.mem.trimEnd(u8, trimmed[0..cut], " ");
+        var diff: isize = 0;
+        for (trimmed) |c| diff += if (c == '(') @as(isize, 1) else if (c == ')') -1 else 0;
+        if (diff == 0) break;
+        trimmed = std.mem.trimEnd(u8, trimmed[0 .. std.mem.findScalarLast(u8, trimmed, if (diff > 0) '(' else ')') orelse break], " ");
     }
     return trimmed;
 }
 
-fn formatWaitLabel(
-    buf: []u8,
-    label: WaitLabel,
-    include_prefix: bool,
-    cause: []const u8,
-    add_ellipsis: bool,
-    include_clock: bool,
-    include_hint: bool,
-) ?[]const u8 {
-    var writer: std.Io.Writer = .fixed(buf);
+fn formatWaitLabel(buf: []u8, label: WaitLabel, opts: WaitFmt) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
     const prefix = "• waiting on ";
-    const base = if (!include_prefix and std.mem.startsWith(u8, label.base, prefix))
-        label.base[prefix.len..]
-    else
-        label.base;
-    writer.writeAll(base) catch return null;
+    w.writeAll(if (!opts.prefix and std.mem.startsWith(u8, label.base, prefix)) label.base[prefix.len..] else label.base) catch return null;
     if (label.retrying_count > 0) {
-        writer.print(" ({d} retrying", .{label.retrying_count}) catch return null;
-        if (cause.len > 0) {
-            writer.writeAll(" · ") catch return null;
-            writer.writeAll(cause) catch return null;
-            if (add_ellipsis) writer.writeAll("…") catch return null;
-        }
-        writer.writeByte(')') catch return null;
+        w.print(" ({d} retrying", .{label.retrying_count}) catch return null;
+        if (opts.cause.len > 0) for ([_][]const u8{ " · ", opts.cause, if (opts.ellipsis) "…" else "" }) |p| w.writeAll(p) catch return null;
+        w.writeByte(')') catch return null;
     }
-    writer.writeAll(label.after) catch return null;
-    if (include_clock) writer.writeAll(label.clock) catch return null;
-    if (include_hint) writer.writeAll(label.hint) catch return null;
-    return writer.buffered();
+    for ([_][]const u8{ label.after, if (opts.clock) label.clock else "", if (opts.hint) label.hint else "" }) |p| w.writeAll(p) catch return null;
+    return w.buffered();
 }
 
 /// Drop ladder into `buf` (clamped to `buf.len`): hint, clock, truncated cause
 /// with ellipsis and balanced parens, cause, then prefix.
 fn fitWaitStatusLabel(buf: []u8, label: WaitLabel, cols: u16) ActivityProjection {
-    const steps = [_]struct { cause: []const u8, clock: bool, hint: bool }{
-        .{ .cause = label.cause, .clock = true, .hint = true },
-        .{ .cause = label.cause, .clock = true, .hint = false },
-        .{ .cause = label.cause, .clock = false, .hint = false },
-    };
-    for (steps) |step| {
-        if (formatWaitLabel(buf, label, true, step.cause, false, step.clock, step.hint)) |out| {
-            if (cols == 0 or fitsColumns(out, cols)) {
-                return .{ .turn_thinking = .{ .label = out, .tone = .live } };
-            }
+    const out = fit: {
+        for ([_]WaitFmt{ .{ .cause = label.cause, .clock = true, .hint = true }, .{ .cause = label.cause, .clock = true }, .{ .cause = label.cause } }) |opts| {
+            if (formatWaitLabel(buf, label, opts)) |v| if (cols == 0 or fitsColumns(v, cols)) break :fit v;
         }
-    }
-    if (label.retrying_count > 0 and label.cause.len > 0 and cols > 0) {
-        if (formatWaitLabel(buf, label, true, "", false, false, false)) |frame| {
+        if (label.retrying_count > 0 and label.cause.len > 0 and cols > 0) if (formatWaitLabel(buf, label, .{})) |frame| {
             const overhead = display_width.visibleWidthIgnoringAnsi(frame) + display_width.visibleWidth(" · …");
             if (cols > overhead) {
-                const room = cols - overhead;
-                const raw_prefix = display_width.prefixByWidthIgnoringAnsi(label.cause, room);
-                const balanced = balanceParensPrefix(raw_prefix);
-                if (balanced.len > 0) {
-                    if (formatWaitLabel(buf, label, true, balanced, true, false, false)) |out| {
-                        if (fitsColumns(out, cols)) {
-                            return .{ .turn_thinking = .{ .label = out, .tone = .live } };
-                        }
-                    }
-                }
+                const cut = balanceParensPrefix(display_width.prefixByWidthIgnoringAnsi(label.cause, cols - overhead));
+                if (cut.len > 0) if (formatWaitLabel(buf, label, .{ .cause = cut, .ellipsis = true })) |v| if (fitsColumns(v, cols)) break :fit v;
             }
-        }
-    }
-    if (formatWaitLabel(buf, label, true, "", false, false, false)) |no_cause| {
-        if (cols == 0 or fitsColumns(no_cause, cols)) {
-            return .{ .turn_thinking = .{ .label = no_cause, .tone = .live } };
-        }
-    }
-    if (formatWaitLabel(buf, label, false, "", false, false, false)) |compact| {
-        return .{ .turn_thinking = .{ .label = compact, .tone = .live } };
-    }
-    const clamped = text_utils.utf8PrefixByBytes(label.base, buf.len);
-    @memcpy(buf[0..clamped.len], clamped);
-    return .{ .turn_thinking = .{ .label = buf[0..clamped.len], .tone = .live } };
+        };
+        if (formatWaitLabel(buf, label, .{})) |v| if (cols == 0 or fitsColumns(v, cols)) break :fit v;
+        if (formatWaitLabel(buf, label, .{ .prefix = false })) |v| break :fit v;
+        const clamped = text_utils.utf8PrefixByBytes(label.base, buf.len);
+        @memcpy(buf[0..clamped.len], clamped);
+        break :fit buf[0..clamped.len];
+    };
+    return .{ .turn_thinking = .{ .label = out, .tone = .live } };
 }
 
 fn fitsColumns(label: []const u8, cols: u16) bool {
@@ -1350,7 +1294,7 @@ pub fn waitHoldsRow(ctx: RenderContext) bool {
 /// Whether the activity row is the "waiting on ..." one: nothing of
 /// the agent's own turn is going on or still being written out.
 fn subagentWaitShown(ctx: RenderContext) bool {
-    return !ctx.subagent_wait.isEmpty() and !ctx.stream.active and !ctx.pending_prompt_activity and
+    return ctx.subagent_wait.base.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
         !ctx.writing_response and !ctx.completed_assistant_presentation_tail;
 }
 
@@ -1368,12 +1312,6 @@ pub fn subagentWaitRowShown(ctx: RenderContext, approval_active: bool) bool {
         if (op.visible(ctx.now_ms)) return false;
     }
     return true;
-}
-
-/// Whether the activity row displays a wait label that already counts active
-/// monitors, so the hint row omits its duplicate monitor count.
-fn monitorWaitShown(ctx: RenderContext, approval_active: bool) bool {
-    return ctx.monitor_wait_active and subagentWaitRowShown(ctx, approval_active);
 }
 
 fn turnActivityProjection(
@@ -2173,7 +2111,7 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
         "• waiting on 1 monitor (18m42s) · ↓ to view",
         frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
     );
-    try std.testing.expect(monitorWaitShown(ctx, false));
+    try std.testing.expect(ctx.monitor_wait_active and subagentWaitRowShown(ctx, false));
     try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
 
     // 40 cols drops the key hint and keeps the elapsed clock for a single monitor.
@@ -2206,16 +2144,16 @@ test "monitor activity: wait label fits 40 cols for single monitor and mixed sub
 
     // Priority: approval, question, foreground turn, and error status hide the wait row,
     // so monitorWaitShown becomes false and the hint row can keep showing the monitor count.
-    try std.testing.expect(!monitorWaitShown(ctx, true));
+    try std.testing.expect(!(ctx.monitor_wait_active and subagentWaitRowShown(ctx, true)));
     var with_question = ctx;
     with_question.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
-    try std.testing.expect(!monitorWaitShown(with_question, false));
+    try std.testing.expect(!(with_question.monitor_wait_active and subagentWaitRowShown(with_question, false)));
     var with_stream = ctx;
     with_stream.stream.active = true;
-    try std.testing.expect(!monitorWaitShown(with_stream, false));
+    try std.testing.expect(!(with_stream.monitor_wait_active and subagentWaitRowShown(with_stream, false)));
     var with_error = ctx;
     with_error.activity = .{ .turn_thinking = .{ .label = "Request failed", .tone = .danger } };
-    try std.testing.expect(!monitorWaitShown(with_error, false));
+    try std.testing.expect(!(with_error.monitor_wait_active and subagentWaitRowShown(with_error, false)));
 }
 
 test "live retrying: WaitLabel drop ladder preserves balanced parens and clamps to buf" {

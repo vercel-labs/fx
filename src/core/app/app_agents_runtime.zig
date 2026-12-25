@@ -508,13 +508,12 @@ fn moreUrgent(a: InstanceState, b: InstanceState) InstanceState {
 /// waits for the user. `last_end` is how a subagent's last turn ended, and
 /// `.done` for an instance, whose states it never changes.
 fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd, worker: WorkerRead) InstanceState {
-    return instanceStateWithRecovery(agent, request_waits, false, last_end, worker, true);
+    return instanceStateWithMonitors(agent, request_waits, last_end, worker, true);
 }
 
-fn instanceStateWithRecovery(
+fn instanceStateWithMonitors(
     agent: *agents.Agent,
     request_waits: bool,
-    request_retrying: bool,
     last_end: LastEnd,
     worker: WorkerRead,
     monitors_enabled: bool,
@@ -522,7 +521,7 @@ fn instanceStateWithRecovery(
     if (agent.approval_prompt.isActive()) return .needs_approval;
     if (agent.question_prompt.isActive()) return .has_question;
     if (request_waits) return .needs_you;
-    if (worker.inFlight(agent)) return if (request_retrying) .retrying else .working;
+    if (worker.inFlight(agent)) return .working;
     if (monitor.supported and worker == .live and monitors_enabled and agent.monitors.activity().count > 0) return .monitoring;
     if (agent.finished_unseen) return .finished;
     return switch (last_end) {
@@ -1085,51 +1084,35 @@ pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
 pub const max_retrying_summary_bytes: usize = 64;
 
 /// Hidden retrying subagents and their compact cause summary (borrows `App.instances`).
-pub const RetryingSummary = struct {
-    count: usize = 0,
-    cause: []const u8 = "",
-};
+pub const RetryingSummary = struct { count: usize = 0, cause: []const u8 = "" };
 
 const CauseSummary = struct {
-    const max_distinct = 8;
     count: usize = 0,
     first: types.SafeCause = .{},
-    seen: [max_distinct]u64 = undefined,
+    seen: [8]u64 = undefined,
     seen_len: usize = 0,
 
     fn add(self: *CauseSummary, cause: types.SafeCause) void {
         self.count += 1;
-        const text = cause.slice();
-        if (text.len == 0) return;
-        const hash = std.hash.Wyhash.hash(0, text);
+        if (cause.len == 0 or self.seen_len >= self.seen.len) return;
+        const hash = std.hash.Wyhash.hash(0, cause.slice());
         for (self.seen[0..self.seen_len]) |prev| if (prev == hash) return;
         if (self.seen_len == 0) self.first = cause;
-        if (self.seen_len < max_distinct) {
-            self.seen[self.seen_len] = hash;
-            self.seen_len += 1;
-        }
+        self.seen[self.seen_len] = hash;
+        self.seen_len += 1;
     }
 
     fn format(self: *const CauseSummary, buf: []u8) []const u8 {
         const first = self.first.slice();
-        if (first.len == 0 or buf.len == 0) return "";
-        const ellipsis = "…";
-        const extra = if (self.seen_len > 1) self.seen_len - 1 else 0;
-        var suffix_buf: [16]u8 = undefined;
-        const suffix = if (extra > 0) std.mem.print(&suffix_buf, ", +{d} more", .{extra}) catch "" else "";
-        if (first.len + suffix.len <= buf.len) {
-            @memcpy(buf[0..first.len], first);
-            @memcpy(buf[first.len..][0..suffix.len], suffix);
-            return buf[0 .. first.len + suffix.len];
-        }
-        const need = ellipsis.len + suffix.len;
-        if (buf.len <= need) return "";
-        const head = std.mem.trimEnd(u8, text_utils.utf8PrefixByBytes(first, buf.len - need), " ");
+        var sbuf = ", +0 more".*;
+        sbuf[3] += @intCast(self.seen_len -| 1);
+        const suffix: []const u8 = if (self.seen_len > 1) &sbuf else "";
+        const cut = first.len + suffix.len > buf.len;
+        const head = if (!cut) first else std.mem.trimEnd(u8, text_utils.utf8PrefixByBytes(first, buf.len -| ("…".len + suffix.len)), " ");
         if (head.len == 0) return "";
-        @memcpy(buf[0..head.len], head);
-        @memcpy(buf[head.len..][0..ellipsis.len], ellipsis);
-        @memcpy(buf[head.len + ellipsis.len ..][0..suffix.len], suffix);
-        return buf[0 .. head.len + ellipsis.len + suffix.len];
+        var w: std.Io.Writer = .fixed(buf);
+        for ([_][]const u8{ head, if (cut) "…" else "", suffix }) |p| w.writeAll(p) catch return "";
+        return w.buffered();
     }
 };
 
@@ -3109,11 +3092,8 @@ pub fn Runtime(comptime App: type) type {
         /// the on-screen agent and any child whose wait card the view shows.
         pub fn hiddenSubagentsRetrying(app: *App) RetryingSummary {
             var summary: CauseSummary = .{};
-            for (app.child_agents.items) |child| {
-                if (child.agent.role != .subagent or child == app.agent_on_screen or viewShows(app, child)) continue;
-                if (stateOf(app, child) != .retrying) continue;
-                summary.add(retryingCauseOf(app, child));
-            }
+            for (app.child_agents.items) |child| if (child.agent.role == .subagent and child != app.agent_on_screen and !viewShows(app, child) and stateOf(app, child) == .retrying)
+                summary.add(retryingCauseOf(app, child, .live) orelse .{});
             return .{ .count = summary.count, .cause = summary.format(&app.instances.retrying_note_buf) };
         }
 
@@ -3318,11 +3298,10 @@ pub fn Runtime(comptime App: type) type {
             if (screen.stream.active) return background;
             var subagent_count: usize = 0;
             var retrying: CauseSummary = .{};
-            for (app.child_agents.items) |child| {
-                if (!ownSubagentWorking(app, screen, child)) continue;
+            for (app.child_agents.items) |child| if (ownSubagentWorking(app, screen, child)) {
                 subagent_count += 1;
-                if (stateOf(app, child) == .retrying) retrying.add(retryingCauseOf(app, child));
-            }
+                if (stateOf(app, child) == .retrying) retrying.add(retryingCauseOf(app, child, .live) orelse .{});
+            };
             if (subagent_count == 0 and monitor_act.count == 0) return background;
             const now_ms = io_mod.milliTimestamp();
             const subagent_since: i64 = if (subagent_count > 0) blk: {
@@ -3334,75 +3313,51 @@ pub fn Runtime(comptime App: type) type {
             else
                 0;
             const since_ms = earliestPositive(subagent_since, monitor_since);
-            var base_buf: [48]u8 = undefined;
-            const base_text = if (subagent_count > 0)
-                std.mem.print(&base_buf, "• waiting on {d} subagent{s}", .{ subagent_count, if (subagent_count == 1) "" else "s" }) catch return background
-            else
-                std.mem.print(&base_buf, "• waiting on {d} monitor{s}", .{ monitor_act.count, if (monitor_act.count == 1) "" else "s" }) catch return background;
-            var retry_buf: [36]u8 = undefined;
-            const retry_head = if (retrying.count > 0)
-                std.mem.print(&retry_buf, " ({d} retrying", .{retrying.count}) catch ""
-            else
-                "";
-            var after_buf: [40]u8 = undefined;
-            const after_text = if (subagent_count > 0 and monitor_act.count > 0)
-                std.mem.print(&after_buf, " and {d} monitor{s}", .{ monitor_act.count, if (monitor_act.count == 1) "" else "s" }) catch return background
-            else
-                "";
-            var clock_buf: [28]u8 = undefined;
-            const clock_text = if (since_ms > 0) blk: {
-                var cw: std.Io.Writer = .fixed(&clock_buf);
-                cw.writeAll(" (") catch break :blk "";
-                activity_status.writeElapsed(&cw, @divTrunc(now_ms - since_ms, activity_status.activity_clock_ms_per_second)) catch break :blk "";
-                cw.writeByte(')') catch break :blk "";
-                break :blk cw.buffered();
-            } else "";
-            var hint_buf: [24]u8 = undefined;
-            const hint_text = std.mem.print(&hint_buf, " · {s} to view", .{switchKey(app)}) catch return background;
-            const buf = &app.instances.subagent_wait_buf;
-            const fixed = base_text.len + (if (retry_head.len > 0) retry_head.len + 1 else 0) + after_text.len + clock_text.len + hint_text.len;
-            const sep = " · ";
-            const room = if (retry_head.len > 0 and buf.len > fixed + sep.len) @min(buf.len - fixed - sep.len, max_retrying_summary_bytes) else 0;
-            var cause_buf: [max_retrying_summary_bytes]u8 = undefined;
-            const cause_text = if (room > 0) retrying.format(cause_buf[0..room]) else "";
-            var out: std.Io.Writer = .fixed(buf);
-            const base_start = out.end;
-            out.writeAll(base_text) catch return background;
-            const base_end = out.end;
-            var cause_start: usize = 0;
-            var cause_end: usize = 0;
-            if (retry_head.len > 0) {
-                out.writeAll(retry_head) catch return background;
-                if (cause_text.len > 0) {
-                    out.writeAll(sep) catch return background;
-                    cause_start = out.end;
-                    out.writeAll(cause_text) catch return background;
-                    cause_end = out.end;
-                }
+            var out: std.Io.Writer = .fixed(&app.instances.subagent_wait_buf);
+            out.writeAll("• waiting on ") catch return background;
+            if (subagent_count > 0) {
+                out.print("{d} subagent{s}", .{ subagent_count, if (subagent_count == 1) "" else "s" }) catch return background;
+            }
+            const sub_end = out.end;
+            if (subagent_count > 0 and monitor_act.count > 0) {
+                out.writeAll(" and ") catch return background;
+            }
+            if (monitor_act.count > 0) {
+                out.print("{d} monitor{s}", .{ monitor_act.count, if (monitor_act.count == 1) "" else "s" }) catch return background;
+            }
+            const after_start = if (subagent_count > 0) sub_end else out.end;
+            const clock_start = out.end;
+            if (since_ms > 0) {
+                out.writeAll(" (") catch return background;
+                activity_status.writeElapsed(&out, @divTrunc(now_ms - since_ms, activity_status.activity_clock_ms_per_second)) catch return background;
                 out.writeByte(')') catch return background;
             }
-            const after_start = out.end;
-            out.writeAll(after_text) catch return background;
-            const after_end = out.end;
-            const clock_start = out.end;
-            out.writeAll(clock_text) catch return background;
-            const clock_end = out.end;
             const hint_start = out.end;
-            out.writeAll(hint_text) catch return background;
+            out.print(" · {s} to view", .{switchKey(app)}) catch return background;
+            var ins: usize = 0;
+            var cause_range = [2]usize{ 0, 0 };
+            if (retrying.count > 0) {
+                const buf = &app.instances.subagent_wait_buf;
+                var rbuf: [max_retrying_summary_bytes + 40]u8 = undefined;
+                var rw: std.Io.Writer = .fixed(&rbuf);
+                rw.print(" ({d} retrying", .{retrying.count}) catch {};
+                const avail = buf.len - out.end;
+                const cause = retrying.format(rbuf[rw.end + 4 ..][0..@min(avail -| (rw.end + 5), max_retrying_summary_bytes)]);
+                if (cause.len > 0) {
+                    @memcpy(rbuf[rw.end..][0..4], " · ");
+                    cause_range = .{ after_start + rw.end + 4, after_start + rw.end + 4 + cause.len };
+                    rw.end += 4 + cause.len;
+                }
+                rw.writeByte(')') catch {};
+                if (rw.end > avail) return background;
+                @memmove(buf[after_start + rw.end ..][0 .. out.end - after_start], buf[after_start..out.end]);
+                @memcpy(buf[after_start..][0..rw.end], rw.buffered());
+                ins = rw.end;
+                out.end += ins;
+            }
             const label = out.buffered();
-            return .{
-                .label = label,
-                .parts = .{
-                    .base = label[base_start..base_end],
-                    .retrying_count = retrying.count,
-                    .cause = label[cause_start..cause_end],
-                    .after = label[after_start..after_end],
-                    .clock = label[clock_start..clock_end],
-                    .hint = label[hint_start..label.len],
-                },
-                .since_ms = since_ms,
-                .monitors = monitor_act,
-            };
+            const parts: render_input.WaitLabel = .{ .base = label[0..after_start], .retrying_count = retrying.count, .cause = label[cause_range[0]..cause_range[1]], .after = label[after_start + ins .. clock_start + ins], .clock = label[clock_start + ins .. hint_start + ins], .hint = label[hint_start + ins ..] };
+            return .{ .label = label, .parts = parts, .since_ms = since_ms, .monitors = monitor_act };
         }
 
         /// The footer note for hidden instances whose turns ended since they
@@ -4718,9 +4673,8 @@ pub fn Runtime(comptime App: type) type {
                 if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
-            const waits = requestWaitsForUser(app, target);
-            const retrying = !waits and if (liveRecoveryOf(app, target, worker)) |rec| rec == .retrying else false;
-            const state = instanceStateWithRecovery(targetAgent(app, target), waits, retrying, last_end, worker, monitorsEnabled(app));
+            var state = instanceStateWithMonitors(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker, monitorsEnabled(app));
+            if (state == .working and retryingCauseOf(app, target, worker) != null) state = .retrying;
             const child = target orelse return state;
             if (child.agent.role != .subagent) return state;
             return switch (state) {
@@ -4729,27 +4683,14 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn liveRecoveryOf(app: *App, target: ?*ChildAgent, worker: WorkerRead) ?types.LiveRecovery {
+        fn retryingCauseOf(app: *App, target: ?*ChildAgent, worker: WorkerRead) ?types.SafeCause {
             const agent = targetAgent(app, target);
-            if (worker == .live) {
-                if (comptime agents.hasAgentField(App, "worker")) {
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "liveRecovery")) {
-                        if (agent.worker.liveRecovery()) |rec| return rec;
-                    }
-                }
-            }
-            if (target == app.agent_on_screen) {
-                if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return null;
-                return app.shell.worker_status_state().liveRecovery();
-            }
-            return screenOf(app, target).transcript.notebook.worker_status.liveRecovery();
-        }
-
-        fn retryingCauseOf(app: *App, child: *ChildAgent) types.SafeCause {
-            return if (liveRecoveryOf(app, child, .live)) |rec| switch (rec) {
-                .retrying => |cause| cause,
-                .need_user => .{},
-            } else .{};
+            const rec = blk: {
+                if (worker == .live) if (comptime agents.hasAgentField(App, "worker")) if (comptime @hasDecl(@TypeOf(agent.worker), "liveRecovery")) if (agent.worker.liveRecovery()) |r| break :blk r;
+                if (target != app.agent_on_screen) break :blk screenOf(app, target).transcript.notebook.worker_status.liveRecovery();
+                break :blk if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state")) app.shell.worker_status_state().liveRecovery() else null;
+            } orelse return null;
+            return if (rec == .retrying) rec.retrying else null;
         }
 
         /// Whether agent `target`'s status row, null for the first instance,
@@ -7262,12 +7203,30 @@ test "live retrying: InstanceState.retrying sorts with working, covers main, and
     try std.testing.expectEqual(Busiest.working, busyAs(.retrying).?);
     try std.testing.expect(waitsForUserAs(.retrying) == null);
 
-    var agent: agents.Agent = .{};
-    defer agent.worker.deinit(std.testing.allocator);
-    try std.testing.expect(agent.worker.beginDirectProcessing(1));
-    defer agent.worker.finishProcessing();
-    try std.testing.expectEqual(InstanceState.retrying, instanceStateWithRecovery(&agent, false, true, .done, .live, false));
-    try std.testing.expectEqual(InstanceState.needs_you, instanceStateWithRecovery(&agent, true, true, .done, .live, false));
+    const WorkerStatus = @import("../output/worker_status.zig").State;
+    const FakeApp = struct {
+        main_agent: agents.Agent = .{},
+        main_screen: ScreenSlot = .{},
+        agent_on_screen: ?*ChildAgent = null,
+        shell: struct {
+            ws: WorkerStatus = .none,
+            pub fn worker_status_state(self: *@This()) *WorkerStatus {
+                return &self.ws;
+            }
+        } = .{},
+    };
+    var app: FakeApp = .{};
+    defer app.main_agent.worker.deinit(std.testing.allocator);
+    try std.testing.expect(app.main_agent.worker.beginDirectProcessing(1));
+    defer app.main_agent.worker.finishProcessing();
+    app.main_agent.worker.setRecoveryStatus(.{ .kind = .waiting, .failure = .server });
+    try std.testing.expectEqualStrings("Gateway error", Runtime(FakeApp).retryingCauseOf(&app, null, .live).?.slice());
+    try std.testing.expectEqual(InstanceState.working, instanceStateWithMonitors(&app.main_agent, Runtime(FakeApp).requestWaitsForUser(&app, null), .done, .live, false));
+    app.shell.ws.set_route_recovery(.{ .kind = .need_user, .need = .rejected });
+    try std.testing.expectEqual(InstanceState.needs_you, instanceStateWithMonitors(&app.main_agent, Runtime(FakeApp).requestWaitsForUser(&app, null), .done, .live, false));
+    app.shell.ws.set_route_recovery(.{ .kind = .waiting, .failure = .rate_limited });
+    app.main_agent.worker.setRecoveryStatus(.{ .kind = .need_user, .need = .rejected });
+    try std.testing.expect(Runtime(FakeApp).retryingCauseOf(&app, null, .live) == null);
 
     const entries = [_]OrderEntry{
         .{ .role = .subagent, .urgency = InstanceState.working.urgency() },

@@ -560,31 +560,11 @@ pub const Owner = struct {
         }
     }
 
-    /// A child whose running turn is retrying or waiting for the user on recovery.
-    pub const LiveRecovery = struct {
-        child_id: []const u8,
-        recovery: types.LiveRecovery,
-    };
-
-    /// Live recovery states of running slots, allocated in `alloc`. Call under
-    /// `admission_mutex` before taking the state-store lock.
-    pub fn liveRecoveries(self: *Owner, alloc: Allocator) Allocator.Error![]const LiveRecovery {
-        var items: std.ArrayList(LiveRecovery) = .empty;
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        for (self.slots.items) |slot| {
-            if (slot.completion != .running or slot.ended or slot.ending) continue;
-            const worker = slot.worker orelse continue;
-            const recovery = worker.liveRecovery() orelse continue;
-            try items.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .recovery = recovery });
-        }
-        return items.items;
-    }
-
-    /// A child whose running turn waits for the user, and what for.
+    /// A child whose running turn waits for the user or is in live recovery.
     pub const UserWaiting = struct {
         child_id: []const u8,
-        wait: worker_runtime.WorkerRuntime.UserWait,
+        wait: ?worker_runtime.WorkerRuntime.UserWait = null,
+        recovery: ?types.LiveRecovery = null,
     };
 
     /// The children whose running turns wait for the user now, in `alloc`,
@@ -597,8 +577,10 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             const worker = slot.worker orelse continue;
-            const waiting_for = worker.userWait() orelse continue;
-            try waits.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .wait = waiting_for });
+            const waiting_for = worker.userWait();
+            const recovery = if (slot.completion == .running and !slot.ended and !slot.ending) worker.liveRecovery() else null;
+            if (waiting_for == null and recovery == null) continue;
+            try waits.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .wait = waiting_for, .recovery = recovery });
         }
         return waits.items;
     }

@@ -979,13 +979,11 @@ pub const SafeCause = struct {
     fn initWithScratch(raw: []const u8, scratch: []u8) SafeCause {
         var out: SafeCause = .{};
         if (raw.len == 0) return out;
-        var masked_buf: [max_bytes]u8 = undefined;
-        const masked = text_utils.maskSecretsCutShortInto(max_bytes, &masked_buf, raw);
         var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const masked = text_utils.maskSecretsCutShort(fixed.allocator(), raw) catch return out;
         const encoded = text_utils.encodeTerminalSafeInline(fixed.allocator(), masked, max_bytes) catch return out;
-        const n = @min(encoded.bytes.len, max_bytes);
-        @memcpy(out.bytes[0..n], encoded.bytes[0..n]);
-        out.len = @intCast(n);
+        out.len = @intCast(@min(encoded.bytes.len, max_bytes));
+        @memcpy(out.bytes[0..out.len], encoded.bytes[0..out.len]);
         return out;
     }
 
@@ -994,16 +992,18 @@ pub const SafeCause = struct {
     }
 };
 
-/// Live model-request recovery state shared across UI and subagent status.
-/// `need_user` carries zero text so raw provider details never reach another model.
+/// Live model-request recovery state (`need_user` carries zero text).
 pub const LiveRecovery = union(enum) {
     retrying: SafeCause,
     need_user,
 
     pub fn fromStatus(status: RouteRecoveryStatus) ?LiveRecovery {
         if (status.safety_review) return null;
+        const text = status.text.slice();
+        const fallback = if (status.cause_len > text.len or text.len == 0 or std.mem.eql(u8, text, "Recovering")) (if (status.failure) |kind| recovery.failureLabel(kind) orelse "" else "") else "";
+        const raw = if (status.cause_len > 0 and status.cause_len <= text.len) text[0..status.cause_len] else fallback;
         return switch (status.kind) {
-            .waiting, .retrying => .{ .retrying = SafeCause.init(status.recoveryCause()) },
+            .waiting, .retrying => .{ .retrying = SafeCause.init(raw) },
             .need_user => .need_user,
             .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => null,
         };
@@ -1096,16 +1096,6 @@ pub const RouteRecoveryStatus = struct {
             .cause_len = status.cause_len,
             .attempt = attempt,
         };
-    }
-
-    /// Leading failure cause for `waiting`/`retrying`, or empty when none.
-    fn recoveryCause(self: *const RouteRecoveryStatus) []const u8 {
-        const text = self.text.slice();
-        if (self.cause_len > 0 and self.cause_len <= text.len) return text[0..self.cause_len];
-        if (self.cause_len > text.len or text.len == 0 or std.mem.eql(u8, text, "Recovering")) {
-            return if (self.failure) |kind| recovery.failureLabel(kind) orelse "" else "";
-        }
-        return "";
     }
 
     /// A status the recovery module produced, as opposed to one fx composed.

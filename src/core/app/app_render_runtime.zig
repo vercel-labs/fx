@@ -1216,10 +1216,7 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            const retrying = if (comptime @hasDecl(App, "hiddenSubagentsRetrying"))
-                app.hiddenSubagentsRetrying()
-            else
-                @import("app_agents_runtime.zig").RetryingSummary{};
+            const retrying = if (comptime @hasDecl(App, "hiddenSubagentsRetrying")) app.hiddenSubagentsRetrying() else @import("app_agents_runtime.zig").RetryingSummary{};
             // A waiting note takes the working subagents' count's place; retrying
             // subagents and monitors stay beside it so a hidden retry is never masked.
             const background: render_input.BackgroundWork = .{

@@ -1158,13 +1158,11 @@ pub fn Runtime(comptime App: type) type {
                         else => {},
                     }
                 }
-                if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoveryStatus") and @hasDecl(@TypeOf(agent.worker), "clearRecoveryStatus")) {
-                    switch (event) {
-                        .route_recovery_status => |status| agent.worker.setRecoveryStatus(status.*),
-                        .clear_route_recovery_status => agent.worker.clearRecoveryStatus(),
-                        else => {},
-                    }
-                }
+                if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoveryStatus")) switch (event) {
+                    .route_recovery_status => |status| agent.worker.setRecoveryStatus(status.*),
+                    .clear_route_recovery_status => agent.worker.setRecoveryStatus(null),
+                    else => {},
+                };
             }
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
                 const owned = try worker_runtime.dupeWorkerEvent(std.heap.c_allocator, event);

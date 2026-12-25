@@ -112,10 +112,7 @@ pub const State = union(enum) {
 
     /// Live recovery state for the shown status row, excluding `safety_review`.
     pub fn liveRecovery(self: *const State) ?types.LiveRecovery {
-        return switch (self.*) {
-            .route_recovery => |*status| types.LiveRecovery.fromStatus(status.status),
-            .none, .api => null,
-        };
+        return if (self.* == .route_recovery) types.LiveRecovery.fromStatus(self.route_recovery.status) else null;
     }
 
     /// Whether Enter on an empty composer answers the wait shown, which

@@ -665,21 +665,17 @@ pub fn composeHintRow(
     // status it never cuts the model line; alone, its last form may, as far
     // as `layoutHintRow` lets any status.
     if (right.kind == .status) {
-        const degrade_forms = [_]BackgroundForm{ .short_cause, .count_only, .retrying_only };
         var prev_len = whole_background.len;
-        for (degrade_forms) |form| {
+        for ([_]?BackgroundForm{ .short_cause, .count_only, .retrying_only, null }) |maybe_form| {
             if (layout.right_shown and !layout.left_cut) break;
-            var deg_buf: [max_background_note_len]u8 = undefined;
-            const deg = backgroundNote(visible_background, form, &deg_buf);
-            if (deg.len == 0 or deg.len >= prev_len) continue;
-            prev_len = deg.len;
-            right.text = joinStatusParts(&short_buf, &.{ status_text, deg, ctx.agent_label });
+            right.text = if (maybe_form) |form| blk: {
+                const deg = backgroundNote(visible_background, form, &whole_background_buf);
+                if (deg.len == 0 or deg.len >= prev_len) continue;
+                prev_len = deg.len;
+                break :blk joinStatusParts(&short_buf, &.{ status_text, deg, ctx.agent_label });
+            } else without_background orelse continue;
             layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
         }
-        if (!layout.right_shown or layout.left_cut) if (without_background) |fallback| {
-            right.text = fallback;
-            layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
-        };
     }
 
     const left_style = if (question_hint != null) ui_render.dim_style else ui_render.statusline_style;
@@ -724,7 +720,6 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
 
 /// Four counts of up to 20 digits, labels, 4-byte " · " joins, and up to 64-byte retrying cause.
 const max_background_note_len: usize = 224;
-const short_retrying_cause_cols: usize = 20;
 
 /// How the right side names the background work, from fullest to smallest.
 const BackgroundForm = enum { whole, short_cause, count_only, retrying_only };
@@ -736,22 +731,11 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
     if (form == .retrying_only and work.retrying_subagents == 0) return "";
     var writer: std.Io.Writer = .fixed(buf);
     if (work.retrying_subagents > 0) {
-        if (form == .retrying_only or work.working_subagents == 0) {
-            writer.print("{d} retrying", .{work.retrying_subagents}) catch return "";
-        } else {
-            writer.print("{d} working, {d} retrying", .{ work.working_subagents, work.retrying_subagents }) catch return "";
-        }
-        if (work.retrying_cause.len > 0 and (form == .whole or form == .short_cause)) {
-            var cut_buf: [max_background_note_len]u8 = undefined;
-            const cause = if (form == .short_cause)
-                cutNote(work.retrying_cause, short_retrying_cause_cols, &cut_buf)
-            else
-                work.retrying_cause;
-            if (cause.len > 0) {
-                writer.writeAll(" · ") catch return "";
-                writer.writeAll(cause) catch return "";
-            }
-        }
+        if (form != .retrying_only and work.working_subagents > 0) writer.print("{d} working, ", .{work.working_subagents}) catch return "";
+        writer.print("{d} retrying", .{work.retrying_subagents}) catch return "";
+        var cut_buf: [max_background_note_len]u8 = undefined;
+        const cause = if (form == .whole) work.retrying_cause else if (form == .short_cause) cutNote(work.retrying_cause, 20, &cut_buf) else "";
+        if (cause.len > 0) for ([_][]const u8{ " · ", cause }) |p| writer.writeAll(p) catch return "";
     } else if (work.working_subagents > 0) {
         writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
         if (form == .whole) writer.writeAll(" working") catch return "";
