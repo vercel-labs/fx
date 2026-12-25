@@ -1972,6 +1972,7 @@ fn callStop(
 
 const ParsedTerminalExecution = struct {
     result: terminal_contracts.OwnedResult,
+    partial_write: terminal_action_executor.PartialWrite = .{},
 
     fn deinit(self: *ParsedTerminalExecution, alloc: Allocator) void {
         self.result.deinit(alloc);
@@ -2360,7 +2361,11 @@ fn callTtyInteract(
         } }) catch |err| return runtimeFailure(ctx, err);
         defer used.deinit(ctx.allocator);
         accepted_bytes = switch (used.result.view()) {
-            .failure => return cloneTerminalFailure(ctx, used.result.view()),
+            .failure => if ((comptime @hasField(terminal_action_executor.PartialWrite, "total")) and used.partial_write.total > 0) {
+                var buf: [160]u8 = undefined;
+                const msg = std.mem.print(&buf, "PTY input buffer full; wrote {d} of {d} bytes. Send the remaining bytes.", .{ used.partial_write.written, used.partial_write.total }) catch unreachable;
+                return .{ .failure = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .@"error" = .{ .tool = "shell", .code = "Cancelled", .session_id = session_id, .message = msg, .retryable = true } }, .{}) };
+            } else return cloneTerminalFailure(ctx, used.result.view()),
             .success => |success| switch (success) {
                 .write => |value| value.accepted_bytes,
                 else => return runtimeFailure(ctx, error.InvalidTerminalResult),
@@ -2551,12 +2556,14 @@ fn executeTerminal(
     ctx: tool_dispatch.DispatchContext,
     request: terminal_contracts.ActionRequest,
 ) !ParsedTerminalExecution {
+    var partial_write: terminal_action_executor.PartialWrite = .{};
     return .{ .result = try terminal_action_executor.execute(.{
         .alloc = ctx.allocator,
         .lifecycle_allocator = ctx.lifecycle_allocator,
         .runtime = ctx.terminal_client orelse return error.TerminalUnavailable,
         .cancel_flag = ctx.cancel_flag,
-    }, request) };
+        .partial_write = if (comptime @hasField(terminal_action_executor.PartialWrite, "total")) &partial_write else {},
+    }, request), .partial_write = partial_write };
 }
 
 fn executeAuthorizedTerminal(

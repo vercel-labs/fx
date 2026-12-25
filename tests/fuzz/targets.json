@@ -277,6 +277,7 @@
     {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
     {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
-    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000}
+    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
+    {"name": "pty_partial_write_outcome", "module": "fx", "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input", "iterations": 200000}
   ]
 }
