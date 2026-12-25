@@ -538,6 +538,7 @@ pub fn withholdRefused(
     for (messages, 0..) |message, index| {
         var kept_attachments: std.ArrayList(types.ImageAttachment) = .empty;
         var attachment_notes: std.Io.Writer.Allocating = .init(arena);
+        const existing = message.content orelse "";
         for (message.images) |image| {
             const key = attachmentKey(image);
             const reason = if (refusals.isRefused(key) or std.mem.findScalar(u64, step.refused, key) != null)
@@ -549,6 +550,10 @@ pub fn withholdRefused(
                 continue;
             };
             fmt_rt.print(&attachment_notes.writer, "[Image #{d} not sent: {s}]\n", .{ image.id, reason }) catch return error.OutOfMemory;
+            if (image.savedPath()) |path| if (!try contentContainsPath(arena, existing, path)) {
+                image_attachments.writeSavedImageNote(&attachment_notes.writer, image, path) catch return error.OutOfMemory;
+                attachment_notes.writer.writeAll("\n") catch return error.OutOfMemory;
+            };
         }
         var kept_tool_images: std.ArrayList(types.ToolImage) = .empty;
         var tool_refused = false;
@@ -625,6 +630,40 @@ test "a refused image leaves every request with a note, and the others stay" {
     // The same image in another result, or rebuilt, has the same key.
     const again = types.ToolImage{ .data = @constCast("R0lGODlh"), .mime_type = @constCast("image/gif") };
     try std.testing.expectEqual(toolImageKey(gif), toolImageKey(again));
+}
+
+test "withholdRefused includes a saved attachment path once for refused and doubted images" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ref_path = "/Users/example/.fx/sessions/v2/s/blobs/abcd";
+    const doubt_path = "/Users/example/.fx/sessions/v2/s/blobs/ef01";
+    const quoted_path = "/Users/example/.fx/blobs/img\"1\\x.bin";
+    const ref_att = types.ImageAttachment{ .id = 1, .path = @constCast("a.gif"), .media_type = @constCast("image/gif"), .blob_path = @constCast(ref_path) };
+    const doubt_att = types.ImageAttachment{ .id = 2, .path = @constCast("b.gif"), .media_type = @constCast("image/gif"), .blob_path = @constCast(doubt_path) };
+    const noted_att = types.ImageAttachment{ .id = 3, .path = @constCast("c.gif"), .media_type = @constCast("image/gif"), .blob_path = @constCast(quoted_path) };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "look", .images = &.{ref_att} },
+        .{ .role = .user, .content = "look", .images = &.{doubt_att} },
+        .{ .role = .user, .content = "[Image #3 (image/gif) is saved at \"/Users/example/.fx/blobs/img\\\"1\\\\x.bin\".]\nlook", .images = &.{noted_att} },
+    };
+    const projected = try withholdRefused(arena, &messages, &.{}, &.{
+        .refused = &.{ attachmentKey(ref_att), attachmentKey(noted_att) },
+        .doubted = &.{attachmentKey(doubt_att)},
+    }, 4096);
+    try std.testing.expectEqual(@as(usize, 3), projected.withheld);
+    try std.testing.expectEqualStrings(
+        "[Image #1 not sent: the provider refused a request that carried it.]\n[Image #1 (image/gif) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/abcd\".]\nlook",
+        projected.messages[0].content.?,
+    );
+    try std.testing.expectEqualStrings(
+        "[Image #2 not sent: a request with it failed, so fx sent this one without it.]\n[Image #2 (image/gif) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ef01\".]\nlook",
+        projected.messages[1].content.?,
+    );
+    try std.testing.expectEqualStrings(
+        "[Image #3 not sent: the provider refused a request that carried it.]\n[Image #3 (image/gif) is saved at \"/Users/example/.fx/blobs/img\\\"1\\\\x.bin\".]\nlook",
+        projected.messages[2].content.?,
+    );
 }
 
 test "a conversation knows which images its model took, and keeps the newest refusals" {

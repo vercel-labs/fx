@@ -1341,7 +1341,7 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
     return result orelse messages;
 }
 
-fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
+pub fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
     // Quoted, because a home folder can hold spaces or brackets.
     try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
     try text_utils.writeJsonCompact(path, writer);
