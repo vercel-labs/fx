@@ -2624,7 +2624,6 @@ fn readFileMissingPathRefusal(
     if (input.judge_missing_path or !input.may_suggest_siblings) return null;
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
-    if (try isAvailableDynamicTool(input, call.name)) return null;
     if (hookPermissionOf(input) == .ask) return null;
     // The hook answer for the missing path covers neither the directory nor its other files.
     if (input.permission_review_turn) |turn| {

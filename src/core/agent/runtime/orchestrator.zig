@@ -5147,6 +5147,19 @@ fn preparedTerminalExecution(
     };
 }
 
+noinline fn unavailableMcpExecutionResult(
+    alloc: Allocator,
+    name: []const u8,
+    mcp_tool: ?types.McpToolName,
+) Allocator.Error!ToolExecutionResult {
+    const texts = try tool_mcp_runtime.unavailableOutputTexts(alloc, name, mcp_tool);
+    return .{
+        .status = .failure,
+        .model_output = texts.model,
+        .display_output = texts.display,
+    };
+}
+
 fn preparedTerminalOutputs(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
@@ -21003,12 +21016,7 @@ fn processQueuedPromptLoop(
                 expected_mcp_runtime_generation == null and
                 deps.tool_registry.lookup(execution_call.name) == null)
             blk: {
-                const texts = try tool_mcp_runtime.unavailableOutputTexts(arena, execution_call.name, execution_call.mcp_tool);
-                break :blk ToolExecutionResult{
-                    .status = .failure,
-                    .model_output = texts.model,
-                    .display_output = texts.display,
-                };
+                break :blk try unavailableMcpExecutionResult(arena, execution_call.name, execution_call.mcp_tool);
             } else deps.executeToolCall(.{
                 .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                 .call_allocator = call_allocator,

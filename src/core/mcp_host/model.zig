@@ -270,23 +270,20 @@ pub const Catalog = struct {
         if (options.cancel_flag) |flag| if (flag.load(.acquire)) return error.Cancelled;
         if (!c.mayAllow(options.access)) return error.McpAccessDenied;
         const expected_binding = options.expected_binding orelse return error.McpAuthorityChanged;
-        if (expected_binding.runtime_generation != c.currentGeneration()) return error.McpAdvertisedToolChanged;
-        if (options.expected_runtime_generation) |g| if (g != c.currentGeneration()) return error.McpAuthorityChanged;
+        const gen = c.currentGeneration();
+        if (expected_binding.runtime_generation != gen) return error.McpAdvertisedToolChanged;
+        if (options.expected_runtime_generation) |g| if (g != gen) return error.McpAuthorityChanged;
         // Refuse before ensureCurrent if the tool is not already loaded under the admitted snapshot (no post-admission re-discovery).
         {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
-            const found = c.findLocked(name) orelse return error.McpAuthorityChanged;
-            if (!c.allowsLocked(options.access, found.server, name)) return error.McpAccessDenied;
-            if (!std.meta.eql(expected_binding, c.bindingLocked(found.server, found.tool.*))) return error.McpAdvertisedToolChanged;
+            _ = (try c.findBoundLocked(options.access, name, expected_binding)) orelse return error.McpAuthorityChanged;
         }
         try c.ensureCurrent(name, options.access, options.cancel_flag);
         const server, const tool, const transport, const how, const input_schema = found: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
-            const found = c.findLocked(name) orelse return null;
-            if (!c.allowsLocked(options.access, found.server, name)) return error.McpAccessDenied;
-            if (!std.meta.eql(expected_binding, c.bindingLocked(found.server, found.tool.*))) return error.McpAdvertisedToolChanged;
+            const found = (try c.findBoundLocked(options.access, name, expected_binding)) orelse return null;
             const s = c.servers[found.server];
             break :found .{
                 s.name,
@@ -1000,6 +997,18 @@ pub const Catalog = struct {
             for (l.tools) |*tool| if (std.mem.eql(u8, tool.prefixed_name, name)) return .{ .server = i, .tool = tool };
         }
         return null;
+    }
+
+    noinline fn findBoundLocked(
+        c: *const Catalog,
+        access: Access,
+        name: []const u8,
+        expected_binding: Binding,
+    ) error{ McpAccessDenied, McpAdvertisedToolChanged }!?Found {
+        const found = c.findLocked(name) orelse return null;
+        if (!c.allowsLocked(access, found.server, name)) return error.McpAccessDenied;
+        if (!std.meta.eql(expected_binding, c.bindingLocked(found.server, found.tool.*))) return error.McpAdvertisedToolChanged;
+        return found;
     }
 
     fn bindingLocked(c: *const Catalog, server: usize, tool: McpTool) Binding {

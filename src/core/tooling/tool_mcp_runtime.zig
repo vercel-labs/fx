@@ -499,27 +499,33 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) Lookup
 /// What a call of an advertised MCP tool says when the tool is gone or its
 /// catalog cannot supply it: visible model text naming the tool, and a
 /// human-readable display line without the raw alias or toolbox wrapper.
-pub fn unavailableOutputTexts(
+pub noinline fn unavailableOutputTexts(
     alloc: Allocator,
     name: []const u8,
     mcp_tool: ?types.McpToolName,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    const texts = try model_context_encoding.formatModelAndDisplay(
-        alloc,
-        "{f} is no longer available. Use toolbox search to find current tools.",
-        .{model_context_encoding.scalar(name)},
-    );
-    errdefer texts.deinit(alloc);
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    const shown = if (types.isMcpToolName(name) or mcp_tool != null)
-        try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
-    else
-        try scratch.allocator().print("{f}", .{text_utils.terminalSafe(name)});
-    const display = try alloc.print("{s} is no longer available.", .{shown});
+    const model = blk: {
+        const encoded = model_context_encoding.scalarAlloc(alloc, name) catch return error.OutOfMemory;
+        defer alloc.free(encoded);
+        break :blk try fmt_rt.allocPrint(
+            alloc,
+            "{s} is no longer available. Use toolbox search to find current tools.",
+            .{encoded},
+        );
+    };
+    errdefer alloc.free(model);
+    const display = if (types.isMcpToolName(name) or mcp_tool != null) blk: {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const shown = try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "");
+        break :blk try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{shown});
+    } else blk: {
+        const safe = try alloc.print("{f}", .{text_utils.terminalSafe(name)});
+        defer alloc.free(safe);
+        break :blk try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{safe});
+    };
     display[0] = std.ascii.toUpper(display[0]);
-    if (texts.display) |old| alloc.free(old);
-    return .{ .model = texts.model, .display = display };
+    return .{ .model = model, .display = display };
 }
 
 /// The result of a direct call of an MCP tool the request didn't send, even
