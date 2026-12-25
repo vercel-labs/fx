@@ -176,8 +176,10 @@
         "tests/e2e/mcp-auth.test.ts",
         "tests/e2e/mcp-shared.test.ts",
         "tests/e2e/oauth-keychain-migration.test.ts",
+        "tests/e2e/process-alive.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/session-usage-sync.test.ts",
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
@@ -426,6 +428,7 @@
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
+        "src/core/tooling/tool_result_limits.zig",
         "src/core/tooling/toolbox.zig",
         "src/core/upgrade/update_target.zig",
         "src/core/upgrade/upgrade_helpers.zig",
@@ -451,6 +454,7 @@
         "src/tools/agent/ask_user_question.zig",
         "src/tools/capabilities/toolbox.zig",
         "src/tools/session/read_tool_result.zig",
+        "src/tools/shell/shell.zig",
         "src/tools/web/http_fetch.zig",
         "src/tools/web/url_policy.zig",
         "src/ui/assistant/pacer.zig",
@@ -745,6 +749,19 @@
         "zig-test": "cli_flags"
       },
       "why": "Fuzz target cli_flags covering src/core/cli/cli_flags.zig."
+    },
+    "fuzz:clip_line_around_match": {
+      "covers": [
+        "src/core/tooling/tool_result_limits.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/clip_line_around_match/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "clip_line_around_match"
+      },
+      "why": "Fuzz target clip_line_around_match covering src/core/tooling/tool_result_limits.zig."
     },
     "fuzz:clipboard_read": {
       "covers": [
@@ -1317,6 +1334,19 @@
         "zig-test": "gateway_json_decode"
       },
       "why": "Fuzz target gateway_json_decode covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_replay_metadata": {
+      "covers": [
+        "src/gateway/vercel_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_replay_metadata/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_replay_metadata"
+      },
+      "why": "Fuzz target gateway_replay_metadata covering src/gateway/vercel_protocol.zig."
     },
     "fuzz:gateway_team_display": {
       "covers": [
@@ -2306,6 +2336,19 @@
       },
       "why": "Fuzz target oauth_reply_secrets covering src/core/auth/oauth.zig."
     },
+    "fuzz:old_login_swap_digest": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/old_login_swap_digest/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "old_login_swap_digest"
+      },
+      "why": "Fuzz target old_login_swap_digest covering src/core/auth/oauth_session.zig."
+    },
     "fuzz:out_of_credits": {
       "covers": [
         "src/core/shared/gateway_error_format.zig"
@@ -3008,6 +3051,19 @@
         "zig-test": "sgr_state"
       },
       "why": "Fuzz target sgr_state covering src/ui/assistant/pacer.zig."
+    },
+    "fuzz:shell_action_repair": {
+      "covers": [
+        "src/tools/shell/shell.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/shell_action_repair/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "shell_action_repair"
+      },
+      "why": "Fuzz target shell_action_repair covering src/tools/shell/shell.zig."
     },
     "fuzz:shell_parity": {
       "covers": [

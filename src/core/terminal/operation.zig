@@ -345,9 +345,10 @@ pub fn execute(
     backend: anytype,
     request: contracts.ActionRequest,
     cancelled: *const std.atomic.Value(bool),
+    partial_write: anytype,
 ) !contracts.OwnedResult {
     try validate(request);
-    return backend.executeAuthorized(request, cancelled);
+    return backend.executeAuthorized(request, cancelled, partial_write);
 }
 
 test "private operation validation requires durable authority on every action" {

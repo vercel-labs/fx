@@ -226,7 +226,13 @@ def instrumented_link_argv(
     paths: PipelinePaths,
     compiler_runtime_object: pathlib.Path,
     min_macos: str,
+    *,
+    objects: Sequence[pathlib.Path] | None = None,
 ) -> tuple[str, ...]:
+    link_objects = tuple(objects) if objects is not None else (paths.instrumented_object,)
+    if not link_objects:
+        raise PgsoError("instrumented link requires at least one object file")
+    keep_names = ("-Wl,-u,___llvm_prf_nm",) if len(link_objects) > 1 else ()
     return (
         str(toolchain.clang),
         "-target",
@@ -235,11 +241,12 @@ def instrumented_link_argv(
         "-isysroot",
         str(toolchain.tools.sdk),
         "-Wl,-dead_strip",
+        *keep_names,
         # The map names the function at each address of the stripped
         # binary, for its crash reports.
         f"-Wl,-map,{paths.logs / 'instrumented-link.map'}",
         *PROFILE_SECTION_ALIGNMENTS,
-        str(paths.instrumented_object),
+        *(str(obj) for obj in link_objects),
         str(toolchain.profile_runtime),
         str(compiler_runtime_object),
         "-o",
@@ -1111,8 +1118,13 @@ def link_instrumented(
     toolchain: Toolchain,
     paths: PipelinePaths,
     control: Mapping[str, str],
+    *,
+    objects: Sequence[pathlib.Path] | None = None,
 ) -> None:
-    archive = _discover_compiler_runtime(toolchain, paths)
+    link_objects = tuple(objects) if objects is not None else (paths.instrumented_object,)
+    if not link_objects:
+        raise PgsoError("instrumented link requires at least one object file")
+    archive = _discover_compiler_runtime(toolchain, paths, objects=link_objects)
     compiler_runtime_object = _extract_compiler_runtime(toolchain, archive, paths)
     run_checked(
         instrumented_link_argv(
@@ -1120,6 +1132,7 @@ def link_instrumented(
             paths,
             compiler_runtime_object,
             control["minimum_macos"],
+            objects=link_objects,
         ),
         cwd=paths.root,
         env=os.environ.copy(),

@@ -150,6 +150,7 @@ const CommandAction = struct {
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     monitor_until: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
 };
 
 const FileMutationAction = struct {
@@ -1968,6 +1969,7 @@ const copied_field_labels = [_][]const u8{
     "shell",
     "every",
     "stop_conditions",
+    "git_config_warning",
 };
 const prior_result_label_prefix = "prior_tool_result[";
 const review_row_label_prefix = "review[";
@@ -2428,6 +2430,9 @@ fn serializeEvidence(
                 .{ command.background, @tagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
+            if (command.git_config_warning) |warning| {
+                try writeBoundedField(&out.writer, alloc, "git_config_warning", warning, max_action_field_bytes, &action_complete);
+            }
             if (command.monitor_kind != .none) {
                 try out.writer.print("monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
                 if (command.monitor_every) |every| {
@@ -3808,13 +3813,13 @@ test "question tool answers are user answers in review evidence" {
     const cancelled = "(user cancelled the question)";
     // Marked as fx marks a result where it makes it (`types.isUserAnswer`).
     const messages = [_]types.ChatMessage{
-        .{ .role = .tool, .content = answered, .tool_call_id = "ask-1", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .success, answered) },
-        .{ .role = .tool, .content = "ASK_FAILED", .tool_call_id = "ask-2", .tool_name = "ask_user_question", .tool_result_status = .failure, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .failure, "ASK_FAILED") },
+        .{ .role = .tool, .content = answered, .tool_call_id = "ask-1", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .success, answered) },
+        .{ .role = .tool, .content = "ASK_FAILED", .tool_call_id = "ask-2", .tool_name = "ask_user_question", .tool_result_status = .failure, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .failure, "ASK_FAILED") },
         .{ .role = .tool, .content = "FILE_TEXT", .tool_call_id = "read-1", .tool_name = "read_file" },
         // A question asked through toolbox: its result goes back as toolbox's.
-        .{ .role = .tool, .content = answered, .tool_call_id = "ask-3", .tool_name = "toolbox", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .success, answered) },
+        .{ .role = .tool, .content = answered, .tool_call_id = "ask-3", .tool_name = "toolbox", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .success, answered) },
         // fx's note for a cancelled question is a success, but no answer.
-        .{ .role = .tool, .content = cancelled, .tool_call_id = "ask-4", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .success, cancelled) },
+        .{ .role = .tool, .content = cancelled, .tool_call_id = "ask-4", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = try types.isUserAnswer(alloc, "ask_user_question", .fx_local, .success, cancelled) },
         .{ .role = .assistant, .tool_calls = &pending_calls },
     };
     const selected = try selectPriorToolResults(alloc, &messages, "pending");

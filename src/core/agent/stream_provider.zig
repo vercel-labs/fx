@@ -4,6 +4,7 @@ const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
+const image_data = @import("../images/image_data.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -30,6 +31,16 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// `ToolStartCallback` carrying `early_request` and wire `provider_executed` provenance atomically.
+pub const StreamToolStartCallback = *const fn (
+    ctx: *anyopaque,
+    tool_id: []const u8,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+    arguments_json: ?[]const u8,
+    early_request: bool,
+    provider_executed: ?bool,
+) void;
 /// A provider-run call with its final result, borrowed for the call only.
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
@@ -48,6 +59,8 @@ pub const Event = union(enum) {
         /// separate wire start event (standalone AI Gateway `tool-call` or
         /// Chat Completions tool deltas).
         early_request: bool = false,
+        /// Wire-reported provider execution flag, or null when omitted by the adapter (`RULES.md` R3.3).
+        provider_executed: ?bool = null,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -117,8 +130,24 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
     }
 
+    pub fn onStreamToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+        early_request: bool,
+        provider_executed: ?bool,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = early_request, .provider_executed = provider_executed } });
+    }
+
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
         fromContext(context).emit(.{ .provider_tool_result = call });
+    }
+
+    pub fn onProviderToolStart(context: *anyopaque, name: []const u8) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = "", .name = name, .provider_executed = true } });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
@@ -258,10 +287,12 @@ pub const AttemptEvidence = struct {
     /// told that the network is down. Borrowed until the attempt's failure is
     /// handled.
     unreachable_text: ?[]const u8 = null,
-    /// A request that a stop ended after its reply's finish, with the price
-    /// that reply confirmed, so fx can still record it. Only AI Gateway's
-    /// native transport sets it; the host transport returns such a reply.
+    /// Confirmed price receipt kept when a stop ended the reply after finish.
+    /// Only AI Gateway's native transport sets it; the host transport returns such a reply.
     stopped_receipt: ?session_usage.Receipt = null,
+    /// SHA-256 fingerprint of the cut stream when `GatewayStreamRepetition`
+    /// fires, used to relax the third identical retry to 64 KiB.
+    repetition_fingerprint: ?[32]u8 = null,
     host_buf: [255]u8 = undefined,
     host_len: u8 = 0,
     dns_error_buf: [24]u8 = undefined,
@@ -779,6 +810,9 @@ pub const ModelRequest = struct {
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,
+    /// When true, raise the gateway repetition cut threshold from 8 KiB to
+    /// 64 KiB for this single attempt after two identical repetition cuts.
+    relaxed_repetition_limit: bool = false,
 
     pub fn data(self: ModelRequest) RequestData {
         return .{
@@ -854,8 +888,22 @@ pub const Completed = struct {
     ownership: ResultOwnership = .borrowed,
 };
 
+/// What a refusal says about the images of its request, as the provider's
+/// adapter reads it.
+pub const ImageRefusal = enum {
+    /// The adapter does not read it.
+    not_judged,
+    /// The provider refused an image or its type.
+    named,
+    /// The provider named another cause, such as a safety block.
+    other_cause,
+    /// The refusal names no cause fx knows, or an image and another cause.
+    unclear,
+};
+
 pub const Failure = struct {
     kind: FailureKind,
+    image_refusal: ImageRefusal = .not_judged,
     daily_limit: bool = false,
     /// No request on this credential can work until the person changes the
     /// account or credential, as `detail` says, such as a plan the account
@@ -1280,6 +1328,9 @@ pub const Provider = struct {
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// Per-provider image count and dimension limits for `model`. Context-free
+    /// so wrappers that replace `context` (such as `WebModelStream`) preserve it.
+    image_limits_fn: ?*const fn (model: []const u8) image_data.ImageLimits = null,
     /// The only effort levels this provider sends for `model`, known without
     /// a model catalog, in the provider's order; none for a model that takes
     /// none. Google's adapter fixes them in its code, and a custom
@@ -1297,6 +1348,11 @@ pub const Provider = struct {
     pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
         const made = self.from_openai_or_anthropic_fn orelse return false;
         return made(model);
+    }
+
+    pub fn imageLimits(self: Provider, model: []const u8) image_data.ImageLimits {
+        const lookup = self.image_limits_fn orelse return .conservative;
+        return lookup(model);
     }
 
     pub fn effortUpdates(self: Provider, model: []const u8) bool {
@@ -1727,4 +1783,25 @@ test "a provider says which models OpenAI or Anthropic made, and one that does n
     try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
     const silent: Provider = .{ .stream_fn = Policy.stream };
     try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+}
+
+test "imageLimits defaults to conservative and survives context and transport-bound wrapping" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn limits(_: []const u8) image_data.ImageLimits {
+            return .{ .max_images = 1500, .cliff = null };
+        }
+    };
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expectEqual(image_data.ImageLimits.conservative, silent.imageLimits("openai/gpt-5"));
+    var inner_ctx: u8 = 0;
+    var wrapper_ctx: u8 = 1;
+    const inner: Provider = .{ .context = &inner_ctx, .stream_fn = Policy.stream, .image_limits_fn = Policy.limits };
+    var wrapped = inner;
+    wrapped.context = &wrapper_ctx; // mirrors WebModelStream.provider
+    wrapped.max_request_bytes = 4 * 1024 * 1024; // mirrors napi bridgeBound
+    try std.testing.expectEqual(@as(usize, 1500), wrapped.imageLimits("openai/gpt-5").max_images);
+    try std.testing.expect(wrapped.imageLimits("openai/gpt-5").cliff == null);
 }

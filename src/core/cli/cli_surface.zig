@@ -4626,11 +4626,11 @@ test "a config problem names its file and says what is wrong in words, never a c
     try writeConfigDiagnostics(alloc, capture.deps(), &diagnostics);
     try std.testing.expectEqualStrings(
         "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
-            "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
+            "fx: ~/.fx/settings.json: tool_placement is ignored, and other settings still load; each key must be a built-in tool that can move (" ++
             config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
-            "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
+            "fx: ~/.fx/settings.json: skill_match_fuzzy is ignored, and other settings still load; fx no longer reads it; remove it, " ++
             "since fx now loads a skill only when it is asked for by name\n" ++
-            "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
+            "fx: ~/.fx/settings.json: context_limits is ignored, and other settings still load; each key must be one of " ++
             config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
             "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
             "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++

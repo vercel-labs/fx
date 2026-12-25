@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_data = @import("../core/images/image_data.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const ascii_case = @import("../core/shared/ascii_case.zig");
 
@@ -55,9 +56,11 @@ fn takesBedrockCachePoints(model: []const u8) bool {
 
 /// Whether `model` takes only one system message, at the start. Qwen's chat
 /// template rejects a second one once a tool call is in the history ("System
-/// message must be at the beginning").
+/// message must be at the beginning"). Gemini has one system instruction, and
+/// AI Gateway joins several messages into it with nothing between them, so the
+/// last word of one runs into the first word of the next.
 pub fn singleSystemMessage(model: []const u8) bool {
-    return std.mem.startsWith(u8, model, "alibaba/");
+    return std.mem.startsWith(u8, model, "alibaba/") or std.mem.startsWith(u8, model, "google/");
 }
 
 pub fn namesAlias(model: []const u8) bool {
@@ -68,6 +71,49 @@ pub fn namesAlias(model: []const u8) bool {
 }
 
 const alias_prefixes = [_][]const u8{ "vercel/", "vmc/", "router/" };
+
+pub const OpenAITextMetadata = enum { keep, strip };
+pub const CapturedProvider = enum { absent, openai, other_or_malformed };
+const GatewayProviderTarget = enum { unrestricted, only_openai, only_other };
+
+fn isOpenAIServedGatewayModel(model: []const u8) bool {
+    const prefix = "openai/";
+    if (!std.mem.startsWith(u8, model, prefix)) return false;
+    const rest = model[prefix.len..];
+    if (std.mem.startsWith(u8, rest, "gpt-")) return rest.len > "gpt-".len and std.ascii.isDigit(rest["gpt-".len]);
+    return std.mem.startsWith(u8, rest, "chatgpt-") or
+        std.mem.startsWith(u8, rest, "codex-") or
+        isOpenAIReasoningSeries(rest);
+}
+
+pub fn gatewayProviderTarget(options: model_capabilities.ResolvedProviderOptions) GatewayProviderTarget {
+    if (options.ultrafast) return .only_openai;
+    if (!options.provider_strict or options.provider_order.len == 0) return .unrestricted;
+    if (options.provider_order.len == 1 and std.mem.eql(u8, options.provider_order[0], "openai")) return .only_openai;
+    return .only_other;
+}
+
+pub fn openAITextMetadataForCapture(
+    requested_model: ?[]const u8,
+    provider: CapturedProvider,
+    routed_model: ?[]const u8,
+) OpenAITextMetadata {
+    const model = requested_model orelse return .strip;
+    const keep = switch (provider) {
+        .absent => isOpenAIServedGatewayModel(model),
+        .openai => isOpenAIServedGatewayModel(model) or
+            (namesAlias(model) and routed_model != null and isOpenAIServedGatewayModel(routed_model.?)),
+        .other_or_malformed => false,
+    };
+    return if (keep) .keep else .strip;
+}
+
+pub fn openAITextMetadataForSend(model: []const u8, options: model_capabilities.ResolvedProviderOptions) OpenAITextMetadata {
+    const target = gatewayProviderTarget(options);
+    const keep = (isOpenAIServedGatewayModel(model) and target != .only_other) or
+        (namesAlias(model) and target == .only_openai);
+    return if (keep) .keep else .strip;
+}
 
 pub const ProviderCompaction = model_capabilities.ProviderCompaction;
 
@@ -127,23 +173,31 @@ pub fn bindsReasoningAnyForm(model: []const u8) bool {
 /// compaction does not keep. Wider than `bindsReasoningAnyForm` on purpose:
 /// older versions count too.
 pub fn fromOpenAIOrAnthropic(model: []const u8) bool {
-    for (openai_anthropic_vendors) |vendor| {
-        if (std.ascii.startsWithIgnoreCase(model, vendor)) return true;
-    }
-    const last_slash = std.mem.findScalarLast(u8, model, '/');
-    const name = if (last_slash) |slash| model[slash + 1 ..] else model;
-    if (ascii_case.containsIgnoreCase(name, bedrock_anthropic_vendor)) return true;
-    for (openai_anthropic_families) |family| {
-        if (std.ascii.startsWithIgnoreCase(name, family)) return true;
-    }
-    return isOpenAIReasoningSeries(name);
+    if (std.ascii.startsWithIgnoreCase(model, "anthropic/") or
+        std.ascii.startsWithIgnoreCase(model, "openai/")) return true;
+    const name = modelTail(model);
+    return isAnthropicTail(name) or isOpenAITail(name);
 }
 
-const openai_anthropic_vendors = [_][]const u8{ "anthropic/", "openai/" };
 /// Bedrock names Anthropic's models "anthropic.claude-…", with an optional
 /// region before it, as in "us.anthropic.claude-…".
 const bedrock_anthropic_vendor = "anthropic.";
-const openai_anthropic_families = [_][]const u8{ "claude", "gpt-", "chatgpt-", "codex-" };
+
+fn modelTail(model: []const u8) []const u8 {
+    return if (std.mem.findScalarLast(u8, model, '/')) |slash| model[slash + 1 ..] else model;
+}
+
+noinline fn isOpenAITail(tail: []const u8) bool {
+    for ([_][]const u8{ "gpt-", "chatgpt-", "codex-" }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(tail, prefix)) return true;
+    }
+    return isOpenAIReasoningSeries(tail);
+}
+
+noinline fn isAnthropicTail(tail: []const u8) bool {
+    return ascii_case.containsIgnoreCase(tail, bedrock_anthropic_vendor) or
+        std.ascii.startsWithIgnoreCase(tail, "claude");
+}
 
 /// OpenAI's "o1", "o3-mini", "o4-mini": an "o" and then a digit.
 fn isOpenAIReasoningSeries(name: []const u8) bool {
@@ -724,10 +778,12 @@ test "only GPT-5.6 and later take OpenAI prompt cache options" {
     }
 }
 
-test "only Qwen models take their instructions as one system message" {
+test "only Qwen and Google models take their instructions as one system message" {
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.8-max"));
+    try std.testing.expect(singleSystemMessage("google/gemini-4-neon"));
+    try std.testing.expect(singleSystemMessage("google/gemma-4-31b-it"));
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.7-plus"));
-    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "gemini-4-neon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!singleSystemMessage(model));
     }
@@ -784,6 +840,83 @@ fn contextWindowSize(model: []const u8) ?u32 {
     if (std.mem.startsWith(u8, model, "xai/")) return 131_072;
     if (std.mem.startsWith(u8, model, "google/")) return 1_000_000;
     return null;
+}
+
+const anthropic_large_image_limits: image_data.ImageLimits = .{ .max_images = 600 };
+const deepseek_vision_image_limits: image_data.ImageLimits = .{
+    .max_images = 600,
+    .max_dimension_px = 8192,
+    .cliff = .{ .max_full_res_images = 14, .max_dimension_px = 4096 },
+};
+const openai_image_limits: image_data.ImageLimits = .{ .max_images = 1500, .cliff = null };
+const gemini_gateway_image_limits: image_data.ImageLimits = .{ .max_images = 3000, .cliff = null };
+const gemini_studio_image_limits: image_data.ImageLimits = .{ .max_images = 3600, .cliff = null };
+
+const large_image_claude_families = [_][]const u8{
+    "claude-opus-",
+    "claude-sonnet-",
+    "claude-fable-",
+    "claude-mythos-",
+};
+
+fn isAnthropicLargeImageModel(model: []const u8) bool {
+    const bare = if (std.ascii.startsWithIgnoreCase(model, "anthropic/")) model["anthropic/".len..] else model;
+    for (large_image_claude_families) |prefix| {
+        if (!std.ascii.startsWithIgnoreCase(bare, prefix)) continue;
+        const rest = bare[prefix.len..];
+        if (rest.len == 0 or !std.ascii.isDigit(rest[0])) return false;
+        const version = claudeVersionAnyForm(rest) orelse return false;
+        return version.atLeast(first_claude_million_context);
+    }
+    return false;
+}
+
+const ImageLimitMode = enum(u8) { gateway, configured_openai, configured_anthropic };
+
+noinline fn matchImageLimits(model: []const u8, mode: ImageLimitMode) image_data.ImageLimits {
+    const tail = modelTail(model);
+    if ((std.ascii.startsWithIgnoreCase(model, "deepseek/") or std.ascii.startsWithIgnoreCase(tail, "deepseek-")) and
+        ascii_case.containsIgnoreCase(tail, "flash"))
+    {
+        return deepseek_vision_image_limits;
+    }
+    if (mode != .configured_anthropic) {
+        const allow_bare = mode == .configured_openai;
+        if (std.ascii.startsWithIgnoreCase(model, "openai/") or (allow_bare and isOpenAITail(tail))) {
+            return openai_image_limits;
+        }
+        if (!std.ascii.startsWithIgnoreCase(model, "anthropic/") and !(allow_bare and isAnthropicTail(tail))) {
+            if (std.ascii.startsWithIgnoreCase(model, "google/") or (allow_bare and std.ascii.startsWithIgnoreCase(tail, "gemini"))) {
+                return gemini_gateway_image_limits;
+            }
+            return .conservative;
+        }
+    }
+    return if (isAnthropicLargeImageModel(model)) anthropic_large_image_limits else .conservative;
+}
+
+pub fn conservativeImageLimits(_: []const u8) image_data.ImageLimits {
+    return .conservative;
+}
+
+pub fn openaiImageLimits(_: []const u8) image_data.ImageLimits {
+    return openai_image_limits;
+}
+
+pub fn geminiStudioImageLimits(_: []const u8) image_data.ImageLimits {
+    return gemini_studio_image_limits;
+}
+
+pub fn configuredAnthropicImageLimits(model: []const u8) image_data.ImageLimits {
+    return matchImageLimits(model, .configured_anthropic);
+}
+
+pub fn configuredOpenAIImageLimits(model: []const u8) image_data.ImageLimits {
+    return matchImageLimits(model, .configured_openai);
+}
+
+pub fn gatewayImageLimits(model: []const u8) image_data.ImageLimits {
+    return matchImageLimits(model, .gateway);
 }
 
 test "Vercel fallback policy owns vendor model heuristics" {
@@ -909,4 +1042,202 @@ test "a Vercel-managed model, a team's virtual model and a team's router are ali
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!namesAlias(model));
     }
+}
+
+test "imageLimits resolves all seven provider and model matrix rows" {
+    const Case = struct {
+        fn_ptr: *const fn ([]const u8) image_data.ImageLimits,
+        model: []const u8,
+        expected: image_data.ImageLimits,
+    };
+    const cases = [_]Case{
+        // Anthropic <=200k vs >200k (bare and prefixed, incl. mythos)
+        .{ .fn_ptr = gatewayImageLimits, .model = "anthropic/claude-haiku-4.5", .expected = .conservative },
+        .{ .fn_ptr = gatewayImageLimits, .model = "anthropic/claude-opus-4.5", .expected = .conservative },
+        .{ .fn_ptr = gatewayImageLimits, .model = "anthropic/claude-sonnet-4.6", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = gatewayImageLimits, .model = "anthropic/claude-opus-4-6", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = gatewayImageLimits, .model = "anthropic/claude-fable-5", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = gatewayImageLimits, .model = "anthropic/claude-mythos-5.1", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = configuredAnthropicImageLimits, .model = "claude-sonnet-4.6", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = configuredAnthropicImageLimits, .model = "claude-mythos-5.1", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = configuredAnthropicImageLimits, .model = "claude-haiku-4.5", .expected = .conservative },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "claude-sonnet-4.6", .expected = anthropic_large_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "claude-haiku-4.5", .expected = .conservative },
+        // DeepSeek flash across Gateway and configured protocols (pro stays conservative)
+        .{ .fn_ptr = gatewayImageLimits, .model = "deepseek/deepseek-v4.1-flash", .expected = deepseek_vision_image_limits },
+        .{ .fn_ptr = gatewayImageLimits, .model = "private/deepseek-v4.1-flash-1214", .expected = deepseek_vision_image_limits },
+        .{ .fn_ptr = gatewayImageLimits, .model = "deepseek/deepseek-v4-flash-vision-exp", .expected = deepseek_vision_image_limits },
+        .{ .fn_ptr = gatewayImageLimits, .model = "deepseek/deepseek-v4-pro", .expected = .conservative },
+        .{ .fn_ptr = configuredAnthropicImageLimits, .model = "deepseek-v4.1-flash", .expected = deepseek_vision_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "deepseek-v4.1-flash", .expected = deepseek_vision_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "private/DEEPSEEK-V4.1-FLASH", .expected = deepseek_vision_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "deepseek-v4-pro", .expected = .conservative },
+        // OpenAI (direct/Gateway/configured)
+        .{ .fn_ptr = gatewayImageLimits, .model = "openai/gpt-5", .expected = openai_image_limits },
+        .{ .fn_ptr = openaiImageLimits, .model = "gpt-5-codex", .expected = openai_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "gpt-5", .expected = openai_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "o3-mini", .expected = openai_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "chatgpt-4o-latest", .expected = openai_image_limits },
+        // Google Gemini: 3000 Gateway/configured vs 3600 direct AI Studio
+        .{ .fn_ptr = gatewayImageLimits, .model = "google/gemini-2.5-pro", .expected = gemini_gateway_image_limits },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "gemini-2.5-pro", .expected = gemini_gateway_image_limits },
+        .{ .fn_ptr = geminiStudioImageLimits, .model = "gemini-2.5-pro", .expected = gemini_studio_image_limits },
+        // Grok / unknown / unrecognized
+        .{ .fn_ptr = conservativeImageLimits, .model = "grok-4", .expected = .conservative },
+        .{ .fn_ptr = gatewayImageLimits, .model = "xai/grok-4", .expected = .conservative },
+        .{ .fn_ptr = gatewayImageLimits, .model = "sdk/vision-model", .expected = .conservative },
+        .{ .fn_ptr = gatewayImageLimits, .model = "acme/unknown-vision-model", .expected = .conservative },
+        .{ .fn_ptr = gatewayImageLimits, .model = "acme/gpt-5", .expected = .conservative },
+        .{ .fn_ptr = configuredOpenAIImageLimits, .model = "acme/gpt-5", .expected = openai_image_limits },
+        .{ .fn_ptr = configuredAnthropicImageLimits, .model = "openai/gpt-5", .expected = .conservative },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("failed imageLimits case: {s}\n", .{c.model});
+        try std.testing.expectEqual(c.expected, c.fn_ptr(c.model));
+    }
+    // DeepSeek cliff triggers at >=15 (max_full_res_images = 14) and abs cap is 8192.
+    try std.testing.expectEqual(@as(?u32, null), deepseek_vision_image_limits.cliffDimension(14));
+    try std.testing.expectEqual(@as(?u32, 4096), deepseek_vision_image_limits.cliffDimension(15));
+    try std.testing.expectEqual(@as(u32, 8192), deepseek_vision_image_limits.max_dimension_px);
+    // contextWindowSize remains unchanged.
+    try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-sonnet-4.6"));
+    try std.testing.expectEqual(@as(?u32, null), contextWindowSize("claude-sonnet-4.6"));
+}
+
+const image_limits_policy_buffer_bytes = 128;
+
+fn expectValidImageLimitsTier(limits: image_data.ImageLimits) !void {
+    try std.testing.expect(limits.max_images == 100 or
+        limits.max_images == 600 or
+        limits.max_images == 1500 or
+        limits.max_images == 3000);
+    try std.testing.expect(limits.max_dimension_px == 8000 or limits.max_dimension_px == 8192);
+    if (limits.cliff) |cliff| {
+        const is_conservative = cliff.max_full_res_images == 20 and cliff.max_dimension_px == 2000;
+        const is_deepseek = cliff.max_full_res_images == 14 and cliff.max_dimension_px == 4096;
+        try std.testing.expect(is_conservative or is_deepseek);
+    }
+}
+
+fn isDeepSeekVisionId(model: []const u8) bool {
+    const tail = modelTail(model);
+    return (std.ascii.startsWithIgnoreCase(model, "deepseek/") or std.ascii.startsWithIgnoreCase(tail, "deepseek-")) and
+        ascii_case.containsIgnoreCase(tail, "flash");
+}
+
+fn fuzzImageLimitsPolicy(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [image_limits_policy_buffer_bytes]u8 = undefined;
+    const input = input_buf[0..@intCast(smith.slice(&input_buf))];
+    var upper_buf: [image_limits_policy_buffer_bytes]u8 = undefined;
+    var lower_buf: [image_limits_policy_buffer_bytes]u8 = undefined;
+    for (input, 0..) |byte, i| {
+        upper_buf[i] = std.ascii.toUpper(byte);
+        lower_buf[i] = std.ascii.toLower(byte);
+    }
+    const upper = upper_buf[0..input.len];
+    const lower = lower_buf[0..input.len];
+
+    const gw = gatewayImageLimits(input);
+    const co = configuredOpenAIImageLimits(input);
+    const ca = configuredAnthropicImageLimits(input);
+    const oa = fromOpenAIOrAnthropic(input);
+
+    try expectValidImageLimitsTier(gw);
+    try expectValidImageLimitsTier(co);
+    try expectValidImageLimitsTier(ca);
+
+    try std.testing.expectEqual(gw, gatewayImageLimits(upper));
+    try std.testing.expectEqual(gw, gatewayImageLimits(lower));
+    try std.testing.expectEqual(co, configuredOpenAIImageLimits(upper));
+    try std.testing.expectEqual(co, configuredOpenAIImageLimits(lower));
+    try std.testing.expectEqual(ca, configuredAnthropicImageLimits(upper));
+    try std.testing.expectEqual(ca, configuredAnthropicImageLimits(lower));
+    try std.testing.expectEqual(oa, fromOpenAIOrAnthropic(upper));
+    try std.testing.expectEqual(oa, fromOpenAIOrAnthropic(lower));
+
+    const conservative: image_data.ImageLimits = .conservative;
+    try std.testing.expect(std.meta.eql(ca, conservative) or
+        std.meta.eql(ca, anthropic_large_image_limits) or
+        std.meta.eql(ca, deepseek_vision_image_limits));
+
+    var prefixed_buf: [16 + image_limits_policy_buffer_bytes]u8 = undefined;
+    const acme = joined(&prefixed_buf, &.{ "acme/", input });
+    if (isDeepSeekVisionId(acme)) {
+        try std.testing.expectEqual(deepseek_vision_image_limits, gatewayImageLimits(acme));
+    } else {
+        try std.testing.expectEqual(conservative, gatewayImageLimits(acme));
+    }
+
+    for ([_][]const u8{ "anthropic/", "openai/", "google/", "deepseek/" }) |prefix| {
+        const model = joined(&prefixed_buf, &.{ prefix, input });
+        try expectValidImageLimitsTier(gatewayImageLimits(model));
+        try expectValidImageLimitsTier(configuredOpenAIImageLimits(model));
+        const anth = configuredAnthropicImageLimits(model);
+        try std.testing.expect(std.meta.eql(anth, conservative) or
+            std.meta.eql(anth, anthropic_large_image_limits) or
+            std.meta.eql(anth, deepseek_vision_image_limits));
+        _ = fromOpenAIOrAnthropic(model);
+    }
+}
+
+test "image limits policy stays within valid tiers and ignores ASCII case on fuzzed model ids" {
+    try std.testing.fuzz({}, fuzzImageLimitsPolicy, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "anthropic/claude-opus-4.6",
+            "deepseek/deepseek-v4.1-flash",
+            "private/DEEPSEEK-v4-Flash",
+            "openai/gpt-5",
+            "google/gemini-2.5-pro",
+            "claude-mythos-5.1",
+            "us.anthropic.claude-sonnet-4-6",
+        }) ++ @import("fuzz_corpus").image_limits_policy.*),
+    });
+}
+
+test "every saved input of the image_limits_policy fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").image_limits_policy, image_limits_policy_buffer_bytes);
+}
+
+test "gateway replay policy keeps OpenAI text metadata only for OpenAI-served models and routes" {
+    const Routing = model_capabilities.GatewayRouting;
+    for ([_][]const u8{ "openai/gpt-4o", "openai/gpt-5.5", "openai/gpt-6.1-sol", "openai/chatgpt-4o-latest", "openai/codex-mini-latest", "openai/o1", "openai/o3-mini", "openai/O4" }) |model| {
+        errdefer std.debug.print("failed allowed: {s}\n", .{model});
+        try std.testing.expect(isOpenAIServedGatewayModel(model));
+    }
+    for ([_][]const u8{ "openai/gpt-oss-120b", "openai/gpt-oss-20b", "openai/gpt-", "openai/text-embedding-3-small", "openai/whisper-1", "OpenAI/gpt-5", "openai/GPT-5", "azure/gpt-6.1-sol", "openrouter/openai/gpt-6-luna", "zai/glm-5.3", "anthropic/claude-opus-5.5", "vercel/auto", "vmc/team", "router/coding", "test", "" }) |model| {
+        errdefer std.debug.print("failed excluded: {s}\n", .{model});
+        try std.testing.expect(!isOpenAIServedGatewayModel(model));
+    }
+    const only_openai = Routing.on(.gateway, &.{"openai"}, true).apply(.{}, .agent);
+    const order_openai = Routing.on(.gateway, &.{"openai"}, false).apply(.{}, .agent);
+    const dup_openai = Routing.on(.gateway, &.{ "openai", "openai" }, true).apply(.{}, .agent);
+    const mixed = Routing.on(.gateway, &.{ "openai", "bedrock" }, true).apply(.{}, .agent);
+    const empty_strict = Routing.on(.gateway, &.{}, true).apply(.{}, .agent);
+    const side_strict = Routing.on(.gateway, &.{"openai"}, true).apply(.{}, .side);
+    const side_order = Routing.on(.gateway, &.{"openai"}, false).apply(.{}, .side);
+    try std.testing.expectEqual(GatewayProviderTarget.only_openai, gatewayProviderTarget(only_openai));
+    try std.testing.expectEqual(GatewayProviderTarget.only_openai, gatewayProviderTarget(side_strict));
+    try std.testing.expectEqual(GatewayProviderTarget.only_openai, gatewayProviderTarget(.{ .ultrafast = true }));
+    try std.testing.expectEqual(GatewayProviderTarget.unrestricted, gatewayProviderTarget(order_openai));
+    try std.testing.expectEqual(GatewayProviderTarget.unrestricted, gatewayProviderTarget(side_order));
+    try std.testing.expectEqual(GatewayProviderTarget.unrestricted, gatewayProviderTarget(empty_strict));
+    try std.testing.expectEqual(GatewayProviderTarget.only_other, gatewayProviderTarget(dup_openai));
+    try std.testing.expectEqual(GatewayProviderTarget.only_other, gatewayProviderTarget(mixed));
+
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture(null, .openai, "openai/gpt-5"));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForCapture("openai/gpt-5", .absent, null));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForCapture("openai/gpt-5", .openai, null));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("openai/gpt-5", .other_or_malformed, null));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("openai/gpt-oss-120b", .openai, null));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForCapture("router/coding", .openai, "openai/gpt-5"));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("router/coding", .openai, null));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("router/coding", .openai, "openai/gpt-oss-120b"));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForCapture("router/coding", .absent, "openai/gpt-5"));
+
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForSend("openai/gpt-5", .{}));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForSend("openai/gpt-5", dup_openai));
+    try std.testing.expectEqual(OpenAITextMetadata.keep, openAITextMetadataForSend("vmc/team", only_openai));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForSend("vmc/team", order_openai));
+    try std.testing.expectEqual(OpenAITextMetadata.strip, openAITextMetadataForSend("openai/gpt-oss-120b", .{ .ultrafast = true }));
 }
