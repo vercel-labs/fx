@@ -1533,7 +1533,8 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
     var raw_buf: [gemini_tool_images_buffer_bytes]u8 = undefined;
     const raw = raw_buf[0..smith.slice(&raw_buf)];
     const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
-    const execution_memory = @import("../core/agent/runtime/execution_memory.zig");
+    const request_image_budget = @import("../core/agent/runtime/request_image_budget.zig");
+    const limits = @import("vercel_model_policy.zig").geminiStudioImageLimits("gemini-4-hydrogen");
     const image_data = @import("../core/images/image_data.zig");
     const known = [_][]const u8{ "image/png", "image/jpeg", "image/webp", "image/gif", "IMAGE/PNG", "" };
     const png = image_data.testPngHeader(2, 3);
@@ -1562,7 +1563,7 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
                 .mime_type = try arena.dupe(u8, if (pick < known.len) known[pick] else try arena.print("{f}", .{std.unicode.fmtUtf8(raw[from..])})),
             };
             const dimensions = image_data.encodedImageDimensions(data) orelse continue;
-            if (dimensions.exceeds(8000)) continue;
+            if (dimensions.exceeds(limits.max_dimension_px)) continue;
             for (known[0..3]) |name| if (std.mem.eql(u8, name, image.mime_type)) try taken.append(arena, image.*);
         }
         const failed = smith.boolWeighted(1, 1);
@@ -1584,7 +1585,8 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
     messages[1] = .{ .role = .assistant, .tool_calls = calls[0..count] };
 
     var request = test_tool_request();
-    request.messages = try execution_memory.withholdRequestToolImages(arena, messages[0 .. count + 2], 8000, false, 4096);
+    var cache: @import("../core/images/image_attachments.zig").AttachmentDimensionCache = .empty;
+    request.messages = (try request_image_budget.projectNativeImages(arena, arena, &cache, messages[0 .. count + 2], limits, null, 4096)).messages;
     var body = try build_parsed(std.testing.allocator, request, .{ .provider = .google });
     defer body.deinit();
     const steps = body.parsed.value.object.get("input").?.array.items;

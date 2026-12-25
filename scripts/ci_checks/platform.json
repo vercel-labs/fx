@@ -1402,7 +1402,7 @@
     },
     "fuzz:gemini_tool_images": {
       "covers": [
-        "src/core/agent/runtime/execution_memory.zig",
+        "src/core/agent/runtime/request_image_budget.zig",
         "src/gateway/gemini_interactions_protocol.zig"
       ],
       "own": [

@@ -62,10 +62,9 @@ pub const agent_stream_provider = stream_provider.Provider{
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
     .fixed_efforts_fn = fixedEfforts,
     .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
-    // PNG, JPEG, and WebP only (aistudio.google.com/docs/function-calling).
-    .takes_tool_gifs = false,
     .fallback_models = &google_gemini_models.fallback_models,
 };
 

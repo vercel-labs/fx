@@ -4,6 +4,7 @@ const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
+const image_data = @import("../images/image_data.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -1302,8 +1303,6 @@ pub const Provider = struct {
     /// The largest request body this provider or its transport takes, when it
     /// has its own limit.
     max_request_bytes: ?usize = null,
-    /// Whether the provider takes a GIF inside a tool result.
-    takes_tool_gifs: bool = true,
     /// Models to name when the account cannot use the request's model, best
     /// first. Static data; empty names none.
     fallback_models: []const []const u8 = &.{},
@@ -1329,6 +1328,9 @@ pub const Provider = struct {
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// Per-provider image count and dimension limits for `model`. Context-free
+    /// so wrappers that replace `context` (such as `WebModelStream`) preserve it.
+    image_limits_fn: ?*const fn (model: []const u8) image_data.ImageLimits = null,
     /// The only effort levels this provider sends for `model`, known without
     /// a model catalog, in the provider's order; none for a model that takes
     /// none. Google's adapter fixes them in its code, and a custom
@@ -1346,6 +1348,11 @@ pub const Provider = struct {
     pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
         const made = self.from_openai_or_anthropic_fn orelse return false;
         return made(model);
+    }
+
+    pub fn imageLimits(self: Provider, model: []const u8) image_data.ImageLimits {
+        const lookup = self.image_limits_fn orelse return .conservative;
+        return lookup(model);
     }
 
     pub fn effortUpdates(self: Provider, model: []const u8) bool {
@@ -1776,4 +1783,25 @@ test "a provider says which models OpenAI or Anthropic made, and one that does n
     try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
     const silent: Provider = .{ .stream_fn = Policy.stream };
     try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+}
+
+test "imageLimits defaults to conservative and survives context and transport-bound wrapping" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn limits(_: []const u8) image_data.ImageLimits {
+            return .{ .max_images = 1500, .cliff = null };
+        }
+    };
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expectEqual(image_data.ImageLimits.conservative, silent.imageLimits("openai/gpt-5"));
+    var inner_ctx: u8 = 0;
+    var wrapper_ctx: u8 = 1;
+    const inner: Provider = .{ .context = &inner_ctx, .stream_fn = Policy.stream, .image_limits_fn = Policy.limits };
+    var wrapped = inner;
+    wrapped.context = &wrapper_ctx; // mirrors WebModelStream.provider
+    wrapped.max_request_bytes = 4 * 1024 * 1024; // mirrors napi bridgeBound
+    try std.testing.expectEqual(@as(usize, 1500), wrapped.imageLimits("openai/gpt-5").max_images);
+    try std.testing.expect(wrapped.imageLimits("openai/gpt-5").cliff == null);
 }

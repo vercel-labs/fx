@@ -32,9 +32,9 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
         .fixed_efforts_fn = google_gemini.fixedEfforts,
         .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
-        .takes_tool_gifs = false,
     };
 }
 
@@ -168,7 +168,7 @@ const reply_sse =
     "event: done\n" ++
     "data: [DONE]\n\n";
 
-test "host Google replies bind their reasoning and take tool images as native Google does" {
+test "host Google replies bind their reasoning as native Google replies do" {
     var fake = FakeTransport{ .responses = &.{} };
     defer fake.deinit();
     var context = Context{ .transport = fake.transport() };
@@ -176,7 +176,6 @@ test "host Google replies bind their reasoning and take tool images as native Go
     for ([_][]const u8{ "gemini-4-hydrogen", "grok-4.20", "claude-opus-4-6", "anthropic/claude-opus-4.6", "gpt-6.1-sol", "gpt-5.4-mini" }) |model| {
         try std.testing.expectEqual(google_gemini.agent_stream_provider.bindsReasoning(model), adapter.bindsReasoning(model));
     }
-    try std.testing.expectEqual(google_gemini.agent_stream_provider.takes_tool_gifs, adapter.takes_tool_gifs);
     try std.testing.expect(adapter.bindsReasoning("claude-opus-4-6"));
     try std.testing.expect(!adapter.bindsReasoning("gemini-4-hydrogen"));
 }
