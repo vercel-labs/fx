@@ -243,9 +243,21 @@ BENCHMARK_USE_FLAGS = (
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
+_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
+
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
+)
+
+# In LLVM 22.1.8, AArch64 uses a minimum of 10 entries for jump tables at -O2
+# and 4 entries under minsize. Setting 10 globally leaves hot -O2 functions
+# unchanged (10 -> 10) while raising minsize from 4 to 10 so small cold
+# switches emit compare/branch chains instead of 4 to 9 entry jump tables.
+# (Lowering below 10 regressed approval-transcript by adding jump tables to
+# hot -O2 code, and LLVM 22.1.8 has no per-function threshold attribute.)
+FX_AARCH64_CODEGEN_FLAGS = (
+    "-aarch64-min-jump-table-entries=10",
 )
 
 
@@ -796,7 +808,11 @@ def candidate_object_argv(
     # gates measure the code generation fx ships. A benchmark trained on its
     # own workload keeps the default code generation.
     production = production_flags or paths.selector == "fx"
-    codegen_flags = FX_CODEGEN_FLAGS if production else ()
+    if production:
+        target_flags = FX_AARCH64_CODEGEN_FLAGS if toolchain.target in _AARCH64_TARGETS else ()
+        codegen_flags = (*FX_CODEGEN_FLAGS, *target_flags)
+    else:
+        codegen_flags = ()
     return (
         str(toolchain.llc),
         "-filetype=obj",
@@ -3736,7 +3752,6 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
-_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
 OUTLINER_SUFFIX_LOG = "outliner-suffix.json"
 
 

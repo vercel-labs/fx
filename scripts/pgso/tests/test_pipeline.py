@@ -33,6 +33,7 @@ from scripts.pgso.macos import (
 )
 from scripts.pgso.pipeline import (
     BENCHMARK_USE_FLAGS,
+    FX_AARCH64_CODEGEN_FLAGS,
     FX_CODEGEN_FLAGS,
     GENERATION_FLAGS,
     IR_OUTLINER_FLAGS,
@@ -1663,10 +1664,80 @@ print('{{}}')""",
             ),
             candidate,
         )
-        for flag in FX_CODEGEN_FLAGS:
+        for flag in (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS):
             self.assertIn(flag, candidate_object)
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
+
+    def test_candidate_object_flags_are_target_specific(self) -> None:
+        from scripts.pgso import linux
+
+        self.assertEqual(("-aarch64-min-jump-table-entries=10",), FX_AARCH64_CODEGEN_FLAGS)
+        bench_paths = PipelinePaths.create(self.root / "target-bench", selector="file_index")
+        for target, plat in (("aarch64-macos", macos), ("aarch64-linux", linux.ARM64)):
+            with self.subTest(target=target):
+                tc = self.replace_toolchain(target=target, platform=plat)
+                self.assertIn("-aarch64-min-jump-table-entries=10", candidate_object_argv(tc, self.paths))
+                self.assertNotIn("-aarch64-min-jump-table-entries=10", candidate_object_argv(tc, bench_paths))
+                self.assertIn(
+                    "-aarch64-min-jump-table-entries=10",
+                    candidate_object_argv(tc, bench_paths, production_flags=True),
+                )
+
+        x86_tc = self.replace_toolchain(target="x86_64-linux", platform=linux.X86_64)
+        for argv in (
+            candidate_object_argv(x86_tc, self.paths),
+            candidate_object_argv(x86_tc, bench_paths),
+            candidate_object_argv(x86_tc, bench_paths, production_flags=True),
+        ):
+            self.assertNotIn("-aarch64-min-jump-table-entries=10", argv)
+
+    def test_emit_candidate_object_forwards_jump_table_flag_to_outliner_suffix_asm(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import emit_candidate_object
+
+        for target, plat, triple in (
+            ("aarch64-macos", macos, "aarch64-apple-macosx15.0.0"),
+            ("aarch64-linux", linux.ARM64, "aarch64-unknown-linux-musl"),
+        ):
+            with self.subTest(target=target):
+                run_paths = PipelinePaths.create(self.root / f"osfx-jt-{target}")
+                run_paths.profile_use_bitcode.write_bytes(b"bc")
+                run_paths.profile_use_ir.write_text(f'target triple = "{triple}"\n', encoding="utf-8")
+                tc = self.replace_toolchain(
+                    target=target,
+                    platform=plat,
+                    llvm_mc=self.root / "fake-llvm-mc",
+                )
+                seen_asm_argv: list[tuple[str, ...]] = []
+                rewrite_calls: list[tuple[pathlib.Path, pathlib.Path]] = []
+
+                def fake_run(argv, **kwargs):
+                    out_path = pathlib.Path(argv[-1])
+                    if "-filetype=asm" in argv:
+                        seen_asm_argv.append(tuple(argv))
+                        out_path.write_text(".text\n", encoding="utf-8")
+                    else:
+                        out_path.write_bytes(b"obj")
+                    return types.SimpleNamespace(stdout="", stderr="")
+
+                def fake_rewrite(raw_asm, rewritten_asm, **kwargs):
+                    rewrite_calls.append((raw_asm, rewritten_asm))
+                    rewritten_asm.write_text(".text\n", encoding="utf-8")
+                    return {"rewritten_helpers": 1, "expected_cold_symbols": []}
+
+                with (
+                    mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+                    mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=fake_rewrite),
+                    mock.patch("scripts.pgso.outliner_suffix.verify_macho_cold_symbols"),
+                ):
+                    emit_candidate_object(tc, run_paths, enable_outliner_suffix=True)
+
+                self.assertEqual(1, len(seen_asm_argv))
+                self.assertIn("-filetype=asm", seen_asm_argv[0])
+                self.assertIn("-aarch64-min-jump-table-entries=10", seen_asm_argv[0])
+                self.assertEqual(1, len(rewrite_calls))
+                self.assertTrue(run_paths.profile_use_object.exists())
 
     def candidate_tools(self):
         actions = self.root / "candidate-actions.txt"
@@ -1774,6 +1845,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-aarch64-min-jump-table-entries=10 "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe-stub cc -c -target aarch64-macos -O2 "
@@ -2059,7 +2131,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
 
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_POST_PREP_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_POST_PREP_FLAGS, (*FX_CODEGEN_FLAGS, *FX_AARCH64_CODEGEN_FLAGS)),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"
