@@ -88,6 +88,8 @@ REQUIRED_PASSES = (
     "merge-similar-cold",
     "compress-cold-rodata",
     "overlay-pointer-constants",
+    "sret-error-tag",
+    "insert-lifetime",
     "cold-frame-pointer",
 )
 

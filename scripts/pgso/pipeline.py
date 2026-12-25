@@ -642,6 +642,47 @@ def merge_similar_cold_argv(
     )
 
 
+IR_SRET_ERROR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_sret_error.py")
+IR_LIFETIME_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_lifetime.py")
+INSERT_LIFETIME_MIN_BYTES = 32
+
+
+def sret_error_tag_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_sret_error", IR_SRET_ERROR_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        str(source),
+        str(output),
+    )
+
+
+def insert_lifetime_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    min_bytes: int = INSERT_LIFETIME_MIN_BYTES,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_lifetime", IR_LIFETIME_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        "--min-bytes",
+        str(min_bytes),
+        str(source),
+        str(output),
+    )
+
+
 def cold_pre_minsize_argv(
     toolchain: Toolchain,
     command: str,
@@ -1217,19 +1258,6 @@ def rewrite_sparse_constants(
     remove_file(zero_filled, "intermediate bitcode")
     cleanup_input = compacted
     if paths.selector in ("fx", "unit_tests"):
-        tail_merged = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".tail-merged"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "tail-merge-strings.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
-        remove_file(compacted, "intermediate bitcode")
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
@@ -1239,7 +1267,7 @@ def rewrite_sparse_constants(
             else ()
         )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops, options=cold_memops_options),
+            ir_size_argv(toolchain, "cold-memops", compacted, memops, options=cold_memops_options),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -1247,7 +1275,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        remove_file(tail_merged, "intermediate bitcode")
+        remove_file(compacted, "intermediate bitcode")
         cleanup_input = memops
     if paths.selector in ("fx", "unit_tests"):
         merged_similar = paths.profile_use_bitcode.with_name(
@@ -1310,9 +1338,8 @@ def rewrite_sparse_constants(
                 )
             cold_exclude_path = cold_rodata_exclude_functions
         cold_rodata_options = (
-            ("--exclude-functions", str(cold_exclude_path))
-            if cold_exclude_path is not None
-            else ()
+            (("--exclude-functions", str(cold_exclude_path)) if cold_exclude_path is not None else ())
+            + ("--codec", "auto")
         )
         cold_rodata_result = run_checked(
             ir_size_argv(
@@ -1337,6 +1364,20 @@ def rewrite_sparse_constants(
         )
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = compressed_rodata
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", cleanup_input, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = tail_merged
         ptr_overlaid = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".ptr-overlaid"
         )
@@ -1380,6 +1421,34 @@ def rewrite_sparse_constants(
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = cold_sched
     if paths.selector in ("fx", "unit_tests"):
+        sret_err = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".sret-err"
+        )
+        run_checked(
+            sret_error_tag_argv(toolchain, cleanup_input, sret_err),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "sret-error-tag.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(sret_err, "sret-error-tag bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = sret_err
+        lifetime = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".lifetime"
+        )
+        run_checked(
+            insert_lifetime_argv(toolchain, cleanup_input, lifetime),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "insert-lifetime.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(lifetime, "insert-lifetime bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = lifetime
         # Run after all helper-emitting passes (`cold-memops`, `merge-similar-cold`,
         # `compress-cold-rodata`) so every cold `minsize` helper gets
         # `"frame-pointer"="non-leaf"` while hot functions stay `"none"`. Later
@@ -2139,7 +2208,7 @@ def collect_no_merge_functions(
     return paths.no_merge_functions
 
 
-_COLD_RODATA_POPULATED_SESSION_COUNT = 40
+_COLD_RODATA_POPULATED_SESSION_COUNT = 200
 _COLD_RODATA_POPULATED_TUI_RUNS = 2
 _COLD_RODATA_ASK_PROBE_MODEL = "openai/gpt-5"
 
