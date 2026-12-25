@@ -89,6 +89,7 @@ REQUIRED_PASSES = (
     "compress-cold-rodata",
     "overlay-pointer-constants",
     "sret-error-tag",
+    "cold-frame-pointer",
 )
 
 # Target-specific passes invoked by `rewrite_sparse_constants` for `unit_tests`.

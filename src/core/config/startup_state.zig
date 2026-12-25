@@ -801,6 +801,7 @@ fn loadStartupStateWithKeychainRead(
     keychain_read: KeychainRead,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !StartupState {
+    config_runtime.setProfileRefusal(null);
     var state = StartupState{
         .agent_step_limit = default_agent_step_limit,
         .auth_mode = auth_mode,
@@ -853,21 +854,23 @@ fn loadStartupStateWithKeychainRead(
     for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
     }
-    // A rejected local profile cannot safely identify the destination of model data.
-    if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
+    // A rejected profile cannot safely identify permission rules or the destination of model data.
+    for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
-        switch (diagnostic.cause) {
-            .durable_path_unsafe => {
-                if (credential_mode != .stored) return error.InvalidProfileConfiguration;
+        const refuse = switch (diagnostic.cause) {
+            .durable_path_unsafe => blk: {
+                if (credential_mode != .stored) break :blk true;
                 state.model_requests_blocked = true;
+                break :blk false;
             },
-            .malformed_settings,
-            .settings_too_large,
-            .invalid_model_id,
-            => return error.InvalidProfileConfiguration,
-            else => {},
+            .malformed_settings, .settings_too_large, .private_state_permissions_unsupported, .invalid_model_id => true,
+            .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url => false,
+        };
+        if (refuse) {
+            config_runtime.setProfileRefusal(diagnostic.cause);
+            return error.InvalidProfileConfiguration;
         }
-    };
+    }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
         alloc,
@@ -2146,4 +2149,69 @@ test "takeCredential leaves no startup read to take" {
     var credential = state.takeCredential().?;
     defer credential.deinit(alloc);
     try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+}
+
+test "host-managed startup enforces profile refusal and preserves rules on skipped fields" {
+    const alloc = std.testing.allocator;
+    defer config_runtime.setProfileRefusal(null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{broken");
+    try std.testing.expectError(
+        error.InvalidProfileConfiguration,
+        loadStartupStateWithKeychainRead(
+            alloc,
+            oauth_transport.unavailable_provider,
+            host.unavailable_secret_store,
+            try alloc.dupe(u8, workspace_root),
+            "default-model",
+            12,
+            .host_managed,
+            home_root,
+            null,
+            null,
+            null,
+            .deferred,
+            &.{},
+        ),
+    );
+    const msg = (try config_runtime.configuredProviderMessage(alloc, error.InvalidProfileConfiguration)).?;
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("~/.fx/settings.json is ignored: fx can't read it as settings", msg);
+
+    // Entry resets any stale refusal; skipped field leaves permission rules intact.
+    config_runtime.setProfileRefusal(.settings_too_large);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission\":{\"edit\":\"deny\"},\"tool_placement\":123}");
+    var ok = try loadStartupStateWithKeychainRead(
+        alloc,
+        oauth_transport.unavailable_provider,
+        host.unavailable_secret_store,
+        try alloc.dupe(u8, workspace_root),
+        "default-model",
+        12,
+        .host_managed,
+        home_root,
+        null,
+        null,
+        null,
+        .deferred,
+        &.{},
+    );
+    defer ok.deinit(alloc);
+    try std.testing.expect((try config_runtime.configuredProviderMessage(alloc, error.InvalidProfileConfiguration)) == null);
+    try std.testing.expectEqual(@as(usize, 1), ok.config_diagnostics.len);
+    try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.invalid_tool_placement, ok.config_diagnostics[0].cause);
+    try std.testing.expectEqual(@as(usize, 1), ok.permission_rules.rules.len);
+    try std.testing.expectEqual(types.PermissionAction.deny, ok.permission_rules.rules[0].action);
 }

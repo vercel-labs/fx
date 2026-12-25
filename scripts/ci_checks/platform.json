@@ -454,6 +454,7 @@
         "src/tools/agent/ask_user_question.zig",
         "src/tools/capabilities/toolbox.zig",
         "src/tools/session/read_tool_result.zig",
+        "src/tools/shell/shell.zig",
         "src/tools/web/http_fetch.zig",
         "src/tools/web/url_policy.zig",
         "src/ui/assistant/pacer.zig",
@@ -1333,6 +1334,19 @@
         "zig-test": "gateway_json_decode"
       },
       "why": "Fuzz target gateway_json_decode covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_replay_metadata": {
+      "covers": [
+        "src/gateway/vercel_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_replay_metadata/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_replay_metadata"
+      },
+      "why": "Fuzz target gateway_replay_metadata covering src/gateway/vercel_protocol.zig."
     },
     "fuzz:gateway_team_display": {
       "covers": [
@@ -3037,6 +3051,19 @@
         "zig-test": "sgr_state"
       },
       "why": "Fuzz target sgr_state covering src/ui/assistant/pacer.zig."
+    },
+    "fuzz:shell_action_repair": {
+      "covers": [
+        "src/tools/shell/shell.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/shell_action_repair/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "shell_action_repair"
+      },
+      "why": "Fuzz target shell_action_repair covering src/tools/shell/shell.zig."
     },
     "fuzz:shell_parity": {
       "covers": [

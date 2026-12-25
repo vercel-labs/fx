@@ -3198,9 +3198,316 @@ elif cmd == "inspect":
         base_b, cand_b, summary, out = self._run_pair("nonconv", never_converges=True)
         self.assertEqual(base_b, cand_b)
         self.assertTrue(summary["fallback"])
-        self.assertEqual(pipeline.COLD_PRE_MINSIZE_MAX_ROUNDS, summary["attempts"])
+        self.assertEqual(4, summary["attempts"])
         self.assertIn("hash mismatch", str(summary["fallback_reason"]))
         self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_warning_loop_stops_immediately_when_round_leaves_cold_mark_unchanged(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize, platforms
+
+        state_file = self.root / "fixed-point-state.json"
+        run_root = self.root / "fixed-point-stop"
+        paths = PipelinePaths.create(run_root, selector="fx")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        paths.merged_profile.write_bytes(b"prof")
+        keep_stubs = [f"{prefix}stub" for prefix in ir_cold_pre_minsize.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES]
+        callees = {
+            "hot_a": ["cold_1"],
+            "cold_1": ["cold_2"],
+            "cold_2": [],
+            **{fn: [] for fn in keep_stubs},
+        }
+        insns = {"hot_a": 50, "cold_1": 300, "cold_2": 300, **{fn: 200 for fn in keep_stubs}}
+        opt = self._write_exec(
+            "opt-fixed-point",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+if "-disable-output" in sys.argv and any(a.startswith("-pgo-test-profile-file=") for a in sys.argv):
+    data = json.loads(state_path.read_text()) if state_path.exists() else {{"probes": 0}}
+    data["probes"] = data.get("probes", 0) + 1
+    state_path.write_text(json.dumps(data))
+    sys.stderr.write("warning: marked.bc: function control flow change detected (hash mismatch) hot_a Hash = 99\\n")
+    sys.exit(0)
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+        )
+        profdata = self._write_exec(
+            "profdata-fixed-point",
+            """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+""",
+        )
+        nm = self._write_exec("nm-fixed-point", "print('_main T ---------------- 0')\n")
+        ir_size = self._write_exec(
+            "ir-size-fixed-point",
+            """import pathlib, sys
+if "dropped-outputs" in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{"checked": 0}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
+print("{}")
+""",
+        )
+        ir_merge = self._write_exec(
+            "ir-merge-fixed-point",
+            """import pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
+print('{"pass": "merge-similar-cold"}')
+""",
+        )
+        cold_all = ["cold_1", "cold_2", *keep_stubs]
+        ir_cold = self._write_exec(
+            "ir-cold-fixed-point",
+            f"""import json, pathlib, sys
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [line.strip() for line in fn_file.read_text().splitlines() if line.strip()]
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    min_list = [] if "after-prep" in bc else {cold_all!r}
+    payload = {{
+        "hot": ["hot_a"],
+        "optsize": [],
+        "minsize": min_list,
+        "cold": min_list,
+        "all_defined": sorted(["hot_a", *{cold_all!r}]),
+        "callees": {callees!r},
+        "insns": {insns!r},
+    }}
+    pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+    print(json.dumps({{"defined": len(payload["all_defined"]), "hot": 1}}))
+""",
+        )
+        dummy = self._write_exec("dummy-fixed-point", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy,
+            llvm_bin=self.root,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=nm,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=self.root / "libLLVM.so",
+            ir_size=ir_size,
+            platform=platforms.for_target("aarch64-macos"),
+            tools=None,
+            profile_runtime=self.root / "libclang_rt.profile_osx.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-macos",
+            host_arch="arm64",
+            ir_merge_similar=ir_merge,
+            ir_cold_pre_minsize=ir_cold,
+        )
+        apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
+        summary = json.loads((paths.logs / "cold-pre-minsize.json").read_text(encoding="utf-8"))
+        # Round 1 unmarks cold_1, round 2 unmarks cold_2, round 3 is still below hop
+        # saturation (hops=min(attempt, 4)), round 4 leaves all 4 sets unchanged at
+        # hop saturation -> stop at 4 instead of running rounds 5..10.
+        self.assertTrue(summary["fallback"])
+        self.assertEqual(4, summary["attempts"])
+        self.assertEqual(4, json.loads(state_file.read_text(encoding="utf-8"))["probes"])
+
+    def _run_synthetic_convergence(
+        self,
+        name: str,
+        *,
+        callees: dict[str, list[str]],
+        insns: dict[str, int],
+        hot: list[str],
+        initial_cold: list[str],
+        warning_fn_expr: str,
+        optsize: list[str] | None = None,
+    ) -> dict[str, object]:
+        from scripts.pgso import ir_cold_pre_minsize, platforms
+
+        run_root = self.root / name
+        paths = PipelinePaths.create(run_root, selector="fx")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        paths.merged_profile.write_bytes(b"prof")
+        keep_stubs = [f"{prefix}stub" for prefix in ir_cold_pre_minsize.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES]
+        full_callees = {**callees, **{fn: [] for fn in keep_stubs}}
+        full_insns = {**insns, **{fn: 200 for fn in keep_stubs}}
+        cold_all = [*initial_cold, *keep_stubs]
+        optsize_list = list(optsize or [])
+        all_defined = sorted(set(full_callees) | set(hot) | set(cold_all) | set(optsize_list))
+        state_file = self.root / f"{name}-marked.json"
+        opt = self._write_exec(
+            f"opt-{name}",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+if "-disable-output" in sys.argv and any(a.startswith("-pgo-test-profile-file=") for a in sys.argv):
+    marked = set(json.loads(state_path.read_text())) if state_path.exists() else set()
+    targets = {warning_fn_expr}
+    for fn in targets:
+        sys.stderr.write(f"warning: marked.bc: function control flow change detected (hash mismatch) {{fn}} Hash = 99\\n")
+    sys.exit(0)
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+        )
+        profdata = self._write_exec(
+            f"profdata-{name}",
+            """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+""",
+        )
+        nm = self._write_exec(f"nm-{name}", "print('_main T ---------------- 0')\n")
+        ir_size = self._write_exec(
+            f"ir-size-{name}",
+            """import pathlib, sys
+if "dropped-outputs" in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{"checked": 0}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
+print("{}")
+""",
+        )
+        ir_merge = self._write_exec(
+            f"ir-merge-{name}",
+            """import pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
+print('{"pass": "merge-similar-cold"}')
+""",
+        )
+        ir_cold = self._write_exec(
+            f"ir-cold-{name}",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [line.strip() for line in fn_file.read_text().splitlines() if line.strip()]
+    state_path.write_text(json.dumps(marked))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    min_list = [] if "after-prep" in bc else {cold_all!r}
+    payload = {{
+        "hot": {hot!r},
+        "optsize": {optsize_list!r},
+        "minsize": min_list,
+        "cold": min_list,
+        "all_defined": {all_defined!r},
+        "callees": {full_callees!r},
+        "insns": {full_insns!r},
+    }}
+    pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+    print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+""",
+        )
+        dummy = self._write_exec(f"dummy-{name}", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy,
+            llvm_bin=self.root,
+            opt=opt,
+            llc=dummy,
+            llvm_profdata=profdata,
+            llvm_ar=dummy,
+            llvm_nm=nm,
+            llvm_link=dummy,
+            llvm_split=dummy,
+            clang=dummy,
+            libllvm=self.root / "libLLVM.so",
+            ir_size=ir_size,
+            platform=platforms.for_target("aarch64-macos"),
+            tools=None,
+            profile_runtime=self.root / "libclang_rt.profile_osx.a",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+            target="aarch64-macos",
+            host_arch="arm64",
+            ir_merge_similar=ir_merge,
+            ir_cold_pre_minsize=ir_cold,
+        )
+        apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
+        return json.loads((paths.logs / "cold-pre-minsize.json").read_text(encoding="utf-8"))
+
+    def test_warning_loop_continues_before_hop_saturation_when_cold_mark_unchanged(self) -> None:
+        # hot_a -> hot_b -> cold_c (hot_b is already unmarked and >160 insns so hop 1 leaves
+        # cold_mark unchanged, while hop 2 on attempt 2 unmarks cold_c and converges on attempt 3).
+        summary = self._run_synthetic_convergence(
+            "hop-unsat",
+            callees={"hot_a": ["hot_b"], "hot_b": ["cold_c"], "cold_c": []},
+            insns={"hot_a": 50, "hot_b": 300, "cold_c": 300},
+            hot=["hot_a", "hot_b"],
+            initial_cold=["cold_c"],
+            warning_fn_expr='["hot_a"] if "cold_c" in marked else []',
+        )
+        self.assertTrue(summary["applied"], summary)
+        self.assertFalse(summary["fallback"], summary)
+        self.assertEqual(3, summary["attempts"], summary)
+
+    def test_warning_loop_continues_at_hop_saturation_when_hot_cone_pinned_mutates(self) -> None:
+        # Rounds 1..3 unmark u1..u3 (so cold_mark changes on every round before hop saturation).
+        # At attempt == 4 (hops == 4 saturated), hot_a and mid_b warn: hot_a's 4-hop cone reaches
+        # mid_b (canceling mid_b's else-branch addition to cold_mark), leaving cold_mark unchanged
+        # while adding mid_b to hot_cone_pinned. Round 5 then expands from mid_b to unmark cold_z,
+        # and round 6 converges cleanly.
+        summary = self._run_synthetic_convergence(
+            "hot-cone-mut",
+            callees={
+                "hot_a": ["u1", "b1"],
+                "u1": ["u2"],
+                "u2": ["u3"],
+                "u3": [],
+                "b1": ["b2"],
+                "b2": ["b3"],
+                "b3": ["mid_b"],
+                "mid_b": ["cold_z"],
+                "cold_z": [],
+            },
+            insns={
+                "hot_a": 50,
+                "u1": 300,
+                "u2": 300,
+                "u3": 300,
+                "b1": 300,
+                "b2": 300,
+                "b3": 300,
+                "mid_b": 300,
+                "cold_z": 300,
+            },
+            hot=["hot_a"],
+            initial_cold=["u1", "u2", "u3", "cold_z"],
+            warning_fn_expr=(
+                '(["hot_a", "mid_b"] if ("u3" not in marked and "cold_z" in marked) '
+                'else (["hot_a"] if "cold_z" in marked else []))'
+            ),
+        )
+        self.assertTrue(summary["applied"], summary)
+        self.assertFalse(summary["fallback"], summary)
+        self.assertEqual(6, summary["attempts"], summary)
 
     def test_cancellation_propagates_instead_of_falling_back(self) -> None:
         from scripts.pgso.runner import PipelineCancelled

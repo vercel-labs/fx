@@ -84,6 +84,7 @@
   { "file": "tui-resume.test.ts", "weight": 1127, "parts": 3 },
   { "file": "tui-resume-open.test.ts", "weight": 58 },
   { "file": "tui-resume-history-fill.test.ts", "weight": 117 },
+  { "file": "tui-shell-history.test.ts", "weight": 60 },
   { "file": "tui-program-resume.test.ts", "weight": 48 },
   { "file": "tui-rex-resume-rule.test.ts", "weight": 25 },
   { "file": "tui-rex-session-rename.test.ts", "weight": 17 },
@@ -123,5 +124,9 @@
   { "file": "imitated-turn-providers.test.ts", "weight": 2 },
   { "file": "tui-imitated-turn.test.ts", "weight": 14 },
   { "file": "subagent-retry-budget.test.ts", "weight": 45 },
-  { "file": "model-catalog-cache.test.ts", "weight": 25 }
+  { "file": "model-catalog-cache.test.ts", "weight": 25 },
+  { "file": "gateway-replay.test.ts", "weight": 3 },
+  { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
+  { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 45 },
+  { "file": "shell-action-repair.test.ts", "weight": 25 }
 ]

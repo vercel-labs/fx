@@ -15,6 +15,7 @@ from unittest import mock
 from scripts.pgso import linux, macos, unit_tests
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
+    FX_AARCH64_CODEGEN_FLAGS,
     FX_CODEGEN_FLAGS,
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -140,6 +141,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
                 "-filetype=obj",
                 "-O=2",
                 *FX_CODEGEN_FLAGS,
+                *FX_AARCH64_CODEGEN_FLAGS,
                 *linux.candidate_object_flags(PipelinePaths.create(self.root / "fx")),
                 "-relocation-model=pic",
                 str(self.paths.profile_use_bitcode),
@@ -527,14 +529,18 @@ sys.stdout.write("main T 0 10\\n")""",
 args = sys.argv[3:]
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ir_size " + " ".join(args) + "\\n")
-if args[0] == "dropped-outputs":
+i = 0
+while i < len(args) and args[i].startswith("--"):
+    i += 2 if args[i] in ("--mode", "--functions", "--exclude-functions", "--min-bytes", "--max-helper-bytes", "--min-helper-uses", "--max-chunk-bytes") else 1
+cmd = args[i] if i < len(args) else ""
+if cmd == "dropped-outputs":
     print(json.dumps({{"callers": [], "instances": [], "outlined_functions": 3}}))
-elif args[0] == "check-outlined":
+elif cmd == "check-outlined":
     print("{{}}")
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
-    summary = {{"pass": args[0]}}
-    if args[0] == "zeroext-i16":
+    summary = {{"pass": cmd}}
+    if cmd == "zeroext-i16":
         summary.update(functions=1, calls=2)
     print(json.dumps(summary))""",
         )
@@ -604,7 +610,9 @@ print(json.dumps({{"pass": "sret-error-tag"}}))""",
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
         self.assertEqual({"pass": "overlay-pointer-constants"}, passes["overlay-pointer-constants"])
         self.assertEqual({"pass": "sret-error-tag"}, passes["sret-error-tag"])
+        self.assertEqual({"pass": "cold-frame-pointer"}, passes["cold-frame-pointer"])
         self.assertEqual({"pass": "cold-arm64-scheduling"}, passes["cold-arm64-scheduling"])
+        self.assertIn("cold-frame-pointer", unit_tests.REQUIRED_PASSES)
         self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
         staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
