@@ -5,6 +5,14 @@ const types = @import("../shared/types.zig");
 pub const max_file_target_components: usize = 256;
 pub const max_file_target_proof_bytes: usize = 32 * 1024;
 pub const max_external_scope_tail_bytes: usize = 4 * 1024;
+/// Per-field preparation cap for built-in `write_file` and `edit_file` inputs,
+/// also used as the size threshold for bounding rejected oversized tool-call
+/// arguments in history, saved logs, and subsequent requests.
+pub const max_preparation_bytes: usize = 4 * 1024 * 1024;
+pub const path_limit_failure = "file mutation preparation failed: path exceeds the preparation limit";
+pub const write_content_limit_failure = "write_file failed: content exceeds the 4 MiB preparation limit";
+pub const edit_old_string_limit_failure = "edit_file failed: old_string exceeds the 4 MiB preparation limit";
+pub const edit_new_string_limit_failure = "edit_file failed: new_string exceeds the 4 MiB preparation limit";
 
 pub const PermissionTargetKind = enum {
     target,
@@ -523,6 +531,14 @@ pub const FileGrantOffer = struct {
 pub fn isToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, "write_file") or
         std.mem.eql(u8, tool_name, "edit_file");
+}
+
+/// Whether `failure` is a built-in file-mutation preparation size rejection.
+pub fn isPreparationSizeFailure(failure: []const u8) bool {
+    return std.mem.eql(u8, failure, path_limit_failure) or
+        std.mem.eql(u8, failure, write_content_limit_failure) or
+        std.mem.eql(u8, failure, edit_old_string_limit_failure) or
+        std.mem.eql(u8, failure, edit_new_string_limit_failure);
 }
 
 /// A file tool's failure after the label its tool puts first, such as
