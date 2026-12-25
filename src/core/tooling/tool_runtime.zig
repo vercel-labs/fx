@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const toolbox = @import("toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -1260,9 +1261,9 @@ fn noMcpToolText(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 
 }
 
 const NestedCheck = union(enum) {
-    /// The context the call runs in, and the note the person typed with
-    /// their allow when a prompt asked them, which only a prompt answer sets.
-    allow: struct { context: Context, note: ?[]const u8 = null },
+    /// The note the person typed with their allow when a prompt asked them,
+    /// which only a prompt answer sets.
+    allow: struct { note: ?[]const u8 = null },
     /// Why not, for the model.
     deny: []const u8,
     /// The check needs a person, and no one can be asked through this
@@ -1300,7 +1301,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
-        return .{ .allow = .{ .context = check, .note = outcome.feedback } };
+        return .{ .allow = .{ .note = outcome.feedback } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
@@ -1748,7 +1749,7 @@ fn lookupBridge(
             const is_list = question == .list or question == .list_cached;
             const query = try arena.create(lexical_relevance.PreparedQuery);
             query.* = lexical_relevance.prepare(if (is_list) "" else text) catch |err| {
-                return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
+                return .{ .status = .failed, .bytes = try fmt_rt.allocPrint(arena, "fx can't search for that: {s}.", .{@errorName(err)}) };
             };
             var limits = ctx.context_limits;
             limits.mcp_search_result_bytes.value = .{ .bytes = bridge_search_page_bytes };
@@ -1766,7 +1767,7 @@ fn lookupBridge(
                     .refresh = (question != .list_cached) and (cursor == null),
                 };
                 request.validate() catch |err| {
-                    return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
+                    return .{ .status = .failed, .bytes = try fmt_rt.allocPrint(arena, "fx can't search for that: {s}.", .{@errorName(err)}) };
                 };
                 const result = try search(runtime, arena, request, mcpRulesOf(ctx), limits, ctx.mcp_access, cancel);
                 const page = mcp_tool_lookup.writeToolLines(arena, &out.writer, result.model_output) catch |err| switch (err) {
@@ -2320,7 +2321,7 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
 /// the call or the catalog gives, then `what`. Lives in `arena`.
 fn changedMcpToolDisplay(ctx: Context, arena: Allocator, call: ToolCall, comptime what: []const u8) ![]u8 {
     const words = try mcp_tool_words.words(arena, call.name, try tool_mcp_runtime.callToolName(mcpRuntimeCapabilities(ctx), arena, call), "");
-    const display = try arena.print("{s}" ++ what, .{words});
+    const display = try fmt_rt.allocPrint(arena, "{s}" ++ what, .{words});
     display[0] = std.ascii.toUpper(display[0]);
     return display;
 }
@@ -3569,7 +3570,7 @@ const SubagentProgressBridge = struct {
         if (status_line.len == 0) return;
         const first_line = (tool_presentation.formatSubagentPlainAction(self.alloc, self.call, .active) catch return) orelse return;
         defer self.alloc.free(first_line);
-        const row = self.alloc.print("● {s}\n  {s}", .{ first_line, status_line }) catch return;
+        const row = fmt_rt.allocPrint(self.alloc, "● {s}\n  {s}", .{ first_line, status_line }) catch return;
         defer self.alloc.free(row);
         self.progress.show_fn(self.progress.context, self.lifecycle_id, row);
     }
@@ -3667,7 +3668,7 @@ const SubagentApprovalCheck = struct {
         // keeps what it stands for, so main's rules for the tool it replaced
         // decide it, as they decide main's own.
         const check_call = types.ToolCall{
-            .id = try arena.print("subagent:{s}:{s}", .{ self.agent, call.id }),
+            .id = try fmt_rt.allocPrint(arena, "subagent:{s}:{s}", .{ self.agent, call.id }),
             .name = call.name,
             .arguments_json = call.arguments_json,
             .toolbox_lookup = call.toolbox_lookup,
