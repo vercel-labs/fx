@@ -101,6 +101,7 @@
     {"name": "skill_file", "module": "fx", "test": "parseSkillFile keeps fuzzed borrowed slices inside the input", "iterations": 5000000},
     {"name": "command_output_content", "module": "fx", "test": "fuzz command output content", "iterations": 76000},
     {"name": "edit_failure_hints", "module": "fx", "test": "edit failure hints stay within their bounds for any file and old_string", "iterations": 440000},
+    {"name": "edit_failure_hint_matching", "module": "fx", "test": "edit failure hint matching keeps bounds and word invariants for any content and old_string", "iterations": 50000},
     {"name": "file_index", "module": "fx", "test": "file index raw-list and Unicode query bytes remain bounded", "iterations": 620000},
     {"name": "grok_access_token", "module": "fx", "test": "a Grok access token gives its Team, none, or a refusal on fuzzed bytes", "iterations": 70000},
     {"name": "subscription_expiry", "module": "fx", "test": "a stored subscription expiry reads as expired or live on fuzzed values", "iterations": 30000},
@@ -171,6 +172,7 @@
     {"name": "capture_retention_parse", "module": "fx", "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes", "iterations": 3000000},
     {"name": "safe_git_output", "module": "fx", "test": "safe git parses fuzzed index listings and version lines without inventing entries", "iterations": 1500000},
     {"name": "git_config_parse", "module": "fx", "test": "git config parser rejects null bytes and never panics on fuzzed bytes", "iterations": 400000},
+    {"name": "collect_git_target_dirs", "module": "fx", "test": "collectGitTargetDirs stays bounded and fails closed on fuzzed commands", "iterations": 400000},
     {"name": "mcp_call_error_text", "module": "fx", "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends", "iterations": 150000},
     {"name": "unsupported_tool_name", "module": "fx", "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends", "iterations": 300000},
     {"name": "mcp_tool_alias", "module": "fx", "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes", "iterations": 400000},
@@ -280,6 +282,7 @@
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
     {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
     {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
+    {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
     {"name": "mcp_admission_availability", "module": "fx", "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs", "iterations": 50000}
   ]
 }
