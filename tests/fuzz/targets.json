@@ -278,6 +278,7 @@
     {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
     {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
-    {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000}
+    {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
+    {"name": "collapsed_paste_slash_command", "module": "fx", "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs", "iterations": 400000}
   ]
 }

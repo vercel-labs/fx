@@ -655,7 +655,13 @@ describe("tui: collapsed paste slash commands", () => {
         expect(readPermissionMode(settingsPath)).not.toBe("full-access");
         expect(readSettingsRaw(settingsPath)).toBe(initialSettings);
         expect(gateway.requestCount()).toBeGreaterThanOrEqual(2);
-        expect(lastUserText(gateway, gateway.requestCount() - 1)).toBe(payload);
+        // Live steering wraps a prompt submitted while a turn is streaming
+        // (`src/core/agent/runtime/execution_memory.zig` steering_open/steering_close).
+        const steeredPayload =
+          "<user_steering>\n" +
+          "Apply this live user update to the current task. Continue working unless the user asks you to stop, the task is complete, or a genuine blocker prevents progress.\n\n" +
+          `${payload}\n</user_steering>`;
+        expect(lastUserText(gateway, gateway.requestCount() - 1)).toBe(steeredPayload);
       } finally {
         held.dispose();
       }
