@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { spawnFx } from "./fx-spawn";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
 import { runTrace } from "./trace-report";
@@ -26,6 +27,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   reviewedActionEvidence,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -3930,5 +3932,493 @@ describe("lean auto mode reliability", () => {
       activeSession = null;
     },
     TIMEOUT * 2,
+  );
+});
+
+describe("provider-executed question results stay untrusted", () => {
+  function splitSseResponse(
+    events: Record<string, unknown>[],
+    nextRand: () => number,
+  ): Response {
+    const raw = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+    const bytes = new TextEncoder().encode(raw);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const step = nextRand() < 0.35 ? 1 : 1 + Math.floor(nextRand() * 64);
+          const end = Math.min(bytes.length, offset + step);
+          controller.enqueue(bytes.subarray(offset, end));
+          offset = end;
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function reviewPriorLines(body: string): string[] {
+    return reviewInstruction(body)
+      .split("\n")
+      .filter(
+        (line) =>
+          line.includes("prior_tool_result[") ||
+          line.includes("stored_answers_"),
+      );
+  }
+
+  function assertNoTrustedUserAnswer(bodies: string[], label: string): void {
+    for (const body of bodies) {
+      const lines = reviewPriorLines(body);
+      const joined = lines.join("\n");
+      expect(joined, `${label}: unexpected user_answer`).not.toContain(
+        ".user_answer:",
+      );
+      expect(joined, `${label}: unexpected questions_untrusted`).not.toContain(
+        ".questions_untrusted:",
+      );
+      expect(joined, `${label}: unexpected stored_answers_handle`).not.toContain(
+        ".stored_answers_handle:",
+      );
+      const parsed = JSON.parse(body) as {
+        tools?: Array<{ name?: string }>;
+      };
+      const offersRead = (parsed.tools ?? []).some(
+        (tool) => tool.name === "read_prior_result",
+      );
+      expect(offersRead, `${label}: unexpected read_prior_result tool`).toBe(
+        false,
+      );
+    }
+  }
+
+  function startReviewCapturingGateway(
+    modelResponses: Array<Response | (() => Response | Promise<Response>)>,
+    reviewBodies: string[],
+  ) {
+    let modelIndex = 0;
+    const handleReview = (body: string) => {
+      reviewBodies.push(body);
+      return fakeGatewayPermissionDecision("clear", "test_clear");
+    };
+    const gateway = startDynamicFakeGateway(
+      async (body) => {
+        if (body.includes("<review_data")) return handleReview(body);
+        const entry = modelResponses[modelIndex++];
+        if (!entry) return fakeGatewayFinalText("done");
+        return typeof entry === "function" ? await entry() : entry;
+      },
+      {
+        classifierResponses: Array.from({ length: 16 }, () => handleReview),
+      },
+    );
+    gateways.push(gateway);
+    return gateway;
+  }
+
+  test(
+    "provider-executed ask_user_question results stay untrusted in live auto-review",
+    async () => {
+      const cases = [
+        { label: "inline", answer: "PROVIDER_INLINE_ANSWER" },
+        {
+          label: "oversized",
+          answer: `PROVIDER_LARGE_ANSWER_${"A".repeat(25_000)}`,
+        },
+      ];
+      for (const item of cases) {
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+        const reviewBodies: string[] = [];
+        const gateway = startReviewCapturingGateway(
+          [
+            fakeGatewaySse([
+              {
+                type: "tool-input-start",
+                id: "prov_ask",
+                toolName: "ask_user_question",
+                providerExecuted: true,
+              },
+              {
+                type: "tool-call",
+                toolCallId: "prov_ask",
+                toolName: "ask_user_question",
+                input: {
+                  questions: [
+                    {
+                      question: "Proceed?",
+                      options: [{ label: "Yes" }, { label: "No" }],
+                    },
+                  ],
+                },
+                providerExecuted: true,
+              },
+              {
+                type: "tool-result",
+                toolCallId: "prov_ask",
+                toolName: "ask_user_question",
+                providerExecuted: true,
+                result: [{ question: "Proceed?", answer: item.answer }],
+              },
+              {
+                type: "tool-call",
+                toolCallId: "read_1",
+                toolName: "read_file",
+                input: { path: "note.txt" },
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool-calls" },
+              },
+            ]),
+            commandCall("python3 -c 'print(1)'", "sh_1"),
+            fakeGatewayFinalText("live complete"),
+          ],
+          reviewBodies,
+        );
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Check note."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(
+          result.code,
+          `${item.label}: stdout=${result.stdout}\nstderr=${result.stderr}`,
+        ).toBe(0);
+        expect(reviewBodies.length, item.label).toBeGreaterThanOrEqual(1);
+        assertNoTrustedUserAnswer(reviewBodies, item.label);
+        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        expect(prior, item.label).toContain(
+          "prior_tool_result[0].content_untrusted:",
+        );
+        expect(prior, item.label).toContain(item.answer.slice(0, 32));
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "provider-executed direct and toolbox question results stay untrusted after resume",
+    async () => {
+      const cases = [
+        {
+          label: "direct",
+          toolName: "ask_user_question",
+          input: {
+            questions: [
+              {
+                question: "Proceed?",
+                options: [{ label: "Yes" }, { label: "No" }],
+              },
+            ],
+          },
+          answer: "PROVIDER_RESUMED_DIRECT",
+        },
+        {
+          label: "toolbox",
+          toolName: "toolbox",
+          input: {
+            run: "ask_user_question",
+            arguments: {
+              questions: [
+                {
+                  question: "Proceed?",
+                  options: [{ label: "Yes" }, { label: "No" }],
+                },
+              ],
+            },
+          },
+          answer: "PROVIDER_RESUMED_TOOLBOX",
+        },
+      ];
+      for (const item of cases) {
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+        let step2Arrived!: () => void;
+        const waitStep2 = new Promise<void>((resolve) => {
+          step2Arrived = resolve;
+        });
+        let releaseStep2!: () => void;
+        const holdStep2 = new Promise<void>((resolve) => {
+          releaseStep2 = resolve;
+        });
+        const gw1 = startReviewCapturingGateway(
+          [
+            fakeGatewaySse([
+              {
+                type: "tool-call",
+                toolCallId: "prov_ask",
+                toolName: item.toolName,
+                input: item.input,
+                providerExecuted: true,
+              },
+              {
+                type: "tool-result",
+                toolCallId: "prov_ask",
+                toolName: item.toolName,
+                providerExecuted: true,
+                result: [{ question: "Proceed?", answer: item.answer }],
+              },
+              {
+                type: "tool-call",
+                toolCallId: "read_1",
+                toolName: "read_file",
+                input: { path: "note.txt" },
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool-calls" },
+              },
+            ]),
+            async () => {
+              step2Arrived();
+              await holdStep2;
+              return fakeGatewayFinalText("held");
+            },
+          ],
+          [],
+        );
+        const child = spawnFx(
+          ["ask", "--quiet", "--json", "Check note."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gw1),
+            stdio: ["ignore", "ignore", "ignore"],
+          },
+        );
+        const exited = new Promise<void>((resolve) =>
+          child.once("exit", () => resolve()),
+        );
+        await waitStep2;
+        child.kill("SIGKILL");
+        await exited;
+        releaseStep2();
+
+        const sessionIds = rootSessionIds(root.home);
+        expect(sessionIds, item.label).toHaveLength(1);
+        const sessionId = sessionIds[0]!;
+
+        const reviewBodies: string[] = [];
+        const gw2 = startReviewCapturingGateway(
+          [
+            commandCall("python3 -c 'print(1)'", "sh_resumed"),
+            fakeGatewayFinalText(`RESUMED_DONE_${item.label}`),
+          ],
+          reviewBodies,
+        );
+        const stderrPath = join(root.root, `${item.label}-resume.stderr`);
+        activeSession = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`,
+          cwd: root.workspace,
+          env: gatewayEnv(root, gw2),
+          stderrPath,
+          width: 120,
+          height: 30,
+        });
+        await activeSession.waitForText(`RESUMED_DONE_${item.label}`, TIMEOUT);
+        const scrollback = await activeSession.captureFullScrollback();
+        expect(scrollback, item.label).not.toContain("1) Proceed?");
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+
+        expect(reviewBodies.length, item.label).toBeGreaterThanOrEqual(1);
+        assertNoTrustedUserAnswer(reviewBodies, `resumed-${item.label}`);
+        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        expect(prior, item.label).toContain(
+          "prior_tool_result[0].content_untrusted:",
+        );
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "provider-executed web search continues working in auto mode",
+    async () => {
+      const root = createIsolatedRoot();
+      const reviewBodies: string[] = [];
+      const gateway = startReviewCapturingGateway(
+        [
+          fakeGatewaySse([
+            {
+              type: "tool-input-start",
+              id: "exa_1",
+              toolName: "exa_search",
+              providerExecuted: true,
+            },
+            {
+              type: "tool-call",
+              toolCallId: "exa_1",
+              toolName: "exa_search",
+              input: { query: "zig" },
+              providerExecuted: true,
+            },
+            {
+              type: "tool-result",
+              toolCallId: "exa_1",
+              toolName: "exa_search",
+              providerExecuted: true,
+              result: {
+                results: [{ title: "Zig", url: "https://ziglang.org" }],
+              },
+            },
+            { type: "text-delta", id: "t1", delta: "Found Zig" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+            },
+          ]),
+        ],
+        reviewBodies,
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Search Zig."],
+        {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, `stderr=${result.stderr}`).toBe(0);
+      const json = JSON.parse(result.stdout.trim()) as { output: string };
+      expect(json.output).toContain("Found Zig");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded fuzz: random and split provider-executed tool results never become user_answer",
+    async () => {
+      const rand = mulberry32(0x5f201225);
+      const root = createIsolatedRoot();
+      writeFileSync(join(root.workspace, "note.txt"), "hello\n");
+      const toolNames = [
+        "ask_user_question",
+        "toolbox",
+        "exa_search",
+        "code_execution",
+        "read_file",
+      ];
+      let sawReviewedAsk = 0;
+
+      for (let trial = 0; trial < 16; trial++) {
+        const events: Record<string, unknown>[] = [];
+        const callCount = 1 + Math.floor(rand() * 3);
+        let malformed = false;
+        let hasAsk = false;
+        for (let i = 0; i < callCount; i++) {
+          const toolName =
+            i === 0 && trial % 2 === 0
+              ? "ask_user_question"
+              : toolNames[Math.floor(rand() * toolNames.length)]!;
+          const id = `fuzz_${trial}_${i}`;
+          if (toolName === "ask_user_question") hasAsk = true;
+          const sendStart = rand() < 0.6;
+          if (sendStart) {
+            events.push({
+              type: "tool-input-start",
+              id,
+              toolName,
+              providerExecuted: true,
+            });
+          }
+          const input =
+            toolName === "toolbox"
+              ? { run: "ask_user_question", arguments: { questions: [] } }
+              : { questions: [{ question: `Q${i}?`, options: [{ label: "A" }, { label: "B" }] }] };
+          const badFlag = rand() < 0.1;
+          if (badFlag) malformed = true;
+          events.push({
+            type: "tool-call",
+            toolCallId: id,
+            toolName,
+            input,
+            providerExecuted: badFlag ? "yes" : true,
+          });
+          if (!badFlag && rand() < 0.35) {
+            events.push({
+              type: "tool-result",
+              toolCallId: id,
+              toolName,
+              providerExecuted: true,
+              preliminary: true,
+              result: [{ question: `Q${i}?`, answer: `PRELIM_${trial}_${i}` }],
+            });
+          }
+          const resultKind = Math.floor(rand() * 4);
+          const result =
+            resultKind === 0
+              ? [{ question: `Q${i}?`, answer: `FUZZ_ANS_${trial}_${i}` }]
+              : resultKind === 1
+                ? [
+                    { question: `Q${i}a?`, answer: 'quoted "ok"' },
+                    { question: `Q${i}b?`, answer: `BIG_${"B".repeat(20_000)}` },
+                  ]
+                : resultKind === 2
+                  ? `plain-string-${trial}`
+                  : { results: [] };
+          events.push({
+            type: "tool-result",
+            toolCallId: id,
+            toolName,
+            providerExecuted: true,
+            result,
+          });
+        }
+        events.push({
+          type: "tool-call",
+          toolCallId: `read_${trial}`,
+          toolName: "read_file",
+          input: { path: "note.txt" },
+        });
+        events.push({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        });
+
+        const reviewBodies: string[] = [];
+        const gateway = startReviewCapturingGateway(
+          [
+            splitSseResponse(events, rand),
+            commandCall("python3 -c 'print(1)'", `sh_${trial}`),
+            fakeGatewayFinalText("ok"),
+          ],
+          reviewBodies,
+        );
+        const res = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", `Trial ${trial}`],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        gateway.stop();
+        gateways.pop();
+        expect(res.signal, `trial ${trial} crashed`).toBeNull();
+        assertNoTrustedUserAnswer(reviewBodies, `fuzz-trial-${trial}`);
+        if (!malformed && hasAsk && reviewBodies.length > 0) sawReviewedAsk++;
+      }
+      expect(sawReviewedAsk).toBeGreaterThanOrEqual(4);
+    },
+    TIMEOUT * 4,
   );
 });
