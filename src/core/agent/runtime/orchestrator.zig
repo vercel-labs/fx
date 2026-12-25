@@ -6290,6 +6290,18 @@ fn activeRootForSelection(
     return root;
 }
 
+/// Single-door deferral exemption check for scoped-rules gating. Always takes
+/// the unwrapped subject (`toolbox_subjects[i] orelse call`). Dynamic calls
+/// remain fail-closed when unseen rules apply (RULES.md R4.4).
+fn callExemptFromContextDeferral(
+    registry: tool_dispatch.Registry,
+    subject: ToolCall,
+    candidate: tool_preparation.Candidate,
+) bool {
+    if (candidate.kind == .advertised_dynamic or candidate.kind == .deferred_dynamic) return false;
+    return runtime_parallel_execution.isReadOnlyCall(registry, subject);
+}
+
 fn candidateHasApplicableContextDelta(
     arena: Allocator,
     context_registry: context_contract.Registry,
@@ -6319,7 +6331,7 @@ fn candidateHasApplicableContextDelta(
         .replaced_sources = replaced_sources,
     });
     defer selected.deinit(arena);
-    return selected.content != null;
+    return selected.hasUnseenRules();
 }
 
 fn appendNotExecutedToolResult(
@@ -18874,7 +18886,6 @@ fn processQueuedPromptLoop(
             );
         };
         @memset(context_deferred_calls, false);
-        var context_delta = false;
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
@@ -18905,52 +18916,37 @@ fn processQueuedPromptLoop(
             defer selected.deinit(arena);
             for (selected.notices) |notice| try deps.pushContextNotice(notice);
 
-            context_delta = selected.content != null;
-            if (context_delta) {
-                if (prepared_tool_calls.len == 1) {
-                    if (!runtime_parallel_execution.isReadOnlyCall(
-                        deps.tool_registry,
-                        effective_tool_calls[0],
-                    )) {
-                        if (preparation_batch.preparations[0]) |preparation| {
-                            context_deferred_calls[0] = preparation == .candidate;
-                        }
-                    }
-                } else if (!config.cancel_flag.load(.seq_cst)) context_probes: {
-                    for (preparation_batch.preparations, effective_tool_calls, 0..) |maybe_preparation, tool_call, index| {
-                        if (runtime_parallel_execution.isReadOnlyCall(
-                            deps.tool_registry,
-                            tool_call,
-                        )) continue;
-                        const preparation = maybe_preparation orelse continue;
-                        const candidate = switch (preparation) {
-                            .terminal => continue,
-                            .candidate => |candidate| candidate,
-                        };
-                        context_deferred_calls[index] = candidateHasApplicableContextDelta(
-                            arena,
-                            context_registry,
-                            config,
-                            &context_delivery_state,
-                            active_root,
-                            replaced_note_sources.items,
-                            candidate,
-                            &instruction_filter_state,
-                            &instruction_read_check,
-                        ) catch |err| {
-                            if (config.cancel_flag.load(.seq_cst)) break :context_probes;
-                            return settleFailedContextGate(
-                                deps,
-                                &stream_ctx.provisional_statuses,
-                                stream_ctx.alloc,
-                                turn_id,
-                                effective_tool_calls,
-                                advertised_dynamic_tool_names,
-                                err,
-                            );
-                        };
+            if (selected.hasUnseenRules() and !config.cancel_flag.load(.seq_cst)) context_probes: {
+                for (preparation_batch.preparations, effective_tool_calls, 0..) |maybe_preparation, tool_call, index| {
+                    const candidate = switch (maybe_preparation orelse continue) {
+                        .terminal => continue,
+                        .candidate => |candidate| candidate,
+                    };
+                    const subject = toolbox_subjects[index] orelse tool_call;
+                    if (callExemptFromContextDeferral(deps.tool_registry, subject, candidate)) continue;
+                    context_deferred_calls[index] = if (prepared_tool_calls.len == 1) true else candidateHasApplicableContextDelta(
+                        arena,
+                        context_registry,
+                        config,
+                        &context_delivery_state,
+                        active_root,
+                        replaced_note_sources.items,
+                        candidate,
+                        &instruction_filter_state,
+                        &instruction_read_check,
+                    ) catch |err| {
                         if (config.cancel_flag.load(.seq_cst)) break :context_probes;
-                    }
+                        return settleFailedContextGate(
+                            deps,
+                            &stream_ctx.provisional_statuses,
+                            stream_ctx.alloc,
+                            turn_id,
+                            effective_tool_calls,
+                            advertised_dynamic_tool_names,
+                            err,
+                        );
+                    };
+                    if (config.cancel_flag.load(.seq_cst)) break :context_probes;
                 }
             }
 

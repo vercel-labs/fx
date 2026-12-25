@@ -487,6 +487,10 @@ pub const ProviderContext = struct {
     /// Active workspace root `<project-rules>` file delivered by an initial
     /// gather when its full file was validated and rendered in context.
     active_root: ?OwnedActiveRootRule = null,
+    /// True only when a non-initial selection emitted exclusively `same-as=`
+    /// references to the active root with zero omissions or drops. Defaults to
+    /// false so mock providers setting `content` stay fail-closed.
+    reused_only: bool = false,
 
     pub fn deinit(self: *ProviderContext, alloc: Allocator) void {
         if (self.content) |content| {
@@ -507,6 +511,10 @@ pub const ProviderContext = struct {
 
     pub fn modelVisibleBytes(self: ProviderContext) []const u8 {
         return self.content orelse "";
+    }
+
+    pub fn hasUnseenRules(self: ProviderContext) bool {
+        return self.content != null and !self.reused_only;
     }
 };
 
@@ -1472,4 +1480,12 @@ test "an instruction file's stamp follows a symlink to its rules and reads a hos
     try std.testing.expect(host.sourceStamp(alloc, "/host/work/AGENTS.md") != host_first);
     try std.testing.expectEqual(@as(u64, 0), host.sourceStamp(alloc, "/host/work/sub/AGENTS.md"));
     try std.testing.expectEqual(@as(u64, 0), (InstructionFiles{ .host_unreadable = {} }).sourceStamp(alloc, link));
+}
+
+test "scoped rules gate: ProviderContext.hasUnseenRules respects content and reused_only" {
+    var dummy = "x".*;
+    try std.testing.expect(!(ProviderContext{}).hasUnseenRules());
+    try std.testing.expect(!(ProviderContext{ .reused_only = true }).hasUnseenRules());
+    try std.testing.expect((ProviderContext{ .content = &dummy }).hasUnseenRules());
+    try std.testing.expect(!(ProviderContext{ .content = &dummy, .reused_only = true }).hasUnseenRules());
 }
