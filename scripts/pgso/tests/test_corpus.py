@@ -76,6 +76,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-terminal-replies-composer.test.ts",
     "session-usage-sync.test.ts",
     "model-catalog-cache.test.ts",
+    "auto-review-reasoning.test.ts",
 )
 
 PR_CI_ONLY_E2E_TESTS = (

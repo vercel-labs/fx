@@ -479,6 +479,18 @@
       ],
       "test_file": "model-catalog-cache.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-auto-review-reasoning",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./auto-review-reasoning.test.ts"
+      ],
+      "test_file": "auto-review-reasoning.test.ts",
+      "requires_tmux": false
     }
   ],
   "pr_ci_only_scenarios": [

@@ -1489,6 +1489,8 @@ pub fn Runtime(comptime App: type) type {
             ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             ctx.cancel_flag = null;
             ctx.observer = null;
+            // Bridge reviews run off the main thread where `resolvedModelCapabilitiesOf` is not synchronized, so omit `reasoning`.
+            ctx.model_capability_resolver = null;
             ctx.permission_prompter = mcpCallPrompter(agent);
             if (childRun(agent)) |run| {
                 if (run.admission.mcp_view) |*view| {
@@ -5423,6 +5425,35 @@ test "a command's fx mcp call keeps its own copy of the turn's settings" {
     try std.testing.expectEqualStrings("azure", built.ctx.agent_settings.provider_order[0]);
     try std.testing.expect(built.ctx.agent_settings.provider_strict);
     try std.testing.expectEqualStrings("openai/test-review-model", built.ctx.agent_settings.review_model);
+}
+
+test "a command's fx mcp call clears model_capability_resolver for off-main-thread reviews" {
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        fn review(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: permission_auto_classifier.ProviderInput,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            return .{ .invalid = .transport_unconfigured };
+        }
+    };
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var ctx = try testToolContext(&app);
+    ctx.provider = .gateway;
+    ctx.credential_source = .ai_gateway_api_key;
+    ctx.permission_reviewer_provider = .{ .review_fn = Fixture.review };
+    try std.testing.expect(ctx.model_capability_resolver != null);
+    try std.testing.expect(ctx.model_capability_resolver.?.available_fn != null);
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider_input.available_capabilities != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    try std.testing.expect(built.ctx.model_capability_resolver == null);
+    try std.testing.expect(built.ctx.admissionInput().auto_classifier.provider_input.available_capabilities == null);
 }
 
 test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {

@@ -1049,3 +1049,567 @@ test "gateway reviewer sends reasoning none only when the selected model lists n
     );
     try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", tp_lookup.queried.?);
 }
+
+test "fuzz gateway reviewer reasoning selection and request invariants" {
+    const builtin_gateway = @import("../gateway.zig");
+    const model_catalog = @import("../../core/gateway/model_catalog.zig");
+    const model_catalog_metadata = @import("../../core/gateway/model_catalog_metadata.zig");
+
+    const alloc = std.testing.allocator;
+    const e = types.ReasoningEffort.literal;
+    const none_effort = comptime e("none");
+    const tp_review_model = "deepseek/deepseek-v4.1-flash";
+    const model_pool = comptime [_][]const u8{
+        reviewer_model,
+        tp_review_model,
+        "zai/glm-5.3",
+        "openai/gpt-5",
+        "openai/gpt-6.1-sol",
+        "anthropic/claude-haiku-5.5",
+        "alibaba/qwen3.8-max",
+        "amazon/nova-pro",
+        "google/gemini-4-neon",
+        "missing/model",
+    };
+    const override_pool = [_][]const u8{
+        "",
+        reviewer_model,
+        tp_review_model,
+        "zai/glm-5.3",
+        "openai/gpt-5",
+        "openai/gpt-6.1-sol",
+        "anthropic/claude-haiku-5.5",
+        "alibaba/qwen3.8-max",
+        "amazon/nova-pro",
+        "google/gemini-4-neon",
+        "missing/model",
+        "typesafeai/jev",
+        "typesafe-ai/jev",
+        " typesafeai/jev ",
+        "\ttypesafe-ai/jev\n",
+    };
+    const token_pool = comptime [_]types.ReasoningEffort{
+        none_effort,
+        e("minimal"),
+        e("low"),
+        e("medium"),
+        e("high"),
+        e("xhigh"),
+        e("max"),
+        e("NONE"),
+        e("None"),
+        e("NoNe"),
+        e("fast"),
+        e("deep"),
+        e("custom-1"),
+        .auto,
+    };
+    const routing_order = [_][]const u8{ "azure", "anthropic" };
+    const tools_json = "[{\"type\":\"function\",\"name\":\"permission_decision\",\"description\":\"Decide\",\"inputSchema\":{\"type\":\"object\"}}]";
+    const instructions = comptime [_]types.ChatMessage{
+        .{ .role = .system, .content = "Review the pending call.", .cache_breakpoint = true },
+        .{ .role = .system, .content = "Review policy details." },
+    };
+    const messages = comptime [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
+    };
+
+    const Helpers = struct {
+        fn hasNone(caps: model_capabilities.Capabilities) bool {
+            for (caps.reasoning_efforts.slice()) |opt| {
+                if (opt.eql(none_effort)) return true;
+            }
+            return false;
+        }
+
+        fn indexOfModel(id: []const u8) ?usize {
+            for (model_pool, 0..) |candidate, idx| {
+                if (std.mem.eql(u8, candidate, id)) return idx;
+            }
+            return null;
+        }
+
+        fn isJevOracle(model: []const u8) bool {
+            const trimmed = std.mem.trim(u8, model, " \t\r\n");
+            return std.mem.eql(u8, trimmed, "typesafeai/jev") or std.mem.eql(u8, trimmed, "typesafe-ai/jev");
+        }
+
+        fn randomCapabilities(rng: std.Random) model_capabilities.Capabilities {
+            const shape = rng.uintLessThan(usize, 14);
+            return switch (shape) {
+                0 => .{},
+                1 => .{ .supports_reasoning = true },
+                2 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ none_effort, e("low"), e("high") }) },
+                3 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), none_effort }) },
+                4 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ e("max"), e("xhigh"), e("high"), e("medium"), e("low"), e("minimal"), none_effort }) },
+                5 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ e("low"), none_effort, e("low"), none_effort, e("high") }) },
+                6 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ e("minimal"), e("low") }) },
+                7 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) },
+                8 => .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&.{ e("NONE"), e("None"), e("NoNe"), e("fast"), .auto }) },
+                9 => blk: {
+                    var wide: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = @splat(e("low"));
+                    wide[types.ReasoningEffort.max_options] = none_effort;
+                    break :blk .{ .supports_reasoning = true, .reasoning_efforts = .fromSlice(&wide) };
+                },
+                else => blk: {
+                    const count = rng.uintLessThan(usize, types.ReasoningEffort.max_options + 1);
+                    var buf: [types.ReasoningEffort.max_options]types.ReasoningEffort = undefined;
+                    for (0..count) |slot| {
+                        buf[slot] = token_pool[rng.uintLessThan(usize, token_pool.len)];
+                    }
+                    break :blk .{
+                        .supports_reasoning = count > 0 or rng.boolean(),
+                        .reasoning_efforts = .fromSlice(buf[0..count]),
+                    };
+                },
+            };
+        }
+
+        fn checkBuildInvariants(
+            gpa: Allocator,
+            model: []const u8,
+            reasoning: ?types.ReasoningEffort,
+            routing: model_capabilities.GatewayRouting,
+            expect_none: bool,
+            deadline: std.Io.Clock.Timestamp,
+            cancel: *std.atomic.Value(bool),
+        ) !void {
+            var config: GatewayConfig = .{
+                .api_key = null,
+                .chat_url = "",
+                .routing = routing,
+                .reasoning = reasoning,
+            };
+            const body = try buildGatewayReview(
+                @ptrCast(&config),
+                gpa,
+                model,
+                tools_json,
+                &instructions,
+                &messages,
+                &.{},
+                "call",
+                deadline,
+                cancel,
+            );
+            defer gpa.free(body);
+
+            const reasoning_count = std.mem.count(u8, body, "\"reasoning\":");
+            try std.testing.expectEqual(@as(usize, if (expect_none) 1 else 0), reasoning_count);
+            try std.testing.expectEqual(expect_none, std.mem.find(u8, body, "\"reasoning\":\"none\"") != null);
+            try std.testing.expect(std.mem.find(u8, body, "\"maxOutputTokens\":2048") != null);
+            try std.testing.expect(std.mem.find(u8, body, "\"toolChoice\":{\"type\":\"required\"}") != null);
+            try std.testing.expect(std.mem.find(u8, body, "\"name\":\"permission_decision\"") != null);
+            try std.testing.expect(std.mem.find(u8, body, "\"caching\"") == null);
+            try std.testing.expect(std.mem.find(u8, body, "\"order\":") == null);
+            try std.testing.expectEqual(routing.restricts(), std.mem.find(u8, body, "\"only\":[\"azure\",\"anthropic\"]") != null);
+
+            switch (vercel_model_policy.cacheMarkers(model)) {
+                .openai => {
+                    try std.testing.expect(std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+                    try std.testing.expect(std.mem.find(u8, body, "\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}") != null);
+                },
+                .anthropic => {
+                    try std.testing.expect(std.mem.find(u8, body, "\"promptCacheOptions\"") == null);
+                    try std.testing.expect(std.mem.find(u8, body, "\"cacheControl\":{\"type\":\"ephemeral\"}") != null);
+                },
+                .bedrock => {
+                    try std.testing.expect(std.mem.find(u8, body, "\"promptCacheOptions\"") == null);
+                    try std.testing.expect(std.mem.find(u8, body, "\"cachePoint\":{\"type\":\"default\"}") != null);
+                },
+                .none => {
+                    try std.testing.expect(std.mem.find(u8, body, "\"promptCacheOptions\"") == null);
+                    try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
+                    try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
+                    try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+                },
+            }
+            const expected_systems: usize = if (vercel_model_policy.singleSystemMessage(model)) 1 else 2;
+            try std.testing.expectEqual(expected_systems, std.mem.count(u8, body, "{\"role\":\"system\""));
+        }
+    };
+
+    const MapLookup = struct {
+        entries: *const [model_pool.len]model_capabilities.Capabilities,
+        calls: usize = 0,
+        queried: ?[]const u8 = null,
+
+        fn available(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.queried = model;
+            if (Helpers.indexOfModel(model)) |idx| return self.entries[idx];
+            // Advertise `none` for unlisted IDs (including Jev aliases) so a
+            // skipped early return would emit `none` and fail the assertion.
+            return .{ .reasoning_efforts = .fromSlice(&.{none_effort}) };
+        }
+    };
+
+    const CatalogLookup = struct {
+        entries: []const model_catalog.ModelCatalogEntry,
+        fallback_with_none: bool,
+        calls: usize = 0,
+        queried: ?[]const u8 = null,
+
+        fn available(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.queried = model;
+            var fallback = vercel_model_policy.capabilitiesForModel(model);
+            if (self.fallback_with_none) {
+                fallback.reasoning_efforts = .fromSlice(&.{none_effort});
+            }
+            if (model_catalog.findEntry(self.entries, model)) |entry| {
+                return model_capabilities.mergeCapabilities(
+                    fallback,
+                    model_catalog_metadata.fromCatalogEntry(entry.*),
+                );
+            }
+            return fallback;
+        }
+    };
+
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+
+    var prng = std.Random.DefaultPrng.init(0x7332_c0de_2026);
+    const random = prng.random();
+    var cancel = std.atomic.Value(bool).init(false);
+    var pre_cancelled = std.atomic.Value(bool).init(true);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(60_000),
+    });
+
+    // Phase 1: 1,000 fixed-seed iterations over Token Pass team sets, overrides,
+    // session models, null vs non-null lookups, reasoning effort shapes,
+    // `reviewerReasoning`, `buildGatewayReview`, and sampled `reviewGatewayWithStream`.
+    var jev_stream_checks: usize = 0;
+    for (0..1_000) |iter| {
+        var caps_table: [model_pool.len]model_capabilities.Capabilities = undefined;
+        for (0..model_pool.len) |idx| {
+            caps_table[idx] = Helpers.randomCapabilities(random);
+        }
+
+        var team: token_pass.Team = .{ .has_pass = random.boolean() };
+        var tp_flags: [model_pool.len]bool = @splat(false);
+        for (model_pool, 0..) |id, idx| {
+            if (random.boolean()) {
+                try std.testing.expect(team.models.add(id));
+                tp_flags[idx] = true;
+            }
+        }
+
+        const override = if (random.boolean())
+            ""
+        else
+            override_pool[random.uintLessThan(usize, override_pool.len)];
+        const session_idx = random.uintLessThan(usize, model_pool.len);
+        const session_model = model_pool[session_idx];
+        const with_lookup = random.uintLessThan(usize, 5) != 0;
+        const routing: model_capabilities.GatewayRouting = .{
+            .order = if (random.boolean()) &routing_order else &.{},
+            .strict = random.boolean(),
+        };
+
+        const tp_review_idx = Helpers.indexOfModel(tp_review_model).?;
+        const expected_selected = if (override.len > 0)
+            override
+        else if (team.has_pass and tp_flags[session_idx] and tp_flags[tp_review_idx])
+            tp_review_model
+        else
+            reviewer_model;
+        const selected = selectedReviewerModel(override, session_model, &team);
+        try std.testing.expectEqualStrings(expected_selected, selected);
+
+        const is_jev = Helpers.isJevOracle(selected);
+        try std.testing.expectEqual(is_jev, typesafe_permission_reviewer.isJevModelId(selected));
+
+        const selected_has_none = if (Helpers.indexOfModel(selected)) |idx|
+            Helpers.hasNone(caps_table[idx])
+        else
+            true;
+        const expect_none = with_lookup and !is_jev and selected_has_none;
+
+        if (!is_jev) {
+            var lookup_state: MapLookup = .{ .entries = &caps_table };
+            const lookup: ?permission_auto_classifier.AvailableLookup = if (with_lookup)
+                .{ .context = @ptrCast(&lookup_state), .available_fn = MapLookup.available }
+            else
+                null;
+            const got = reviewerReasoning(lookup, selected);
+            try std.testing.expectEqual(@as(usize, if (with_lookup) 1 else 0), lookup_state.calls);
+            if (with_lookup) {
+                try std.testing.expectEqualStrings(selected, lookup_state.queried.?);
+            } else {
+                try std.testing.expectEqual(@as(?[]const u8, null), lookup_state.queried);
+            }
+            if (expect_none) {
+                const eff = got orelse return error.TestUnexpectedResult;
+                try std.testing.expect(eff.eql(none_effort));
+                try std.testing.expectEqualStrings("none", eff.gatewayValue().?);
+            } else {
+                try std.testing.expectEqual(@as(?types.ReasoningEffort, null), got);
+            }
+            try Helpers.checkBuildInvariants(alloc, selected, got, routing, expect_none, deadline, &cancel);
+        }
+
+        if (iter % 8 == 0 or (is_jev and jev_stream_checks < 24)) {
+            if (is_jev) jev_stream_checks += 1;
+            var entries: [model_pool.len]model_catalog.ModelCatalogEntry = undefined;
+            var entry_count: usize = 0;
+            for (model_pool, 0..) |id, idx| {
+                if (!tp_flags[idx]) continue;
+                entries[entry_count] = .{
+                    .id = @constCast(id),
+                    .model_type = @constCast("language"),
+                    .token_pass = true,
+                };
+                entry_count += 1;
+            }
+            token_pass_team.clear();
+            token_pass_team.publishAnswer(if (team.has_pass) .has_pass else .no_pass, true);
+            token_pass_team.publishCatalog(entries[0..entry_count]);
+
+            var lookup_state: MapLookup = .{ .entries = &caps_table };
+            const lookup: ?permission_auto_classifier.AvailableLookup = if (with_lookup)
+                .{ .context = @ptrCast(&lookup_state), .available_fn = MapLookup.available }
+            else
+                null;
+            var fake = FakeStream{ .outcomes = &.{.valid}, .expected_model = selected };
+            var req = testRequest();
+            req.review_turn.model = session_model;
+            const input: permission_auto_classifier.ProviderInput = .{
+                .credential = "tok_test_123",
+                .credential_source = .ai_gateway_api_key,
+                .endpoint = "https://example.test/chat",
+                .reviewer_model = override,
+                .gateway_routing = routing,
+                .available_capabilities = lookup,
+                // Pre-cancel Jev reviews so a host with TYPESAFE_API_KEY set
+                // returns `error.Cancelled` without attempting network I/O.
+                .cancel_flag = if (is_jev) &pre_cancelled else &cancel,
+            };
+            if (is_jev) {
+                if (reviewGatewayWithStream(alloc, input, req, @ptrCast(&fake), FakeStream.execute)) |outcome| {
+                    var owned = outcome;
+                    defer owned.deinit(alloc);
+                    try std.testing.expectEqual(
+                        permission_auto_classifier.ParseOutcome{ .invalid = .transport_unconfigured },
+                        owned,
+                    );
+                } else |err| {
+                    try std.testing.expect(err == error.Cancelled);
+                }
+                try std.testing.expectEqual(@as(usize, 0), fake.calls);
+                try std.testing.expectEqual(@as(usize, 0), lookup_state.calls);
+            } else {
+                var outcome = try reviewGatewayWithStream(alloc, input, req, @ptrCast(&fake), FakeStream.execute);
+                defer outcome.deinit(alloc);
+                try std.testing.expect(outcome == .valid);
+                try std.testing.expectEqual(@as(usize, 1), fake.calls);
+                try std.testing.expect(fake.saw_expected_model_only);
+                try std.testing.expect(fake.saw_required_tool_payload);
+                try std.testing.expectEqual(@as(usize, if (with_lookup) 1 else 0), lookup_state.calls);
+                if (with_lookup) {
+                    try std.testing.expectEqualStrings(selected, lookup_state.queried.?);
+                }
+                const expected_seen: @TypeOf(fake.reasoning_seen) = if (expect_none) .none else .absent;
+                try std.testing.expectEqual(expected_seen, fake.reasoning_seen);
+            }
+        }
+    }
+
+    // Phase 2: 200 fixed-seed `/models` JSON payloads parsed through the real
+    // gateway catalog parser and metadata merger.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const raw_json_tokens = [_]struct { json: []const u8, accepted: bool, is_none: bool }{
+        .{ .json = "\"none\"", .accepted = true, .is_none = true },
+        .{ .json = "\"minimal\"", .accepted = true, .is_none = false },
+        .{ .json = "\"low\"", .accepted = true, .is_none = false },
+        .{ .json = "\"medium\"", .accepted = true, .is_none = false },
+        .{ .json = "\"high\"", .accepted = true, .is_none = false },
+        .{ .json = "\"xhigh\"", .accepted = true, .is_none = false },
+        .{ .json = "\"max\"", .accepted = true, .is_none = false },
+        .{ .json = "\"NONE\"", .accepted = true, .is_none = false },
+        .{ .json = "\"None\"", .accepted = true, .is_none = false },
+        .{ .json = "\"fast\"", .accepted = true, .is_none = false },
+        .{ .json = "\"auto\"", .accepted = false, .is_none = false },
+        .{ .json = "\"default\"", .accepted = false, .is_none = false },
+        .{ .json = "\"adaptive\"", .accepted = false, .is_none = false },
+        .{ .json = "\"bad value\"", .accepted = false, .is_none = false },
+        .{ .json = "7", .accepted = false, .is_none = false },
+        .{ .json = "null", .accepted = false, .is_none = false },
+    };
+
+    for (0..200) |_| {
+        out.clearRetainingCapacity();
+        var order: [model_pool.len]usize = undefined;
+        for (0..model_pool.len) |i| order[i] = i;
+        var i: usize = model_pool.len;
+        while (i > 1) {
+            i -= 1;
+            const j = random.uintLessThan(usize, i + 1);
+            std.mem.swap(usize, &order[i], &order[j]);
+        }
+        const entry_count = random.uintLessThan(usize, model_pool.len + 1);
+
+        var in_catalog: [model_pool.len]bool = @splat(false);
+        var catalog_has_none: [model_pool.len]bool = @splat(false);
+        var catalog_tp: [model_pool.len]bool = @splat(false);
+
+        try out.writer.writeAll("{\"object\":\"list\",\"data\":[");
+        for (0..entry_count) |pos| {
+            if (pos > 0) try out.writer.writeByte(',');
+            const idx = order[pos];
+            const id = model_pool[idx];
+            try out.writer.writeAll("{\"id\":\"");
+            try out.writer.writeAll(id);
+            try out.writer.writeByte('"');
+
+            const type_kind = random.uintLessThan(usize, 6);
+            var kept = true;
+            switch (type_kind) {
+                0 => try out.writer.writeAll(",\"type\":\"language\""),
+                1 => try out.writer.writeAll(",\"type\":\"router\""),
+                2 => try out.writer.writeAll(",\"type\":\"virtual\""),
+                3 => {},
+                4 => {
+                    try out.writer.writeAll(",\"type\":\"embedding\"");
+                    kept = false;
+                },
+                else => {
+                    try out.writer.writeAll(",\"type\":\"image\"");
+                    kept = false;
+                },
+            }
+
+            const tp = random.boolean();
+            if (tp) try out.writer.writeAll(",\"token_pass\":true");
+
+            var entry_has_none = false;
+            const opt_kind = random.uintLessThan(usize, 17);
+            switch (opt_kind) {
+                0 => {},
+                1 => try out.writer.writeAll(",\"reasoning_options\":null"),
+                2 => try out.writer.writeAll(",\"reasoning_options\":[]"),
+                3 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"toggle\"}]"),
+                4 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"toggle\",\"values\":[\"none\"]}]"),
+                5 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"budget_tokens\",\"min\":1,\"max\":1024}]"),
+                6 => {
+                    try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"none\"]}]");
+                    entry_has_none = true;
+                },
+                7 => {
+                    try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"none\",\"low\",\"high\"]}]");
+                    entry_has_none = true;
+                },
+                8 => {
+                    try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"max\",\"xhigh\",\"high\",\"medium\",\"low\",\"minimal\",\"none\"]}]");
+                    entry_has_none = true;
+                },
+                9 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"minimal\",\"low\"]}]"),
+                10 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"high\"]}]"),
+                11 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"NONE\",\"None\",\"NoNe\",\"auto\",\"default\",\"adaptive\",\"fast\"]}]"),
+                12 => {
+                    try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[");
+                    for (0..types.ReasoningEffort.max_options) |slot| {
+                        if (slot > 0) try out.writer.writeByte(',');
+                        try out.writer.writeAll("\"low\"");
+                    }
+                    try out.writer.writeAll(",\"none\"]}]");
+                },
+                13 => try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\"]},{\"type\":\"effort\",\"values\":[\"none\"]}]"),
+                14 => {
+                    try out.writer.writeAll(",\"reasoning_options\":[42,{\"type\":\"toggle\"},{\"type\":\"effort\",\"values\":[\"bad value\",7,null,\"auto\",\"none\",\"low\"]}]");
+                    entry_has_none = true;
+                },
+                15 => try out.writer.writeAll(",\"reasoning_options\":{\"type\":\"effort\",\"values\":[\"none\"]}"),
+                else => {
+                    try out.writer.writeAll(",\"reasoning_options\":[{\"type\":\"effort\",\"values\":[");
+                    const val_count = random.uintLessThan(usize, types.ReasoningEffort.max_options + 5);
+                    var accepted: usize = 0;
+                    for (0..val_count) |slot| {
+                        if (slot > 0) try out.writer.writeByte(',');
+                        const tok = raw_json_tokens[random.uintLessThan(usize, raw_json_tokens.len)];
+                        try out.writer.writeAll(tok.json);
+                        if (accepted < types.ReasoningEffort.max_options and tok.accepted) {
+                            if (tok.is_none) entry_has_none = true;
+                            accepted += 1;
+                        }
+                    }
+                    try out.writer.writeAll("]}]");
+                },
+            }
+            try out.writer.writeByte('}');
+
+            if (kept) {
+                in_catalog[idx] = true;
+                catalog_has_none[idx] = entry_has_none;
+                catalog_tp[idx] = tp;
+            }
+        }
+        try out.writer.writeAll("]}");
+
+        var catalog = try builtin_gateway.parseModelCatalogForView(alloc, out.written(), .full);
+        defer model_catalog.freeModelCatalog(alloc, &catalog);
+
+        var team: token_pass.Team = .{ .has_pass = random.boolean() };
+        for (catalog.items) |entry| {
+            if (entry.token_pass) try std.testing.expect(team.models.add(entry.id));
+        }
+        const override = if (random.boolean())
+            ""
+        else
+            override_pool[random.uintLessThan(usize, override_pool.len)];
+        const session_idx = random.uintLessThan(usize, model_pool.len);
+        const session_model = model_pool[session_idx];
+        const selected = selectedReviewerModel(override, session_model, &team);
+        if (Helpers.isJevOracle(selected)) continue;
+
+        const tp_review_idx = Helpers.indexOfModel(tp_review_model).?;
+        const expected_selected = if (override.len > 0)
+            override
+        else if (team.has_pass and catalog_tp[session_idx] and catalog_tp[tp_review_idx])
+            tp_review_model
+        else
+            reviewer_model;
+        try std.testing.expectEqualStrings(expected_selected, selected);
+
+        const sel_idx = Helpers.indexOfModel(selected).?;
+        const fallback_with_none = random.boolean();
+        const with_lookup = random.uintLessThan(usize, 5) != 0;
+        const expect_none = with_lookup and (if (in_catalog[sel_idx]) catalog_has_none[sel_idx] else fallback_with_none);
+
+        var cat_lookup: CatalogLookup = .{
+            .entries = catalog.items,
+            .fallback_with_none = fallback_with_none,
+        };
+        const lookup: ?permission_auto_classifier.AvailableLookup = if (with_lookup)
+            .{ .context = @ptrCast(&cat_lookup), .available_fn = CatalogLookup.available }
+        else
+            null;
+        const got = reviewerReasoning(lookup, selected);
+        try std.testing.expectEqual(@as(usize, if (with_lookup) 1 else 0), cat_lookup.calls);
+        if (with_lookup) {
+            try std.testing.expectEqualStrings(selected, cat_lookup.queried.?);
+        }
+        if (expect_none) {
+            const eff = got orelse return error.TestUnexpectedResult;
+            try std.testing.expect(eff.eql(none_effort));
+        } else {
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), got);
+        }
+        try Helpers.checkBuildInvariants(
+            alloc,
+            selected,
+            got,
+            .{ .order = if (random.boolean()) &routing_order else &.{}, .strict = random.boolean() },
+            expect_none,
+            deadline,
+            &cancel,
+        );
+    }
+}

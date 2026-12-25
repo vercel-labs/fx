@@ -23,6 +23,7 @@
     "verify-ask-presentation": 135,
     "verify-auth-refresh": 26,
     "verify-auto-mode-reliability": 38,
+    "verify-auto-review-reasoning": 15,
     "verify-cli": 85,
     "verify-compaction-policy": 7,
     "verify-config-persistence": 86,
