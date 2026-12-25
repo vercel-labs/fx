@@ -1216,33 +1216,36 @@ class FastReleaseGuardTests(unittest.TestCase):
                 mode="fast",
             )
 
-    def test_binary_size_ratchet_enforces_strict_previous_release_limit(self) -> None:
+    def test_binary_size_ratchet_enforces_no_growth_limit(self) -> None:
         ratchet_data = json.loads(rg.DEFAULT_BINARY_RATCHET.read_text(encoding="utf-8"))
-        self.assertEqual("v0.0.21", ratchet_data["baseline_release"])
-        # Decision 118 pins only aarch64-macos binary size (< 7,907,168 B) while
+        self.assertEqual("no-growth from 0.0.22", ratchet_data["baseline_release"])
+        # Decision 119 pins only aarch64-macos binary size (<= max_bytes) while
         # keeping the JSON format extensible to other targets later.
-        self.assertEqual({"aarch64-macos": 7_907_168}, ratchet_data["binaries"])
+        self.assertEqual(["aarch64-macos"], sorted(ratchet_data["binaries"].keys()))
+        max_bytes = ratchet_data["binaries"]["aarch64-macos"]
+        self.assertIsInstance(max_bytes, int)
+        self.assertGreater(max_bytes, 0)
 
-        # Real file at exact max allowed (7,907,167 B = < 7,907,168 B) passes; +1 B fails.
+        # Real file at exact max_bytes passes (<= semantics); +1 B fails.
         at_limit = self.root / "fx-at-limit"
-        at_limit.write_bytes(b"\x00" * 7_907_167)
+        at_limit.write_bytes(b"\x00" * max_bytes)
         ok = rg.check_binary_ratchet(at_limit, "aarch64-macos")
         self.assertEqual("passed", ok["status"])
-        self.assertEqual(7_907_167, ok["size_bytes"])
-        self.assertEqual(7_907_168, ok["limit_bytes"])
-        self.assertEqual(7_907_167, ok["max_allowed_bytes"])
+        self.assertEqual(max_bytes, ok["size_bytes"])
+        self.assertEqual(max_bytes, ok["max_bytes"])
+        self.assertEqual(max_bytes, ok["max_allowed_bytes"])
         self.assertEqual(0, ok["headroom_bytes"])
 
         over_by_one = self.root / "fx-over-by-one"
-        over_by_one.write_bytes(b"\x00" * 7_907_168)
+        over_by_one.write_bytes(b"\x00" * (max_bytes + 1))
         with self.assertRaisesRegex(
             rg.ReleaseGuardError,
-            r"aarch64-macos.*7,907,168 B.*< previous release v0\.0\.21.*7,907,168 B.*\+1 B",
+            rf"aarch64-macos.*{max_bytes + 1:,} B.*exceeds no-growth from 0\.0\.22 ratchet {max_bytes:,} B \(\+1 B\)",
         ):
             rg.check_binary_ratchet(over_by_one, "aarch64-macos")
 
-        # Pre-sign check reserves 16 KiB signing margin so signed binary stays < 7,907,168 B.
-        pre_max = 7_907_168 - rg.MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES - 1
+        # Pre-sign check reserves 16 KiB signing margin so signed binary stays <= max_bytes.
+        pre_max = max_bytes - rg.MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES
         pre_ok = self.root / "fx-presign-ok"
         pre_ok.write_bytes(b"\x00" * pre_max)
         res_pre = rg.check_binary_ratchet(pre_ok, "aarch64-macos", pre_sign=True)
@@ -1260,23 +1263,23 @@ class FastReleaseGuardTests(unittest.TestCase):
         intel_bin.write_bytes(b"\x00" * 10_000_000)
         ok_intel = rg.check_binary_ratchet(intel_bin, "x86_64-macos")
         self.assertEqual("unconstrained", ok_intel["status"])
-        self.assertIsNone(ok_intel["limit_bytes"])
+        self.assertIsNone(ok_intel["max_bytes"])
 
         # Extensible format: adding another target in ratchet JSON enforces it with no code change.
         ext_ratchet = self.root / "ext-ratchet.json"
         ext_ratchet.write_text(
             json.dumps({
-                "baseline_release": "v0.0.21",
-                "binaries": {"aarch64-macos": 7_907_168, "aarch64-linux": 2048},
+                "baseline_release": "no-growth from 0.0.22",
+                "binaries": {"aarch64-macos": max_bytes, "aarch64-linux": 2048},
             }),
             encoding="utf-8",
         )
         linux_ok = self.root / "fx-linux-ok"
-        linux_ok.write_bytes(b"\x00" * 2047)
+        linux_ok.write_bytes(b"\x00" * 2048)
         self.assertEqual("passed", rg.check_binary_ratchet(linux_ok, "aarch64-linux", ratchet_path=ext_ratchet)["status"])
         linux_over = self.root / "fx-linux-over"
-        linux_over.write_bytes(b"\x00" * 2048)
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-linux.*2,048 B.*v0\.0\.21"):
+        linux_over.write_bytes(b"\x00" * 2049)
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-linux.*2,049 B.*exceeds no-growth from 0\.0\.22 ratchet 2,048 B"):
             rg.check_binary_ratchet(linux_over, "aarch64-linux", ratchet_path=ext_ratchet)
 
         # check_release enforces the ratchet on the exact shipped signed fx binary
@@ -1291,7 +1294,7 @@ class FastReleaseGuardTests(unittest.TestCase):
         )
         exact_ratchet = self.root / "exact-ratchet.json"
         exact_ratchet.write_text(
-            json.dumps({"baseline_release": "v0.0.21", "binaries": {"aarch64-macos": 4241}}),
+            json.dumps({"baseline_release": "no-growth from 0.0.22", "binaries": {"aarch64-macos": 4240}}),
             encoding="utf-8",
         )
         res_ok = rg.check_release(
@@ -1306,13 +1309,13 @@ class FastReleaseGuardTests(unittest.TestCase):
         )
         self.assertEqual("passed", res_ok["status"])
 
-        # +1 B (signed fx == 4240 B with strict < 4240 B limit) fails check_release.
+        # +1 B (signed fx == 4240 B with max_bytes == 4239 B) fails check_release.
         tight_ratchet = self.root / "tight-ratchet.json"
         tight_ratchet.write_text(
-            json.dumps({"baseline_release": "v0.0.21", "binaries": {"aarch64-macos": 4240}}),
+            json.dumps({"baseline_release": "no-growth from 0.0.22", "binaries": {"aarch64-macos": 4239}}),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-macos.*4,240 B.*< previous release v0\.0\.21"):
+        with self.assertRaisesRegex(rg.ReleaseGuardError, r"aarch64-macos.*4,240 B.*exceeds no-growth from 0\.0\.22 ratchet 4,239 B"):
             rg.check_release(
                 archives_dir=archives_ok,
                 manifests_dir=manifests_ok,
@@ -1612,13 +1615,13 @@ class FastReleaseGuardTests(unittest.TestCase):
         with _contextlib.redirect_stdout(buf_arm):
             rc = rg.main(["check-binary-ratchet", "--binary", str(arm_bin), "--target", "aarch64-macos"])
         self.assertEqual(0, rc)
-        self.assertIn("within v0.0.21 ratchet", buf_arm.getvalue())
+        self.assertIn("within no-growth from 0.0.22 ratchet", buf_arm.getvalue())
 
         buf_intel = io.StringIO()
         with _contextlib.redirect_stdout(buf_intel):
             rc = rg.main(["check-binary-ratchet", "--binary", str(intel_bin), "--target", "x86_64-macos"])
         self.assertEqual(0, rc)
-        self.assertIn("unconstrained by v0.0.21 ratchet", buf_intel.getvalue())
+        self.assertIn("unconstrained by no-growth from 0.0.22 ratchet", buf_intel.getvalue())
 
     def test_ask_rounds_is_30_and_p95_does_not_equal_max(self) -> None:
         self.assertEqual(30, rg.FAST_ASK_ROUNDS)

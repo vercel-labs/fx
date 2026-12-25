@@ -684,7 +684,7 @@ def load_binary_ratchet(ratchet_path: pathlib.Path = DEFAULT_BINARY_RATCHET) -> 
         raise ReleaseGuardError(f"release binary ratchet missing binaries mapping: {ratchet_path}")
     binaries: dict[str, int] = {}
     for target, limit in raw_binaries.items():
-        if target not in ALL_RELEASE_TARGETS or type(limit) is not int or limit <= 1:
+        if target not in ALL_RELEASE_TARGETS or type(limit) is not int or limit <= 0:
             raise ReleaseGuardError(
                 f"release binary ratchet has invalid entry {target!r}: {limit!r}"
             )
@@ -711,36 +711,36 @@ def check_binary_ratchet_size(
             "target": target,
             "baseline_release": baseline,
             "size_bytes": actual_bytes,
-            "limit_bytes": None,
+            "max_bytes": None,
             "max_allowed_bytes": None,
             "headroom_bytes": None,
             "pre_sign": pre_sign,
             "signing_margin_bytes": margin,
         }
-    limit_bytes = limits[target]
-    max_allowed_bytes = limit_bytes - 1 - margin
+    max_bytes = limits[target]
+    max_allowed_bytes = max_bytes - margin
     if max_allowed_bytes < 0:
         raise ReleaseGuardError(
-            f"{target}: binary ratchet limit {limit_bytes:,} B is too small for signing margin {margin:,} B"
+            f"{target}: binary ratchet limit {max_bytes:,} B is too small for signing margin {margin:,} B"
         )
     if actual_bytes > max_allowed_bytes:
         over = actual_bytes - max_allowed_bytes
         if margin:
             raise ReleaseGuardError(
                 f"{target}: pre-sign binary size {actual_bytes:,} B + {margin:,} B signing margin "
-                f"cannot stay < previous release {baseline} ratchet {limit_bytes:,} B "
+                f"exceeds {baseline} ratchet {max_bytes:,} B "
                 f"(max pre-sign {max_allowed_bytes:,} B, +{over:,} B)"
             )
         raise ReleaseGuardError(
-            f"{target}: binary size {actual_bytes:,} B must be < previous release {baseline} "
-            f"ratchet {limit_bytes:,} B (max {max_allowed_bytes:,} B, +{over:,} B)"
+            f"{target}: binary size {actual_bytes:,} B exceeds {baseline} "
+            f"ratchet {max_bytes:,} B (+{over:,} B)"
         )
     return {
         "status": "passed",
         "target": target,
         "baseline_release": baseline,
         "size_bytes": actual_bytes,
-        "limit_bytes": limit_bytes,
+        "max_bytes": max_bytes,
         "max_allowed_bytes": max_allowed_bytes,
         "headroom_bytes": max_allowed_bytes - actual_bytes,
         "pre_sign": pre_sign,
@@ -2087,7 +2087,7 @@ def _parser() -> argparse.ArgumentParser:
     fast.add_argument("--hyperfine", default="hyperfine")
     fast.add_argument("--json", action="store_true")
 
-    ratchet = sub.add_parser("check-binary-ratchet", help="verify a binary stays strictly below the previous release ratchet")
+    ratchet = sub.add_parser("check-binary-ratchet", help="verify a binary does not exceed the release size ratchet")
     ratchet.add_argument("--binary", required=True, type=pathlib.Path)
     ratchet.add_argument("--target", required=True, choices=ALL_RELEASE_TARGETS)
     ratchet.add_argument("--ratchet", type=pathlib.Path, default=DEFAULT_BINARY_RATCHET)
@@ -2172,7 +2172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
-            elif result["limit_bytes"] is None:
+            elif result["max_bytes"] is None:
                 show(
                     sys.stdout,
                     f"release_guard: {result['target']} binary unconstrained by {result['baseline_release']} ratchet "
@@ -2183,7 +2183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sys.stdout,
                     f"release_guard: {result['target']} binary within {result['baseline_release']} ratchet "
                     f"({result['size_bytes']:,} B <= {result['max_allowed_bytes']:,} B, "
-                    f"limit < {result['limit_bytes']:,} B, headroom {result['headroom_bytes']:,} B)\n",
+                    f"headroom {result['headroom_bytes']:,} B)\n",
                 )
         elif arguments.command == "check-binary":
             result = check_binary_only(
