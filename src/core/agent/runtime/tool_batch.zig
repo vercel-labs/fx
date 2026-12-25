@@ -81,6 +81,7 @@ pub fn toolResultMessage(
     memory: ?types.ToolResultMemory,
     status: types.PersistedToolStatus,
 ) !ChatMessage {
+    const provenance = tool_call.executionProvenance();
     return .{
         .role = .tool,
         .content = content,
@@ -89,8 +90,8 @@ pub fn toolResultMessage(
         .tool_result_status = status,
         .tool_result_memory = memory,
         .tool_result_created_at_ms = io_mod.milliTimestamp(),
-        .user_answer = try types.isUserAnswer(arena, tool_call.name, status, content),
-        .user_answer_source = try types.userAnswerSource(arena, tool_call.name, status, content, memory),
+        .user_answer = try types.isUserAnswer(arena, tool_call.name, provenance, status, content),
+        .user_answer_source = try types.userAnswerSource(arena, tool_call.name, provenance, status, content, memory),
     };
 }
 
