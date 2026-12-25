@@ -1651,6 +1651,12 @@
       "iterations": 120000
     },
     {
+      "name": "project_settings_profile_only",
+      "module": "fx",
+      "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",
+      "iterations": 200000
+    },
+    {
       "name": "edit_range",
       "module": "fx",
       "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
