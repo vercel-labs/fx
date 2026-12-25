@@ -49,6 +49,7 @@ test {
     _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
+    _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/fast_talker.zig");
     _ = @import("core/execution/process_tree.zig");
