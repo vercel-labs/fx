@@ -1910,6 +1910,7 @@ _COLD_RODATA_ERROR_CLI_PROBES: tuple[tuple[str, tuple[str, ...], tuple[int, ...]
 
 _COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("sessions-populated-json", ("sessions", "--json")),
+    ("sessions-populated-paginated", ("sessions", "--json", "--limit", "20")),
     ("sessions-populated-text", ("sessions",)),
     ("status-populated-json", ("status", "--json")),
     ("status-populated-text", ("status",)),
@@ -1925,6 +1926,15 @@ _COLD_RODATA_POPULATED_ERROR_CLI_PROBES: tuple[tuple[str, tuple[str, ...], tuple
 _COLD_RODATA_GOOGLE_STATUS_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("status-google-populated-json", ("status", "--json")),
     ("status-google-populated-text", ("status",)),
+)
+
+_COLD_RODATA_TUI_OFFLINE_ENV: tuple[str, ...] = (
+    "FX_GATEWAY_BASE_URL=http://127.0.0.1:9",
+    "FX_TEST_GATEWAY_MODELS_URL=http://127.0.0.1:9/coding-agent/v1/models",
+    "FX_TEST_GATEWAY_CREDITS_URL=http://127.0.0.1:9/coding-agent/v1/credits",
+    "HTTP_PROXY=http://127.0.0.1:9",
+    "HTTPS_PROXY=http://127.0.0.1:9",
+    "NO_PROXY=127.0.0.1,localhost",
 )
 
 _COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -2145,6 +2155,45 @@ def _tool_result_count(body: bytes) -> int:
     return count
 
 
+def _extract_handle_from_text(text: str) -> str | None:
+    for pattern in (
+        r"<tool_result_handle>([^<]+)</tool_result_handle>",
+        r'"full_output_handle"\s*:\s*"([^"\\]+)"',
+        r'\\"full_output_handle\\"\s*:\s*\\"([^"\\]+)\\"',
+    ):
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _extract_tool_result_handle(body: bytes) -> str | None:
+    """Extract a truncated tool-result replay handle from a fake-gateway chat
+    request body, supporting both XML `<tool_result_handle>` and shell JSON
+    `"full_output_handle"` payloads (raw or JSON-escaped)."""
+    raw_text = body.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        stack: list[object] = [payload]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                direct = current.get("full_output_handle")
+                if isinstance(direct, str) and direct:
+                    return direct
+                stack.extend(current.values())
+            elif isinstance(current, list):
+                stack.extend(current)
+            elif isinstance(current, str):
+                found = _extract_handle_from_text(current)
+                if found:
+                    return found
+    return _extract_handle_from_text(raw_text)
+
+
 def _ask_tool_call_sse(call_id: str, tool_name: str, tool_input: Mapping[str, object]) -> bytes:
     return _sse_payload(
         (
@@ -2222,6 +2271,8 @@ def _run_ask_cold_rodata_probes(
     _set_private_mode(emit_script, 0o755, "cold-rodata ask probe shell script")
 
     active_mode = ["file-tools"]
+    shell_turn1_seen = [False]
+    read_tool_result_fired = [False]
 
     def response_for_request(body: bytes) -> bytes:
         if b'"permission_decision"' in body:
@@ -2262,6 +2313,12 @@ def _run_ask_cold_rodata_probes(
                     "write_file",
                     {"path": "packages/summary.ts", "content": "export const SUMMARY = 42;\n"},
                 )
+            if n == 5:
+                return _ask_tool_call_sse(
+                    "c_echo",
+                    "shell",
+                    {"action": "run", "command": "printf 'summary_ok\\n'"},
+                )
             return _ask_final_text_sse("Updated sample and wrote summary.")
         if n == 0:
             return _sse_payload(
@@ -2284,12 +2341,14 @@ def _run_ask_cold_rodata_probes(
                 )
             )
         if n == 1:
-            match = re.search(r"<tool_result_handle>([^<]+)</tool_result_handle>", body.decode("utf-8", errors="replace"))
-            if match:
+            shell_turn1_seen[0] = True
+            handle = _extract_tool_result_handle(body)
+            if handle:
+                read_tool_result_fired[0] = True
                 return _ask_tool_call_sse(
                     "c_tr",
                     "read_tool_result",
-                    {"handle": match.group(1), "query": "PROBE_TAIL"},
+                    {"handle": handle, "query": "PROBE_TAIL"},
                 )
         return _ask_final_text_sse("Shell probe finished.")
 
@@ -2347,6 +2406,7 @@ def _run_ask_cold_rodata_probes(
             "FX_TEST_GATEWAY_MODELS_URL": f"{base_url}/coding-agent/v1/models",
             "FX_TEST_GATEWAY_CREDITS_URL": "http://127.0.0.1:9/coding-agent/v1/credits",
             "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
             "NO_PROXY": "127.0.0.1,localhost",
             "FX_MODEL": _COLD_RODATA_ASK_PROBE_MODEL,
         }
@@ -2359,7 +2419,10 @@ def _run_ask_cold_rodata_probes(
             (
                 "ask-streaming-shell",
                 "streaming-shell",
-                ("ask", "Run emit.sh"),
+                (
+                    "ask",
+                    "Please run the local emit.sh script and report the final probe status.",
+                ),
             ),
         ):
             active_mode[0] = mode
@@ -2372,6 +2435,10 @@ def _run_ask_cold_rodata_probes(
                 timeout_s=60,
                 log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
             )
+            if mode == "streaming-shell" and shell_turn1_seen[0] and not read_tool_result_fired[0]:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' did not emit a tool result handle for read_tool_result"
+                )
             produced = _probe_profiles(probe_dir, tag)
             if not produced:
                 raise PgsoError(
@@ -2490,6 +2557,9 @@ def collect_cold_rodata_exclude_functions(
                 "FX_AUTO_UPGRADE": "0",
                 "FX_TEST_SKIP_ONBOARDING": "1",
                 "NO_COLOR": "1",
+                "HTTP_PROXY": "http://127.0.0.1:9",
+                "HTTPS_PROXY": "http://127.0.0.1:9",
+                "NO_PROXY": "127.0.0.1,localhost",
             }
         )
         for tag, argv in _COLD_RODATA_CLI_PROBES:
@@ -2570,7 +2640,7 @@ def collect_cold_rodata_exclude_functions(
                 "--env",
                 "FX_TEST_SKIP_ONBOARDING=1",
             ]
-            for entry in extra_env:
+            for entry in (*_COLD_RODATA_TUI_OFFLINE_ENV, *extra_env):
                 tui_argv.extend(("--env", entry))
             run_checked(
                 tuple(tui_argv),
@@ -2615,7 +2685,7 @@ def collect_cold_rodata_exclude_functions(
                 "--env",
                 "FX_TEST_SKIP_ONBOARDING=1",
             ]
-            for entry in extra_env:
+            for entry in (*_COLD_RODATA_TUI_OFFLINE_ENV, *extra_env):
                 pop_tui_argv.extend(("--env", entry))
             run_checked(
                 tuple(pop_tui_argv),
