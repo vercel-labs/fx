@@ -325,6 +325,30 @@
       "iterations": 5000000
     },
     {
+      "name": "image_limits_policy",
+      "module": "fx",
+      "test": "image limits policy stays within valid tiers and ignores ASCII case on fuzzed model ids",
+      "iterations": 500000
+    },
+    {
+      "name": "project_native_images",
+      "module": "fx",
+      "test": "projectNativeImages keeps dimension, count, cliff, and block_sizes laws on fuzzed messages",
+      "iterations": 100000
+    },
+    {
+      "name": "content_contains_path",
+      "module": "fx",
+      "test": "contentContainsPath matches plain and JSON-quoted search on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "saved_images_notice",
+      "module": "fx",
+      "test": "projectSavedImagesNotice is strictly idempotent and prefixes only tool messages with handles on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
       "name": "clipboard_read",
       "module": "fx",
       "test": "clipboard reads keep one read at a time on fuzzed step sequences",
@@ -1726,6 +1750,12 @@
       "name": "shell_action_repair",
       "module": "fx",
       "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "pty_partial_write_outcome",
+      "module": "fx",
+      "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
       "iterations": 200000
     }
   ]

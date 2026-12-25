@@ -2053,7 +2053,7 @@ pub fn Runtime(comptime App: type) type {
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
-                    .append_messages = session_runtime.appendHistoryChatMessages,
+                    .append_messages = agent_runtime.appendCompactionHistoryMessages,
                     .size = size,
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,

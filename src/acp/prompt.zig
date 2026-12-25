@@ -2732,7 +2732,7 @@ fn handleManualCompact(
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
-            .append_messages = session_runtime.appendHistoryChatMessages,
+            .append_messages = agent_runtime.appendCompactionHistoryMessages,
             .size = size,
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
