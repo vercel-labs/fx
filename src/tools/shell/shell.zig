@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../../core/hosts/target.zig");
@@ -691,7 +692,8 @@ fn requestCorrectionFor(
     var scratch: ActionFieldCorrectionScratch = .{};
     if (try actionFieldCorrection(arena, action, object, &scratch, runner_field)) |correction| {
         for (correction.invalid_fields) |name| {
-            try problems.append(arena, try arena.print(
+            try problems.append(arena, try fmt_rt.allocPrint(
+                arena,
                 "{s} is not accepted for {s}.",
                 .{ text_utils.utf8PrefixByBytes(name, 64), @tagName(action) },
             ));
@@ -700,11 +702,11 @@ fn requestCorrectionFor(
             _ = object.orderedRemove(name);
         }
         for (correction.missing_fields) |name| {
-            try problems.append(arena, try arena.print("{s} is required for {s}.", .{ name, @tagName(action) }));
+            try problems.append(arena, try fmt_rt.allocPrint(arena, "{s} is required for {s}.", .{ name, @tagName(action) }));
             repairable = false;
         }
         for (correction.conflicts) |conflict| {
-            try problems.append(arena, try arena.print("Choose either {s} or {s}.", .{ conflict[0], conflict[1] }));
+            try problems.append(arena, try fmt_rt.allocPrint(arena, "Choose either {s} or {s}.", .{ conflict[0], conflict[1] }));
             repairable = false;
         }
     }
@@ -731,7 +733,7 @@ fn requestCorrectionFor(
                         value = if (std.math.cast(i64, number)) |integer|
                             .{ .integer = integer }
                         else
-                            .{ .number_string = try arena.print("{d}", .{number}) };
+                            .{ .number_string = try fmt_rt.allocPrint(arena, "{d}", .{number}) };
                     } else |_| {
                         repairable = false;
                     }
@@ -950,14 +952,16 @@ fn validateRun(
 ) tool_dispatch.DispatchError!?[]u8 {
     if (argument_problem(input)) |problem| return try ctx.allocator.dupe(u8, problem);
     _ = resolveCwd(arena, ctx, input.cwd, false) catch |err| {
-        return try ctx.allocator.print(
+        return try fmt_rt.allocPrint(
+            ctx.allocator,
             "shell run cwd is invalid: {s}",
             .{@errorName(err)},
         );
     };
     if (!input.tty) {
         _ = commandEnvironment(arena, ctx, input.profile) catch |err| {
-            return try ctx.allocator.print(
+            return try fmt_rt.allocPrint(
+                ctx.allocator,
                 "shell run profile is invalid: {s}",
                 .{@errorName(err)},
             );
@@ -1008,7 +1012,8 @@ fn callRun(
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = try ctx.allocator.print(
+        return .{ .failure = try fmt_rt.allocPrint(
+            ctx.allocator,
             "shell run cwd is invalid: {s}",
             .{@errorName(err)},
         ) };
@@ -1018,7 +1023,8 @@ fn callRun(
         ctx,
         input.profile,
     ) catch |err| {
-        return .{ .failure = try ctx.allocator.print(
+        return .{ .failure = try fmt_rt.allocPrint(
+            ctx.allocator,
             "shell run profile is invalid: {s}",
             .{@errorName(err)},
         ) };
@@ -1771,7 +1777,7 @@ const BusyRequest = struct {
 
     fn droppedText(self: BusyRequest, buffer: *[64]u8) []const u8 {
         const tag = self.dropped orelse return "";
-        return std.mem.print(buffer, " dropped={s}", .{tag}) catch "";
+        return fmt_rt.bufPrint(buffer, " dropped={s}", .{tag}) catch "";
     }
 };
 
@@ -3653,13 +3659,13 @@ fn quietNoticeText(
     const minutes = quiet_ms / std.time.ms_per_min;
     const text = if (quiet_notice.activityDetail(activity)) |detail|
         if (minutes > 0)
-            std.mem.print(buffer, "No output for {d} min, {s}.", .{ minutes, detail })
+            fmt_rt.bufPrint(buffer, "No output for {d} min, {s}.", .{ minutes, detail })
         else
-            std.mem.print(buffer, "No output for {d} s, {s}.", .{ quiet_ms / std.time.ms_per_s, detail })
+            fmt_rt.bufPrint(buffer, "No output for {d} s, {s}.", .{ quiet_ms / std.time.ms_per_s, detail })
     else if (minutes > 0)
-        std.mem.print(buffer, "No output for {d} min. " ++ quiet_notice_check, .{minutes})
+        fmt_rt.bufPrint(buffer, "No output for {d} min. " ++ quiet_notice_check, .{minutes})
     else
-        std.mem.print(buffer, "No output for {d} s. " ++ quiet_notice_check, .{quiet_ms / std.time.ms_per_s});
+        fmt_rt.bufPrint(buffer, "No output for {d} s. " ++ quiet_notice_check, .{quiet_ms / std.time.ms_per_s});
     // The buffer fits every notice (see the comptime check above); the check
     // alone stands in if it ever does not.
     return text catch quiet_notice_check;
@@ -3720,7 +3726,8 @@ fn runtimeFailure(
     // A busy terminal client refuses a request without running it, so the
     // same request can run again later.
     const retryable = err == error.TerminalCapacityExceeded;
-    return .{ .failure = try ctx.allocator.print(
+    return .{ .failure = try fmt_rt.allocPrint(
+        ctx.allocator,
         "{{\"error\":{{\"tool\":\"shell\",\"code\":\"{s}\",\"retryable\":{s}}}}}",
         .{ @errorName(err), if (retryable) "true" else "false" },
     ) };

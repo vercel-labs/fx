@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const experiment_build = @import("../config/experiment_build.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -754,7 +755,7 @@ fn writeHookLogTable(arena: Allocator, w: *std.Io.Writer, entries: []const HookL
             try arena.dupe(u8, formatLogTime(&time_buf, entry.time_ms)),
             try safeCell(arena, entry.event),
             try safeCell(arena, entry.match orelse "-"),
-            try arena.print("{d}", .{entry.ran}),
+            try fmt_rt.allocPrint(arena, "{d}", .{entry.ran}),
             try safeCell(arena, entry.decision),
             try safeCell(arena, entry.decided_by orelse "-"),
         };
@@ -779,7 +780,7 @@ fn writeHookLogTable(arena: Allocator, w: *std.Io.Writer, entries: []const HookL
 /// `2023-11-14 17:13:20` in local time, or `unknown` outside the supported range.
 fn formatLogTime(buf: *[19]u8, ms: i64) []const u8 {
     const reading = local_time.local(ms) orelse return "unknown";
-    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
         reading.year,
         reading.month.numeric(),
         reading.day,
@@ -1266,14 +1267,14 @@ pub const UsageSnapshot = struct {
         defer out.deinit();
 
         // The period stays in UTC days, the days AI Gateway reports by.
-        try out.writer.print("Usage ({s}, UTC) from AI Gateway", .{v.period.label()});
+        try fmt_rt.print(&out.writer, "Usage ({s}, UTC) from AI Gateway", .{v.period.label()});
         if (v.fetched_at_ms) |ms| try writeLocalClock(&out.writer, ", updated ", ms);
         try out.writer.writeByte('\n');
         if (s.token_pass) |shown| if (shown.usage) |pass| try writeTokenPassText(&out.writer, pass);
         switch (s.status) {
             .ready, .fetching => {},
             .failed => |f| try writeUsageFailure(&out.writer, f, "AI Gateway"),
-            .unavailable => |u| try out.writer.print("{s}\n", .{switch (u) {
+            .unavailable => |u| try fmt_rt.print(&out.writer, "{s}\n", .{switch (u) {
                 .no_gateway_sign_in => "Usage needs an AI Gateway sign-in: run fx login or set an API key.",
                 .no_team => "Usage needs a team: run fx login and pick one.",
                 .unsupported_provider => "Usage isn't shown for this provider yet; it reads AI Gateway.",
@@ -1291,7 +1292,8 @@ pub const UsageSnapshot = struct {
         }
         const t = v.totals;
         try out.writer.print("Spend         ${d:.4}\nRequests      {d}\n", .{ t.total_cost, t.request_count });
-        try out.writer.print(
+        try fmt_rt.print(
+            &out.writer,
             "Tokens        {d} (input {d} · output {d} · cache read {d} · cache write {d} · reasoning {d})\n",
             .{ t.totalTokens(), t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.reasoning_tokens },
         );
@@ -1345,7 +1347,7 @@ pub const UsageSnapshot = struct {
                 try out.writer.writeAll(if (c.has_credits) "yes" else "none");
             }
         } else try out.writer.writeAll("-");
-        try out.writer.print("\nSpend limit   {s}\n", .{if (u.spend_limit_reached) "reached" else "not reached"});
+        try fmt_rt.print(&out.writer, "\nSpend limit   {s}\n", .{if (u.spend_limit_reached) "reached" else "not reached"});
         if (!u.hasWindows()) {
             try out.writer.writeAll("Limits        none on this plan\n");
             return try out.toOwnedSlice();
@@ -1398,7 +1400,7 @@ pub const UsageSnapshot = struct {
                 try out.writer.writeAll(", resets ");
                 if (local_time.local(at)) |reading| {
                     var date_buf: [24]u8 = undefined;
-                    try out.writer.print("{s} ", .{formatDate(&date_buf, &reading)});
+                    try fmt_rt.print(&out.writer, "{s} ", .{formatDate(&date_buf, &reading)});
                     try writeClock(&out.writer, &reading);
                 } else try out.writer.writeAll("unknown");
             }
@@ -1439,7 +1441,7 @@ pub const UsageSnapshot = struct {
             .ready => {},
             .fetching => if (s.google_usage == null) try out.writer.writeAll("Fetching usage from Google.\n"),
             .failed => |f| try writeUsageFailure(&out.writer, f, "Google"),
-            .unavailable => |u| try out.writer.print("{s}\n", .{switch (u) {
+            .unavailable => |u| try fmt_rt.print(&out.writer, "{s}\n", .{switch (u) {
                 .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
                 .google_refresh_needed, .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
                 else => "Google plan usage is unavailable.",
@@ -1448,7 +1450,7 @@ pub const UsageSnapshot = struct {
         const u = s.google_usage orelse return try out.toOwnedSlice();
         var used_buf: [16]u8 = undefined;
         var left_buf: [16]u8 = undefined;
-        try out.writer.print("{s} used, {s} left this month", .{
+        try fmt_rt.print(&out.writer, "{s} used, {s} left this month", .{
             usage.google.formatPercent(&used_buf, u.used_percent),
             usage.google.formatPercent(&left_buf, u.remaining_percent),
         });
@@ -1456,7 +1458,7 @@ pub const UsageSnapshot = struct {
             try out.writer.writeAll(", resets ");
             if (local_time.local(at)) |reading| {
                 var date_buf: [24]u8 = undefined;
-                try out.writer.print("{s} ", .{formatDate(&date_buf, &reading)});
+                try fmt_rt.print(&out.writer, "{s} ", .{formatDate(&date_buf, &reading)});
                 try writeClock(&out.writer, &reading);
             } else try out.writer.writeAll("unknown");
         }
@@ -1467,7 +1469,7 @@ pub const UsageSnapshot = struct {
                 var share_buf: [16]u8 = undefined;
                 try out.writer.writeAll("- ");
                 try writeTerminalSafe(&out.writer, alloc, model.model_id);
-                try out.writer.print("  {s}\n", .{usage.google.formatPercent(&share_buf, model.used_percent)});
+                try fmt_rt.print(&out.writer, "  {s}\n", .{usage.google.formatPercent(&share_buf, model.used_percent)});
             }
         }
         return try out.toOwnedSlice();
@@ -1549,18 +1551,18 @@ fn writeTokenPassText(writer: *std.Io.Writer, pass: usage.token_pass.Usage) !voi
     if (pass.showsWindow()) {
         const window = pass.window.?;
         var used_buf: [16]u8 = undefined;
-        try writer.print("Token Pass 5-hour limit: {s}, ", .{usage.token_pass.formatUsed(&used_buf, window)});
+        try fmt_rt.print(writer, "Token Pass 5-hour limit: {s}, ", .{usage.token_pass.formatUsed(&used_buf, window)});
         if (window.resetsAtMs()) |at| {
             try writeLocalClock(writer, "resets ", at);
         } else try writer.writeAll(if (window.notStarted()) "starts with your next request" else "reset time unknown");
         try writer.writeByte('\n');
     }
     var left_buf: [96]u8 = undefined;
-    try writer.print("Token Pass credit:       {s}, ", .{usage.token_pass.formatLeft(&left_buf, pass)});
+    try fmt_rt.print(writer, "Token Pass credit:       {s}, ", .{usage.token_pass.formatLeft(&left_buf, pass)});
     const reading = if (pass.resetsAtMs()) |at| local_time.local(at) else null;
     if (reading) |r| {
         var date_buf: [24]u8 = undefined;
-        try writer.print("resets {s} ", .{formatDate(&date_buf, &r)});
+        try fmt_rt.print(writer, "resets {s} ", .{formatDate(&date_buf, &r)});
         try writeClock(writer, &r);
     } else try writer.writeAll("reset time unknown");
     try writer.writeByte('\n');
@@ -1602,12 +1604,12 @@ fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usa
     for (periods, 0..) |period, i| {
         if (i > 0) try writer.writeAll(", ");
         try writeOptionalCount(writer, period.value);
-        try writer.print(" {s}", .{period.label});
+        try fmt_rt.print(writer, " {s}", .{period.label});
     }
     try writer.writeAll("\nRecord        peak day ");
     try writeOptionalCount(writer, p.peak_day_tokens);
     try writer.writeAll(" tokens, longest chat ");
-    if (p.longest_turn_seconds) |sec| try writer.print("{d}h {d}m", .{ sec / 3600, sec % 3600 / 60 }) else try writer.writeAll("-");
+    if (p.longest_turn_seconds) |sec| try fmt_rt.print(writer, "{d}h {d}m", .{ sec / 3600, sec % 3600 / 60 }) else try writer.writeAll("-");
     try writer.writeAll(", streak ");
     try writeOptionalCount(writer, p.streak_days);
     try writer.writeAll(" days (best ");
@@ -1627,7 +1629,7 @@ fn writeCodexSharesText(writer: *std.Io.Writer, alloc: Allocator, s: *const usag
     var buf: [usage.codex.max_shares]usage.codex.Share = undefined;
     inline for (.{ "model", "surface" }) |what| {
         const shares = if (comptime std.mem.eql(u8, what, "model")) s.codexModelShares(period, &buf) else s.codexSurfaceShares(period, &buf);
-        try writer.print("Share by {s} ({s}): ", .{ what, period.label() });
+        try fmt_rt.print(writer, "Share by {s} ({s}): ", .{ what, period.label() });
         if (shares.len == 0) try writer.writeAll("none");
         for (shares, 0..) |share, i| {
             if (i > 0) try writer.writeAll(", ");
@@ -1637,14 +1639,14 @@ fn writeCodexSharesText(writer: *std.Io.Writer, alloc: Allocator, s: *const usag
                 try writeTerminalSafe(writer, alloc, share.speed);
             }
             var share_buf: [8]u8 = undefined;
-            try writer.print(" {s}", .{usage.codex.formatShare(&share_buf, share.percent)});
+            try fmt_rt.print(writer, " {s}", .{usage.codex.formatShare(&share_buf, share.percent)});
         }
         try writer.writeByte('\n');
     }
 }
 
 fn writeOptionalCount(writer: *std.Io.Writer, value: ?u64) !void {
-    if (value) |v| try writer.print("{d}", .{v}) else try writer.writeAll("-");
+    if (value) |v| try fmt_rt.print(writer, "{d}", .{v}) else try writer.writeAll("-");
 }
 
 /// `<prefix>08:14 PDT` for a timestamp in milliseconds, in local time.
@@ -1656,29 +1658,29 @@ fn writeLocalClock(writer: *std.Io.Writer, prefix: []const u8, ms: i64) !void {
 
 /// `08:14 PDT`.
 fn writeClock(writer: *std.Io.Writer, reading: *const local_time.Reading) !void {
-    try writer.print("{d:0>2}:{d:0>2} {s}", .{ reading.hour, reading.minute, reading.zoneName() });
+    try fmt_rt.print(writer, "{d:0>2}:{d:0>2} {s}", .{ reading.hour, reading.minute, reading.zoneName() });
 }
 
 /// `Oct 11, 2026`.
 fn formatDate(buf: *[24]u8, reading: *const local_time.Reading) []const u8 {
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     const month = months[reading.month.numeric() - 1];
-    return std.mem.print(buf, "{s} {d}, {d}", .{ month, reading.day, reading.year }) catch "Unknown";
+    return fmt_rt.bufPrint(buf, "{s} {d}, {d}", .{ month, reading.day, reading.year }) catch "Unknown";
 }
 
 /// `Refresh failed: <why>.`, naming the service the numbers come from.
 fn writeUsageFailure(writer: *std.Io.Writer, failure: usage.Failure, service: []const u8) !void {
     try writer.writeAll("Refresh failed: ");
     switch (failure) {
-        .network => try writer.print("couldn't reach {s}", .{service}),
-        .refused => try writer.print("{s} refused this sign-in", .{service}),
+        .network => try fmt_rt.print(writer, "couldn't reach {s}", .{service}),
+        .refused => try fmt_rt.print(writer, "{s} refused this sign-in", .{service}),
         .not_available => try writer.writeAll(if (std.mem.eql(u8, service, "AI Gateway"))
             "usage reports aren't available for this team"
         else
             "usage isn't available for this plan"),
         .rate_limited => try writer.writeAll("rate limited, try again shortly"),
-        .server => try writer.print("{s} error", .{service}),
-        .bad_response => try writer.print("unexpected {s} response", .{service}),
+        .server => try fmt_rt.print(writer, "{s} error", .{service}),
+        .bad_response => try fmt_rt.print(writer, "unexpected {s} response", .{service}),
         .cache => try writer.writeAll("couldn't save the usage cache"),
     }
     try writer.writeAll(".\n");
@@ -1687,7 +1689,7 @@ fn writeUsageFailure(writer: *std.Io.Writer, failure: usage.Failure, service: []
 /// `$12.50` for an amount in US cents, or `-`.
 fn writeOptionalCents(writer: *std.Io.Writer, value: ?i64) !void {
     const cents: u64 = @intCast(@max(value orelse return writer.writeAll("-"), 0));
-    try writer.print("${d}.{d:0>2}", .{ cents / 100, cents % 100 });
+    try fmt_rt.print(writer, "${d}.{d:0>2}", .{ cents / 100, cents % 100 });
 }
 
 noinline fn writeUsageTotalsJson(j: *JsonOut, totals: usage.report.Totals) !void {
@@ -1758,7 +1760,7 @@ pub const ConfigSnapshot = struct {
                         try out.writer.writeAll("workspace:");
                         try writeTerminalSafe(&out.writer, alloc, self.workspace_root);
                     },
-                    .env => try out.writer.print("env:{s}", .{entry.variable.?}),
+                    .env => try fmt_rt.print(&out.writer, "env:{s}", .{entry.variable.?}),
                     .default => try out.writer.writeAll("default"),
                 }
                 try out.writer.writeByte('\t');
@@ -1866,7 +1868,7 @@ fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Va
         .string => |text| try writeTerminalSafe(writer, alloc, text),
         .number_string => |text| try writeTerminalSafe(writer, alloc, text),
         .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
-        .integer => |number| try writer.print("{d}", .{number}),
+        .integer => |number| try fmt_rt.print(writer, "{d}", .{number}),
         .float => |number| try writer.print("{d}", .{number}),
         .null => try writer.writeAll("null"),
         .array, .object => {
@@ -1928,7 +1930,7 @@ pub const ThemeListSnapshot = struct {
             try writeSafeInline(&out.writer, arena, theme.about, 240);
             try out.writer.writeByte('\n');
         }
-        if (self.capped) try out.writer.print("fx lists at most {d} files from each themes folder, so some files are left out\n", .{self.cap});
+        if (self.capped) try fmt_rt.print(&out.writer, "fx lists at most {d} files from each themes folder, so some files are left out\n", .{self.cap});
         return try out.toOwnedSlice();
     }
 
@@ -1998,7 +2000,7 @@ pub const ThemeProblemSnapshot = struct {
         }
         try w.writeByte(' ');
         try writeThemeText(w, arena, self.why, theme_text_max_bytes);
-        if (self.suggestion) |name| try w.print("; did you mean {s}?", .{name});
+        if (self.suggestion) |name| try fmt_rt.print(w, "; did you mean {s}?", .{name});
     }
 
     fn writeJson(self: ThemeProblemSnapshot, j: *JsonOut) !void {
@@ -2053,14 +2055,14 @@ pub const ThemeCheckSnapshot = struct {
         const w = &out.writer;
         for (self.files) |file| {
             try writeThemeText(w, arena, file.file, theme_text_max_bytes);
-            if (file.mode) |mode| try w.print(", {s}", .{mode});
+            if (file.mode) |mode| try fmt_rt.print(w, ", {s}", .{mode});
             try w.writeByte('\n');
             for (file.problems) |problem| {
                 try w.writeAll(if (problem.isError()) "  error    " else "  warning  ");
                 try problem.writeSentence(w, arena);
                 try w.writeByte('\n');
             }
-            if (file.left_out > 0) try w.print("  and {d} more\n", .{file.left_out});
+            if (file.left_out > 0) try fmt_rt.print(w, "  and {d} more\n", .{file.left_out});
         }
         try writeThemeText(w, arena, self.summary, 4096);
         try w.writeByte('\n');
@@ -2183,7 +2185,7 @@ pub const ThemeShowSnapshot = struct {
             try problem.writeSentence(w, arena);
             try w.writeByte('\n');
         }
-        if (self.left_out > 0) try w.print("note      and {d} more\n", .{self.left_out});
+        if (self.left_out > 0) try fmt_rt.print(w, "note      and {d} more\n", .{self.left_out});
         return try out.toOwnedSlice();
     }
 
@@ -2356,7 +2358,7 @@ fn safeText(alloc: Allocator, raw: []const u8) ![]const u8 {
 
 /// How many entries a panel list holds, or `none`.
 fn countText(alloc: Allocator, count: usize) ![]const u8 {
-    return if (count == 0) "none" else alloc.print("{d}", .{count});
+    return if (count == 0) "none" else fmt_rt.allocPrint(alloc, "{d}", .{count});
 }
 
 fn gatewayProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
@@ -2656,7 +2658,7 @@ pub const StatusSnapshot = struct {
         var rows: std.ArrayList(PanelRow) = .empty;
         if (self.session) |session| try rows.append(alloc, .{ .label = "Session", .value = switch (session) {
             .unavailable => "none · this shell can't save sessions",
-            .open => |open| try alloc.print("{s} · {s}", .{
+            .open => |open| try fmt_rt.allocPrint(alloc, "{s} · {s}", .{
                 try safeText(alloc, open.id),
                 if (open.saved) "saved" else "not saved yet",
             }),
@@ -2676,7 +2678,7 @@ pub const StatusSnapshot = struct {
             try rows.append(alloc, .{ .label = "Connected", .value = try safeText(alloc, connections.written()) });
         }
         if (self.settings_error) |error_name| {
-            try rows.append(alloc, .{ .label = "Settings", .value = try alloc.print("couldn't be read: {s}", .{error_name}) });
+            try rows.append(alloc, .{ .label = "Settings", .value = try fmt_rt.allocPrint(alloc, "couldn't be read: {s}", .{error_name}) });
         } else {
             var auth: std.Io.Writer.Allocating = .init(alloc);
             try writeTerminalSafe(&auth.writer, alloc, self.auth.activeSourceLabel());
@@ -2688,18 +2690,18 @@ pub const StatusSnapshot = struct {
         }
         try rows.append(alloc, .{ .label = "Permissions", .value = permissions.permissionModeDisplayLabel(self.permission_mode) });
         try rows.append(alloc, .{ .label = "Workspace", .value = try safeText(alloc, self.workspace_root) });
-        try rows.append(alloc, .{ .label = "Turns", .value = try alloc.print("{d}", .{self.history_turns}) });
-        try rows.append(alloc, .{ .label = "Session grants", .value = try alloc.print("{d}", .{self.session_permission_grants}) });
+        try rows.append(alloc, .{ .label = "Turns", .value = try fmt_rt.allocPrint(alloc, "{d}", .{self.history_turns}) });
+        try rows.append(alloc, .{ .label = "Session grants", .value = try fmt_rt.allocPrint(alloc, "{d}", .{self.session_permission_grants}) });
         try rows.append(alloc, .{
             .label = "Step limit",
-            .value = if (self.agent_step_limit == 0) "unlimited" else try alloc.print("{d}", .{self.agent_step_limit}),
+            .value = if (self.agent_step_limit == 0) "unlimited" else try fmt_rt.allocPrint(alloc, "{d}", .{self.agent_step_limit}),
         });
         try rows.append(alloc, .{ .label = "Ultrafast", .value = if (self.ultrafast_requested) "requested" else "not requested" });
         try rows.append(alloc, .{ .label = "Updates", .value = try safeText(alloc, self.update_channel) });
         try rows.append(alloc, .{
             .label = "Build",
             .value = if (self.build_revision.len > 0)
-                try alloc.print("{s} · {s}", .{ try safeText(alloc, self.build_channel), try safeText(alloc, self.build_revision) })
+                try fmt_rt.allocPrint(alloc, "{s} · {s}", .{ try safeText(alloc, self.build_channel), try safeText(alloc, self.build_revision) })
             else
                 try safeText(alloc, self.build_channel),
         });
@@ -3001,7 +3003,8 @@ pub const PermissionsSnapshot = struct {
         var rows: std.ArrayList(PanelRow) = .empty;
         try rows.append(alloc, .{ .label = "Mode", .value = permissions.permissionModeDisplayLabel(self.mode) });
         try rows.append(alloc, .{ .label = "Configured rules", .value = try countText(alloc, self.rules.rules.len) });
-        for (self.rules.rules) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
+        for (self.rules.rules) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try fmt_rt.allocPrint(
+            alloc,
             "{s} {s} → {s}",
             .{ @tagName(rule.action), rule.permission, rule.pattern },
         )) });
@@ -3019,13 +3022,15 @@ pub const PermissionsSnapshot = struct {
             try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
         }
         try rows.append(alloc, .{ .label = "Session grants", .value = try countText(alloc, self.grants.len) });
-        for (self.grants) |grant| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
+        for (self.grants) |grant| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try fmt_rt.allocPrint(
+            alloc,
             "{s} → {s}",
             .{ grant.tool_name, try displayGrantTarget(alloc, self.workspace_root, grant) },
         )) });
         if (self.saved_rules) |saved| {
             try rows.append(alloc, .{ .label = "Saved rules", .value = try countText(alloc, saved.len) });
-            for (saved) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
+            for (saved) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try fmt_rt.allocPrint(
+                alloc,
                 "{d} {s} {s}",
                 .{ rule.id, rule.decision, rule.identity },
             )) });
@@ -3619,7 +3624,7 @@ pub const LiveSessionListSnapshot = struct {
     pub fn renderJson(self: LiveSessionListSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try out.writer.print("{{\"kind\":\"live_sessions\",\"count\":{d},\"sessions\":[", .{self.sessions.len});
+        try fmt_rt.print(&out.writer, "{{\"kind\":\"live_sessions\",\"count\":{d},\"sessions\":[", .{self.sessions.len});
         for (self.sessions, 0..) |entry, i| {
             if (i > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"id\":");
@@ -3630,9 +3635,9 @@ pub const LiveSessionListSnapshot = struct {
             try text_utils.writeJsonCompact(entry.summary.workspace_root, &out.writer);
             try out.writer.writeAll(",\"saved_model\":");
             try text_utils.writeJsonCompact(entry.saved_model, &out.writer);
-            try out.writer.print(",\"state\":\"{s}\",\"pid\":", .{@tagName(entry.state)});
+            try fmt_rt.print(&out.writer, ",\"state\":\"{s}\",\"pid\":", .{@tagName(entry.state)});
             try text_utils.writeJsonCompact(entry.pid, &out.writer);
-            try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"agents\":", .{ entry.summary.created_at_ms, entry.summary.updated_at_ms });
+            try fmt_rt.print(&out.writer, ",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"agents\":", .{ entry.summary.created_at_ms, entry.summary.updated_at_ms });
             try writeLiveAgentsJson(&out.writer, entry.agents);
             try out.writer.writeByte('}');
         }
@@ -3651,7 +3656,7 @@ fn writeLiveAgentsJson(writer: *std.Io.Writer, agents: []const session_store.Liv
         try text_utils.writeJsonCompact(agent.address, writer);
         try writer.writeAll(",\"id\":");
         try text_utils.writeJsonCompact(agent.id, writer);
-        try writer.print(",\"state\":\"{s}\",\"agents\":", .{@tagName(agent.state)});
+        try fmt_rt.print(writer, ",\"state\":\"{s}\",\"agents\":", .{@tagName(agent.state)});
         try writeLiveAgentsJson(writer, agent.agents);
         try writer.writeByte('}');
     }
@@ -3790,7 +3795,7 @@ pub const SessionForkSnapshot = struct {
             result.history_len,
         });
         if (result.copied_agents > 0) {
-            try out.writer.print("copied_agents: {d}\n", .{result.copied_agents});
+            try fmt_rt.print(&out.writer, "copied_agents: {d}\n", .{result.copied_agents});
         }
         if (!result.files_complete) {
             try out.writer.writeAll("warning: some side files could not be copied\n");
@@ -3873,7 +3878,7 @@ pub const SessionConvertSnapshot = struct {
     fn renderText(self: SessionConvertSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try out.writer.print("converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
+        try fmt_rt.print(&out.writer, "converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
         // Ids, file names, and reasons come from v1 session folders, which
         // are outside text: each field shows as one terminal-safe line (R4.6).
         const safe = text_utils.terminalSafeTextLine;
@@ -3896,7 +3901,7 @@ pub const SessionConvertSnapshot = struct {
     fn renderJson(self: SessionConvertSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try out.writer.print("{{\"kind\":\"sessions_convert\",\"converted\":{d},\"busy\":{d},\"unreadable\":{d}", .{ self.converted, self.busy, self.unreadable });
+        try fmt_rt.print(&out.writer, "{{\"kind\":\"sessions_convert\",\"converted\":{d},\"busy\":{d},\"unreadable\":{d}", .{ self.converted, self.busy, self.unreadable });
         // A skip fails the command; its error names the first one.
         if (self.skipped.len > 0) {
             try out.writer.writeAll(",\"error\":");
@@ -4085,20 +4090,20 @@ pub const DoctorSnapshot = struct {
         defer value.deinit();
         const v = &value.writer;
         try v.writeAll(self.model);
-        if (self.provider != .gateway) try v.print(" via {s}", .{providerDisplayName(&self.provider)});
+        if (self.provider != .gateway) try fmt_rt.print(v, " via {s}", .{providerDisplayName(&self.provider)});
         try writeDoctorField(w, alloc, "Model", value.written(), style.columns);
         value.clearRetainingCapacity();
         try v.writeAll(self.auth.activeSourceLabel());
-        if (self.auth.team) |team| try v.print(" \u{00b7} team {s}", .{team});
+        if (self.auth.team) |team| try fmt_rt.print(v, " \u{00b7} team {s}", .{team});
         if (self.auth.expired) try v.writeAll(" \u{00b7} expired");
         try writeDoctorField(w, alloc, "Auth", value.written(), style.columns);
         try writeDoctorField(w, alloc, "Permissions", permissions.permissionModeDisplayLabel(self.permission_mode), style.columns);
         try writeDoctorFieldLabel(w, "Step limit");
-        if (self.agent_step_limit == 0) try w.writeAll("none\n") else try w.print("{d}\n", .{self.agent_step_limit});
+        if (self.agent_step_limit == 0) try w.writeAll("none\n") else try fmt_rt.print(w, "{d}\n", .{self.agent_step_limit});
         if (self.mcp) |mcp| {
             value.clearRetainingCapacity();
-            try v.print("{d} server{s}", .{ mcp.servers.len, if (mcp.servers.len == 1) "" else "s" });
-            if (mcp.configuration_issues.len > 0) try v.print(" \u{00b7} {d} config issue{s}", .{ mcp.configuration_issues.len, if (mcp.configuration_issues.len == 1) "" else "s" });
+            try fmt_rt.print(v, "{d} server{s}", .{ mcp.servers.len, if (mcp.servers.len == 1) "" else "s" });
+            if (mcp.configuration_issues.len > 0) try fmt_rt.print(v, " \u{00b7} {d} config issue{s}", .{ mcp.configuration_issues.len, if (mcp.configuration_issues.len == 1) "" else "s" });
             if (mcp.inspection_error) |error_name| try v.print(" \u{00b7} could not be read: {f}", .{error_words.named(error_name)});
             try writeDoctorField(w, alloc, "MCP", value.written(), style.columns);
         }
@@ -4147,13 +4152,13 @@ pub const DoctorSnapshot = struct {
 
         const counts = countDoctorChecks(self.checks);
         try w.writeByte('\n');
-        try w.print("{d} ok \u{00b7} ", .{counts.ok});
+        try fmt_rt.print(w, "{d} ok \u{00b7} ", .{counts.ok});
         if (counts.warn > 0) try paint.begin(w, .yellow);
-        try w.print("{d} warning{s}", .{ counts.warn, if (counts.warn == 1) "" else "s" });
+        try fmt_rt.print(w, "{d} warning{s}", .{ counts.warn, if (counts.warn == 1) "" else "s" });
         if (counts.warn > 0) try paint.end(w);
         try w.writeAll(" \u{00b7} ");
         if (counts.fail > 0) try paint.begin(w, .red);
-        try w.print("{d} failure{s}", .{ counts.fail, if (counts.fail == 1) "" else "s" });
+        try fmt_rt.print(w, "{d} failure{s}", .{ counts.fail, if (counts.fail == 1) "" else "s" });
         if (counts.fail > 0) try paint.end(w);
         try w.writeByte('\n');
 
@@ -4170,7 +4175,8 @@ pub const DoctorSnapshot = struct {
 
     pub fn writeJson(self: DoctorSnapshot, writer: *std.Io.Writer) !void {
         const counts = countDoctorChecks(self.checks);
-        try writer.print(
+        try fmt_rt.print(
+            writer,
             "{{\"kind\":\"doctor\",\"ok_count\":{d},\"warn_count\":{d},\"fail_count\":{d}",
             .{ counts.ok, counts.warn, counts.fail },
         );
@@ -4196,7 +4202,7 @@ pub const DoctorSnapshot = struct {
         }
         try writer.writeAll(",\"permission_mode\":");
         try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
-        try writer.print(",\"agent_step_limit\":{d},\"areas\":[", .{self.agent_step_limit});
+        try fmt_rt.print(writer, ",\"agent_step_limit\":{d},\"areas\":[", .{self.agent_step_limit});
         var first_area = true;
         for (std.enums.values(doctor_runtime.Area)) |area| {
             if (!self.areas.contains(area)) continue;
@@ -4271,7 +4277,7 @@ pub const DoctorAreaUsageSnapshot = struct {
         try w.writeAll(if (self.unknown_is_flag) "unknown flag " else "unknown area ");
         if (terminal_safe) try writeTerminalSafe(w, alloc, word) else try w.writeAll(word);
         if (self.unknown_is_flag) try w.writeAll("; areas are not flags");
-        if (self.suggestion) |area| try w.print(" (did you mean {s}?)", .{@tagName(area)});
+        if (self.suggestion) |area| try fmt_rt.print(w, " (did you mean {s}?)", .{@tagName(area)});
     }
 
     /// The lines for stderr.
@@ -4291,9 +4297,9 @@ pub const DoctorAreaUsageSnapshot = struct {
             try w.writeAll(area.reach().label());
             try w.writeByte('\n');
         }
-        try w.print("\nChecks share a {d} s time limit (except --deep).", .{doctor_runtime.deadlineSeconds(self.deadline_ms)});
+        try fmt_rt.print(w, "\nChecks share a {d} s time limit (except --deep).", .{doctor_runtime.deadlineSeconds(self.deadline_ms)});
         if (self.mcp_servers) |count| {
-            try w.print(" {d} MCP server{s} configured.", .{ count, if (count == 1) "" else "s" });
+            try fmt_rt.print(w, " {d} MCP server{s} configured.", .{ count, if (count == 1) "" else "s" });
         }
         try w.writeAll("\nExample: " ++ example ++ "\n");
         return try out.toOwnedSlice();
@@ -4318,10 +4324,10 @@ pub const DoctorAreaUsageSnapshot = struct {
         }
         try j.endArray();
         try j.key("deadline_ms");
-        try out.writer.print("{d}", .{self.deadline_ms});
+        try fmt_rt.print(&out.writer, "{d}", .{self.deadline_ms});
         if (self.mcp_servers) |count| {
             try j.key("mcp_servers");
-            try out.writer.print("{d}", .{count});
+            try fmt_rt.print(&out.writer, "{d}", .{count});
         }
         try j.endObj();
         return try out.toOwnedSlice();
@@ -4567,7 +4573,7 @@ pub const UpgradeSnapshot = struct {
         defer out.deinit();
 
         if (self.err_message) |msg| {
-            try out.writer.print("error: {s}\n", .{msg});
+            try fmt_rt.print(&out.writer, "error: {s}\n", .{msg});
             return try out.toOwnedSlice();
         }
 
@@ -4575,7 +4581,7 @@ pub const UpgradeSnapshot = struct {
             .upgraded => {
                 try out.writer.writeAll("upgraded to ");
                 if (std.mem.eql(u8, self.channel, "dev") and self.latest_revision.len > 0) {
-                    try out.writer.print("dev {s} (", .{shortRevision(self.latest_revision)});
+                    try fmt_rt.print(&out.writer, "dev {s} (", .{shortRevision(self.latest_revision)});
                     try writeVersionWithPrefix(&out.writer, self.latest);
                     try out.writer.writeByte(')');
                 } else {
@@ -4603,7 +4609,7 @@ pub const UpgradeSnapshot = struct {
                 const revision = if (running_known) self.current_revision else self.latest_revision;
                 const version = if (running_known) self.current else self.latest;
                 if (std.mem.eql(u8, self.channel, "dev") and revision.len > 0) {
-                    try out.writer.print("fx dev {s} is already up to date (", .{shortRevision(revision)});
+                    try fmt_rt.print(&out.writer, "fx dev {s} is already up to date (", .{shortRevision(revision)});
                     try writeVersionWithPrefix(&out.writer, version);
                 } else {
                     try out.writer.writeAll("fx is already up to date (");
@@ -4849,7 +4855,7 @@ fn checkStatusLabel(status: doctor_runtime.CheckStatus) []const u8 {
 fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: types.HistoryTurn) !void {
     switch (turn) {
         .compacted_summary => |entry| {
-            try writer.print("[compacted] removed_turns={d} compactions={d}\n", .{ entry.removed_turn_count, entry.compaction_count });
+            try fmt_rt.print(writer, "[compacted] removed_turns={d} compactions={d}\n", .{ entry.removed_turn_count, entry.compaction_count });
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
             const rendered = compactor.modelText(arena_state.allocator(), entry.summary, toolbox.call_name) catch null;
@@ -4922,7 +4928,7 @@ fn writeSessionUserTurnText(writer: *std.Io.Writer, alloc: Allocator, user: type
     try writer.writeAll("[user]\n");
     try writeTextBlock(writer, alloc, user.text);
     if (user.images.len > 0) {
-        try writer.print("[images] {d}\n", .{user.images.len});
+        try fmt_rt.print(writer, "[images] {d}\n", .{user.images.len});
         for (user.images) |image| {
             try writer.print(" - {f} ({f})\n", .{ text_utils.terminalSafe(image.path), text_utils.terminalSafe(image.media_type) });
         }
@@ -4950,7 +4956,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
         .compacted_summary => |entry| {
             try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
             try text_utils.writeJsonCompact(entry.summary, writer);
-            try writer.print(",\"removed_turn_count\":{d},\"compaction_count\":{d}", .{ entry.removed_turn_count, entry.compaction_count });
+            try fmt_rt.print(writer, ",\"removed_turn_count\":{d},\"compaction_count\":{d}", .{ entry.removed_turn_count, entry.compaction_count });
             try writer.writeByte('}');
         },
         .assistant => |entry| {
@@ -7590,7 +7596,7 @@ pub const SlackSnapshot = struct {
             if (self.expires_at_ms) |expiry| {
                 if (local_time.local(expiry)) |reading| {
                     var date_buf: [24]u8 = undefined;
-                    try out.writer.print("Access expires on {s} at ", .{formatDate(&date_buf, &reading)});
+                    try fmt_rt.print(&out.writer, "Access expires on {s} at ", .{formatDate(&date_buf, &reading)});
                     try writeClock(&out.writer, &reading);
                     try out.writer.writeAll(".\n");
                 } else {
@@ -8042,11 +8048,11 @@ pub fn writePlainBuildLabel(
     version_text: []const u8,
     revision: []const u8,
 ) ![]const u8 {
-    if (channel != .dev) return std.mem.print(out, "v{s}", .{version_text});
+    if (channel != .dev) return fmt_rt.bufPrint(out, "v{s}", .{version_text});
     if (revision.len < dev_revision_bytes or std.mem.eql(u8, revision, "unknown")) {
-        return std.mem.print(out, "v{s} [dev]", .{version_text});
+        return fmt_rt.bufPrint(out, "v{s} [dev]", .{version_text});
     }
-    return std.mem.print(out, "v{s}-{s} [dev]", .{
+    return fmt_rt.bufPrint(out, "v{s}-{s} [dev]", .{
         version_text,
         revision[0..dev_revision_bytes],
     });
@@ -8062,8 +8068,8 @@ pub fn oneOffHeaderMessageStyled(alloc: Allocator, color: bool) ![]u8 {
         build_options.app_version,
         build_options.git_commit,
     );
-    if (!color) return alloc.print("𝒇x {s}\n", .{build_label});
-    return alloc.print("\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
+    if (!color) return fmt_rt.allocPrint(alloc, "𝒇x {s}\n", .{build_label});
+    return fmt_rt.allocPrint(alloc, "\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
 }
 
 test "writePlainBuildLabel keeps dev builds free of embedded dim escapes" {
