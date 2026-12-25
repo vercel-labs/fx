@@ -2211,10 +2211,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           if (body.includes("Run on new team.")) {
             return fakeGatewayToolCall("tui-switched-call", "shell", { command: "printf 'tui-switched\\n'", runner: "remote" });
           }
-          if (body.includes("config-set-call")) return fakeGatewayFinalText("Team set to fx-second-team.\n");
-          return fakeGatewayToolCall("config-set-call", "shell", {
-            command: `${shellQuote(FX_BIN)} config set sandbox_team ${fakeSecondTeam.slug}`,
-          });
+          return fakeGatewayFinalText("Please set sandbox_team in your terminal.\n");
         },
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
@@ -2227,8 +2224,15 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           sessions.push(session);
           await session.waitForComposer(TIMEOUT);
           await session.sendText("/sandbox setup");
-          await session.waitForText("Team set to fx-second-team.", TIMEOUT);
+          await session.waitForText("Please set sandbox_team in your terminal.", TIMEOUT);
           await session.waitForStableComposer(TIMEOUT);
+
+          const setRes = await runFx(["config", "set", "sandbox_team", fakeSecondTeam.slug], {
+            cwd: fixture.workspace,
+            env: { HOME: fixture.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" },
+            timeoutMs: TIMEOUT,
+          });
+          expect(setRes.code, setRes.stderr).toBe(0);
 
           await session.sendText("Run on new team.");
           await session.waitForText(`Copy this repository to Vercel team ${fakeSecondTeam.name}, project fx-sandbox?`, TIMEOUT);

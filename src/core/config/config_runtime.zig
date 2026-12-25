@@ -2671,7 +2671,7 @@ fn parseSettingsValueForLayer(
         root,
         parse_workspace_statusline,
     );
-    try parseProjectSafeFields(&settings, alloc, root);
+    try parseProjectSafeFields(&settings, root);
 
     return settings;
 }
@@ -2716,6 +2716,27 @@ fn parseProfileOnlyFields(
         if (provider_value != .string) return error.InvalidProviderType;
         settings.provider = model_provider.parse(provider_value.string) orelse
             return error.InvalidProviderValue;
+    }
+
+    if (root.object.get("provider_order")) |order_value| {
+        // An empty array explicitly clears an inherited routing list.
+        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
+        const items = order_value.array.items;
+        const order = try alloc.alloc([]const u8, items.len);
+        errdefer alloc.free(order);
+        var filled: usize = 0;
+        errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
+        for (items, 0..) |item, index| {
+            order[index] = try alloc.dupe(u8, item.string);
+            filled += 1;
+        }
+        if (settings.provider_order) |old| provider_order.free(alloc, old);
+        settings.provider_order = order;
+    }
+
+    if (root.object.get("provider_strict")) |strict_value| {
+        if (strict_value != .bool) return error.InvalidProviderStrictType;
+        settings.provider_strict = strict_value.bool;
     }
 
     if (root.object.get("codex_model")) |model_value| {
@@ -3159,28 +3180,7 @@ fn printableInto(buffer: []u8, text: []const u8) []u8 {
     return buffer[0..len];
 }
 
-fn parseProjectSafeFields(settings: *Settings, alloc: Allocator, root: std.json.Value) !void {
-    if (root.object.get("provider_order")) |order_value| {
-        // An empty array explicitly clears an inherited routing list.
-        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
-        const items = order_value.array.items;
-        var order = try alloc.alloc([]const u8, items.len);
-        errdefer alloc.free(order);
-        var filled: usize = 0;
-        errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
-        for (items, 0..) |item, index| {
-            order[index] = try alloc.dupe(u8, item.string);
-            filled += 1;
-        }
-        if (settings.provider_order) |old| provider_order.free(alloc, old);
-        settings.provider_order = order;
-    }
-
-    if (root.object.get("provider_strict")) |strict_value| {
-        if (strict_value != .bool) return error.InvalidProviderStrictType;
-        settings.provider_strict = strict_value.bool;
-    }
-
+fn parseProjectSafeFields(settings: *Settings, root: std.json.Value) !void {
     if (root.object.get("max_agent_steps")) |max_agent_steps_value| {
         const value = max_agent_steps_value;
         if (value != .integer) return error.InvalidMaxAgentStepsType;
@@ -3605,7 +3605,7 @@ test "loadMergedSettings merges project defaults before profile layers" {
     try std.testing.expectEqual(@as(usize, 8), settings.max_agent_steps.?);
 }
 
-test "provider routing settings merge across layers with project defaults" {
+test "provider routing settings merge across profile and workspace layers while ignoring project .fx.json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3638,8 +3638,6 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqualStrings("vertex", order[0]);
     try std.testing.expectEqual(false, settings.provider_strict.?);
 
-    // Project defaults fill in only when neither the profile nor the workspace
-    // sets routing, so this case needs its own home without profile values.
     var project_settings = try loadMergedSettingsFor(std.testing.allocator, home_root, project_only_root, .resolve);
     defer project_settings.deinit(std.testing.allocator);
 
@@ -3649,7 +3647,7 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqual(true, project_settings.provider_strict.?);
 }
 
-test "provider routing project defaults apply when profile is silent" {
+test "provider routing settings in project .fx.json are ignored with a warning even when profile is silent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3662,16 +3660,36 @@ test "provider routing project defaults apply when profile is silent" {
     defer std.testing.allocator.free(workspace_root);
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true,\"max_agent_steps\":11}");
 
     var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
+    try std.testing.expect(settings.provider_order == null);
+    try std.testing.expect(settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 11), settings.max_agent_steps);
 
-    const order = settings.provider_order.?;
-    try std.testing.expectEqual(@as(usize, 2), order.len);
-    try std.testing.expectEqualStrings("azure", order[0]);
-    try std.testing.expectEqualStrings("openai", order[1]);
-    try std.testing.expectEqual(true, settings.provider_strict.?);
+    var detailed = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer detailed.deinit(std.testing.allocator);
+    try std.testing.expect(detailed.settings.provider_order == null);
+    try std.testing.expect(detailed.settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 11), detailed.settings.max_agent_steps);
+    try std.testing.expectEqual(@as(usize, 2), detailed.diagnostics.len);
+    try expectIgnoredProjectKey(detailed.diagnostics, "provider_order");
+    try expectIgnoredProjectKey(detailed.diagnostics, "provider_strict");
+    for (detailed.diagnostics) |diagnostic| {
+        try std.testing.expect(!diagnostic.ignoresFile());
+        try std.testing.expect(diagnostic.reportAtStartup());
+    }
+
+    // Invalid types in .fx.json are ignored too, without blocking or returning an error.
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":\"azure\",\"provider_strict\":123,\"max_agent_steps\":9}");
+    var invalid = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer invalid.deinit(std.testing.allocator);
+    try std.testing.expect(invalid.settings.provider_order == null);
+    try std.testing.expect(invalid.settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 9), invalid.settings.max_agent_steps);
+    try expectIgnoredProjectKey(invalid.diagnostics, "provider_order");
+    try expectIgnoredProjectKey(invalid.diagnostics, "provider_strict");
 }
 
 test "provider routing empty list clears an inherited order" {
@@ -7733,4 +7751,70 @@ test "fuzz startup settings preservation" {
 
 test "every saved input of the startup_settings fuzz target fits its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").startup_settings, startup_settings_fuzz_max_bytes);
+}
+
+const project_settings_profile_only_buffer_bytes = 2048;
+
+fn fuzzProjectSettingsProfileOnly(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buf: [project_settings_profile_only_buffer_bytes]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+
+    try std.testing.expect(settings_keys.ignoredInProject("provider_order"));
+    try std.testing.expect(settings_keys.ignoredInProject("provider_strict"));
+
+    if (parseSettingsJsonForLayer(alloc, input, .project)) |parsed_settings| {
+        var owned = parsed_settings;
+        defer owned.deinit(alloc);
+        try std.testing.expect(owned.provider_order == null);
+        try std.testing.expect(owned.provider_strict == null);
+    } else |err| if (err == error.OutOfMemory) return err;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, input, .{}) catch |err| {
+        return if (err == error.OutOfMemory) err else {};
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+
+    var settings: Settings = .{};
+    defer settings.deinit(alloc);
+    var sources: ConfigSources = .{};
+    var layer_uses: LayerUses = .{};
+    var perm_sources: PermissionSourceViews = .{};
+    defer perm_sources.deinit(alloc);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*d| d.deinit(alloc);
+        diagnostics.deinit(alloc);
+    }
+    var prompt_history_allowed = false;
+    const state: DetailedSettingsMergeState = .{
+        .settings = &settings,
+        .sources = &sources,
+        .layer_uses = &layer_uses,
+        .permission_sources = &perm_sources,
+        .diagnostics = &diagnostics,
+        .prompt_history_store_allowed = &prompt_history_allowed,
+    };
+    try appendIgnoredProjectProfileSettingDiagnostics(alloc, &diagnostics, parsed.value);
+    try mergeDetailedSettingsLayer(alloc, &state, parsed.value, .project, .project, .project, .none);
+    try std.testing.expect(settings.provider_order == null);
+    try std.testing.expect(settings.provider_strict == null);
+    if (parsed.value.object.contains("provider_order")) try expectIgnoredProjectKey(diagnostics.items, "provider_order");
+    if (parsed.value.object.contains("provider_strict")) try expectIgnoredProjectKey(diagnostics.items, "provider_strict");
+}
+
+test "project settings never populate provider_order or provider_strict on fuzzed JSON" {
+    try std.testing.fuzz({}, fuzzProjectSettingsProfileOnly, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{}",
+            "{\"provider_order\":[\"anthropic\"],\"provider_strict\":true}",
+            "{\"provider_order\":\"bad\",\"provider_strict\":123,\"max_agent_steps\":5}",
+            "{broken",
+        }) ++ @import("fuzz_corpus").project_settings_profile_only.*),
+    });
+}
+
+test "every saved input of the project_settings_profile_only fuzz target fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").project_settings_profile_only, project_settings_profile_only_buffer_bytes);
 }
