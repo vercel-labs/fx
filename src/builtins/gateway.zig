@@ -165,6 +165,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .keeps_turns_after_block_fn = vercel_model_policy.keepsTurnsAfterBlock,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.gatewayImageLimits,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
     .effort_updates_fn = vercel_model_policy.effortUpdates,
 };

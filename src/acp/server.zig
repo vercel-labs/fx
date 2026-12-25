@@ -4831,6 +4831,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             const copy = try state.alloc.dupe(u8, text);
             errdefer state.alloc.free(copy);
             try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = diagnostic.isWarning() });
+        } else if (diagnostic.reportAtStartup() and diagnostic.isVisibleWarning()) {
+            const copy = try config_runtime.allocDiagnosticLine(state.alloc, diagnostic);
+            errdefer state.alloc.free(copy);
+            try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = true });
         }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
