@@ -6723,8 +6723,9 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 /// `fx theme set`, and names it in each message.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
     const message_line = "fx " ++ command ++ ": {s}\n";
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var problem: cli_config.WriteProblem = .none;
-    const planned = cli_config.change(opts, &problem) catch |err| {
+    const planned = cli_config.change(opts, agent_is_fx, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {

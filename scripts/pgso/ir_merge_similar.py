@@ -91,23 +91,29 @@ ABI_ENUM_ATTRS = (b"inreg", b"swiftself", b"swifterror", b"swiftasync", b"zeroex
 ABI_TYPE_ATTRS = (b"sret", b"byval", b"byref", b"inalloca", b"preallocated", b"elementtype")
 STACK_PASS_ATTRS = (b"byval", b"inalloca", b"preallocated")
 
+# Function-level attributes that control target codegen, frame layout, or unwind tables
+# and must match exactly across all merged members (never dropped on intersection).
+EXACT_FN_ENUM_ATTRS = (b"uwtable",)
+EXACT_FN_STR_ATTRS = (
+    b"target-cpu",
+    b"target-features",
+    b"frame-pointer",
+)
 SAFE_FN_ENUM_ATTRS = (
     b"minsize",
     b"nounwind",
     b"optsize",
-    b"uwtable",
+    *EXACT_FN_ENUM_ATTRS,
     b"noinline",
     b"cold",
 )
 SAFE_FN_STR_ATTRS = (
-    b"target-cpu",
-    b"target-features",
-    b"frame-pointer",
+    *EXACT_FN_STR_ATTRS,
     b"tune-cpu",
     b"stack-protector-buffer-size",
 )
-# Function-level attributes that represent pure optimization hints/analyses and are safely
-# dropped when constructing the merged helper (only SAFE_FN_* intersection is kept).
+# Function-level attributes allowed on merge candidates; EXACT_FN_* must match identically
+# across merged members, while the remaining SAFE_FN_* are intersected and other hints dropped.
 IGNORABLE_FN_ENUM_ATTRS = frozenset(
     {
         *SAFE_FN_ENUM_ATTRS,
@@ -1097,6 +1103,7 @@ def merge_similar_cold(
         abi_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in ABI_ENUM_ATTRS}
         abi_type_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in ABI_TYPE_ATTRS}
         stack_pass_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in STACK_PASS_ATTRS}
+        exact_fn_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in EXACT_FN_ENUM_ATTRS}
         safe_fn_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in SAFE_FN_ENUM_ATTRS}
         ignorable_fn_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in IGNORABLE_FN_ENUM_ATTRS}
         ignorable_cs_fn_enum_kinds = {
@@ -1272,6 +1279,16 @@ def merge_similar_cold(
                     if ks in SAFE_FN_STR_ATTRS:
                         out.add(("s", ks, vs))
             return out
+
+        def exact_fn_attrs(fn: Any) -> tuple[tuple[Any, ...], ...]:
+            return tuple(
+                sorted(
+                    item
+                    for item in safe_fn_attrs(fn)
+                    if (item[0] == "e" and item[1] in exact_fn_enum_kinds)
+                    or (item[0] == "s" and item[1] in EXACT_FN_STR_ATTRS)
+                )
+            )
 
         def is_immarg(callee_fn: Any, arg_idx: int) -> bool:
             key = int(callee_fn)
@@ -1456,6 +1473,7 @@ def merge_similar_cold(
             sig = [
                 f"cc={cc}",
                 f"al={api.GetAlignment(target_fn)}",
+                f"fn={exact_fn_attrs(target_fn)}",
                 f"ret={type_str(ret_ty)}{abi_attrs_at(target_fn, 0)}",
             ]
             val_ids: dict[int, str] = {}
