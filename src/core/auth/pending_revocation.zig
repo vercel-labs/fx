@@ -973,6 +973,8 @@ fn forgetAt(alloc: Allocator, place: Place, refresh_token: []const u8) !void {
 pub fn retryable(err: anyerror) bool {
     return switch (err) {
         error.RevocationEndpointMissing,
+        error.InvalidOAuthEndpoint,
+        error.InvalidIssuer,
         error.InvalidE2EOAuthEndpoint,
         error.InvalidE2EOAuthIssuer,
         error.KeptSignOutUnusable,

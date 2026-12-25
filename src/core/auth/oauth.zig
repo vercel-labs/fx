@@ -31,6 +31,7 @@ pub fn missingGrantedScope(requested: []const u8, granted: []const u8) ?[]const 
 }
 pub const OAuthError = error{
     InvalidIssuer,
+    InvalidOAuthEndpoint,
     InvalidOAuthResponse,
     AuthorizationPending,
     SlowDown,
@@ -447,7 +448,7 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     const allow_loopback = std.mem.startsWith(u8, issuer_value, "http://");
     if (!isAllowedOAuthUrl(device_authorization_endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
     if (!isAllowedOAuthUrl(token_endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
-    if (revocation_endpoint) |endpoint| if (!isAllowedOAuthUrl(endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
+    if (revocation_endpoint) |endpoint| if (!isAllowedOAuthUrl(endpoint, allow_loopback)) return OAuthError.InvalidOAuthEndpoint;
     if (userinfo_endpoint) |endpoint| if (!isAllowedOAuthUrl(endpoint, allow_loopback)) return OAuthError.InvalidOAuthResponse;
     return .{
         .issuer = issuer_value,
@@ -1668,7 +1669,7 @@ test "OAuth discovery and device authorization validate URLs and user codes" {
     };
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, discover(alloc, https_to_loopback.provider(), "https://vercel.test"));
     try std.testing.expectError(
-        OAuthError.InvalidOAuthResponse,
+        OAuthError.InvalidOAuthEndpoint,
         parseMetadata(alloc, "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"http://other.test/revoke\"}"),
     );
     try std.testing.expectError(
