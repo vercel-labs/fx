@@ -7,7 +7,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
 import { childExited } from "./hooks-helpers";
 import {
@@ -16,6 +16,7 @@ import {
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   fakeShellRun,
+  shellQuote,
   startDynamicFakeGateway,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
@@ -826,5 +827,183 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(readFileSync(claudeSettings, "utf8")).toBe(written);
     expect(otherNotices(out)).toEqual([]);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["shell:success"]);
+  }, TIMEOUT * 2);
+});
+
+describe("fx config and fx ask --config enforce authority keys for fx's own agent", () => {
+  const AGENT_REFUSAL = "only a person can change this setting, not fx's own agent";
+
+  async function isDevBuild(root: Root): Promise<boolean> {
+    const status = await runFx(["status", "--json"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
+    expect(status.code, status.stderr).toBe(0);
+    return JSON.parse(status.stdout).build_channel === "dev";
+  }
+
+  test("fx's own agent cannot set or unset authority keys with fx config, including in auto mode", async () => {
+    const initial = {
+      auto_upgrade: true,
+      update_channel: "stable",
+      theme: "dark",
+      experimental: { hooks: false, intercom: false, monitor: false, respond_style_short: false, sandbox_execution: false, remove_env_secrets: true, child_cooperation: false, inline_tool_images: false, provider_usage: false, live_steering: false },
+      sandbox_team: "orig-team",
+      sandbox_project: "orig-proj",
+    };
+    const root = createRoot(initial);
+    const dev = await isDevBuild(root);
+    const settingsPath = join(root.fxDir, "settings.json");
+    const before = readFileSync(settingsPath, "utf8");
+    const agentEnv = { ...personEnv(root), AI_AGENT: "fx" };
+
+    const setCases: Array<[string, string]> = [
+      ["auto_upgrade", "false"],
+      ["auto_upgrade", "maybe"],
+      ["update_channel", "dev"],
+      ["permission_mode", "full-access"],
+      ...(dev
+        ? ([
+            ["experimental.hooks", "true"],
+            ["experimental.intercom", "true"],
+            ["experimental.monitor", "true"],
+            ["experimental.respond_style_short", "true"],
+            ["experimental.sandbox_execution", "true"],
+            ["experimental.remove_env_secrets", "false"],
+            ["experimental.child_cooperation", "true"],
+            ["experimental.inline_tool_images", "true"],
+            ["experimental.provider_usage", "true"],
+            ["experimental.live_steering", "true"],
+            ["sandbox_team", "other-team"],
+            ["sandbox_project", "other-proj"],
+          ] as Array<[string, string]>)
+        : []),
+    ];
+    for (const [key, value] of setCases) {
+      const res = await runFx(["config", "set", key, value], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+      expect(res.code, `set ${key}=${value}: ${res.stdout} ${res.stderr}`).toBe(2);
+      expect(res.stderr, `set ${key}=${value}`).toContain(AGENT_REFUSAL);
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+    }
+
+    const jsonRes = await runFx(["config", "set", "auto_upgrade", "false", "--json"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+    expect(jsonRes.code).toBe(2);
+    const parsed = JSON.parse(jsonRes.stdout);
+    expect(parsed.code).toBe("RefusedConfigSetting");
+    expect(parsed.message).toContain(AGENT_REFUSAL);
+    expect(readFileSync(settingsPath, "utf8")).toBe(before);
+
+    const unsetKeys = [
+      "auto_upgrade",
+      "update_channel",
+      ...(dev ? ["experimental.hooks", "experimental.remove_env_secrets", "sandbox_team", "sandbox_project"] : []),
+    ];
+    for (const key of unsetKeys) {
+      const res = await runFx(["config", "unset", key], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+      expect(res.code, `unset ${key}: ${res.stdout} ${res.stderr}`).toBe(2);
+      expect(res.stderr, `unset ${key}`).toContain(AGENT_REFUSAL);
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+    }
+
+    // Real agent turn in auto mode where the safety reviewer returns clear.
+    const autoRoot = createRoot({ ...SETTINGS, auto_upgrade: true });
+    const autoSettings = join(autoRoot.fxDir, "settings.json");
+    const autoBefore = readFileSync(autoSettings, "utf8");
+    const gw = gatewayOf([
+      () => fakeShellRun("cfg-set", `${shellQuote(FX_BIN)} config set auto_upgrade false`),
+      ...(dev ? [() => fakeShellRun("cfg-secret", `${shellQuote(FX_BIN)} config set experimental.remove_env_secrets false`)] : []),
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    const { result } = await ask(autoRoot, gw);
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(autoSettings, "utf8")).toBe(autoBefore);
+    expect(modelSaw(gw)).toContain(AGENT_REFUSAL);
+  }, TIMEOUT * 2);
+
+  test("fx's own agent cannot pass authority keys to fx ask --config, including from auto mode", async () => {
+    const root = createRoot();
+    const dev = await isDevBuild(root);
+    const gw = gatewayOf([() => fakeGatewayFinalText("SHOULD_NOT_RUN")]);
+    const agentEnv = { ...runEnv(root, gw), AI_AGENT: "fx" };
+
+    const overrides = [
+      "auto_upgrade=false",
+      "update_channel=dev",
+      ...(dev
+        ? [
+            "experimental.hooks=true",
+            "experimental.intercom=true",
+            "experimental.monitor=true",
+            "experimental.respond_style_short=true",
+            "experimental.sandbox_execution=true",
+            "experimental.remove_env_secrets=false",
+            "sandbox_team=other-team",
+            "sandbox_project=other-proj",
+          ]
+        : []),
+    ];
+    for (const override of overrides) {
+      const res = await runFx(["ask", "--config", override, "--no-save", "hi"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+      expect(res.code, `override ${override}: ${res.stdout} ${res.stderr}`).toBe(2);
+      expect(res.stderr, `override ${override}`).toContain(AGENT_REFUSAL);
+    }
+    expect(gw.requests).toHaveLength(0);
+
+    // Nested fx ask --config spawned by the agent's shell in auto mode.
+    const nestedGw = gatewayOf([
+      () => fakeShellRun("nested-ask", `${shellQuote(FX_BIN)} ask --config ${dev ? "experimental.hooks=true" : "auto_upgrade=false"} --no-save "nested"`),
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    const { result } = await ask(root, nestedGw);
+    expect(result.code, result.stderr).toBe(0);
+    expect(nestedGw.requests).toHaveLength(2);
+    expect(modelSaw(nestedGw)).toContain(AGENT_REFUSAL);
+  }, TIMEOUT * 2);
+
+  test("a person and other agents keep working, and fx's own agent can read settings and change harmless ones", async () => {
+    const root = createRoot({ auto_upgrade: true, theme: "dark" });
+    const dev = await isDevBuild(root);
+    const settingsPath = join(root.fxDir, "settings.json");
+    const agentEnv = { ...personEnv(root), AI_AGENT: "fx" };
+
+    // B2: person (AI_AGENT unset) and another agent (AI_AGENT=codex).
+    for (const env of [personEnv(root), { ...personEnv(root), AI_AGENT: "codex" }]) {
+      expect((await runFx(["config", "set", "auto_upgrade", "false"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      expect((await runFx(["config", "set", "auto_upgrade", "true"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      expect((await runFx(["config", "set", "update_channel", "dev"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      expect((await runFx(["config", "unset", "update_channel"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      if (dev) {
+        expect((await runFx(["config", "set", "experimental.hooks", "true"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "unset", "experimental.hooks"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "set", "experimental.remove_env_secrets", "false"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "unset", "experimental.remove_env_secrets"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "set", "sandbox_team", "acme"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "unset", "sandbox_team"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      }
+    }
+    const personRefused = await runFx(["config", "set", "permission_mode", "full-access"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
+    expect(personRefused.code).toBe(2);
+    expect(personRefused.stderr).toContain("use /permissions in a session");
+
+    const personGw = gatewayOf([() => fakeGatewayFinalText("OK")]);
+    const personAsk = await runFx(["ask", "--config", "auto_upgrade=false", "--no-save", "hi"], { cwd: root.workspace, env: runEnv(root, personGw), timeoutMs: TIMEOUT });
+    expect(personAsk.code, personAsk.stderr).toBe(0);
+    expect(personGw.requests).toHaveLength(1);
+
+    // B3: agent can read settings and change non-authority keys (including provider_strict, which starts with "provider").
+    const got = await runFx(["config", "get", "auto_upgrade"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+    expect(got.code, got.stderr).toBe(0);
+    expect(got.stdout.trim()).toBe("true");
+    expect((await runFx(["config", "list"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "set", "theme", "fx"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "set", "fast_mode", "on"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "set", "provider_strict", "true"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "unset", "fast_mode"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    const saved = JSON.parse(readFileSync(settingsPath, "utf8"));
+    expect(saved.theme).toBe("fx");
+    expect(saved.provider_strict).toBe(true);
+    expect(saved.fast_mode).toBeUndefined();
+
+    const agentGw = gatewayOf([() => fakeGatewayFinalText("OK")]);
+    const agentAsk = await runFx(["ask", "--config", "fast_mode=on", "--no-save", "hi"], { cwd: root.workspace, env: { ...runEnv(root, agentGw), AI_AGENT: "fx" }, timeoutMs: TIMEOUT });
+    expect(agentAsk.code, agentAsk.stderr).toBe(0);
+    expect(agentGw.requests).toHaveLength(1);
   }, TIMEOUT * 2);
 });
