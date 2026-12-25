@@ -1256,6 +1256,10 @@ fn destroyActiveSession(state: *ServerState) void {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
     }
+    // `forgetSession` reads `active.session_id`, so clear its remote mark before freeing it.
+    if (comptime experiment_build.included and !host_target.is_wasm) {
+        if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+    }
     state.alloc.free(active.session_id);
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
@@ -1265,9 +1269,6 @@ fn destroyActiveSession(state: *ServerState) void {
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
-        if (comptime experiment_build.included) {
-            if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
-        }
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
@@ -11022,4 +11023,244 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
     try std.testing.expect(warmer.state.armed);
     try commitActiveSessionProvider(alloc, active, .codex, "openai/gpt-5");
     try std.testing.expect(!warmer.state.armed);
+}
+
+/// Builds a minimal `ServerState` carrying an active session and a caller-owned
+/// `policy`. Call `destroyActiveSession` (or clear `sandbox_policy` before
+/// `deinit`) so `policy` is destroyed once by its owner.
+fn testServerStateWithActiveSession(
+    alloc: Allocator,
+    session_id: []const u8,
+    policy: if (host_target.is_wasm) void else *sandbox_policy.Policy,
+) Allocator.Error!ServerState {
+    const owned_id = try alloc.dupe(u8, session_id);
+    errdefer alloc.free(owned_id);
+    const owned_model = try alloc.dupe(u8, "test-model");
+    errdefer alloc.free(owned_model);
+    return .{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(null, discardReply),
+        .sandbox_policy = policy,
+        .active_session = .{
+            .session_id = owned_id,
+            .sink = .none,
+            .model = owned_model,
+            .mode = "default",
+            .workspace_root = "/Users/example",
+            .api_key = &.{},
+            .agent_step_limit = 1,
+            .turn_settings = .{},
+            .permission_mode = .ask,
+            .permission_rules = .{},
+            .session_rt = session_runtime.SessionRuntime.init(4),
+            .cancel_flag = std.atomic.Value(bool).init(false),
+            .pending_prompt_id = null,
+        },
+    };
+}
+
+test "destroyActiveSession forgets the active session's remote mark before freeing its id" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", null);
+    defer policy.destroy();
+
+    const active_id = "sid-active";
+    const poison_survivor: [active_id.len]u8 = @splat(0xaa);
+    const other_survivor = "other-session";
+
+    var state = try testServerStateWithActiveSession(alloc, active_id, policy);
+    defer destroyActiveSession(&state);
+
+    const active = &state.active_session.?;
+    try policy.remote.recordMark(active.session_id, 1, .declined);
+    try policy.remote.recordMark(other_survivor, 1, .declined);
+    try policy.remote.recordMark(&poison_survivor, 1, .declined);
+
+    destroyActiveSession(&state);
+
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expect(policy.remote.markFor(active_id, 1) == .none);
+    try std.testing.expect(policy.remote.markFor(other_survivor, 1) == .declined);
+    try std.testing.expect(policy.remote.markFor(&poison_survivor, 1) == .declined);
+    try std.testing.expectEqual(@as(usize, 2), policy.remote.marks.items.len);
+}
+
+const acp_destroy_session_remote_marks_buffer_bytes = 512;
+const max_fuzzed_session_id_bytes: usize = 64;
+const max_fuzzed_victim_writes: usize = 8;
+const max_fuzzed_survivors: usize = 8;
+
+const RemoteMarkFuzzContext = struct {
+    policy: if (host_target.is_wasm) void else *sandbox_policy.Policy,
+};
+
+fn decodeFuzzedTurnId(raw: u8) u64 {
+    return if (raw == 0xff) std.math.maxInt(u64) else 1 + @as(u64, raw);
+}
+
+fn fuzzDestroyActiveSessionRemoteMarks(ctx: RemoteMarkFuzzContext, smith: *std.testing.Smith) !void {
+    if (comptime host_target.is_wasm) return;
+    const alloc = std.testing.allocator;
+    const policy = ctx.policy;
+    var buffer: [acp_destroy_session_remote_marks_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const Cursor = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+
+        fn byte(self: *@This()) u8 {
+            if (self.pos >= self.bytes.len) return 0;
+            const value = self.bytes[self.pos];
+            self.pos += 1;
+            return value;
+        }
+
+        fn take(self: *@This(), len: usize) []const u8 {
+            const avail = self.bytes.len -| self.pos;
+            const count = @min(avail, len);
+            const slice = self.bytes[self.pos .. self.pos + count];
+            self.pos += count;
+            return slice;
+        }
+    };
+    const VictimWrite = struct {
+        turn_id: u64,
+        no_answer: bool,
+    };
+    const Survivor = struct {
+        id: []const u8,
+        turn_id: u64,
+        no_answer: bool,
+    };
+
+    var cursor: Cursor = .{ .bytes = raw };
+    const flags = cursor.byte();
+    const survivors_first = (flags & 1) != 0;
+    const victim_len = cursor.byte() % (max_fuzzed_session_id_bytes + 1);
+    const victim = cursor.take(victim_len);
+
+    var victim_copy_buf: [max_fuzzed_session_id_bytes]u8 = undefined;
+    @memcpy(victim_copy_buf[0..victim.len], victim);
+    const victim_copy = victim_copy_buf[0..victim.len];
+
+    const write_count = cursor.byte() % (max_fuzzed_victim_writes + 1);
+    var writes: [max_fuzzed_victim_writes]VictimWrite = undefined;
+    for (0..write_count) |i| {
+        writes[i] = .{
+            .turn_id = decodeFuzzedTurnId(cursor.byte()),
+            .no_answer = (cursor.byte() & 1) != 0,
+        };
+    }
+
+    var poison_buf: [max_fuzzed_session_id_bytes]u8 = @splat(0xaa);
+    const poison_id = poison_buf[0..victim.len];
+    const poison_turn = decodeFuzzedTurnId(cursor.byte());
+    const poison_no_answer = (cursor.byte() & 1) != 0;
+
+    var survivors: [max_fuzzed_survivors + 1]Survivor = undefined;
+    var survivor_count: usize = 0;
+    if (!std.mem.eql(u8, poison_id, victim_copy)) {
+        survivors[survivor_count] = .{
+            .id = poison_id,
+            .turn_id = poison_turn,
+            .no_answer = poison_no_answer,
+        };
+        survivor_count += 1;
+    }
+
+    const extra_count = cursor.byte() % (max_fuzzed_survivors + 1);
+    for (0..extra_count) |_| {
+        const slen = cursor.byte() % (max_fuzzed_session_id_bytes + 1);
+        const cand = cursor.take(slen);
+        const turn_id = decodeFuzzedTurnId(cursor.byte());
+        const no_answer = (cursor.byte() & 1) != 0;
+        if (std.mem.eql(u8, cand, victim_copy)) continue;
+        var duplicate = false;
+        for (survivors[0..survivor_count]) |entry| {
+            if (std.mem.eql(u8, entry.id, cand)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        survivors[survivor_count] = .{
+            .id = cand,
+            .turn_id = turn_id,
+            .no_answer = no_answer,
+        };
+        survivor_count += 1;
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), policy.remote.marks.items.len);
+    var recorded_survivors: usize = 0;
+    defer {
+        policy.remote.forgetSession(victim_copy);
+        for (survivors[0..recorded_survivors]) |entry| policy.remote.forgetSession(entry.id);
+        // Release the reused backing buffer each iteration so the fuzz runner's per-iteration leak check passes.
+        policy.remote.marks.clearAndFree(alloc);
+    }
+
+    var state = try testServerStateWithActiveSession(alloc, victim_copy, policy);
+    defer destroyActiveSession(&state);
+    const active = &state.active_session.?;
+
+    if (survivors_first) {
+        for (survivors[0..survivor_count]) |entry| {
+            recorded_survivors += 1;
+            try policy.remote.recordMark(entry.id, entry.turn_id, if (entry.no_answer) .no_answer else .declined);
+        }
+    }
+    for (writes[0..write_count]) |write| {
+        try policy.remote.recordMark(active.session_id, write.turn_id, if (write.no_answer) .no_answer else .declined);
+    }
+    if (!survivors_first) {
+        for (survivors[0..survivor_count]) |entry| {
+            recorded_survivors += 1;
+            try policy.remote.recordMark(entry.id, entry.turn_id, if (entry.no_answer) .no_answer else .declined);
+        }
+    }
+
+    destroyActiveSession(&state);
+
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expect(policy.remote.markFor(victim_copy, 0) == .none);
+    for (writes[0..write_count]) |write| {
+        try std.testing.expect(policy.remote.markFor(victim_copy, write.turn_id) == .none);
+    }
+    try std.testing.expectEqual(survivor_count, policy.remote.marks.items.len);
+    for (survivors[0..survivor_count]) |entry| {
+        const mark = policy.remote.markFor(entry.id, entry.turn_id);
+        try std.testing.expect(if (entry.no_answer) mark == .no_answer else mark == .declined);
+    }
+}
+
+test "destroyActiveSession forgets fuzzed active session remote marks while keeping survivors" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const fuzz_seed = @import("fuzz_seed");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", null);
+    defer policy.destroy();
+
+    const ctx: RemoteMarkFuzzContext = .{ .policy = policy };
+    try std.testing.fuzz(ctx, fuzzDestroyActiveSessionRemoteMarks, .{
+        .corpus = &(fuzz_seed.slices(.{
+            "",
+            "\x00\x0asid-active\x01\x00\x00\x00\x00\x00",
+            "\x01\x04\xaa\xaa\xaa\xaa\x02\x00\x00\x01\x01\x00\x00\x00",
+        }) ++ @import("fuzz_corpus").acp_destroy_session_forgets_remote_marks.*),
+    });
+}
+
+test "every saved input of the acp_destroy_session_forgets_remote_marks fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_destroy_session_forgets_remote_marks, acp_destroy_session_remote_marks_buffer_bytes);
 }
