@@ -123,5 +123,6 @@
   { "file": "imitated-turn-providers.test.ts", "weight": 2 },
   { "file": "tui-imitated-turn.test.ts", "weight": 14 },
   { "file": "subagent-retry-budget.test.ts", "weight": 45 },
-  { "file": "model-catalog-cache.test.ts", "weight": 25 }
+  { "file": "model-catalog-cache.test.ts", "weight": 25 },
+  { "file": "gateway-replay.test.ts", "weight": 3 }
 ]
