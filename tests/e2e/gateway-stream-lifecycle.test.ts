@@ -23960,6 +23960,8 @@ type FzAction = {
   accepted: boolean;
   creation: boolean;
   reply?: { model: string; effort: "low" | "high"; timing: "now" | "next_turn" };
+  refused_model?: boolean;
+  refused_effort?: boolean;
   why: string;
 };
 type FzBatch = { index: number; actions: FzAction[]; turns: FzTurnExpectation[] };
@@ -24040,6 +24042,24 @@ async function runFzSeed(seed: number) {
   const root = createFixtureRoot(`subagent-settings-fuzz-${seedHex}`);
   const tracePath = join(root.root, "trace.log");
   fzWriteProfiles(root.workspace);
+  const fzHooks = (FZ_FIXED_SEEDS as readonly number[]).includes(seed);
+  const hookMarker = join(root.workspace, "fz-settings-hook-ran");
+  if (fzHooks) {
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+      hooks: {
+        PreModelSwitch: [{ hooks: [{ type: "command", id: "fz-model", command: `touch '${hookMarker}'; exit 2` }] }],
+        ConfigChange: [{ hooks: [{ type: "command", id: "fz-effort", command: `touch '${hookMarker}'; exit 2` }] }],
+      },
+    }));
+    const trusted = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key", AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: 20_000,
+    });
+    if (trusted.code !== 0) throw new Error(`hook trust failed: ${trusted.stderr}`);
+  }
   const failures: Array<{ call: string; message: string }> = [];
   const recordFailure = (call: string, message: string) => {
     if (failures.length === 0) failures.push({ call, message });
@@ -24146,7 +24166,8 @@ async function runFzSeed(seed: number) {
       }
     }
     const usedModel = modelField as string | undefined;
-    const usedEffort = effortField === "xhigh" ? "high" : (effortField as "low" | "high" | undefined);
+    const rawEffort = effortField === "xhigh" ? "xhigh" : (effortField as "low" | "high" | undefined);
+    const usedEffort = rawEffort === "xhigh" ? "high" : rawEffort;
     const namesSettings = modelField !== undefined || usedEffort !== undefined;
     if (!state.exists) {
       if (usedModel === undefined || usedEffort === undefined) {
@@ -24165,9 +24186,13 @@ async function runFzSeed(seed: number) {
       return action;
     }
     const base = state.active ? (state.pending ?? state.current) : state.current;
+    const refusedModel = fzHooks && usedModel !== undefined && usedModel !== base.model;
+    const refusedEffort = fzHooks && rawEffort !== undefined && rawEffort !== base.effort;
+    action.refused_model = refusedModel;
+    action.refused_effort = refusedEffort;
     const next: FzSettings = {
-      model: usedModel ?? base.model,
-      effort: usedEffort ?? base.effort,
+      model: refusedModel ? base.model : (usedModel ?? base.model),
+      effort: refusedEffort ? base.effort : (usedEffort ?? base.effort),
     };
     if (!state.active) {
       state.current = next;
@@ -24575,6 +24600,12 @@ async function runFzSeed(seed: number) {
             if (!new RegExp(`\\b${action.reply.effort}\\b`, "i").test(reply)) fail(action.callId, `reply lacks effort ${action.reply.effort}; ${expected}; got: ${reply.slice(0, 240)}`);
             const timingOk = action.reply.timing === "now" ? /\bnow\b/i.test(reply) : /next turn/i.test(reply);
             if (!timingOk) fail(action.callId, `reply lacks "${action.reply.timing}"; ${expected}; got: ${reply.slice(0, 240)}`);
+            if (action.refused_model && !reply.includes("A hook checks model changes, and a message cannot ask it, so the model stays.")) {
+              fail(action.callId, `reply lacks the model hook sentence; ${expected}; got: ${reply.slice(0, 240)}`);
+            }
+            if (action.refused_effort && !reply.includes("A hook checks effort changes, and a message cannot ask it, so the effort stays.")) {
+              fail(action.callId, `reply lacks the effort hook sentence; ${expected}; got: ${reply.slice(0, 240)}`);
+            }
           }
         } else if (!parsed || parsed.ok !== false) {
           fail(action.callId, `expected refusal (${action.why}), got ${raw!.slice(0, 300)}`);
@@ -24603,6 +24634,7 @@ async function runFzSeed(seed: number) {
         }
       }
     }
+    if (fzHooks && existsSync(hookMarker)) recordFailure("<harness>", "settings hook process ran");
   } catch (err) {
     if (err instanceof Error && err.message.startsWith(`seed=${seed}`)) throw err;
     throw new Error(`seed=${seed} call=<harness>: ${err instanceof Error ? err.message : String(err)}`);

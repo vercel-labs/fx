@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runTeardown } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -11370,6 +11370,92 @@ test.skipIf(!tmuxAvailable())(
         expect(footerLine, "the subagent's footer no longer names its old model").not.toContain(MODEL_A.split("/")[1]!);
       },
       undefined,
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:hooks] subagent settings: a PreModelSwitch hook keeps an idle subagent's model on its screen",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const SENTENCE = "A hook checks model changes, and a message cannot ask it, so the model stays.";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_HOOK_TASK_ONE")) return text("deliver_hook_child1", "DELIVER_HOOK_CHILD_ONE");
+          if (latest.includes("DELIVER_HOOK_TASK_TWO")) return text("deliver_hook_child2", "DELIVER_HOOK_CHILD_TWO");
+          return text("deliver_hook_childx", "DELIVER_HOOK_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_hook_m2", "deliver_hook_m1"]) {
+          if (!(id in results)) {
+            const value = toolResultText(body, id);
+            if (value) {
+              results[id] = value;
+              return text(`deliver_hook_s_${id}`, id === "deliver_hook_m1" ? "DELIVER_HOOK_SENT_ONE" : "DELIVER_HOOK_SENT_TWO");
+            }
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_HOOK_CHILD_ONE")) {
+            return toolCall("deliver_hook_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_HOOK_TASK_TWO", model: MODEL_B } });
+          }
+          return text("deliver_hook_done", "DELIVER_HOOK_MAIN_DONE");
+        }
+        if (latest.includes("DELIVER_HOOK_START")) {
+          return toolCall("deliver_hook_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_HOOK_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        return text("deliver_hook_other", "DELIVER_HOOK_OTHER");
+      },
+      async (session, context) => {
+        mkdirSync(join(context.workspace, ".fx"), { recursive: true });
+        const marker = join(context.workspace, "tui-model-hook-ran");
+        writeFileSync(join(context.workspace, ".fx", "hooks.json"), JSON.stringify({
+          hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "tui-model-guard", command: `touch '${marker}'; exit 2` }] }] },
+        }));
+        const trust = await runFx(["hook", "trust", "--json"], {
+          cwd: context.workspace,
+          env: { HOME: context.home, AI_AGENT: undefined },
+          timeoutMs: TIMEOUT,
+        });
+        expect(trust.code, trust.stderr).toBe(0);
+        await session.sendText("SWITCH_USER DELIVER_HOOK_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_HOOK_SENT_TWO") || pane.includes("DELIVER_HOOK_MAIN_DONE"), 45_000);
+        expect(results.deliver_hook_m2, results.deliver_hook_m2).toContain(SENTENCE);
+        expect(results.deliver_hook_m2, results.deliver_hook_m2).toContain(MODEL_A);
+        await session.waitForPane((pane) => pane.includes("DELIVER_HOOK_MAIN_DONE"), 45_000);
+        const second = tuiChildSettings(context.requests, "DELIVER_HOOK_TASK_TWO");
+        expect(second.length, "the model message reached the subagent once").toBe(1);
+        expect(second[0]!.model, "the hook kept the old model").toBe(MODEL_A);
+        expect(second[0]!.effort, "the hook kept the effort").toBe("low");
+        expect(existsSync(marker)).toBe(false);
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("DELIVER_HOOK_CHILD_TWO"), 15_000);
+        const footerModel = MODEL_A.split("/")[1]!;
+        const footer = await session.waitForPane(
+          (pane) => pane.includes(`auto · ${footerModel} · low`) && /reviewer · done/.test(pane),
+          15_000,
+        );
+        const footerLine = footer.split("\n").find((line) => line.includes("auto · ") && line.includes("reviewer · done")) ?? "";
+        expect(footerLine, "the subagent's screen keeps the old model").toContain(footerModel);
+        expect(footerLine, "the subagent's screen does not show the refused model").not.toContain(MODEL_B.split("/")[1]!);
+      },
+      (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", experimental: { hooks: true } }));
+      },
       false,
       {},
       {

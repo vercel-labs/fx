@@ -42,8 +42,13 @@ const tool_set_contract = @import("../tooling/tool_set.zig");
 const toolbox_core = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
 const usage_ledger = @import("usage_ledger.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
+const settings_catalog = @import("../config/settings_catalog.zig");
 
 const Allocator = std.mem.Allocator;
+const hooks_enabled = experiment_build.included and !host_target.is_wasm;
 
 var test_after_existing_lookup: if (builtin.is_test) ?*const fn (*Runtime, []const u8) void else void = if (builtin.is_test) null else {};
 var test_after_steer: if (builtin.is_test) ?*const fn (*Runtime, []const u8) void else void = if (builtin.is_test) null else {};
@@ -501,6 +506,7 @@ pub const Runtime = struct {
     child_runner: ChildRunner,
     /// Where this host's children report, set by its runtime.
     report_sink: ?ReportSink = null,
+    hooks_runtime: if (hooks_enabled) ?*runtime_lifecycle.UserHooksRuntime else void = if (hooks_enabled) null else {},
     approvals: approval_registry.Registry,
     authority_resolver: authority.Resolver,
     /// The profile each child started in, for its authority and prompt.
@@ -4450,8 +4456,14 @@ pub const Runtime = struct {
             if (item.work.settings) |value| _ = try value.apply(self.managed.alloc, &final_prefs, choices);
         }
         var planned = child_state.ChildSettings{};
-        if (override.model != null and !choices.model_by_person) planned.model = try alloc.dupe(u8, resolved_model orelse override.model.?);
-        if (override.effort != null and !choices.effort_by_person) planned.effort = override.effort;
+        const hook_model = if (comptime hooks_enabled) blk: {
+            const target_model = resolved_model orelse override.model orelse final_prefs.model;
+            const changed = override.model != null and !choices.model_by_person and !std.mem.eql(u8, final_prefs.model, target_model);
+            break :blk changed and runtime_user_hooks.wouldRunFor(self.hooks_runtime, .pre_model_switch, null);
+        } else false;
+        const hook_effort = if (comptime hooks_enabled) override.effort != null and !choices.effort_by_person and !override.effort.?.eql(final_prefs.effort) and runtime_user_hooks.wouldRunFor(self.hooks_runtime, .config_change, settings_catalog.effort_change_source) else false;
+        if (override.model != null and !choices.model_by_person and !hook_model) planned.model = try alloc.dupe(u8, resolved_model orelse override.model.?);
+        if (override.effort != null and !choices.effort_by_person and !hook_effort) planned.effort = override.effort;
         if (!planned.isEmpty()) _ = try planned.apply(self.managed.alloc, &final_prefs, choices);
         return .{
             .work = if (planned.isEmpty()) null else planned,
@@ -4460,6 +4472,8 @@ pub const Runtime = struct {
                 .effort = clampMessageEffort(alloc, options, same_catalog, final_prefs.model, final_prefs.effort),
                 .kept_model = override.model != null and choices.model_by_person,
                 .kept_effort = override.effort != null and choices.effort_by_person,
+                .hooks_model = if (hooks_enabled) hook_model else {},
+                .hooks_effort = if (hooks_enabled) hook_effort else {},
             },
         };
     }
@@ -13478,6 +13492,8 @@ const SettingsReply = struct {
     effort: types.ReasoningEffort,
     kept_model: bool = false,
     kept_effort: bool = false,
+    hooks_model: if (hooks_enabled) bool else void = if (hooks_enabled) false else {},
+    hooks_effort: if (hooks_enabled) bool else void = if (hooks_enabled) false else {},
 };
 const SettingsPlan = struct {
     work: ?child_state.ChildSettings = null,
@@ -13500,6 +13516,10 @@ noinline fn replyWithSettings(alloc: Allocator, base: []const u8, reply: ?Settin
         out.writer.writeAll(" The person chose the model, so it stays.") catch return error.OutOfMemory;
     } else if (settings.kept_effort) {
         out.writer.writeAll(" The person chose the effort, so it stays.") catch return error.OutOfMemory;
+    }
+    if (comptime hooks_enabled) {
+        if (settings.hooks_model) out.writer.writeAll(" A hook checks model changes, and a message cannot ask it, so the model stays.") catch return error.OutOfMemory;
+        if (settings.hooks_effort) out.writer.writeAll(" A hook checks effort changes, and a message cannot ask it, so the effort stays.") catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
 }

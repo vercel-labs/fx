@@ -8990,6 +8990,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "postSubagentReport")) {
                 const host = agent.session_persistence.subagent_host.?;
                 host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting };
+                if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                    host.hooks_runtime = if (app.user_hooks) |*rt| rt else null;
+                }
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;

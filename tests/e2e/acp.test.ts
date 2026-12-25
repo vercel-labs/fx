@@ -11974,6 +11974,70 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "[dev-experiment:hooks] a PreModelSwitch hook keeps a subagent message's model over ACP",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-model-hook-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const marker = join(root.workspace, "acp-subagent-model-hook-ran");
+      writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+        hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "acp-model-guard", command: `touch '${marker}'; exit 2` }] }] },
+      }));
+      await trustProjectHooks(root);
+      const MODEL_A = "anthropic/claude-opus-4.6";
+      const MODEL_B = "google/gemini-4-neon";
+      const model = (id: string) => ({ id, type: "language", owned_by: id.split("/")[0], tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] });
+      let m1Sent = false;
+      let m2Sent = false;
+      let reply = "";
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          return finalText(body.includes("ACP_TASK_TWO") ? "ACP_CHILD_TWO" : "ACP_CHILD_ONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_REPORT_DONE");
+        if (!m1Sent) {
+          m1Sent = true;
+          return fakeGatewayToolCall("acp_hook_m1", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "ACP_TASK_ONE", model: MODEL_A, effort: "low" },
+          });
+        }
+        if (!m2Sent) {
+          m2Sent = true;
+          return fakeGatewayToolCall("acp_hook_m2", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "ACP_TASK_TWO", model: MODEL_B },
+          });
+        }
+        if (reply.length === 0) {
+          const text = acpToolResultText(body, "acp_hook_m2");
+          if (text.length > 0) {
+            reply = text;
+            return finalText("ACP_HOOK_DONE");
+          }
+        }
+        return finalText("ACP_HOOK_DONE");
+      }, { models: [model(FAKE_GATEWAY_MODEL), model(MODEL_A), model(MODEL_B)] });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" }, args: ["acp"] });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Send ACP subagent settings.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(reply).toContain("A hook checks model changes, and a message cannot ask it, so the model stays.");
+        expect(reply).toContain(MODEL_A);
+        const childRequests = gateway.requests.filter((request) => !request.body.includes('"name":"subagent"'));
+        expect(childRequests.length).toBeGreaterThan(0);
+        for (const request of childRequests) expect(request.headers.get("ai-language-model-id")).toBe(MODEL_A);
+        expect(existsSync(marker)).toBe(false);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "[dev-experiment:hooks] a cancel stops a running PreToolUse hook over ACP",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-cancel-");
