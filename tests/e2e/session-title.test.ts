@@ -383,11 +383,19 @@ test("fx ask keeps the derived title when the title model output is unusable", a
 function watchTraceFor(tracePath: string, needle: string): { ready: Promise<void>; close: () => void } {
   writeFileSync(tracePath, "");
   let watcher: ReturnType<typeof watch> | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
   let settled = false;
   let finish!: () => void;
-  const close = () => {
+  const stopTimers = () => {
     watcher?.close();
     watcher = undefined;
+    if (poll !== undefined) {
+      clearInterval(poll);
+      poll = undefined;
+    }
+  };
+  const close = () => {
+    stopTimers();
     if (!settled) {
       settled = true;
       finish();
@@ -400,8 +408,7 @@ function watchTraceFor(tracePath: string, needle: string): { ready: Promise<void
       try {
         if (traceHas(tracePath, needle)) close();
       } catch (error) {
-        watcher?.close();
-        watcher = undefined;
+        stopTimers();
         settled = true;
         reject(error);
       }
@@ -409,11 +416,14 @@ function watchTraceFor(tracePath: string, needle: string): { ready: Promise<void
     watcher = watch(tracePath, check);
     watcher.on("error", (error) => {
       if (settled) return;
-      watcher?.close();
-      watcher = undefined;
+      stopTimers();
       settled = true;
       reject(error);
     });
+    // Bun's fs.watch on Linux/macOS can coalesce or miss a fast append;
+    // backstop the watcher with a short poll so traceWatch.ready never hangs.
+    poll = setInterval(check, 25);
+    poll.unref?.();
     check();
   });
   return { ready, close };
