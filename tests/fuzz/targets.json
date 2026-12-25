@@ -121,6 +121,12 @@
       "iterations": 100000
     },
     {
+      "name": "acp_destroy_session_forgets_remote_marks",
+      "module": "fx",
+      "test": "destroyActiveSession forgets fuzzed active session remote marks while keeping survivors",
+      "iterations": 100000
+    },
+    {
       "name": "oauth_reply_secrets",
       "module": "fx",
       "test": "an OAuth reply gives back no block that still holds its secrets on fuzzed replies",
