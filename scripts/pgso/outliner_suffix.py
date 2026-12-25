@@ -1,9 +1,15 @@
-"""AArch64 outliner suffix sharing on PGSO assembly before `llvm-mc`.
+"""AArch64 assembly-level size passes on PGSO assembly before `llvm-mc`.
 
-MachineOutliner leaves small `OUTLINED_FUNCTION_*` helpers whose entire body
-equals the tail of a longer helper. Redirecting direct `b`/`bl` sites from the
-small helper to `<big>+<offset>` lets the linker dead-strip the small helper
-with zero extra runtime instructions.
+Runs three behavior-preserving AArch64 rewrites (no-op on non-AArch64):
+1. Outliner suffix sharing: redirect direct `b`/`bl` sites from small
+   `OUTLINED_FUNCTION_*` helpers whose entire body equals the tail of a longer
+   helper to `<big>+<offset>` so the linker dead-strips the small helper.
+2. Cold 3-instruction jump-table dispatch outlining: replace repeated cold
+   `ldrb/ldrh ; add ..., lsl #2 ; br` sequences (count >= 2) with `b <helper>`.
+3. Cold homogeneous prologue frame fusion: replace repeated cold entry
+   `bl OUTLINED_FUNCTION_PROLOG_* ; sub sp, sp, #imm` pairs (count >= 5) with
+   `bl <trampoline>` saving the return address in `x16` (IP0) when `x30` is
+   unused after the entry sequence and no CFI directives are present.
 """
 from __future__ import annotations
 
@@ -27,6 +33,11 @@ N_COLD_FUNC = 0x0400
 MAX_MACHO_BRANCH_ADDEND = 0x7FFFFF
 MAX_HELPER_INSNS = 256
 AARCH64_INSN_BYTES = 4
+MIN_JT_COUNT = 2
+PROLOG_TRAMPOLINE_INSNS = 4
+MIN_PROLOG_FUSE_COUNT = PROLOG_TRAMPOLINE_INSNS + 1
+_AARCH64_TRIPLE_PREFIXES = ("aarch64", "arm64")
+_TERMINATOR_OPS = ("ret", "b", "br")
 
 # 64-bit Mach-O object layout, from <mach-o/loader.h> and <mach-o/nlist.h>.
 MH_MAGIC_64 = 0xFEEDFACF
@@ -48,7 +59,7 @@ _PURE_ALU_OPS = frozenset(
     "msub mul mvn neg orn orr rev rev16 rev32 ror sbc sbcs sbfiz sbfx sdiv "
     "smaddl smsubl smulh smull sub subs sxtb sxth sxtw tst ubfiz ubfx udiv "
     "umaddl umsubl umulh umull add.2d add.4s addp addp.2s addv addv.8b and.8b "
-    "and.16b bic.2s bic.4h bif.16b bsl.8b bsl.16b cmeq.8b cmeq.16b cmhi "
+    "and.16b bic.2s bic.4h bif.16b bsl.8b bsl.16b cmeq.8b cmeq.16b cmhi cmhi.2d "
     "cmhi.2s cmlt cmlt.2d cmlt.8b cnt cnt.8b cnt.16b dup dup.2d dup.2s eor.8b "
     "eor.16b eor3.16b ext ext.16b fadd fcmp fcsel fdiv fmov fmul frinta fsub "
     "mov.16b mov.8b mov.b mov.d mov.h mov.s movi movi.16b movi.2d movi.2s "
@@ -86,6 +97,78 @@ _IR_ATTR_GROUP_RE = re.compile(r"^attributes #(\d+) = \{([^}]*)\}", re.MULTILINE
 _IR_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[^\s"]+')
 _ASM_ESCAPE_RE = re.compile(r"\\(.)")
 _WS_RUN_RE = re.compile(r"\s+")
+# Valid AArch64 branch-register target (excludes sp and w-registers).
+_GPR64_RE = re.compile(r"^(?:x(?:[0-9]|[12][0-9]|30)|xzr)$")
+# Single branch-target symbol: quoted symbol or unquoted non-dot, non-digit name.
+_ASM_SYM_TOKEN_RE = re.compile(r'^(?:"(?:[^"\\]|\\.)+"|[A-Za-z_$][A-Za-z0-9_.$]*)$')
+# Maximum estimated executable `.text` size for x16/x17-sensitive outlining
+# (jump-table and prolog-fusion helpers). Kept at half of AArch64's +/-128 MiB
+# direct-branch range so linkers never insert range-extension veneers that
+# clobber x16/x17 before a helper reads its live registers.
+MAX_X16_OUTLINING_TEXT_BYTES = 64 * 1024 * 1024
+
+_X16_RE = re.compile(r"\b[xw]16\b", re.IGNORECASE)
+_X30_RE = re.compile(r"\b(?:[xw]30|lr)\b", re.IGNORECASE)
+_BARE_RET_RE = re.compile(r"^ret$", re.IGNORECASE)
+_PAC_RE = re.compile(
+    r"\b(?:autia\w*|autib\w*|autda\w*|autdb\w*|pacia\w*|pacib\w*|pacga|"
+    r"retaa|retab|braa\w*|brab\w*|blraa\w*|blrab\w*|xpaci|xpacd|xpaclri|"
+    r"hint\s+#(?:7|2[4-9]|3[01])|hint\s+#0x(?:7|1[89a-f]))\b",
+    re.IGNORECASE,
+)
+_BRANCH_OR_CALL_OP_RE = re.compile(
+    r"^(?:b(?:\.[a-z]{2})?|bl|blr|br|braa\w*|brab\w*|blraa\w*|blrab\w*|"
+    r"cbz|cbnz|tbz|tbnz|ret\w*|eret\w*)\b",
+    re.IGNORECASE,
+)
+# Instructions whose sole destination (first operand) is unconditionally
+# overwritten without reading its prior value. (Writing w16 zero-extends into x16.)
+_PURE_SINGLE_DEST_OPS = frozenset(
+    "adc adcs add adds adr adrp and ands asr bic bics cinc cinv cls clz cneg "
+    "csel csinc csinv csneg cset csetm eon eor extr fmov ldar ldarb ldarh "
+    "ldapr ldaprb ldaprh ldaxr ldaxrb ldaxrh ldr ldrb ldrh ldrsb ldrsh ldrsw "
+    "ldur ldurb ldurh ldursb ldursh ldursw ldxr ldxrb ldxrh lsl lsr madd mov "
+    "movn movz mrs msub mul mvn neg negs orn orr rbit rev rev16 rev32 ror sbc "
+    "sbcs sbfiz sbfx sdiv smaddl smsubl smulh smull sub subs sxtb sxth sxtw "
+    "ubfiz ubfx udiv umaddl umsubl umulh umull uxtb uxth".split()
+)
+_PURE_PAIR_DEST_OPS = frozenset(("ldp", "ldnp", "ldpsw", "ldaxp", "ldxp"))
+_DATA_DIRECTIVE_SIZES: dict[str, int] = {
+    ".byte": 1,
+    ".2byte": 2,
+    ".short": 2,
+    ".hword": 2,
+    ".4byte": 4,
+    ".int": 4,
+    ".long": 4,
+    ".word": 4,
+    ".8byte": 8,
+    ".quad": 8,
+    ".xword": 8,
+    ".octa": 16,
+}
+_REG_NUM = r"([0-9]|[12][0-9]|30)"
+_JT_LDRB_RE = re.compile(rf"^ldrb\s+w{_REG_NUM}\s*,\s*\[\s*x{_REG_NUM}\s*,\s*x{_REG_NUM}\s*\]$")
+_JT_LDRH_RE = re.compile(
+    rf"^ldrh\s+w{_REG_NUM}\s*,\s*\[\s*x{_REG_NUM}\s*,\s*x{_REG_NUM}\s*,\s*lsl\s+#(?:1|0[xX]1)\s*\]$"
+)
+_JT_ADD_RE = re.compile(
+    rf"^add\s+x{_REG_NUM}\s*,\s*x{_REG_NUM}\s*,\s*x{_REG_NUM}\s*,\s*lsl\s+#(?:2|0[xX]2)$"
+)
+_JT_BR_RE = re.compile(rf"^br\s+x{_REG_NUM}$")
+_PROLOG_STP_RE = re.compile(r"^stp\s+x29\s*,\s*x30\s*,\s*\[\s*sp\s*,\s*#-(0[xX][0-9a-fA-F]+|[0-9]+)\s*\]!$")
+_SUB_SP_IMM_RE = re.compile(
+    r"^sub\s+sp\s*,\s*sp\s*,\s*#(0[xX][0-9a-fA-F]+|[0-9]+)(?:\s*,\s*lsl\s+#(?:12|0[xX][cC]))?$"
+)
+_OSFX_SYM_TOKEN_RE = re.compile(r"\b_?pgso_osfx_(?:jt|prolog)_[0-9]+\b")
+_SHORTHAND_SECTIONS = frozenset(
+    ".text .data .rodata .bss .const .const_data .cstring .literal4 .literal8 .literal16 .tdata .tbss".split()
+)
+_NON_AARCH64_DIRECTIVES = (".intel_syntax", ".code64", ".code32", ".code16")
+_X86_MNEMONIC_RE = re.compile(
+    r"^(?:pushq|popq|movq|movl|addq|subq|retq|callq|jmpq|leaq|endbr64|endbr32)\b"
+)
+_GUARDED_IR_ATTRS = frozenset(("hot", "naked", "nooutline", '"nooutline"', '"nooutline"=""'))
 
 
 class OutlinerSuffixError(PgsoError):
@@ -168,12 +251,30 @@ def _parse_ir_define(line: str) -> tuple[list[str], str, list[str]]:
     return _IR_TOKEN_RE.findall(line[:at_index]), name, _IR_TOKEN_RE.findall(line[params_end + 1:])
 
 
-def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
-    """Return exact Mach-O assembly symbol names for every `cold` defined IR function."""
+def _parse_ir_functions(
+    ir_path: pathlib.Path, *, is_macos: bool, stop_if_non_aarch64: bool = False,
+) -> tuple[str | None, set[str], set[str]]:
+    """Return `(triple, cold_symbols, guarded_symbols)` from textual LLVM IR.
+
+    `cold_symbols` contains exact `cold` defined functions. `guarded_symbols`
+    contains defined functions marked `hot`, `naked`, or `nooutline`.
+    """
     raw = _read_raw_bytes(ir_path, "profile-use IR")
     text = raw.decode("latin-1")
-    cold_groups = {m.group(1) for m in _IR_ATTR_GROUP_RE.finditer(text) if "cold" in m.group(2).split()}
+    triple_match = _IR_TRIPLE_RE.search(text[:8192])
+    triple = triple_match.group(1) if triple_match is not None else None
+    if stop_if_non_aarch64 and triple is not None and not triple.startswith(_AARCH64_TRIPLE_PREFIXES):
+        return triple, set(), set()
+    cold_groups: set[str] = set()
+    guarded_groups: set[str] = set()
+    for match in _IR_ATTR_GROUP_RE.finditer(text):
+        tokens = set(match.group(2).split())
+        if "cold" in tokens:
+            cold_groups.add(match.group(1))
+        if tokens & _GUARDED_IR_ATTRS:
+            guarded_groups.add(match.group(1))
     cold_symbols: set[str] = set()
+    guarded_symbols: set[str] = set()
     for line_number, raw_line in enumerate(raw.splitlines(), start=1):
         if not raw_line.startswith(b"define "):
             continue
@@ -181,11 +282,19 @@ def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
             linkage, name, attributes = _parse_ir_define(raw_line.decode("latin-1"))
         except PgsoError as error:
             raise OutlinerSuffixError(f"unparseable IR definition on line {line_number}: {error}") from error
-        is_cold = "cold" in attributes or any(t.startswith("#") and t[1:] in cold_groups for t in attributes)
-        if not is_cold or "available_externally" in linkage:
+        if "available_externally" in linkage:
             continue
-        cold_symbols.add(("l_" if "private" in linkage else "_") + name)
-    return cold_symbols
+        sym = (("l_" if "private" in linkage else "_") + name) if is_macos else name
+        if "cold" in attributes or any(t.startswith("#") and t[1:] in cold_groups for t in attributes):
+            cold_symbols.add(sym)
+        if any(t in _GUARDED_IR_ATTRS or (t.startswith("#") and t[1:] in guarded_groups) for t in attributes):
+            guarded_symbols.add(sym)
+    return triple, cold_symbols, guarded_symbols
+
+
+def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
+    """Return exact Mach-O assembly symbol names for every `cold` defined IR function."""
+    return _parse_ir_functions(ir_path, is_macos=True)[1]
 
 
 def _macho_symbol_table(raw: bytes) -> tuple[int, int, int, int]:
@@ -348,6 +457,22 @@ def _normalize_ws_outside_quotes(text: str) -> str:
     return "".join(out)
 
 
+def _is_valid_branch_symbol(rest: str, *, is_macos: bool) -> bool:
+    if not rest or _ASM_SYM_TOKEN_RE.fullmatch(rest) is None:
+        return False
+    return not _is_assembler_local(_unescape_asm_symbol(rest), is_macos=is_macos)
+
+
+def _has_unsafe_asm_syntax(code: str, *, is_macos: bool, has_quote: bool) -> bool:
+    if has_quote:
+        return (
+            (not is_macos and _contains_outside_quotes(code, ";"))
+            or _contains_outside_quotes(code, "/*")
+            or _contains_outside_quotes(code, "*/")
+        )
+    return (not is_macos and ";" in code) or "/*" in code or "*/" in code
+
+
 def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: bool) -> tuple[tuple[str, ...], set[str]]:
     seq: list[str] = []
     inner_labels: set[str] = set()
@@ -360,15 +485,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
         if not code:
             continue
         has_quote = '"' in code
-        if has_quote:
-            if (
-                (not is_macos and _contains_outside_quotes(code, ";"))
-                or _contains_outside_quotes(code, "/*")
-                or _contains_outside_quotes(code, "*/")
-            ):
-                eligible = False
-                continue
-        elif (not is_macos and ";" in code) or "/*" in code or "*/" in code:
+        if _has_unsafe_asm_syntax(code, is_macos=is_macos, has_quote=has_quote):
             eligible = False
             continue
         if code.endswith(":"):
@@ -380,7 +497,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             if code.split()[0] not in _SAFE_BODY_DIRECTIVES:
                 eligible = False
             continue
-        if not eligible or len(seq) >= MAX_HELPER_INSNS or (seq and seq[-1].split()[0] in ("ret", "b")):
+        if not eligible or len(seq) >= MAX_HELPER_INSNS or (seq and seq[-1].split()[0] in _TERMINATOR_OPS):
             eligible = False
             continue
         parts = code.split(None, 1)
@@ -389,12 +506,19 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             rest = _normalize_ws_outside_quotes(parts[1]) if has_quote else " ".join(parts[1].split())
         else:
             op, rest = parts[0], ""
-        if _LOCAL_LABEL_RE.search(rest) or "@GOT" in rest or ":got:" in rest or "GOTPAGE" in rest:
+        if (
+            _LOCAL_LABEL_RE.search(rest)
+            or "@GOT" in rest
+            or ":got:" in rest
+            or "GOTPAGE" in rest
+            or ("%" in rest and (not has_quote or _contains_outside_quotes(rest, "%")))
+        ):
             eligible = False
             continue
         if (
             (op == "ret" and not rest)
-            or (op == "b" and rest and _PLAIN_ASM_SYM_RE.fullmatch(rest))
+            or (op == "b" and _is_valid_branch_symbol(rest, is_macos=is_macos))
+            or (op == "br" and bool(_GPR64_RE.fullmatch(rest)))
             or (op == "adrp" and rest)
             or (op in _MEM_OPS and (_contains_outside_quotes(rest, "[") if has_quote else "[" in rest))
             or op in _PURE_ALU_OPS
@@ -402,7 +526,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             seq.append(f"{op} {rest}" if rest else op)
         else:
             eligible = False
-    if not eligible or len(seq) < 2 or seq[-1].split()[0] not in ("ret", "b"):
+    if not eligible or len(seq) < 2 or seq[-1].split()[0] not in _TERMINATOR_OPS:
         return (), inner_labels
     return tuple(seq), inner_labels
 
@@ -410,12 +534,13 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
 @dataclasses.dataclass
 class _Definitions:
     """What the assembly defines: each symbol's definition count, each
-    `.set` or `=` alias as `(alias, target)`, and each outlined helper's
-    `[start, end)` line range."""
+    `.set` or `=` alias as `(alias, target)`, each outlined helper's
+    `[start, end)` line range, and each homogeneous prologue helper's range."""
 
     counts: collections.Counter[str] = dataclasses.field(default_factory=collections.Counter)
     aliases: list[tuple[str, str]] = dataclasses.field(default_factory=list)
     helper_ranges: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    prolog_ranges: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
 
 
 def _split_outside_quotes(text: str, separator: str) -> tuple[str, str] | None:
@@ -471,38 +596,55 @@ def _symbol_definition(line: str, *, is_macos: bool) -> str | None:
     return None if _is_assembler_local(name, is_macos=is_macos) else name
 
 
-def _index_definitions(lines: list[str], *, is_macos: bool, helper_pattern: re.Pattern[str]) -> _Definitions:
+def _is_end_function_comment(line: str, *, is_macos: bool) -> bool:
+    return "-- End function" in line and "-- End function" in _split_comment(line, is_macos=is_macos)[1]
+
+
+def _index_definitions(
+    lines: list[str],
+    *,
+    is_macos: bool,
+    helper_pattern: re.Pattern[str],
+    prolog_pattern: re.Pattern[str] | None = None,
+) -> _Definitions:
     found = _Definitions()
     current: str | None = None
+    current_is_prolog = False
     current_start = 0
+
+    def close_current(end_index: int) -> None:
+        nonlocal current
+        if current is None:
+            return
+        if current_is_prolog:
+            found.prolog_ranges[current] = (current_start, end_index)
+        else:
+            found.helper_ranges[current] = (current_start, end_index)
+        current = None
+
     for index, line in enumerate(lines):
         symbol = _symbol_definition(line, is_macos=is_macos)
         if symbol is not None:
             found.counts[symbol] += 1
-            if current is not None:
-                found.helper_ranges[current] = (current_start, index)
-                current = None
+            close_current(index)
             if helper_pattern.fullmatch(symbol):
-                current, current_start = symbol, index
+                current, current_is_prolog, current_start = symbol, False, index
+            elif prolog_pattern is not None and prolog_pattern.fullmatch(symbol):
+                current, current_is_prolog, current_start = symbol, True, index
             continue
         if is_macos and (alias := _parse_alias(line)) is not None:
             found.aliases.append(alias)
         if current is not None:
             stripped = line.lstrip()
-            if stripped.startswith((".size", ".cfi_endproc")) or (
-                "-- End function" in line and "-- End function" in _split_comment(line, is_macos=is_macos)[1]
-            ):
-                found.helper_ranges[current] = (current_start, index + 1)
-                current = None
-    if current is not None:
-        found.helper_ranges[current] = (current_start, len(lines))
+            if stripped.startswith((".size", ".cfi_endproc")) or _is_end_function_comment(line, is_macos=is_macos):
+                close_current(index + 1)
+    close_current(len(lines))
     return found
 
 
-def _cold_symbols(ir_path: pathlib.Path, found: _Definitions) -> tuple[set[str], set[str]]:
-    """Return the cold IR functions, which get a `.desc`, and every symbol
-    the object must mark cold: those functions and their aliases."""
-    cold_symbols = parse_ir_cold_symbols(ir_path)
+def _validate_cold_symbols(cold_symbols: set[str], found: _Definitions) -> set[str]:
+    """Validate `cold_symbols` against `found` and return the symbol set
+    (including aliases) that the Mach-O object must mark cold."""
     missing = sorted(sym for sym in cold_symbols if found.counts.get(sym, 0) == 0)
     ambiguous = sorted(sym for sym in cold_symbols if found.counts.get(sym, 0) > 1)
     if missing:
@@ -517,7 +659,14 @@ def _cold_symbols(ir_path: pathlib.Path, found: _Definitions) -> tuple[set[str],
             if target in expected and alias not in expected:
                 expected.add(alias)
                 changed = True
-    return cold_symbols, expected
+    return expected
+
+
+def _cold_symbols(ir_path: pathlib.Path, found: _Definitions) -> tuple[set[str], set[str]]:
+    """Return the cold IR functions, which get a `.desc`, and every symbol
+    the object must mark cold: those functions and their aliases."""
+    cold_symbols = parse_ir_cold_symbols(ir_path)
+    return cold_symbols, _validate_cold_symbols(cold_symbols, found)
 
 
 @dataclasses.dataclass
@@ -610,6 +759,608 @@ def _plan_rewrites(clean: dict[str, tuple[str, ...]], references: _References) -
     return mapping
 
 
+def _is_safe_prolog_helper(lines: list[str], start: int, end: int, *, is_macos: bool) -> bool:
+    """Return True if a homogeneous prologue helper only saves registers and returns
+    without touching `x16`/`w16`, labels, branches, or unsafe directives."""
+    saw_ret = False
+    insn_count = 0
+    for idx in range(start + 1, end):
+        code, unclosed = _strip_comment_checked(lines[idx], is_macos=is_macos)
+        if unclosed:
+            return False
+        if not code:
+            continue
+        has_quote = '"' in code
+        if _has_unsafe_asm_syntax(code, is_macos=is_macos, has_quote=has_quote):
+            return False
+        if code.endswith(":"):
+            if not code.startswith((".Lfunc_end", "Lfunc_end")):
+                return False
+            continue
+        if code.startswith("."):
+            directive = code.split()[0]
+            if directive in _SAFE_BODY_DIRECTIVES:
+                continue
+            if saw_ret and (
+                directive in (".section", ".pushsection", ".popsection", ".previous", ".addrsig", ".addrsig_sym", ".subsections_via_symbols")
+                or directive in _SHORTHAND_SECTIONS
+            ):
+                break
+            return False
+        if saw_ret or insn_count >= MAX_HELPER_INSNS:
+            return False
+        if _X16_RE.search(code) or _X30_RE.search(code) or _PAC_RE.search(code):
+            return False
+        parts = code.split(None, 1)
+        op = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if op == "ret" and not rest:
+            saw_ret = True
+            insn_count += 1
+        elif op in ("stp", "str") and (_contains_outside_quotes(rest, "[") if has_quote else "[" in rest):
+            if _LOCAL_LABEL_RE.search(rest):
+                return False
+            insn_count += 1
+        else:
+            return False
+    return saw_ret and insn_count >= 1
+
+
+def _classify_section_args(args: str, *, is_macos: bool) -> tuple[bool, bool]:
+    """Classify `.section`/`.pushsection` operands as `(is_text, is_cold_text)`."""
+    first_split = _split_outside_quotes(args, ",")
+    if is_macos:
+        if first_split is None:
+            return False, False
+        seg = _unescape_asm_symbol(first_split[0])
+        second_split = _split_outside_quotes(first_split[1], ",")
+        sec = _unescape_asm_symbol(second_split[0] if second_split is not None else first_split[1])
+        return (seg == "__TEXT" and sec == "__text"), False
+    if first_split is None:
+        sec_name = _unescape_asm_symbol(args.strip())
+        is_exec = sec_name == ".text" or sec_name.startswith(".text.")
+    else:
+        sec_name = _unescape_asm_symbol(first_split[0])
+        second_split = _split_outside_quotes(first_split[1], ",")
+        flags = _unescape_asm_symbol(second_split[0] if second_split is not None else first_split[1])
+        is_exec = "a" in flags and "x" in flags and "G" not in flags
+    if not is_exec:
+        return False, False
+    is_cold = sec_name == ".text.unlikely" or sec_name.startswith(".text.unlikely.")
+    return True, is_cold
+
+
+def _is_non_aarch64_insn(code: str, *, has_quote: bool) -> bool:
+    if _X86_MNEMONIC_RE.match(code) is not None:
+        return True
+    if "%" in code and (not has_quote or _contains_outside_quotes(code, "%")):
+        return True
+    return False
+
+
+def _is_pure_x16_def(code: str) -> bool:
+    """Return True if `code` unconditionally overwrites x16/w16 without reading
+    its previous value (in AArch64, writing w16 zero-extends into all 64 bits)."""
+    parts = code.split(None, 1)
+    if len(parts) != 2:
+        return False
+    op = parts[0].lower()
+    rest = parts[1]
+    if op in _PURE_SINGLE_DEST_OPS:
+        comma = rest.find(",")
+        if comma < 0:
+            return False
+        dest = rest[:comma].strip()
+        rhs = rest[comma + 1 :]
+        return _X16_RE.fullmatch(dest) is not None and _X16_RE.search(rhs) is None
+    if op in _PURE_PAIR_DEST_OPS:
+        first = rest.find(",")
+        if first < 0:
+            return False
+        second = rest.find(",", first + 1)
+        if second < 0:
+            return False
+        d0 = rest[:first].strip()
+        d1 = rest[first + 1 : second].strip()
+        rhs = rest[second + 1 :]
+        return (
+            (_X16_RE.fullmatch(d0) is not None or _X16_RE.fullmatch(d1) is not None)
+            and _X16_RE.search(rhs) is None
+        )
+    return False
+
+
+def _estimate_directive_bytes(directive: str, rest: str) -> int:
+    """Conservative upper bound on bytes emitted by an assembler directive inside
+    an executable section. Non-constant or unbounded directives fail closed above
+    `MAX_X16_OUTLINING_TEXT_BYTES`."""
+    over = MAX_X16_OUTLINING_TEXT_BYTES + 1
+    directive = directive.lower()
+    elem_size = _DATA_DIRECTIVE_SIZES.get(directive)
+    if elem_size is not None:
+        return elem_size * (rest.count(",") + 1) if rest else 0
+    if directive in (".space", ".skip", ".zero"):
+        if not rest:
+            return over
+        try:
+            count = int(rest.split(",", 1)[0].strip(), 0)
+        except ValueError:
+            return over
+        return count if count >= 0 else over
+    if directive == ".fill":
+        if not rest:
+            return over
+        args = [part.strip() for part in rest.split(",")]
+        try:
+            repeat = int(args[0], 0)
+            size = int(args[1], 0) if len(args) > 1 and args[1] else 1
+        except ValueError:
+            return over
+        if repeat < 0 or size < 0:
+            return over
+        return repeat * min(size, 8)
+    if directive in (".p2align", ".p2alignw", ".p2alignl", ".align"):
+        if not rest:
+            return 0
+        args = [part.strip() for part in rest.split(",")]
+        try:
+            power = int(args[0], 0)
+        except ValueError:
+            return over
+        if power < 0 or power > 26:
+            return over
+        pad = 1 << power
+        if len(args) >= 3 and args[2]:
+            try:
+                max_pad = int(args[2], 0)
+            except ValueError:
+                return over
+            if max_pad < 0:
+                return over
+            return min(pad, max_pad)
+        return pad
+    if directive in (".balign", ".balignw", ".balignl"):
+        if not rest:
+            return 0
+        args = [part.strip() for part in rest.split(",")]
+        try:
+            align = int(args[0], 0)
+        except ValueError:
+            return over
+        if align < 0:
+            return over
+        if len(args) >= 3 and args[2]:
+            try:
+                max_pad = int(args[2], 0)
+            except ValueError:
+                return over
+            if max_pad < 0:
+                return over
+            return min(align, max_pad)
+        return align
+    if directive in (".ascii", ".asciz", ".string"):
+        return len(rest) + 1
+    if directive in (".org", ".incbin", ".rept", ".irp", ".irpc", ".macro"):
+        return over
+    return 0
+
+
+_JtKey = tuple[str, str, str, str, str]
+_PrologKey = tuple[str, int, int]
+
+
+@dataclasses.dataclass
+class _FnScanState:
+    eligible: bool
+    has_cfi: bool = False
+    has_x30_after_entry: bool = False
+    has_x16_read_before_write: bool = False
+    in_entry_block: bool = True
+    x16_clobbered_in_entry: bool = False
+    x16_defined_here: bool = False
+    has_unsafe_after_entry: bool = False
+    entry_open: bool = True
+    entry_step: int = 0
+    prolog_bl_idx: int = -1
+    prolog_sym: str = ""
+    prolog_candidate: tuple[_PrologKey, int, int] | None = None
+    jt_stage: int = 0
+    jt_s0: tuple[int, str, str, str, str] | None = None
+    jt_s1: tuple[int, str] | None = None
+    jt_candidates: list[tuple[_JtKey, int, int, int]] = dataclasses.field(default_factory=list)
+    prev_was_loh_label: bool = False
+    saw_insn: bool = False
+
+
+def _scan_cold_patterns(
+    lines: list[str],
+    found: _Definitions,
+    *,
+    is_macos: bool,
+    cold_symbols: set[str],
+    guarded_symbols: set[str],
+    order_symbols: set[str],
+    safe_prologs: set[str],
+    loh_labels: set[str],
+    collect_patterns: bool,
+) -> tuple[
+    dict[_JtKey, list[tuple[int, int, int]]],
+    dict[_PrologKey, list[tuple[int, int]]],
+    set[str],
+    bool,
+]:
+    """Scan cold functions in a single pass for jump-table dispatch and entry
+    prologue+`sub sp` fusion sites, while detecting non-AArch64 assembly."""
+    jt_sites: dict[_JtKey, list[tuple[int, int, int]]] = collections.defaultdict(list)
+    prolog_sites: dict[_PrologKey, list[tuple[int, int]]] = collections.defaultdict(list)
+    existing_osfx: set[str] = set()
+
+    cur_sec: tuple[bool, bool] = (False, False)
+    prev_sec: tuple[bool, bool] = (False, False)
+    sec_stack: list[tuple[tuple[bool, bool], tuple[bool, bool]]] = []
+    seen_section = False
+    est_text_bytes = 0
+    cur_fn: _FnScanState | None = None
+    pending_noncold_label = False
+
+    def flush_fn() -> None:
+        nonlocal cur_fn
+        if cur_fn is None:
+            return
+        if cur_fn.eligible:
+            for key, i0, i1, i2 in cur_fn.jt_candidates:
+                jt_sites[key].append((i0, i1, i2))
+            if (
+                cur_fn.prolog_candidate is not None
+                and not cur_fn.has_cfi
+                and not cur_fn.has_x30_after_entry
+                and not cur_fn.has_x16_read_before_write
+                and not cur_fn.has_unsafe_after_entry
+            ):
+                pkey, bl_idx, sub_idx = cur_fn.prolog_candidate
+                prolog_sites[pkey].append((bl_idx, sub_idx))
+        cur_fn = None
+
+    for index, line in enumerate(lines):
+        if "pgso_osfx_" in line:
+            existing_osfx.update(_OSFX_SYM_TOKEN_RE.findall(line))
+
+        symbol = _symbol_definition(line, is_macos=is_macos)
+        if symbol is not None:
+            prev_had_no_insn = cur_fn is not None and not cur_fn.saw_insn
+            if not prev_had_no_insn:
+                pending_noncold_label = False
+            flush_fn()
+            if cur_sec[0]:
+                is_cold = (
+                    (symbol in cold_symbols and symbol not in guarded_symbols)
+                    if is_macos
+                    else (cur_sec[1] and symbol not in guarded_symbols)
+                )
+                eligible = (
+                    collect_patterns
+                    and is_cold
+                    and not pending_noncold_label
+                    and found.counts.get(symbol, 0) == 1
+                    and not symbol.startswith(("_OUTLINED_FUNCTION_", "OUTLINED_FUNCTION_"))
+                    and symbol not in order_symbols
+                )
+                if not is_cold:
+                    pending_noncold_label = True
+                code, unclosed = _strip_comment_checked(line, is_macos=is_macos)
+                cur_fn = _FnScanState(eligible=eligible and not unclosed)
+                if unclosed or not code.endswith(":"):
+                    cur_fn.entry_open = False
+                    cur_fn.has_unsafe_after_entry = True
+            else:
+                pending_noncold_label = False
+            continue
+
+        code, unclosed = _strip_comment_checked(line, is_macos=is_macos)
+        if not code and not unclosed:
+            if cur_fn is not None and _is_end_function_comment(line, is_macos=is_macos):
+                flush_fn()
+                pending_noncold_label = False
+            continue
+        if unclosed:
+            if cur_fn is not None:
+                cur_fn.jt_stage = 0
+                cur_fn.entry_open = False
+                cur_fn.prev_was_loh_label = False
+                if cur_fn.prolog_candidate is not None:
+                    cur_fn.has_unsafe_after_entry = True
+            continue
+
+        has_quote = '"' in code
+        if code[0] == "." and _LABEL_DEF_RE.match(code) is None:
+            parts = code.split(None, 1)
+            directive = parts[0]
+            if directive in _NON_AARCH64_DIRECTIVES:
+                return {}, {}, existing_osfx, True
+            if directive in (".section", ".pushsection"):
+                flush_fn()
+                pending_noncold_label = False
+                seen_section = True
+                if directive == ".pushsection":
+                    sec_stack.append((cur_sec, prev_sec))
+                prev_sec = cur_sec
+                cur_sec = _classify_section_args(parts[1], is_macos=is_macos) if len(parts) > 1 else (False, False)
+            elif directive in _SHORTHAND_SECTIONS:
+                flush_fn()
+                pending_noncold_label = False
+                seen_section = True
+                prev_sec = cur_sec
+                cur_sec = (directive == ".text", False)
+            elif directive == ".popsection":
+                flush_fn()
+                pending_noncold_label = False
+                seen_section = True
+                if sec_stack:
+                    cur_sec, prev_sec = sec_stack.pop()
+                else:
+                    cur_sec = (False, False)
+            elif directive == ".previous":
+                flush_fn()
+                pending_noncold_label = False
+                cur_sec, prev_sec = prev_sec, cur_sec
+            else:
+                if directive.lower() == ".macro":
+                    est_text_bytes = MAX_X16_OUTLINING_TEXT_BYTES + 1
+                elif (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                    est_text_bytes += _estimate_directive_bytes(
+                        directive, parts[1].strip() if len(parts) > 1 else ""
+                    )
+                if cur_fn is not None:
+                    if directive.startswith(".cfi_"):
+                        cur_fn.has_cfi = True
+                    if directive in (".size", ".cfi_endproc"):
+                        flush_fn()
+                        pending_noncold_label = False
+                    else:
+                        cur_fn.jt_stage = 0
+                        cur_fn.prev_was_loh_label = False
+                        if directive not in (".loc", ".file"):
+                            cur_fn.entry_open = False
+            continue
+
+        if _has_unsafe_asm_syntax(code, is_macos=is_macos, has_quote=has_quote):
+            if (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                est_text_bytes += AARCH64_INSN_BYTES
+            if cur_fn is not None:
+                cur_fn.jt_stage = 0
+                cur_fn.entry_open = False
+                cur_fn.prev_was_loh_label = False
+                if cur_fn.prolog_candidate is not None:
+                    cur_fn.has_unsafe_after_entry = True
+            continue
+
+        if code.endswith(":"):
+            if cur_fn is not None:
+                cur_fn.jt_stage = 0
+                cur_fn.entry_open = False
+                cur_fn.prev_was_loh_label = code[:-1] in loh_labels
+                if cur_fn.prolog_candidate is not None:
+                    cur_fn.in_entry_block = False
+                    cur_fn.x16_defined_here = cur_fn.x16_clobbered_in_entry
+            continue
+
+        if _LABEL_DEF_RE.match(code) is not None:
+            if (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                est_text_bytes += AARCH64_INSN_BYTES
+            if cur_fn is not None:
+                cur_fn.jt_stage = 0
+                cur_fn.entry_open = False
+                cur_fn.prev_was_loh_label = False
+                cur_fn.saw_insn = True
+                pending_noncold_label = False
+                if cur_fn.prolog_candidate is not None:
+                    cur_fn.has_unsafe_after_entry = True
+            continue
+
+        if cur_sec[0] or not seen_section:
+            if est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                est_text_bytes += AARCH64_INSN_BYTES
+            if _is_non_aarch64_insn(code, has_quote=has_quote):
+                return {}, {}, existing_osfx, True
+
+        if cur_fn is None:
+            continue
+        cur_fn.saw_insn = True
+        pending_noncold_label = False
+
+        if not cur_fn.eligible:
+            if _is_end_function_comment(line, is_macos=is_macos):
+                flush_fn()
+            continue
+
+        # Entry homogeneous prologue + `sub sp` tracking.
+        if cur_fn.prolog_candidate is not None:
+            if not cur_fn.has_x30_after_entry and (
+                _X30_RE.search(code) is not None
+                or _BARE_RET_RE.match(code) is not None
+                or _PAC_RE.search(code) is not None
+            ):
+                cur_fn.has_x30_after_entry = True
+            if not cur_fn.has_x16_read_before_write and not cur_fn.x16_defined_here:
+                if _X16_RE.search(code) is not None:
+                    if _is_pure_x16_def(code):
+                        cur_fn.x16_defined_here = True
+                        if cur_fn.in_entry_block:
+                            cur_fn.x16_clobbered_in_entry = True
+                    else:
+                        cur_fn.has_x16_read_before_write = True
+            if cur_fn.in_entry_block and _BRANCH_OR_CALL_OP_RE.match(code) is not None:
+                cur_fn.in_entry_block = False
+        elif cur_fn.entry_open:
+            if cur_fn.entry_step == 0:
+                stp_m = _PROLOG_STP_RE.match(code) if code.startswith("stp") else None
+                if stp_m is not None:
+                    save_bytes = int(stp_m.group(1), 0)
+                    if 16 <= save_bytes <= 512 and save_bytes % 16 == 0:
+                        cur_fn.entry_step = 1
+                    else:
+                        cur_fn.entry_open = False
+                else:
+                    cur_fn.entry_open = False
+            elif cur_fn.entry_step == 1:
+                parts = code.split() if code.startswith("bl") else ()
+                if len(parts) == 2 and parts[0] == "bl" and parts[1] in safe_prologs:
+                    cur_fn.prolog_bl_idx = index
+                    cur_fn.prolog_sym = parts[1]
+                    cur_fn.entry_step = 2
+                else:
+                    cur_fn.entry_open = False
+            elif cur_fn.entry_step == 2:
+                sub_m = _SUB_SP_IMM_RE.match(code) if code.startswith("sub") else None
+                if sub_m is not None:
+                    imm_val = int(sub_m.group(1), 0)
+                    if 1 <= imm_val <= 0xFFF:
+                        shift = 12 if "lsl" in code else 0
+                        cur_fn.prolog_candidate = (
+                            (cur_fn.prolog_sym, imm_val, shift),
+                            cur_fn.prolog_bl_idx,
+                            index,
+                        )
+                cur_fn.entry_open = False
+
+        # 3-instruction jump-table dispatch tracking.
+        prev_loh = cur_fn.prev_was_loh_label
+        cur_fn.prev_was_loh_label = False
+        matched_jt_continuation = False
+        if cur_fn.jt_stage == 2 and cur_fn.jt_s0 is not None and cur_fn.jt_s1 is not None:
+            br_m = _JT_BR_RE.match(code) if code.startswith("br") else None
+            if br_m is not None and br_m.group(1) == cur_fn.jt_s1[1]:
+                i0, ld_op, reg_a, reg_b, reg_c = cur_fn.jt_s0
+                i1, reg_d = cur_fn.jt_s1
+                cur_fn.jt_candidates.append(((ld_op, reg_a, reg_b, reg_c, reg_d), i0, i1, index))
+                matched_jt_continuation = True
+            cur_fn.jt_stage = 0
+            cur_fn.jt_s0 = None
+            cur_fn.jt_s1 = None
+        elif cur_fn.jt_stage == 1 and cur_fn.jt_s0 is not None:
+            add_m = _JT_ADD_RE.match(code) if code.startswith("add") else None
+            if add_m is not None and add_m.group(1) == add_m.group(2) and add_m.group(3) == cur_fn.jt_s0[2]:
+                cur_fn.jt_s1 = (index, add_m.group(1))
+                cur_fn.jt_stage = 2
+                matched_jt_continuation = True
+            else:
+                cur_fn.jt_stage = 0
+                cur_fn.jt_s0 = None
+
+        if not matched_jt_continuation and not prev_loh and code.startswith(("ldrb", "ldrh")):
+            if code.startswith("ldrb"):
+                ld_m = _JT_LDRB_RE.match(code)
+                ld_op = "ldrb"
+            else:
+                ld_m = _JT_LDRH_RE.match(code)
+                ld_op = "ldrh"
+            if ld_m is not None:
+                cur_fn.jt_s0 = (index, ld_op, ld_m.group(1), ld_m.group(2), ld_m.group(3))
+                cur_fn.jt_stage = 1
+
+        if _is_end_function_comment(line, is_macos=is_macos):
+            flush_fn()
+
+    flush_fn()
+    if est_text_bytes > MAX_X16_OUTLINING_TEXT_BYTES:
+        return {}, {}, existing_osfx, False
+    return jt_sites, prolog_sites, existing_osfx, False
+
+
+def _alloc_helper_name(prefix: str, taken: set[str], start_counter: int) -> tuple[str, int]:
+    idx = start_counter
+    while f"{prefix}{idx}" in taken:
+        idx += 1
+    name = f"{prefix}{idx}"
+    taken.add(name)
+    return name, idx + 1
+
+
+def _eol(line: str) -> str:
+    return "\r\n" if line.endswith("\r\n") else "\n"
+
+
+def _emit_synthesized_helpers(
+    jt_named: list[tuple[str, _JtKey]],
+    prolog_named: list[tuple[str, _PrologKey]],
+    *,
+    is_macos: bool,
+) -> list[str]:
+    if not jt_named and not prolog_named:
+        return []
+    emitted: list[str] = []
+    if is_macos:
+        emitted.append("\t.section\t__TEXT,__text,regular,pure_instructions\n")
+    for name, (ld_op, reg_a, reg_b, reg_c, reg_d) in jt_named:
+        if not is_macos:
+            emitted.append(f'\t.section\t.text.unlikely.{name},"ax",@progbits\n')
+        emitted.append("\t.p2align\t2\n")
+        if not is_macos:
+            emitted.append(f"\t.type\t{name},@function\n")
+        emitted.append(f"{name}:\n")
+        if ld_op == "ldrb":
+            emitted.append(f"\tldrb\tw{reg_a}, [x{reg_b}, x{reg_c}]\n")
+        else:
+            emitted.append(f"\tldrh\tw{reg_a}, [x{reg_b}, x{reg_c}, lsl #1]\n")
+        emitted.append(f"\tadd\tx{reg_d}, x{reg_d}, x{reg_a}, lsl #2\n")
+        emitted.append(f"\tbr\tx{reg_d}\n")
+        if not is_macos:
+            emitted.append(f"\t.size\t{name}, .-{name}\n")
+    for name, (prolog_sym, imm_val, shift) in prolog_named:
+        imm_text = f"#{imm_val}" if shift == 0 else f"#{imm_val}, lsl #{shift}"
+        if not is_macos:
+            emitted.append(f'\t.section\t.text.unlikely.{name},"ax",@progbits\n')
+        emitted.append("\t.p2align\t2\n")
+        if not is_macos:
+            emitted.append(f"\t.type\t{name},@function\n")
+        emitted.append(f"{name}:\n")
+        emitted.append("\tmov\tx16, x30\n")
+        emitted.append(f"\tbl\t{prolog_sym}\n")
+        emitted.append(f"\tsub\tsp, sp, {imm_text}\n")
+        emitted.append("\tret\tx16\n")
+        if not is_macos:
+            emitted.append(f"\t.size\t{name}, .-{name}\n")
+    return emitted
+
+
+def _helper_insert_index(out_lines: list[str], *, is_macos: bool) -> int:
+    if is_macos:
+        return next(
+            (i for i in range(len(out_lines) - 1, -1, -1) if out_lines[i].strip() == ".subsections_via_symbols"),
+            len(out_lines),
+        )
+    ins_idx = len(out_lines)
+    for i in range(len(out_lines) - 1, -1, -1):
+        stripped = out_lines[i].strip()
+        if stripped == ".addrsig":
+            ins_idx = i
+        elif stripped.startswith(('.section\t".note.GNU-stack"', '.section ".note.GNU-stack"')):
+            return i
+    return ins_idx
+
+
+def _empty_summary() -> dict[str, object]:
+    return {
+        "applied": False,
+        "fallback": False,
+        "fallback_reason": None,
+        "outlined_helpers": 0,
+        "eligible_helpers": 0,
+        "refused_helpers": 0,
+        "rewritten_helpers": 0,
+        "rewritten_call_sites": 0,
+        "jt_helpers": 0,
+        "jt_rewritten_sites": 0,
+        "jt_saved_bytes_estimate": 0,
+        "prolog_helpers": 0,
+        "prolog_rewritten_sites": 0,
+        "prolog_saved_bytes_estimate": 0,
+        "saved_text_bytes_estimate": 0,
+        "cold_func_descs": 0,
+        "expected_cold_symbols": [],
+    }
+
+
 def rewrite_assembly(
     in_asm: pathlib.Path,
     out_asm: pathlib.Path,
@@ -619,35 +1370,150 @@ def rewrite_assembly(
     order_symbols: Iterable[str] = (),
     apply_rewrites: bool = True,
 ) -> dict[str, object]:
-    """Rewrite safe `OUTLINED_FUNCTION_*` suffixes in `in_asm` and write `out_asm`."""
-    lines = [b.decode("latin-1") for b in _read_raw_bytes(in_asm, "candidate assembly").splitlines(keepends=True)]
-    helper_pattern = re.compile(r"^_OUTLINED_FUNCTION_[0-9_]+$" if is_macos else r"^OUTLINED_FUNCTION_[0-9_]+$")
-    found = _index_definitions(lines, is_macos=is_macos, helper_pattern=helper_pattern)
+    """Rewrite safe `OUTLINED_FUNCTION_*` suffixes and cold AArch64 jump-table
+    dispatch and prologue-frame patterns in `in_asm`, writing `out_asm`.
+    Leaves non-AArch64 assembly completely unchanged."""
+    raw_bytes = _read_raw_bytes(in_asm, "candidate assembly")
 
+    ir_triple: str | None = None
     cold_symbols: set[str] = set()
+    guarded_symbols: set[str] = set()
+    if ir_path is not None:
+        ir_triple, cold_symbols, guarded_symbols = _parse_ir_functions(
+            ir_path, is_macos=is_macos, stop_if_non_aarch64=True,
+        )
+        if ir_triple is not None and not ir_triple.startswith(_AARCH64_TRIPLE_PREFIXES):
+            try:
+                out_asm.write_bytes(raw_bytes)
+            except OSError as error:
+                raise OutlinerSuffixError(
+                    f"could not write rewritten candidate assembly: {path_error(out_asm, error)}"
+                ) from error
+            return _empty_summary()
+
+    lines = [b.decode("latin-1") for b in raw_bytes.splitlines(keepends=True)]
+    helper_pattern = re.compile(r"^_OUTLINED_FUNCTION_[0-9_]+$" if is_macos else r"^OUTLINED_FUNCTION_[0-9_]+$")
+    prolog_pattern = re.compile(
+        r"^_OUTLINED_FUNCTION_PROLOG_[A-Za-z0-9_]+$" if is_macos else r"^OUTLINED_FUNCTION_PROLOG_[A-Za-z0-9_]+$"
+    )
+    found = _index_definitions(
+        lines, is_macos=is_macos, helper_pattern=helper_pattern, prolog_pattern=prolog_pattern,
+    )
+
     expected_cold_symbols: set[str] = set()
     if is_macos and ir_path is not None:
-        cold_symbols, expected_cold_symbols = _cold_symbols(ir_path, found)
+        expected_cold_symbols = _validate_cold_symbols(cold_symbols, found)
+    elif not is_macos:
+        cold_symbols = set()
 
+    order_set = set(order_symbols)
     references = _index_references(
-        lines, is_macos=is_macos, helper_pattern=helper_pattern, order_symbols=order_symbols,
+        lines, is_macos=is_macos, helper_pattern=helper_pattern, order_symbols=order_set,
     )
+    safe_prologs = {
+        sym
+        for sym, (start, end) in found.prolog_ranges.items()
+        if found.counts.get(sym, 0) == 1 and _is_safe_prolog_helper(lines, start, end, is_macos=is_macos)
+    }
+    jt_sites, prolog_sites, existing_osfx, is_non_aarch64 = _scan_cold_patterns(
+        lines,
+        found,
+        is_macos=is_macos,
+        cold_symbols=cold_symbols,
+        guarded_symbols=guarded_symbols,
+        order_symbols=order_set,
+        safe_prologs=safe_prologs,
+        loh_labels=references.loh_labels,
+        collect_patterns=apply_rewrites,
+    )
+    if is_non_aarch64:
+        try:
+            out_asm.write_bytes(raw_bytes)
+        except OSError as error:
+            raise OutlinerSuffixError(
+                f"could not write rewritten candidate assembly: {path_error(out_asm, error)}"
+            ) from error
+        return _empty_summary()
+
     clean = _clean_helpers(lines, found, references, is_macos=is_macos)
     mapping = _plan_rewrites(clean, references) if apply_rewrites else {}
 
     line_repl = {idx: (s, f"{b}+{off}") for s, (b, off) in mapping.items() for idx in references.direct_callers[s]}
-    out_lines = [
-        line.replace(line_repl[i][0], line_repl[i][1], 1) if i in line_repl else line
-        for i, line in enumerate(lines)
-    ]
-    if is_macos and cold_symbols:
-        desc_lines = [f"\t.desc {_format_asm_symbol(sym)}, {N_COLD_FUNC:#x}\n" for sym in sorted(cold_symbols)]
-        sub_idx = next((i for i in range(len(out_lines) - 1, -1, -1) if out_lines[i].strip() == ".subsections_via_symbols"), len(out_lines))
-        out_lines[sub_idx:sub_idx] = desc_lines
+    whole_line_repl: dict[int, str] = {}
+
+    taken_names = set(found.counts) | order_set | existing_osfx
+    for alias, target in found.aliases:
+        taken_names.add(alias)
+        taken_names.add(target)
+
+    sym_prefix = "_" if is_macos else ""
+    jt_named: list[tuple[str, _JtKey]] = []
+    jt_rewritten_sites = 0
+    jt_saved = 0
+    jt_counter = 0
+    for key in sorted(jt_sites, key=lambda k: (-len(jt_sites[k]), k)):
+        valid_sites = [
+            site for site in jt_sites[key]
+            if site[0] not in line_repl and site[1] not in line_repl and site[2] not in line_repl
+        ]
+        if len(valid_sites) < MIN_JT_COUNT:
+            continue
+        helper_name, jt_counter = _alloc_helper_name(f"{sym_prefix}pgso_osfx_jt_", taken_names, jt_counter)
+        jt_named.append((helper_name, key))
+        for i0, i1, i2 in valid_sites:
+            whole_line_repl[i0] = f"\tb\t{helper_name}{_eol(lines[i0])}"
+            whole_line_repl[i1] = ""
+            whole_line_repl[i2] = ""
+        jt_rewritten_sites += len(valid_sites)
+        jt_saved += (2 * len(valid_sites) - 3) * AARCH64_INSN_BYTES
+
+    prolog_named: list[tuple[str, _PrologKey]] = []
+    prolog_rewritten_sites = 0
+    prolog_saved = 0
+    prolog_counter = 0
+    for key in sorted(prolog_sites, key=lambda k: (-len(prolog_sites[k]), k)):
+        valid_sites = [
+            site for site in prolog_sites[key]
+            if site[0] not in line_repl and site[1] not in line_repl
+            and site[0] not in whole_line_repl and site[1] not in whole_line_repl
+        ]
+        if len(valid_sites) < MIN_PROLOG_FUSE_COUNT:
+            continue
+        helper_name, prolog_counter = _alloc_helper_name(f"{sym_prefix}pgso_osfx_prolog_", taken_names, prolog_counter)
+        prolog_named.append((helper_name, key))
+        for bl_idx, sub_idx in valid_sites:
+            whole_line_repl[bl_idx] = f"\tbl\t{helper_name}{_eol(lines[bl_idx])}"
+            whole_line_repl[sub_idx] = ""
+        prolog_rewritten_sites += len(valid_sites)
+        prolog_saved += (len(valid_sites) - PROLOG_TRAMPOLINE_INSNS) * AARCH64_INSN_BYTES
+
+    out_lines: list[str] = []
+    for i, line in enumerate(lines):
+        if i in whole_line_repl:
+            replacement = whole_line_repl[i]
+            if replacement:
+                out_lines.append(replacement)
+        elif i in line_repl:
+            out_lines.append(line.replace(line_repl[i][0], line_repl[i][1], 1))
+        else:
+            out_lines.append(line)
+
+    helper_lines = _emit_synthesized_helpers(jt_named, prolog_named, is_macos=is_macos)
+    desc_lines = (
+        [f"\t.desc {_format_asm_symbol(sym)}, {N_COLD_FUNC:#x}\n" for sym in sorted(cold_symbols)]
+        if is_macos and cold_symbols
+        else []
+    )
+    if helper_lines or desc_lines:
+        ins_idx = _helper_insert_index(out_lines, is_macos=is_macos)
+        if ins_idx > 0 and not out_lines[ins_idx - 1].endswith(("\n", "\r")):
+            out_lines[ins_idx - 1] += "\n"
+        out_lines[ins_idx:ins_idx] = helper_lines + desc_lines
 
     _write_raw_text(out_asm, "".join(out_lines), "rewritten candidate assembly")
+    suffix_saved = sum(len(clean[s]) * AARCH64_INSN_BYTES for s in mapping)
     return {
-        "applied": bool(mapping) or (not apply_rewrites),
+        "applied": bool(mapping) or bool(jt_named) or bool(prolog_named) or (not apply_rewrites),
         "fallback": False,
         "fallback_reason": None,
         "outlined_helpers": len(found.helper_ranges),
@@ -655,7 +1521,13 @@ def rewrite_assembly(
         "refused_helpers": len(references.refused),
         "rewritten_helpers": len(mapping),
         "rewritten_call_sites": len(line_repl),
-        "saved_text_bytes_estimate": sum(len(clean[s]) * AARCH64_INSN_BYTES for s in mapping),
+        "jt_helpers": len(jt_named),
+        "jt_rewritten_sites": jt_rewritten_sites,
+        "jt_saved_bytes_estimate": jt_saved,
+        "prolog_helpers": len(prolog_named),
+        "prolog_rewritten_sites": prolog_rewritten_sites,
+        "prolog_saved_bytes_estimate": prolog_saved,
+        "saved_text_bytes_estimate": suffix_saved + jt_saved + prolog_saved,
         "cold_func_descs": len(cold_symbols),
         "expected_cold_symbols": sorted(expected_cold_symbols),
     }

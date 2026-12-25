@@ -2570,6 +2570,7 @@ class UnreadablePathTests(unittest.TestCase):
             "training": {},
         }
         candidate = (mock.Mock(candidate_binary=source), evidence, object(), "h" * 64)
+        interactive_dir = self.root / "interactive"
         arguments = argparse.Namespace(
             output_dir=output,
             corpus=self.root / "corpus.json",
@@ -2577,11 +2578,23 @@ class UnreadablePathTests(unittest.TestCase):
             behavior_dir=self.root / "behavior",
             startup_dir=self.root / "startup",
             heavy_dir=self.root / "heavy",
+            interactive_dir=interactive_dir,
         )
+        interactive_docs = tuple(
+            {
+                "shard_id": name,
+                "aa_noise": {"samples": distributed.interactive_workload_samples(name), "p50_change": 0.0, "p95_change": 0.0},
+            }
+            for name in distributed.INTERACTIVE_WORKLOADS
+        )
+
+        def load_docs(folder: pathlib.Path, *_args: object, **_kwargs: object) -> tuple[dict[str, object], ...]:
+            return interactive_docs if folder == interactive_dir else ()
+
         with contextlib.ExitStack() as patches:
             patches.enter_context(mock.patch.object(distributed, "load_corpus", return_value=mock.Mock(candidate_scenarios=())))
             patches.enter_context(mock.patch.object(distributed, "_load_candidate", return_value=candidate))
-            patches.enter_context(mock.patch.object(distributed, "_load_documents", return_value=()))
+            patches.enter_context(mock.patch.object(distributed, "_load_documents", side_effect=load_docs))
             patches.enter_context(mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}))
             patches.enter_context(mock.patch.object(distributed, "aggregate_measurement_shards", return_value={}))
             return distributed.run_aggregate(arguments)
