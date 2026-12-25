@@ -904,15 +904,16 @@ const Reducer = struct {
     fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8, cause: ?std.json.Value) Allocator.Error!void {
         const message = cause_text(cause, "message") orelse "";
         const too_long = gemini_errors.namesContextOverflow(message);
-        const detail = if (too_long)
+        // Copied first: a failed copy must leave no half-set failure.
+        const detail = try self.alloc.dupe(u8, if (too_long)
             context_overflow_message
         else if (data.len > max_error_detail_bytes)
             "Provider error details exceeded the local limit"
         else
-            data;
+            data);
         self.failure = .{
             .kind = if (too_long) .invalid_request else kind,
-            .detail = try self.alloc.dupe(u8, detail),
+            .detail = detail,
             .image_refusal = if (too_long) .other_cause else gemini_errors.imageRefusal(cause_text(cause, "code"), message),
         };
         self.phase = .failed;
