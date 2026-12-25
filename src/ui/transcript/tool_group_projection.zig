@@ -7426,6 +7426,19 @@ fn rowCalls(row: *const StoryRow) usize {
     return row.count + row.joined_calls;
 }
 
+/// Whether every call on the row still waits to run. A row a waiting call
+/// joined also shows work that ran, so it is not a waiting row.
+fn rowWaits(row: *const StoryRow) bool {
+    return isPendingRequest(row.detail orelse return false) and row.preparing == row.count;
+}
+
+/// The row's waiting calls that its text shows (`preparingRowText`), so the
+/// header leaves them out. The header never counts a skill read as waiting.
+fn waitingCallsShown(row: *const StoryRow) usize {
+    if (row.identity.kind == .skill) return 0;
+    return if (isPendingRequest(row.detail orelse return 0)) row.preparing else 0;
+}
+
 /// How many calls a row that later repeats joined stands for, such as
 /// " · 4 calls", or " · 2 messages" for messages to or from a subagent. ""
 /// when no row joined it.
@@ -8678,7 +8691,7 @@ fn writeGroupBlock(
         null;
     const single_text: ?StoryRowText = if (single_row) |row| try storyRowText(scratch, row, style, cols) else null;
 
-    // Keep queued (`isPendingRequest`) rows within the remaining live viewport
+    // Keep queued (`rowWaits`) rows within the remaining live viewport
     // budget so an unstarted batch never pushes an unfinished header or
     // `Writing` rows into scrollback on resize; queued calls beyond the budget
     // stay counted in the header (`preparing N calls`, UI-4.14) and get their
@@ -8686,7 +8699,7 @@ fn writeGroupBlock(
     var non_pending_rows: usize = 0;
     var pending_rows: usize = 0;
     for (rows.items) |*row| {
-        if (row.detail != null and isPendingRequest(row.detail.?)) {
+        if (rowWaits(row)) {
             pending_rows += 1;
         } else {
             non_pending_rows += 1;
@@ -8703,19 +8716,15 @@ fn writeGroupBlock(
     var visible_pending_calls: usize = 0;
     if (!collapse_tool_calls) {
         if (single_row) |row| {
-            if (row.detail != null and isPendingRequest(row.detail.?)) {
-                visible_pending_calls = row.preparing;
-            }
+            visible_pending_calls = waitingCallsShown(row);
         } else {
             var skipped: usize = 0;
             for (rows.items) |*row| {
-                if (row.detail != null and isPendingRequest(row.detail.?)) {
-                    if (skipped < skip_pending_rows) {
-                        skipped += 1;
-                        continue;
-                    }
-                    visible_pending_calls += row.preparing;
+                if (rowWaits(row) and skipped < skip_pending_rows) {
+                    skipped += 1;
+                    continue;
                 }
+                visible_pending_calls += waitingCallsShown(row);
             }
         }
     }
@@ -8776,7 +8785,7 @@ fn writeGroupBlock(
             var skipped_pending: usize = 0;
             var emitted_rows: usize = 0;
             for (rows.items) |*row| {
-                if (row.detail != null and isPendingRequest(row.detail.?) and skipped_pending < skip_pending_rows) {
+                if (rowWaits(row) and skipped_pending < skip_pending_rows) {
                     skipped_pending += 1;
                     continue;
                 }
@@ -21808,6 +21817,60 @@ test "compact tool group spec: queued call is either a visible row or counted in
             std.mem.trim(u8, capped.entry_actions.items[0].override.bytes, "\n"),
         );
     }
+}
+
+test "a full screen keeps a finished row that a waiting call joined, and counts each waiting call once" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const Call = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, waiting: []const u8 };
+    const read: Call = .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.zig\"}", .done = "● Read a.zig\n", .waiting = "● Preparing to read a.zig\n" };
+    const edit: Call = .{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}", .done = "● Edited a.zig +1/-1\n", .waiting = "● Writing an edit for a.zig\n" };
+    const search: Call = .{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"todo\"}", .done = "● Searched todo\n", .waiting = "● Preparing to search todo\n" };
+    const command: Call = .{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"make test\"}", .done = "● Ran make test\n", .waiting = "● Writing a command\n" };
+    // The last row's call repeats while a call of another kind waits on a new
+    // row. The two finished rows fill the screen, so only that new row hides.
+    for ([_][3]Call{ .{ search, read, edit }, .{ read, edit, search }, .{ read, search, edit }, .{ read, command, edit } }) |calls| {
+        var entries: [4]TranscriptEntry = undefined;
+        var details: [4]ToolDetailRecord = undefined;
+        for ([_]Call{ calls[0], calls[1], calls[1], calls[2] }, 0..) |call, i| {
+            const waits = i >= 2;
+            const id: u32 = @intCast(i + 1);
+            entries[i] = .{ .raw_bytes = .{ .id = id, .bytes = @constCast(if (waits) call.waiting else call.done), .class = .tool_status } };
+            details[i] = .{ .entry_id = id, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast(call.tool), .activity_kind = call.kind, .arguments_json = @constCast(call.args), .outcome = if (waits) null else .completed, .streaming = waits };
+        }
+        var before = try buildStyled(alloc, entries[0..2], details[0..2], 120, .{ .live_rows = 2 }, .{});
+        defer before.deinit(alloc);
+        var after = try buildStyled(alloc, &entries, &details, 120, .{ .live_rows = 2 }, .{});
+        defer after.deinit(alloc);
+        const before_text = std.mem.trim(u8, before.entry_actions.items[0].override.bytes, "\n");
+        const after_text = std.mem.trim(u8, after.entry_actions.items[0].override.bytes, "\n");
+        errdefer std.debug.print("before:\n{s}\nafter:\n{s}\n", .{ before_text, after_text });
+        try std.testing.expectEqual(std.mem.count(u8, before_text, "\n"), std.mem.count(u8, after_text, "\n"));
+        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing 1 call") != null);
+        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing 1 calls") == null);
+    }
+}
+
+test "a waiting skill read on its own row does not take a hidden call out of the header's count" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched todo\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to read a.zig\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Reading skill alpha\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"todo\"}"), .outcome = .completed },
+        .{ .entry_id = 2, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.zig\"}"), .streaming = true },
+        .{ .entry_id = 3, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"alpha\"}"), .live_target = @constCast("alpha"), .toolbox_entry = .skill, .streaming = true },
+    };
+    var group = try buildStyled(alloc, &entries, &details, 120, .{ .live_rows = 3 }, .{});
+    defer group.deinit(alloc);
+    const text = std.mem.trim(u8, group.entry_actions.items[0].override.bytes, "\n");
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.find(u8, firstLineForTest(text), "preparing 1 call") != null);
+    try std.testing.expect(std.mem.find(u8, text, "└ Reading skill alpha") != null);
+    try std.testing.expect(std.mem.find(u8, text, "a.zig") == null);
 }
 
 test "compact tool group spec: named subagent row never shrinks from 2 lines to 1 across completion, failure, or follow-up" {

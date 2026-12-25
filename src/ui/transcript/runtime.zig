@@ -24755,6 +24755,38 @@ fn liveGroupLines(alloc: Allocator, transcript: []const u8) !usize {
 
 const live_tool_rows_buffer_bytes = 64;
 
+/// The last frame painted: its transcript and the group's lines in it.
+const PaintedLiveRows = struct {
+    lines: usize = 0,
+    frame: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *@This()) void {
+        self.frame.deinit(std.testing.allocator);
+    }
+
+    /// Paints a frame as the screen commits one: it counts the group's
+    /// lines and marks the calls its rows show (`commitCompactToolRows`).
+    /// A frame with fewer lines than the one before fails, and the
+    /// failure shows both frames.
+    fn check(self: *@This(), rt: *TranscriptRuntime) !void {
+        const gpa = std.testing.allocator;
+        var source = try rt.prepareTranscriptSource(gpa, null);
+        defer source.deinit(gpa);
+        const shown = try liveGroupLines(gpa, source.bytes);
+        if (shown < self.lines) {
+            try std.testing.expectEqualStrings(self.frame.items, source.bytes);
+            return error.TestExpectedLinesNeverShrink;
+        }
+        self.lines = shown;
+        self.frame.clearRetainingCapacity();
+        try self.frame.appendSlice(gpa, source.bytes);
+        var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
+        defer rows.deinit(gpa);
+        for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
+        rt.commitCompactToolRows(rows.items);
+    }
+};
+
 /// Plays the calls the bytes pick through the lifecycle events core sends
 /// for them, paints after each event, and fails when the group shows fewer
 /// lines than the frame before it: on a full screen the terminal cannot take
@@ -24789,38 +24821,7 @@ fn checkLiveToolRows(bytes: []const u8) !void {
         ids[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
     }
     const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
-    // The last frame painted: its transcript and the group's lines in it.
-    const Painted = struct {
-        lines: usize = 0,
-        frame: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.frame.deinit(std.testing.allocator);
-        }
-
-        /// Paints a frame as the screen commits one: it counts the group's
-        /// lines and marks the calls its rows show (`commitCompactToolRows`).
-        /// A frame with fewer lines than the one before fails, and the
-        /// failure shows both frames.
-        fn check(self: *@This(), rt: *TranscriptRuntime) !void {
-            const gpa = std.testing.allocator;
-            var source = try rt.prepareTranscriptSource(gpa, null);
-            defer source.deinit(gpa);
-            const shown = try liveGroupLines(gpa, source.bytes);
-            if (shown < self.lines) {
-                try std.testing.expectEqualStrings(self.frame.items, source.bytes);
-                return error.TestExpectedLinesNeverShrink;
-            }
-            self.lines = shown;
-            self.frame.clearRetainingCapacity();
-            try self.frame.appendSlice(gpa, source.bytes);
-            var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
-            defer rows.deinit(gpa);
-            for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
-            rt.commitCompactToolRows(rows.items);
-        }
-    };
-    var painted: Painted = .{};
+    var painted: PaintedLiveRows = .{};
     defer painted.deinit();
     const order_bytes = bytes[@min(bytes.len, 1 + 2 * count)..];
 
@@ -24910,6 +24911,64 @@ test "a live tool group never shows fewer lines than a frame painted, for fuzzed
             "\x05\x03\x00\x04\x00\x05\x00\x03\x00\x05\x00",
         }) ++ @import("fuzz_corpus").live_tool_rows.*),
     });
+}
+
+/// Plays random steps of reads, edits, searches, and commands into one live
+/// group on a screen of `tail_preview_max_rows` rows, paints after each event,
+/// and fails when the group shows fewer lines than the frame before it. A
+/// resize between steps starts a new count, since the screen is drawn again.
+fn checkFullScreenToolRows(random: std.Random) !void {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 40,
+        .cols = 100,
+        .content_bottom = 36,
+        .divider_top_row = 37,
+        .input_row = 38,
+        .divider_bottom_row = 39,
+        .hint_row = 40,
+    } };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Do the work.") });
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const kinds = [_]u8{ 2, 3, 4, 6 };
+    var painted: PaintedLiveRows = .{};
+    defer painted.deinit();
+    for (1..8) |step| {
+        if (step == 1 or random.boolean()) {
+            runtime.tail_preview_max_rows = random.intRangeAtMost(u16, 2, 8);
+            painted.lines = 0;
+        }
+        const count = random.intRangeAtMost(usize, 1, 4);
+        var calls: [4]LiveRowCall = undefined;
+        var names: [4][2]u8 = undefined;
+        for (0..count) |i| {
+            calls[i] = liveRowCall(kinds[random.uintLessThan(usize, kinds.len)], random.int(u8));
+            names[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
+            const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = step, .call_id = &names[i] };
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = calls[i].tool_name, .activity_kind = calls[i].activity_kind } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = calls[i].tool_name, .activity_kind = calls[i].activity_kind, .arguments_json = calls[i].arguments_json, .target = calls[i].target } });
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = calls[i].named } });
+            try painted.check(&runtime);
+        }
+        for (calls[0..count], 0..) |call, i| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = step, .call_id = &names[i] };
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{ .id = id, .presentation_group_id = group, .reconciles_provisional_call_id = &names[i], .tool_name = call.tool_name, .activity_kind = call.activity_kind, .arguments_json = call.arguments_json } });
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.running } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = call.done } } });
+            try painted.check(&runtime);
+        }
+    }
+}
+
+test "a live tool group on a full screen never shows fewer lines than a frame painted, for seeded steps and resizes" {
+    var prng = std.Random.DefaultPrng.init(0x5834);
+    for (0..40) |round| {
+        errdefer std.debug.print("round {d}\n", .{round});
+        try checkFullScreenToolRows(prng.random());
+    }
 }
 
 test "every saved input of the live_tool_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
