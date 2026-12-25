@@ -472,7 +472,7 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
   );
 
   test(
-    "double-Esc during retry wait clears the retry line immediately before cancel end finishes",
+    "single Esc during retry wait clears the retry line immediately before cancel end finishes",
     async () => {
       const fixture = createFixture();
       const heldPath = join(fixture.root, "cancel-end.held");
@@ -506,8 +506,6 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
           await session.sendText(`Cancel cycle ${cycle} while waiting on Retry-After.`);
           await session.waitForText("Gateway error · in", 10_000);
 
-          await session.sendKeys("Escape");
-          await session.waitForText("esc again to interrupt", 5_000);
           await session.sendKeys("Escape");
 
           await waitForPath(heldPath, 10_000);

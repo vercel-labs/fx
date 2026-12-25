@@ -9,10 +9,12 @@
 (*                                                                         *)
 (* The profile's `fast_talker.google` entry is read at launch, so           *)
 (* `settings` is fixed by Init. It names a model ("main" for the main       *)
-(* model, gemini-4-hydrogen; "lite", gemini-3.5-flash-lite; or "flash",     *)
-(* gemini-3.8-flash, which only an API key's live list names) and an effort *)
-(* ("lowest" when unset, a level, or "auto"). Every profile also holds a    *)
-(* `fast_talker.gateway` entry, which a steer on Google must never read.    *)
+(* model, here gemini-4-hydrogen, which takes no minimal; "helium",         *)
+(* gemini-helium, which takes every level; "lite", gemini-3.5-flash-lite;   *)
+(* or "flash", gemini-3.8-flash, which only an API key's live list names)   *)
+(* and an effort ("lowest" when unset, a level, or "auto"). Every profile   *)
+(* also holds a `fast_talker.gateway` entry, which a steer on Google must   *)
+(* never read.                                                              *)
 (*                                                                         *)
 (* Google's adapter fixes in code which thinking levels each model takes    *)
 (* (`google_gemini_models.thinkingLevel`): the table's levels, and none for *)
@@ -41,7 +43,7 @@ CONSTANTS
 Inputs == 1..N
 Routes == {"key", "plan"}
 Other(r) == IF r = "key" THEN "plan" ELSE "key"
-Models == {"main", "lite", "flash"}
+Models == {"main", "helium", "lite", "flash"}
 Levels == {"minimal", "low", "medium", "high", "xhigh"}
 Rank(e) == CASE e = "minimal" -> 1 [] e = "low" -> 2 [] e = "medium" -> 3
              [] e = "high" -> 4 [] e = "xhigh" -> 5
@@ -53,13 +55,14 @@ Entry == [model : Models, effort : EffortChoices]
 GatewayEntry == [model |-> "flash", effort |-> "high"]
 
 \* The levels Google's table documents for each model, which the adapter
-\* takes: Hydrogen has no minimal, Flash-Lite has, and a model outside the
-\* table takes none.
+\* takes: Hydrogen has no minimal, Helium and Flash-Lite have, and a model
+\* outside the table takes none.
 Accepts(m) == CASE m = "main" -> {"low", "medium", "high", "xhigh"}
+                [] m = "helium" -> Levels
                 [] m = "lite" -> {"minimal", "low", "medium", "high"}
                 [] m = "flash" -> {}
 \* The models each route serves: the plan only the table's.
-Serves(r) == IF r = "plan" THEN {"main", "lite"} ELSE Models
+Serves(r) == IF r = "plan" THEN {"main", "helium", "lite"} ELSE Models
 \* What each route's catalog lists once it answers: an API key's live list,
 \* or the plan's table.
 Listed(r) == Serves(r)
@@ -69,15 +72,17 @@ Lowest(S) == CHOOSE e \in S : \A f \in S : Rank(e) <= Rank(f)
 \* Entry sets for the configs' `Entries <- ...`.
 AllEntries == Entry
 UnsetEntries == {[model |-> "main", effort |-> "lowest"]}
-\* The provider cases: no entry, Flash-Lite, a model with no levels, an
+\* The provider cases: no entry, Helium, Flash-Lite, a model with no levels, an
 \* unsupported named level, a supported one, and auto.
-CaseEntries == {[model |-> "main", effort |-> "lowest"], [model |-> "lite", effort |-> "lowest"],
+CaseEntries == {[model |-> "main", effort |-> "lowest"], [model |-> "helium", effort |-> "lowest"],
+                [model |-> "lite", effort |-> "lowest"],
                 [model |-> "flash", effort |-> "low"], [model |-> "main", effort |-> "minimal"],
                 [model |-> "lite", effort |-> "high"], [model |-> "main", effort |-> "auto"]}
 \* An unsupported named level: the fixed minimal of the bug report.
 NamedEntries == {[model |-> "main", effort |-> "minimal"]}
 \* Small sets for the driver's graphs (tests/tla/drivers/talker/google.ts).
-DriverDefaultEntries == {[model |-> "main", effort |-> "lowest"], [model |-> "lite", effort |-> "lowest"]}
+DriverDefaultEntries == {[model |-> "main", effort |-> "lowest"], [model |-> "helium", effort |-> "lowest"],
+                         [model |-> "lite", effort |-> "lowest"]}
 DriverNamedEntries == {[model |-> "main", effort |-> "minimal"], [model |-> "flash", effort |-> "low"], [model |-> "main", effort |-> "auto"]}
 
 NoRequest == [dest |-> "none", token |-> 0, model |-> "none", effort |-> "none"]
@@ -279,7 +284,7 @@ TokensBySignIn == \A r \in Routes : token[r] = 1 + signins[r]
 ModelRule == \A i \in Inputs : Sent(i) => sent[i].model = Asked(i).model
 
 (* Unset, the effort is the lowest level the model takes, at once: low on  *)
-(* Hydrogen, minimal on Flash-Lite, and none on a model with no levels,    *)
+(* Hydrogen, minimal on Helium and Flash-Lite, none on one with no levels, *)
 (* whether or not the catalog has answered. Never the main agent's.        *)
 LowestAtOnce ==
     \A i \in Inputs : Sent(i) /\ Asked(i).effort = "lowest" =>

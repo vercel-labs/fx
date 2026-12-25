@@ -150,6 +150,7 @@ const CommandAction = struct {
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     monitor_until: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
 };
 
 const FileMutationAction = struct {
@@ -1968,6 +1969,7 @@ const copied_field_labels = [_][]const u8{
     "shell",
     "every",
     "stop_conditions",
+    "git_config_warning",
 };
 const prior_result_label_prefix = "prior_tool_result[";
 const review_row_label_prefix = "review[";
@@ -2133,9 +2135,45 @@ fn refuseSignIn(source: ?types.CredentialSource) ParseOutcome {
 }
 
 const max_action_field_bytes: usize = 64 * 1024;
-const max_review_evidence_bytes: usize = max_action_field_bytes;
+pub const max_review_evidence_bytes: usize = max_action_field_bytes;
 const current_branch_max_bytes: usize = 255;
 const review_viewport_rows: usize = 128;
+
+fn reviewRowPrefixLen(op: diff_mod.PreviewOp) usize {
+    return review_row_label_prefix.len + @tagName(op).len + "]: ".len;
+}
+
+/// Returns the exact untruncated serialized byte length of `review`'s rows
+/// as `serializeEvidence` formats them (`review[<op>]: <terminalSafe>\n`).
+/// Saturates on overflow and returns `error.Cancelled` if `cancel_flag` is set.
+pub fn serializedFileReviewBytes(
+    alloc: std.mem.Allocator,
+    review: diff_mod.FileReview,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) error{ OutOfMemory, Cancelled }!usize {
+    const total_rows = review.rowCount();
+    var total_bytes: usize = 0;
+    var start_row: usize = 0;
+    var buffer: [256]u8 = undefined;
+    while (start_row < total_rows) {
+        if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        var viewport = try review.viewport(alloc, start_row, review_viewport_rows);
+        defer viewport.deinit(alloc);
+        if (viewport.lines.len == 0) break;
+        for (viewport.lines) |line| {
+            if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+            var counter: std.Io.Writer.Discarding = .init(&buffer);
+            counter.writer.print("{f}", .{text_utils.terminalSafe(line.text)}) catch |err| switch (err) {
+                // Discarding never fails a write.
+                error.WriteFailed => unreachable,
+            };
+            const encoded_bytes: usize = std.math.cast(usize, counter.fullCount()) orelse std.math.maxInt(usize);
+            total_bytes +|= reviewRowPrefixLen(line.op) +| encoded_bytes +| 1;
+        }
+        start_row += viewport.lines.len;
+    }
+    return total_bytes;
+}
 
 const SerializedEvidence = struct {
     text: []u8,
@@ -2392,6 +2430,9 @@ fn serializeEvidence(
                 .{ command.background, @tagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
+            if (command.git_config_warning) |warning| {
+                try writeBoundedField(&out.writer, alloc, "git_config_warning", warning, max_action_field_bytes, &action_complete);
+            }
             if (command.monitor_kind != .none) {
                 try out.writer.print("monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
                 if (command.monitor_every) |every| {
@@ -6648,6 +6689,42 @@ test "automatic review fails closed when prepared file evidence exceeds its byte
 
     try std.testing.expect(!evidence.action_complete);
     try std.testing.expect(std.mem.find(u8, evidence.text, "review_omitted_rows:") != null);
+}
+
+test "serializedFileReviewBytes counts exact rows across the 64 KiB cap, escapes, and cancel" {
+    const alloc = std.testing.allocator;
+    const prefix_and_nl = "review[addition]: ".len + 1;
+    var exact_buf: [max_review_evidence_bytes - prefix_and_nl + 1]u8 = undefined;
+    @memset(exact_buf[0 .. exact_buf.len - 1], 'a');
+    exact_buf[exact_buf.len - 1] = '\n';
+    var exact_review = try diff_mod.FileReview.init(alloc, "", &exact_buf);
+    defer exact_review.deinit(alloc);
+    try std.testing.expectEqual(max_review_evidence_bytes, try serializedFileReviewBytes(alloc, exact_review, null));
+
+    var over_buf: [max_review_evidence_bytes - prefix_and_nl + 2]u8 = undefined;
+    @memset(over_buf[0 .. over_buf.len - 1], 'a');
+    over_buf[over_buf.len - 1] = '\n';
+    var over_review = try diff_mod.FileReview.init(alloc, "", &over_buf);
+    defer over_review.deinit(alloc);
+    try std.testing.expectEqual(max_review_evidence_bytes + 1, try serializedFileReviewBytes(alloc, over_review, null));
+
+    // A single line wider than 64 KiB reports its full untruncated encoded length.
+    const wide = try alloc.alloc(u8, max_review_evidence_bytes + 100);
+    defer alloc.free(wide);
+    @memset(wide[0 .. wide.len - 1], 'z');
+    wide[wide.len - 1] = '\n';
+    var wide_review = try diff_mod.FileReview.init(alloc, "", wide);
+    defer wide_review.deinit(alloc);
+    try std.testing.expectEqual(prefix_and_nl + wide.len - 1, try serializedFileReviewBytes(alloc, wide_review, null));
+
+    // Control escapes expand identically to `encodeTerminalSafe`.
+    var esc_review = try diff_mod.FileReview.init(alloc, "", "\x1b\n");
+    defer esc_review.deinit(alloc);
+    try std.testing.expectEqual(prefix_and_nl + "\\x1b".len, try serializedFileReviewBytes(alloc, esc_review, null));
+
+    // Cancellation stops before scanning.
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, serializedFileReviewBytes(alloc, exact_review, &cancelled));
 }
 
 test "normal automatic review serializes the pending call without root task text" {

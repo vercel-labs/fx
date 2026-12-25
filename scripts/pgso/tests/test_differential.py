@@ -147,6 +147,40 @@ class DifferentialTests(unittest.TestCase):
         self.assertEqual(1, len(mismatches))
         self.assertIn("sessions[0].files.log.jsonl[0].text", mismatches[0].path)
 
+    def test_workload_snapshot_normalizes_root_paths_in_json_object_keys(self) -> None:
+        def snap(root: str, model: str) -> dict[str, object]:
+            return {
+                "workload": "tui-first-frame",
+                "error": None,
+                "invocations": [],
+                "events": [],
+                "roots": [
+                    {
+                        "prefix": "tui-first-frame-pop",
+                        "root_path": root,
+                        "settings": json.dumps({
+                            "auto_upgrade": False,
+                            "workspaces": {
+                                f"{root}/workspace": {"effort": "medium", "model": model},
+                            },
+                        }) + "\n",
+                        "sessions": [],
+                        "workspace_files": {},
+                    }
+                ],
+            }
+
+        norm_a = differential.normalize_workload_snapshot(snap("/tmp/fx-pgso-tui-first-frame-pop-Aa11Bb", "openai/gpt-5.4"))
+        norm_b = differential.normalize_workload_snapshot(snap("/tmp/fx-pgso-tui-first-frame-pop-Zz99Yy", "openai/gpt-5.4"))
+        self.assertEqual([], differential.diff_values(norm_a, norm_b))
+        self.assertIn("<ROOT_0>/workspace", norm_a["roots"][0]["settings"]["json"]["workspaces"])
+
+        # Real differences under the normalized workspace key must still fail.
+        norm_diff = differential.normalize_workload_snapshot(snap("/tmp/fx-pgso-tui-first-frame-pop-Zz99Yy", "openai/gpt-5.3"))
+        mismatches = differential.diff_values(norm_a, norm_diff)
+        self.assertEqual(1, len(mismatches))
+        self.assertIn("<ROOT_0>/workspace.model", mismatches[0].path)
+
     def test_corpus_differential_passes_when_control_and_candidate_match(self) -> None:
         corpus = _make_fake_corpus(self.root)
         body = (
@@ -441,6 +475,210 @@ class DifferentialTests(unittest.TestCase):
         doc = json.loads((self.root / "parity-diverge" / "diff" / "verify-sample.json").read_text(encoding="utf-8"))
         self.assertEqual("failed", doc["status"])
         self.assertTrue(any("case two" in m["path"] for m in doc["mismatches"]))
+
+    def test_rejects_all_skipped_verification_except_darwin_only_on_non_darwin(self) -> None:
+        from unittest import mock
+
+        skipped_output = "(skip) case one [0.01ms]\n(skip) case two [0.01ms]\n 0 pass\n 2 skip\n 0 fail\n"
+        regular = pgso_corpus.Scenario(
+            name="verify-sample",
+            argv=("bun", "test", "./sample.test.ts"),
+            cwd="tests/e2e",
+            env_set=(),
+            env_unset=(),
+            timeout_seconds=30.0,
+            requires_tmux=False,
+            allow_keychain=False,
+            test_file="sample.test.ts",
+        )
+        darwin_only = dataclasses.replace(
+            regular,
+            name="verify-oauth-keychain-migration",
+            test_file="oauth-keychain-migration.test.ts",
+            allow_keychain=True,
+        )
+        for plat in ("linux", "darwin"):
+            with self.subTest(scenario="regular", platform=plat), mock.patch.object(differential.sys, "platform", plat):
+                _, _, _, err = differential._compare_parity_outcomes(
+                    regular, 0, skipped_output, "", 0, skipped_output, ""
+                )
+                self.assertIsNotNone(err)
+                self.assertIn("skipped all bun test cases", err or "")
+        with mock.patch.object(differential.sys, "platform", "darwin"):
+            _, _, _, err = differential._compare_parity_outcomes(
+                darwin_only, 0, skipped_output, "", 0, skipped_output, ""
+            )
+            self.assertIsNotNone(err)
+            self.assertIn("skipped all bun test cases", err or "")
+        with mock.patch.object(differential.sys, "platform", "linux"):
+            _, _, _, err = differential._compare_parity_outcomes(
+                darwin_only, 0, skipped_output, "", 0, skipped_output, ""
+            )
+            self.assertIsNone(err)
+
+    def test_rejects_missing_workload_snapshot_on_both_sides(self) -> None:
+        workloads_dir = self.root / "scripts" / "pgso" / "workloads"
+        workloads_dir.mkdir(parents=True)
+        scenario = pgso_corpus.Scenario(
+            name="workload-silent",
+            argv=("bun", "run", "./silent.ts", "{binary}"),
+            cwd="scripts/pgso/workloads",
+            env_set=(),
+            env_unset=(),
+            timeout_seconds=30.0,
+            requires_tmux=False,
+            allow_keychain=False,
+            test_file=None,
+            workload_file="silent.ts",
+        )
+        corpus = pgso_corpus.Corpus(
+            repo_root=self.root,
+            manifest_path=self.root / "corpus.json",
+            manifest_sha256="c" * 64,
+            scenarios=(scenario,),
+            intentional_exclusions=(),
+        )
+        ctrl = self.write_exec("ctrl-w", "pass")
+        cand = self.write_exec("cand-w", "pass")
+        fake_bun = self.write_exec("fake-bun", "pass")
+        with self.assertRaisesRegex(PgsoError, "differential check failed on 1/1"):
+            differential.run_differential_corpus(corpus, ctrl, cand, self.root / "out-missing-snap", bun=fake_bun)
+        doc = json.loads((self.root / "out-missing-snap" / "diff" / "workload-silent.json").read_text(encoding="utf-8"))
+        self.assertEqual("failed", doc["status"])
+        self.assertIn("FX_PGSO_DIFF_OUT", doc["error"])
+
+    def test_verification_workload_runs_snapshot_diff_while_e2e_runs_parity(self) -> None:
+        from unittest import mock
+
+        workloads_dir = self.root / "scripts" / "pgso" / "workloads"
+        workloads_dir.mkdir(parents=True)
+        verify_workload = pgso_corpus.Scenario(
+            name="verify-workload-demo",
+            argv=("bun", "run", "./demo.ts", "{binary}"),
+            cwd="scripts/pgso/workloads",
+            env_set=(),
+            env_unset=(),
+            timeout_seconds=30.0,
+            requires_tmux=False,
+            allow_keychain=False,
+            test_file=None,
+            workload_file="demo.ts",
+        )
+        verify_e2e = pgso_corpus.Scenario(
+            name="verify-sample",
+            argv=("bun", "test", "--max-concurrency", "1", "./sample.test.ts"),
+            cwd="tests/e2e",
+            env_set=(),
+            env_unset=(),
+            timeout_seconds=30.0,
+            requires_tmux=False,
+            allow_keychain=False,
+            test_file="sample.test.ts",
+        )
+        corpus = pgso_corpus.Corpus(
+            repo_root=self.root,
+            manifest_path=self.root / "corpus.json",
+            manifest_sha256="d" * 64,
+            scenarios=(),
+            intentional_exclusions=(),
+            verification_scenarios=(verify_workload, verify_e2e),
+        )
+        ctrl = self.write_exec("ctrl-vw", "pass")
+        cand = self.write_exec("cand-vw", "pass")
+        fake_bun = self.write_exec(
+            "fake-bun-vw",
+            'import json, os, pathlib, sys\n'
+            'out = pathlib.Path(os.environ["FX_PGSO_DIFF_OUT"])\n'
+            'tag = os.environ.get("FAKE_SIDE_TAG", "same")\n'
+            'out.write_text(json.dumps({"workload": "demo", "roots": [], "tag": tag}), encoding="utf-8")\n'
+            'print("ok")\n',
+        )
+        good_e2e = "(pass) case one [1.00ms]\n 1 pass\n 0 fail\n"
+
+        # Matching verification workload snapshot passes via _run_one_side while E2E uses _run_parity_e2e_file.
+        with mock.patch.object(
+            differential,
+            "_run_parity_e2e_file",
+            side_effect=[(0, good_e2e, "", 0.1), (0, good_e2e, "", 0.1)],
+        ) as parity_mock:
+            res = differential.run_differential_corpus(
+                corpus, ctrl, cand, self.root / "out-vw-ok", bun=fake_bun
+            )
+        self.assertEqual(2, res.passed)
+        self.assertEqual(0, res.failed)
+        self.assertEqual(2, parity_mock.call_count)
+        self.assertEqual(
+            {"verify-sample"},
+            {call.args[1].name for call in parity_mock.call_args_list},
+        )
+        doc = json.loads(
+            (self.root / "out-vw-ok" / "diff" / "verify-workload-demo.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual("workload", doc["kind"])
+        self.assertEqual("passed", doc["status"])
+
+        # include_verification=False skips both verification workload and verification E2E.
+        skipped = differential.run_differential_corpus(
+            corpus, ctrl, cand, self.root / "out-vw-skip", bun=fake_bun, include_verification=False
+        )
+        self.assertEqual(0, skipped.passed)
+        self.assertEqual(0, skipped.failed)
+
+        # Diverging snapshot on the verification workload fails with recorded mismatch.
+        with mock.patch.object(
+            differential,
+            "_run_one_side",
+            side_effect=[
+                ({"scenario": "verify-workload-demo", "kind": "workload", "workload": {"tag": "a"}}, 0.1, 0, None),
+                ({"scenario": "verify-workload-demo", "kind": "workload", "workload": {"tag": "b"}}, 0.1, 0, None),
+            ],
+        ), mock.patch.object(
+            differential,
+            "_run_parity_e2e_file",
+            side_effect=[(0, good_e2e, "", 0.1), (0, good_e2e, "", 0.1)],
+        ):
+            with self.assertRaisesRegex(PgsoError, "differential check failed on 1/2"):
+                differential.run_differential_corpus(
+                    corpus, ctrl, cand, self.root / "out-vw-div", bun=fake_bun
+                )
+        div_doc = json.loads(
+            (self.root / "out-vw-div" / "diff" / "verify-workload-demo.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual("failed", div_doc["status"])
+        self.assertTrue(div_doc["mismatches"])
+
+    def test_normalize_workload_snapshot_rejects_missing_log_jsonl_but_ignores_dot_dirs(self) -> None:
+        valid = {
+            "workload": "w",
+            "roots": [
+                {
+                    "prefix": "r",
+                    "root_path": "/tmp/a",
+                    "sessions": [
+                        {"id": ".tmp", "files": {}},
+                        {"id": ".trash", "files": {}},
+                        {"id": "ses_1", "files": {"log.jsonl": '{"text":"ok"}\n'}},
+                    ],
+                }
+            ],
+        }
+        norm = differential.normalize_workload_snapshot(valid)
+        self.assertEqual(1, len(norm["roots"][0]["sessions"]))
+
+        broken = {
+            "workload": "w",
+            "roots": [
+                {
+                    "prefix": "r",
+                    "root_path": "/tmp/a",
+                    "sessions": [
+                        {"id": "ses_corrupt", "files": {"meta.json": "{}"}},
+                    ],
+                }
+            ],
+        }
+        with self.assertRaisesRegex(PgsoError, "missing log.jsonl"):
+            differential.normalize_workload_snapshot(broken)
 
     def test_pgso_workflows_and_release_draft_replace_behavior_with_differential(self) -> None:
         from scripts.tests.workflow_text import workflow_jobs

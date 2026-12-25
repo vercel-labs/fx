@@ -54,7 +54,7 @@ TraceStep ==
     \/ /\ k <= Len(Observed)
        /\ \E c \in Observed[k].ceils : c <= MaxCeil /\ Begin(c)
        /\ UNCHANGED <<k, outSince>>
-    \/ /\ Poll
+    \/ /\ PollWith(FALSE)
        /\ IF waiting'
           THEN UNCHANGED <<k, outSince>>
           ELSE /\ k <= Len(Observed)

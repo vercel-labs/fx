@@ -47,6 +47,38 @@ const Problem = struct {
     action: []const u8 = "",
 };
 
+/// Subagent targets extracted for parallel batch grouping. Slices live in the
+/// caller-provided arena.
+pub const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
+
+/// Pure target extractor sharing `parseRoot` with `decode`. Returns `.unknown`
+/// on malformed JSON, invalid actions, sibling keys beside `request`, empty
+/// `agents`, empty names, or `wait` (which shares a single waiter slot and must
+/// run alone), and `.none` only for nameless `status`.
+pub fn parseTargets(arena: Allocator, args_json: []const u8) Allocator.Error!Target {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+    var problem: Problem = .{};
+    var ignored_wait_agent: ?[]const u8 = null;
+    const request_input = parseRoot(arena, parsed, &problem, &ignored_wait_agent) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+    return switch (request_input) {
+        .wait => .unknown,
+        .status => |status| if (status.agent) |agent| .{ .named = agent } else .none,
+        .message => |message| nonEmptyTarget(message.agent),
+        .stop => |stop| nonEmptyTarget(stop.agent),
+        .approve => |approve| nonEmptyTarget(approve.agent),
+        .deny => |deny| nonEmptyTarget(deny.agent),
+        .close => |close| if (close.agents) |agents| blk: {
+            if (agents.len == 0) break :blk .unknown;
+            for (agents) |name| if (name.len == 0) break :blk .unknown;
+            break :blk .{ .many = agents };
+        } else if (close.agent) |agent| nonEmptyTarget(agent) else .unknown,
+    };
+}
+
+fn nonEmptyTarget(agent: []const u8) Target {
+    return if (agent.len == 0) .unknown else .{ .named = agent };
+}
+
 pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
@@ -62,12 +94,20 @@ pub fn decode(
     defer parsed.deinit();
 
     var problem: Problem = .{};
-    const request_input = parseRoot(arena, parsed.value, &problem) catch |err| {
+    var ignored_wait_agent: ?[]const u8 = null;
+    const request_input = parseRoot(arena, parsed.value, &problem, &ignored_wait_agent) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("subagent", "request decode rejected code={s} field={s}", .{ decodeErrorCode(err), problem.field });
         const correction = try problemText(arena, err, problem);
         return try decodeFailure(ctx, decodeErrorCode(err), correction);
     };
+    if (ignored_wait_agent) |agent| {
+        debug_trace.logf(
+            "subagent",
+            "wait ignored agent=\"{f}\": wait returns the next report from any subagent",
+            .{std.zig.fmtString(agent)},
+        );
+    }
     const request = model_contract.validateRequest(ctx.allocator, request_input) catch |err| {
         const refused_with = try refusal.fromValidation(err);
         debug_trace.logf("subagent", "request validation rejected code={s}", .{refused_with.code()});
@@ -150,7 +190,7 @@ fn decodeErrorCode(err: DecodeError) []const u8 {
     };
 }
 
-fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem) DecodeError!model_contract.RequestInput {
+fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem, ignored_wait_agent: *?[]const u8) DecodeError!model_contract.RequestInput {
     const root = try objectValue(value);
     const request = if (root.get("request")) |request_value| blk: {
         try rejectUnknown(root, &.{"request"}, problem);
@@ -177,13 +217,7 @@ fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem) DecodeE
     if (std.mem.eql(u8, action, "wait")) {
         problem.action = "wait";
         try rejectOutsideAction(request, &wait_fields, problem);
-        if (try optionalFilledString(request, "agent", problem)) |agent| {
-            debug_trace.logf(
-                "subagent",
-                "wait ignored agent=\"{f}\": wait returns the next report from any subagent",
-                .{std.zig.fmtString(agent)},
-            );
-        }
+        ignored_wait_agent.* = try optionalFilledString(request, "agent", problem);
         return .wait;
     }
     if (std.mem.eql(u8, action, "status")) {
@@ -901,4 +935,37 @@ test "decode returns OutOfMemory instead of invalid_json on scratch OOM and keep
     }
 
     try expectDecodeFailure("{not json", "invalid_json");
+}
+
+test "parallel batch contract: parseTargets covers flattened legacy and invalid subagent calls" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("alpha", (try parseTargets(arena, "{\"action\":\"status\",\"agent\":\"alpha\"}")).named);
+    try std.testing.expectEqualStrings("beta", (try parseTargets(arena, "{\"request\":{\"action\":\"stop\",\"agent\":\"beta\"}}")).named);
+    try std.testing.expectEqualStrings("gamma", (try parseTargets(arena, "{\"action\":\"approve\",\"agent\":\"gamma\"}")).named);
+    try std.testing.expectEqualStrings("delta", (try parseTargets(arena, "{\"action\":\"deny\",\"agent\":\"delta\"}")).named);
+    try std.testing.expectEqualStrings("eps", (try parseTargets(arena, "{\"action\":\"close\",\"agent\":\"eps\"}")).named);
+    const many = (try parseTargets(arena, "{\"action\":\"close\",\"agents\":[\"a\",\"b\"]}")).many;
+    try std.testing.expectEqual(@as(usize, 2), many.len);
+    try std.testing.expect((try parseTargets(arena, "{\"action\":\"wait\"}")) == .unknown);
+    try std.testing.expect((try parseTargets(arena, "{\"action\":\"wait\",\"agent\":\"alpha\"}")) == .unknown);
+    try std.testing.expect((try parseTargets(arena, "{\"request\":{\"action\":\"wait\"}}")) == .unknown);
+    try std.testing.expect((try parseTargets(arena, "{\"action\":\"status\"}")) == .none);
+    try std.testing.expect((try parseTargets(arena, "{\"request\":{\"action\":\"status\",\"agent\":\"\"}}")) == .none);
+
+    for ([_][]const u8{
+        "{bad",
+        "{\"action\":\"run\"}",
+        "{\"request\":{\"action\":\"status\"},\"sibling\":true}",
+        "{\"action\":\"close\",\"agents\":[]}",
+        "{\"action\":\"close\",\"agents\":[\"a\",\"\"]}",
+        "{\"action\":\"close\",\"agent\":\"\"}",
+        "{\"action\":\"stop\",\"agent\":\"\"}",
+        "{\"action\":\"message\",\"agent\":\"\",\"message\":\"x\"}",
+        "{\"action\":\"close\",\"agent\":\"a\",\"agents\":[\"b\"]}",
+    }) |bad| {
+        try std.testing.expect((try parseTargets(arena, bad)) == .unknown);
+    }
 }
