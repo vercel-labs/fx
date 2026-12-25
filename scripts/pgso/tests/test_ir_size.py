@@ -6761,28 +6761,39 @@ class LazyInflateAttrAndMetadataCliTests(LlvmCase):
         _, split_summary, split_dis = self._run_checked(
             "ro_split_noalias", "compress-cold-rodata", self._split_sink_ir(with_metadata=True)
         )
-        self.assertEqual(2, split_summary["items"], split_summary)
-        self.assertEqual(1, split_summary["guard_calls"], split_summary)
-        self.assertEqual(1, split_summary["skipped_sink_auto_reachable"], split_summary)
-        split_fns = self._parse_functions(split_dis)
+        self.assertEqual(0, split_summary["items"], split_summary)
+        self.assertEqual(0, split_summary["guard_calls"], split_summary)
+        self.assertEqual(3, split_summary["skipped_sink_auto_reachable"], split_summary)
+        for suffix in (".pgso_dispatch", ".pgso_raw", ".pgso_impl"):
+            self.assertNotIn(suffix, split_dis)
+
+        non_sig_ir = self._split_sink_ir(with_metadata=True).replace(
+            "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i64 1, i64 2, i64 3, i64 4)\n",
+            "",
+        )
+        _, non_sig_summary, non_sig_dis = self._run_checked(
+            "ro_guarded_trace_noalias", "compress-cold-rodata", non_sig_ir
+        )
+        self.assertEqual(2, non_sig_summary["items"], non_sig_summary)
+        self.assertEqual(1, non_sig_summary["guard_calls"], non_sig_summary)
+        self.assertEqual(0, non_sig_summary["skipped_sink_auto_reachable"], non_sig_summary)
+        for suffix in (".pgso_dispatch", ".pgso_raw", ".pgso_impl"):
+            self.assertNotIn(suffix, non_sig_dis)
+        non_sig_fns = self._parse_functions(non_sig_dis)
         for name in (
-            "core.shared.debug_trace.emitPackedLogWords.pgso_dispatch",
-            "core.shared.debug_trace.emitPackedLog4.pgso_impl",
+            "core.shared.debug_trace.emitPackedLogWords",
             "core.shared.debug_trace.emitPackedLog4",
             "core.shared.debug_trace.emitPackedLog0",
         ):
-            self.assertIn(name, split_fns)
+            self.assertIn(name, non_sig_fns)
             self.assertNotRegex(
-                split_fns[name][0][0], r"\bnoalias\b", f"@{name} kept noalias on param 0: {split_fns[name][0]}"
+                non_sig_fns[name][0][0], r"\bnoalias\b", f"@{name} kept noalias on param 0: {non_sig_fns[name][0]}"
             )
-            self._assert_no_forbidden_fn_attrs(split_fns, name)
-        raw_name = "core.shared.debug_trace.emitPackedLog4.pgso_raw"
-        self.assertIn(raw_name, split_fns)
-        self.assertRegex(split_fns[raw_name][0][0], r"\bnoalias\b", split_fns[raw_name][0])
+            self._assert_no_forbidden_fn_attrs(non_sig_fns, name)
         self.assertEqual(
             [],
             self._forbidden_metadata_in_body(
-                split_dis, split_fns["core.shared.debug_trace.emitPackedLogWords"][2]
+                non_sig_dis, non_sig_fns["core.shared.debug_trace.emitPackedLogWords"][2]
             ),
         )
 
@@ -6990,12 +7001,19 @@ class LazyInflateAttrAndMetadataCliTests(LlvmCase):
 
     def test_compress_cold_rodata_preserves_split_raw_noalias(self) -> None:
         _, summary, dis = self._run_checked("ro_split_ctrl", "compress-cold-rodata", self._split_sink_ir())
-        self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(0, summary["items"], summary)
+        self.assertEqual(0, summary["guard_calls"], summary)
+        self.assertEqual(3, summary["skipped_sink_auto_reachable"], summary)
+        for suffix in (".pgso_dispatch", ".pgso_raw", ".pgso_impl"):
+            self.assertNotIn(suffix, dis)
         fns = self._parse_functions(dis)
-        raw_name = "core.shared.debug_trace.emitPackedLog4.pgso_raw"
-        self.assertIn(raw_name, fns)
-        self.assertIn("i1 false)", fns[raw_name][2])
-        self.assertRegex(fns[raw_name][0][0], r"\bnoalias\b", fns[raw_name][0])
+        for name in (
+            "core.shared.debug_trace.emitPackedLogWords",
+            "core.shared.debug_trace.emitPackedLog4",
+            "core.shared.debug_trace.emitPackedLog0",
+        ):
+            self.assertIn(name, fns)
+            self.assertRegex(fns[name][0][0], r"\bnoalias\b", fns[name][0])
 
     def test_compact_error_names_preserves_unrelated_pure_and_uncompressed_attrs(self) -> None:
         body = (
@@ -7535,27 +7553,43 @@ class LazyInflateSideEffectStrippingTests(LlvmCase):
             "define void @normal_caller() {",
             "define void @normal_caller() memory(read) nosync speculatable willreturn mustprogress {",
         )
-        output, summary, dis = self._run_checked("inside_sink_split", "compress-cold-rodata", ir)
+        _, auto_summary, auto_dis = self._run_checked("inside_sink_auto", "compress-cold-rodata", ir)
+        self.assertEqual(0, auto_summary["items"], auto_summary)
+        self.assertEqual(0, auto_summary["guard_calls"], auto_summary)
+        self.assertEqual(3, auto_summary["skipped_sink_auto_reachable"], auto_summary)
+        for suffix in (".pgso_dispatch", ".pgso_raw", ".pgso_impl"):
+            self.assertNotIn(suffix, auto_dis)
+        auto_fns = self.CLI._parse_functions(auto_dis)
+        self.assertRegex(auto_fns["core.shared.debug_trace.emitPackedLog4"][0][0], r"\bnoalias\b")
+        self.assertRegex(auto_fns["core.shared.debug_trace.emitPackedLog4"][0][0], r"\breadonly\b")
+        for attr in self.CLI.PURE_ATTRS:
+            self.assertIn(attr, auto_fns["on_sig"][1])
+
+        guarded_ir = ir.replace(
+            "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i64 1, i64 2, i64 3, i64 4)\n",
+            "",
+        )
+        output, summary, dis = self._run_checked("inside_sink_guarded", "compress-cold-rodata", guarded_ir)
         self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(1, summary["guard_calls"], summary)
+        self.assertEqual(0, summary["skipped_sink_auto_reachable"], summary)
+        for suffix in (".pgso_dispatch", ".pgso_raw", ".pgso_impl"):
+            self.assertNotIn(suffix, dis)
         fns = self.CLI._parse_functions(dis)
         for name in (
-            "core.shared.debug_trace.emitPackedLogWords.pgso_dispatch",
-            "core.shared.debug_trace.emitPackedLog4.pgso_impl",
+            "core.shared.debug_trace.emitPackedLogWords",
             "core.shared.debug_trace.emitPackedLog4",
             "core.shared.debug_trace.emitPackedLog0",
             "normal_caller",
         ):
             self.assertEqual([], self.CLI._forbidden_attrs_in(fns[name][1]), (name, fns[name][1]))
         for name in (
-            "core.shared.debug_trace.emitPackedLogWords.pgso_dispatch",
-            "core.shared.debug_trace.emitPackedLog4.pgso_impl",
+            "core.shared.debug_trace.emitPackedLogWords",
             "core.shared.debug_trace.emitPackedLog4",
             "core.shared.debug_trace.emitPackedLog0",
         ):
             self.assertNotRegex(fns[name][0][0], r"\bnoalias\b", name)
             self.assertRegex(fns[name][0][0], r"\breadonly\b", name)
-        raw_name = "core.shared.debug_trace.emitPackedLog4.pgso_raw"
-        self.assertRegex(fns[raw_name][0][0], r"\bnoalias\b", fns[raw_name][0])
         for attr in self.CLI.PURE_ATTRS:
             self.assertIn(attr, fns["on_sig"][1])
         self.assertEqual(
