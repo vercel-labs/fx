@@ -16,6 +16,34 @@ const delta = (text) => `data: ${JSON.stringify({ type: "text-delta", delta: tex
 const finish = 'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"}}\n\ndata: [DONE]\n\n';
 const pause = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
 const catalogResponse = () => Response.json({ object: "list", data: [{ id: "fixture/output", type: "language" }] });
+const nonRepeatingUnicode = (totalBytes) => {
+  const unit = "\u{1f600}界";
+  const body = unit.repeat(8);
+  const parts = [];
+  let remaining = totalBytes;
+  for (let i = 0; remaining > 0; i++) {
+    const tag = `${i.toString(36).padStart(6, "0")}:`;
+    if (remaining >= 63) {
+      parts.push(tag + body);
+      remaining -= 63;
+    } else {
+      let tail = "";
+      if (remaining >= 7) { tail += tag; remaining -= 7; }
+      while (remaining >= 7) { tail += unit; remaining -= 7; }
+      if (remaining > 0) tail += "a".repeat(remaining);
+      parts.push(tail);
+      break;
+    }
+  }
+  return parts.join("");
+};
+const pad248 = "x".repeat(248);
+const makeUniquePart = (index) => {
+  const lines = [];
+  const base = index * 64;
+  for (let i = 0; i < 64; i++) lines.push(`${(base + i).toString(36).padStart(7, "0")}${pad248}\n`);
+  return lines.join("");
+};
 const deadline = setTimeout(() => { throw new Error("bounded output did not settle"); }, 25_000);
 let agent;
 
@@ -41,7 +69,7 @@ async function collect(turn) {
 
 try {
   // Identical text must survive both one oversized transport write and many writes.
-  const source = "\u{1f600}界".repeat(1_200_000) + " tail\n";
+  const source = nonRepeatingUnicode(7 * 1_200_000) + " tail\n";
   for (const fragmented of [false, true]) {
     console.log(`${backend}: large output fragmented=${fragmented}`);
     await start(async () => {
@@ -59,9 +87,11 @@ try {
   let received = 0;
   let pressure;
   console.log(`${backend}: paused consumer`);
-  const part = "x".repeat(16 * 1024);
+  const partBytes = 16 * 1024;
   const total = 1024;
-  await start(async () => new Response(delta(part).repeat(total) + finish), (event) => {
+  const uniqueParts = Array.from({ length: total }, (_, index) => makeUniquePart(index));
+  const wireParts = uniqueParts.map(delta);
+  await start(async () => new Response(wireParts.join("") + finish), (event) => {
     if (event.type === "output.backpressure") pressure = event;
     if (event.type === "acp.receive" && event.message?.params?.update?.sessionUpdate === "agent_message_chunk") received++;
   });
@@ -74,7 +104,7 @@ try {
   await pause(100);
   assert.ok(received < total, "unread SDK events did not backpressure the producer");
   assert.equal(settled, false, "completion overtook unread output");
-  assert.deepEqual(await collect(slow), { bytes: part.length * total, hash: hash(part.repeat(total)) });
+  assert.deepEqual(await collect(slow), { bytes: partBytes * total, hash: hash(uniqueParts.join("")) });
   await agent.close();
   agent = null;
 
@@ -92,7 +122,7 @@ try {
           aborted = true;
           controller.error(options.signal.reason);
         }, { once: true });
-        controller.enqueue(new TextEncoder().encode(delta(part).repeat(256)));
+        controller.enqueue(new TextEncoder().encode(wireParts.slice(0, 256).join("")));
       },
     }));
   }, (event) => {
@@ -111,7 +141,7 @@ try {
   agent = null;
   console.log(`${backend}: close while backpressured and independent owner`);
   pressure = null;
-  await start(async () => new Response(delta(part).repeat(256) + finish), (event) => {
+  await start(async () => new Response(wireParts.slice(0, 256).join("") + finish), (event) => {
     if (event.type === "output.backpressure") pressure = event;
   });
   const closing = agent.prompt("close while unread");
@@ -133,7 +163,7 @@ try {
   let effects = 0;
   const toolWire = 'data: {"type":"tool-call","toolCallId":"queued","toolName":"effect","input":{}}\n\n' +
     'data: {"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"}}\n\ndata: [DONE]\n\n';
-  await start(async () => new Response(delta(part).repeat(128) + toolWire), (event) => {
+  await start(async () => new Response(wireParts.slice(0, 128).join("") + toolWire), (event) => {
     if (event.type === "output.backpressure") pressure = event;
   }, { tools: [{
     name: "effect", description: "Record one effect", inputSchema: { type: "object", properties: {} },
@@ -149,7 +179,7 @@ try {
   agent = null;
   console.log(`${backend}: cancel from pressure notification`);
   let callbackTurn;
-  await start(async () => new Response(delta(part).repeat(128) + finish), (event) => {
+  await start(async () => new Response(wireParts.slice(0, 128).join("") + finish), (event) => {
     if (event.type === "output.backpressure") callbackTurn.cancel();
   });
   callbackTurn = agent.prompt("cancel in the callback");

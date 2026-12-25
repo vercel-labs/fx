@@ -198,6 +198,25 @@ def _remove_worker_temp_dir(path: pathlib.Path) -> None:
         raise PgsoError(f"could not remove worker temp directory: {path_error(path, error)}") from error
 
 
+def _run_cleanups(
+    actions: Sequence[Callable[[], None]],
+    primary_error: BaseException | None,
+) -> None:
+    first_error: PgsoError | None = None
+    for action in actions:
+        try:
+            action()
+        except PgsoError as cleanup_error:
+            if primary_error is not None:
+                primary_error.add_note(f"cleanup also failed: {cleanup_error}")
+            elif first_error is None:
+                first_error = cleanup_error
+            else:
+                first_error.add_note(f"cleanup also failed: {cleanup_error}")
+    if first_error is not None:
+        raise first_error
+
+
 def _git_head_and_clean(repo_root: pathlib.Path, logs_dir: pathlib.Path) -> str:
     git_env = clean_git_environment()
     head_result = run_checked(
@@ -279,8 +298,10 @@ def _isolated_stage_env(
     make_folder(home, "stage home")
     os.chmod(home, 0o700)
     write_text(home / ".tmux.conf", "set-option -g history-limit 100000\n", "worker tmux settings")
-    tmp_dir = create_worker_temp_dir(target)
+    tmp_dir: pathlib.Path | None = None
+    primary_error: BaseException | None = None
     try:
+        tmp_dir = create_worker_temp_dir(target)
         env = {
             **base_env,
             "HOME": str(home),
@@ -295,8 +316,15 @@ def _isolated_stage_env(
         if extra_env:
             env.update(extra_env)
         yield env
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        _remove_worker_temp_dir(tmp_dir)
+        actions: list[Callable[[], None]] = []
+        if tmp_dir is not None:
+            actions.append(lambda path=tmp_dir: _remove_worker_temp_dir(path))
+        actions.append(lambda: parallel_native.remove_owned_dir(env_dir, env_root))
+        _run_cleanups(actions, primary_error)
 
 
 def _fetch_worker_checkout(
@@ -438,8 +466,12 @@ def prepared_isolated_worker(
     make_folder(zig_global, "worker zig global cache")
     write_text(home / ".tmux.conf", "set-option -g history-limit 100000\n", "worker tmux settings")
 
-    tmp_dir = create_worker_temp_dir(target)
+    prepare_log = worker_dir / "prepare.log"
+    tmp_dir: pathlib.Path | None = None
+    prepare_ok = False
+    primary_error: BaseException | None = None
     try:
+        tmp_dir = create_worker_temp_dir(target)
         env = dict(base_env)
         env.update(
             {
@@ -456,7 +488,6 @@ def prepared_isolated_worker(
                 "GITHUB_STEP_SUMMARY": str(worker_dir / "summary"),
             }
         )
-        prepare_log = worker_dir / "prepare.log"
         _fetch_worker_checkout(
             repo_root=repo_root,
             src=src,
@@ -479,13 +510,33 @@ def prepared_isolated_worker(
             if install_rc != 0:
                 raise PgsoError(f"worker {worker_name} bun install failed (see {prepare_log})")
 
+        prepare_ok = True
         if target == "aarch64-macos":
             with _worker_keychain(home, install_e2e):
                 yield src, env
         else:
             yield src, env
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        _remove_worker_temp_dir(tmp_dir)
+        actions: list[Callable[[], None]] = []
+        if tmp_dir is not None:
+            actions.append(lambda path=tmp_dir: _remove_worker_temp_dir(path))
+        # Preserve prepare.log when worker setup fails so the error path stays
+        # readable, while still removing the large checkout and cache trees.
+        keep_prepare_log = False
+        if not prepare_ok:
+            try:
+                keep_prepare_log = present(prepare_log)
+            except OSError:
+                keep_prepare_log = False
+        if keep_prepare_log:
+            for subdir in (src, home, zig_local, zig_global):
+                actions.append(lambda path=subdir: parallel_native.remove_owned_dir(path, workers_root))
+        else:
+            actions.append(lambda: parallel_native.remove_owned_dir(worker_dir, workers_root))
+        _run_cleanups(actions, primary_error)
 
 
 def _make_worker_runner(
@@ -580,19 +631,26 @@ def build_plans(
         raise PgsoError(f"unsupported target: {target}")
     weights = distributed.load_shard_weights(weights_path)
     corpus = distributed.load_corpus(corpus_path, repo_root=REPO_ROOT)
-    all_behavior = (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)
+    weighted_scenarios = (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)
     distributed.require_exact_weights(
         weights.scenarios,
-        [scenario.name for scenario in all_behavior],
+        [scenario.name for scenario in weighted_scenarios],
         "scenario",
         weights_path,
     )
     measurement_names = distributed.measurement_names()
     distributed.require_exact_weights(weights.measurements, measurement_names, "measurement", weights_path)
 
+    # Schedule only candidate_scenarios, matching distributed.py aggregate, while
+    # keeping pr_ci_only_scenarios in shard-weights.json validation above.
+    behavior_scenarios = corpus.candidate_scenarios
     defaults = distributed.SHARD_COUNTS[target]
     training_shards = min(workers, len(corpus.scenarios)) if workers is not None else defaults["training"]
-    behavior_shards = min(workers, len(all_behavior)) if workers is not None else defaults["behavior"]
+    behavior_shards = (
+        min(workers, len(behavior_scenarios))
+        if workers is not None
+        else min(defaults["behavior"], len(behavior_scenarios))
+    )
 
     training_plan = distributed.matrix_payload(
         distributed.plan_shards(
@@ -601,13 +659,22 @@ def build_plans(
             prefix="training",
         )
     )["include"]
-    split = behavior_parts.split_counts(REPO_ROOT, corpus)
-    if behavior_shards <= len(split):
+    behavior_names = {s.name for s in behavior_scenarios}
+    split = {
+        name: count
+        for name, count in behavior_parts.split_counts(REPO_ROOT, corpus).items()
+        if name in behavior_names
+    }
+    if behavior_shards < len(split) or (behavior_shards == len(split) and len(split) < len(behavior_scenarios)):
         split = {}
     # Keep each split file in its own logical row. Its part jobs share the
     # same pool as whole rows and are never standalone scenario evidence.
-    remaining = [(s.name, weights.scenarios[s.name]) for s in all_behavior if s.name not in split]
-    whole = distributed.plan_shards(remaining, maximum_shards=behavior_shards - len(split), prefix="behavior")
+    remaining = [(s.name, weights.scenarios[s.name]) for s in behavior_scenarios if s.name not in split]
+    whole = (
+        distributed.plan_shards(remaining, maximum_shards=behavior_shards - len(split), prefix="behavior")
+        if remaining
+        else ()
+    )
     behavior_plan = [
         {"scenarios": name, "parts": count} for name, count in sorted(split.items())
     ] + [{"scenarios": ",".join(shard.names)} for shard in whole]
@@ -727,7 +794,7 @@ def _verify_measure_output(
     target: str,
     candidate_sha256: str,
 ) -> None:
-    for kind in ("startup", "heavy"):
+    for kind in ("startup", "heavy", "interactive"):
         raw = str(row.get(kind, ""))
         if not raw:
             continue
@@ -775,15 +842,17 @@ def _collect_measurement_proofs(
     proof_dir: pathlib.Path,
     measure_plan: Sequence[Mapping[str, object]],
     root: pathlib.Path,
-) -> tuple[pathlib.Path, pathlib.Path]:
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     parallel_native.remove_owned_dir(proof_dir, root)
     startup_proof = proof_dir / "startup"
     heavy_proof = proof_dir / "heavy"
+    interactive_proof = proof_dir / "interactive"
     make_folder(startup_proof, "startup proof directory")
     make_folder(heavy_proof, "heavy proof directory")
+    make_folder(interactive_proof, "interactive proof directory")
     for row in measure_plan:
         shard_id = str(row["id"])
-        for kind, dst_root in (("startup", startup_proof), ("heavy", heavy_proof)):
+        for kind, dst_root in (("startup", startup_proof), ("heavy", heavy_proof), ("interactive", interactive_proof)):
             parent = measure_dir / shard_id / kind
             if not checked_is_dir(parent):
                 continue
@@ -793,7 +862,7 @@ def _collect_measurement_proofs(
                     dst = dst_root / shard_id / entry.name
                     make_folder(dst, f"proof directory {shard_id}/{entry.name}")
                     copy_file(manifest, dst / "manifest.json", "measurement manifest", "proof manifest")
-    return startup_proof, heavy_proof
+    return startup_proof, heavy_proof, interactive_proof
 
 
 def _ensure_output_root(output_dir: pathlib.Path, *, retry: bool) -> pathlib.Path:
@@ -1307,6 +1376,8 @@ def _run_measure(
                 str(row.get("startup", "")),
                 "--heavy",
                 str(row.get("heavy", "")),
+                "--interactive",
+                str(row.get("interactive", "")),
                 "--output-dir",
                 str(shard_out),
             ),
@@ -1349,7 +1420,7 @@ def _run_aggregate(
 ) -> tuple[pathlib.Path, pathlib.Path, str, float]:
     agg_dir = output_dir / "aggregate"
     t0 = time.monotonic()
-    startup_proof, heavy_proof = _collect_measurement_proofs(
+    startup_proof, heavy_proof, interactive_proof = _collect_measurement_proofs(
         measure_dir=measure_dir,
         proof_dir=output_dir / "proof",
         measure_plan=measure_plan,
@@ -1369,6 +1440,8 @@ def _run_aggregate(
             str(startup_proof),
             "--heavy-dir",
             str(heavy_proof),
+            "--interactive-dir",
+            str(interactive_proof),
             "--output-dir",
             str(agg_dir),
         ),

@@ -12,14 +12,14 @@ from scripts import child_process
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.differential import run_differential_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
-from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, entry_present, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
+from scripts.pgso.ir_cold_pre_minsize import profiled_function_names, summarize_cold_pre_minsize_evidence
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
     PipelinePaths,
     apply_profile,
-    build_control,
+    build_control_and_bitcode,
     build_instrumented,
     collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
@@ -38,6 +38,7 @@ from scripts.pgso.qualify import (
     REQUIRED_EVIDENCE,
     build_profile_linked_benchmarks,
     measure_heavy_workloads,
+    measure_interactive_workloads,
     measure_startup,
     measurement_payload,
     profile_linked_benchmark_evidence,
@@ -369,29 +370,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         )
         stage = "control"
         recorder.stage(stage, "running")
-        if workers > 1:
-            bitcode_failure: BaseException | None = None
-
-            def run_bitcode_step() -> str:
-                nonlocal bitcode_failure
-                try:
-                    return emit_bitcode(toolchain, spec, paths)
-                except BaseException as error:
-                    bitcode_failure = error
-                    raise
-
-            try:
-                control, bitcode_sha256 = run_build_steps(
-                    (lambda: build_control(toolchain, spec, paths), run_bitcode_step),
-                    workers=workers,
-                )
-            except BaseException as error:
-                # Both steps can fail. Name the one whose error the runner raised.
-                if error is bitcode_failure:
-                    stage = "bitcode"
-                raise
-        else:
-            control = build_control(toolchain, spec, paths)
+        control, bitcode_sha256 = build_control_and_bitcode(toolchain, spec, paths)
         control_identity = toolchain.platform.read_control_identity(
             toolchain,
             control,
@@ -412,8 +391,6 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
 
         stage = "bitcode"
         recorder.stage(stage, "running")
-        if workers == 1:
-            bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
         identity = BuildIdentity(
             source_sha=source_sha,
             target=toolchain.target,
@@ -527,11 +504,18 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        production_proftext = paths.logs / "production.proftext"
+        no_merge_kwargs: dict[str, object] = (
+            {"allowed_functions": profiled_function_names(read_text(production_proftext, "production text profile"))}
+            if entry_present(production_proftext)
+            else {}
+        )
         no_merge_functions = collect_no_merge_functions(
             toolchain,
             paths,
             benchmark_profiles=benchmark_profiles,
             startup_scenarios=startup_exclude_scenarios,
+            **no_merge_kwargs,
         )
         cold_rodata_exclude = collect_cold_rodata_exclude_functions(
             toolchain,
@@ -721,6 +705,30 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             {"heavy_workloads": measurement_payload(heavy_results)},
         )
         require_measurements_passed("heavy workload", heavy_results)
+
+        stage = "interactive-workloads"
+        recorder.stage(stage, "running")
+        interactive_results, interactive_aa = measure_interactive_workloads(
+            repo_root=REPO_ROOT,
+            control_binary=control,
+            candidate_binary=paths.candidate_binary,
+            output_dir=paths.root / "measurements" / "interactive",
+            bun=arguments.bun,
+        )
+        interactive_payload = measurement_payload(interactive_results)
+        for item in interactive_payload:
+            item_name = str(item.get("name"))
+            if item_name in interactive_aa:
+                item["aa_noise"] = interactive_aa[item_name]
+        recorder.stage(
+            stage,
+            "passed" if all(r.passed for r in interactive_results) else "failed",
+            {
+                "interactive_workloads": interactive_payload,
+                "aa_noise": {"interactive": interactive_aa},
+            },
+        )
+        require_measurements_passed("interactive", interactive_results)
 
         recorder.complete()
         return recorder.path
