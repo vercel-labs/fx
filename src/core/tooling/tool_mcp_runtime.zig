@@ -12,12 +12,18 @@ const toolbox = @import("toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
 const mcp_tool_names = @import("../mcp/tool_names.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Whether the tool alias `name` names is one `Access` may use. A list it
-/// reads stops when the cancel flag is set, and the tool counts as missing.
-pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
+/// Whether an advertised dynamic MCP tool is usable under `Access`: present and
+/// allowed (`.available`), omitted by loaded catalogs (`.absent`), or blocked
+/// by lookup failure, access limits, held state, or a missing catalog (`.unavailable`).
+pub const ToolAvailability = enum { available, absent, unavailable };
+
+/// Whether the tool alias `name` names is one `Access` may use. A list it reads
+/// stops when the cancel flag is set, returning `error.Cancelled`.
+pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) LookupError!ToolAvailability;
 /// The server and tool's own name behind alias `name`, for the lines that
 /// name it in words; null when no loaded list has it. Lives in the allocator.
 pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
@@ -478,12 +484,48 @@ pub fn isAdvertisedDynamicToolName(
     return false;
 }
 
-pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
-    if (input.is_registered_tool) return false;
-    if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return false;
-    const context = input.runtime.context orelse return false;
-    const has_tool = input.runtime.has_tool orelse return false;
+pub fn dynamicToolAvailability(input: AvailabilityInput, name: []const u8) LookupError!ToolAvailability {
+    if (input.is_registered_tool) return .absent;
+    if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return .absent;
+    const context = input.runtime.context orelse return .unavailable;
+    const has_tool = input.runtime.has_tool orelse return .unavailable;
     return has_tool(context, name, input.runtime.access, input.runtime.cancel);
+}
+
+pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) LookupError!bool {
+    return (try dynamicToolAvailability(input, name)) == .available;
+}
+
+/// What a call of an advertised MCP tool says when the tool is gone or its
+/// catalog cannot supply it: visible model text naming the tool, and a
+/// human-readable display line without the raw alias or toolbox wrapper.
+pub noinline fn unavailableOutputTexts(
+    alloc: Allocator,
+    name: []const u8,
+    mcp_tool: ?types.McpToolName,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const model = blk: {
+        const encoded = model_context_encoding.scalarAlloc(alloc, name) catch return error.OutOfMemory;
+        defer alloc.free(encoded);
+        break :blk try fmt_rt.allocPrint(
+            alloc,
+            "{s} is no longer available. Use toolbox search to find current tools.",
+            .{encoded},
+        );
+    };
+    errdefer alloc.free(model);
+    const display = if (types.isMcpToolName(name) or mcp_tool != null) blk: {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const shown = try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "");
+        break :blk try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{shown});
+    } else blk: {
+        const safe = try alloc.print("{f}", .{text_utils.terminalSafe(name)});
+        defer alloc.free(safe);
+        break :blk try fmt_rt.allocPrint(alloc, "{s} is no longer available.", .{safe});
+    };
+    display[0] = std.ascii.toUpper(display[0]);
+    return .{ .model = model, .display = display };
 }
 
 /// The result of a direct call of an MCP tool the request didn't send, even

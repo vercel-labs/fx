@@ -1099,6 +1099,12 @@
       "iterations": 400000
     },
     {
+      "name": "mcp_admission_availability",
+      "module": "fx",
+      "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs",
+      "iterations": 50000
+    },
+    {
       "name": "network_error_message",
       "module": "fx",
       "test": "fuzzed gateway error messages stay one bounded line of UTF-8",
