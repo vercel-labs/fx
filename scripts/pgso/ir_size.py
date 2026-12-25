@@ -1696,12 +1696,14 @@ def zero_fill_globals(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             raise PassError("main has an empty entry block")
         llvm.PositionBefore(builder, first)
         for glob, ty, size, stores in plans:
+            glob_align = llvm.GetAlignment(glob) or llvm.ABIAlign(td, ty) or 1
             llvm.SetInitializer(glob, llvm.ConstNull(ty))
-            for offset, value, width, align in stores:
+            for offset, value, width, leaf_align in stores:
                 index = (P * 1)(llvm.ConstInt(i64, offset, 0))
                 address = llvm.BuildGEP2(builder, i8, glob, index, 1, b"")
                 store = llvm.BuildStore(builder, value, address)
-                llvm.SetAlignment(store, align)
+                off_align = offset & -offset if offset else glob_align
+                llvm.SetAlignment(store, max(min(leaf_align, glob_align, off_align), 1))
                 summary["stored_bytes"] += width
             summary["zero_filled_globals"] += 1
             summary["zero_filled_bytes"] += size

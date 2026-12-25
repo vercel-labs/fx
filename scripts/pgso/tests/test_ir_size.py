@@ -1908,6 +1908,87 @@ class ZeroFillGlobalTests(LlvmCase):
         self.assertIn('"skipped": "no main"', result.stdout)
         self.assertIn("i32 255", self.text(output))
 
+    def test_store_alignment_respects_global_alignment_and_packed_offsets(self) -> None:
+        ir = (
+            "@g_packed = internal global <{ i8, i64, [4096 x i8] }> "
+            "<{ i8 1, i64 42, [4096 x i8] zeroinitializer }>, align 1\n"
+            "@g_packed_a8 = internal global <{ i8, i16, i8, i64, i16, i64, [4096 x i8] }> "
+            "<{ i8 3, i16 5, i8 0, i64 11, i16 0, i64 13, [4096 x i8] zeroinitializer }>, align 8\n"
+            "@g_underaligned = internal global { [4096 x i8], i64 } "
+            "{ [4096 x i8] zeroinitializer, i64 55 }, align 2\n"
+            "@g_packed_default = internal global <{ i64, [4096 x i8] }> "
+            "<{ i64 17, [4096 x i8] zeroinitializer }>\n"
+            "@g_aligned = internal global { [4096 x i8], i64 } "
+            "{ [4096 x i8] zeroinitializer, i64 23 }, align 8\n"
+            "define i32 @main() {\n"
+            "entry:\n"
+            "  %a0 = load i8, ptr @g_packed, align 1\n"
+            "  %a0_64 = zext i8 %a0 to i64\n"
+            "  %a1_p = getelementptr inbounds i8, ptr @g_packed, i64 1\n"
+            "  %a1 = load i64, ptr %a1_p, align 1\n"
+            "  %b0 = load i8, ptr @g_packed_a8, align 8\n"
+            "  %b0_64 = zext i8 %b0 to i64\n"
+            "  %b1_p = getelementptr inbounds i8, ptr @g_packed_a8, i64 1\n"
+            "  %b1 = load i16, ptr %b1_p, align 1\n"
+            "  %b1_64 = zext i16 %b1 to i64\n"
+            "  %b2_p = getelementptr inbounds i8, ptr @g_packed_a8, i64 4\n"
+            "  %b2 = load i64, ptr %b2_p, align 4\n"
+            "  %b3_p = getelementptr inbounds i8, ptr @g_packed_a8, i64 14\n"
+            "  %b3 = load i64, ptr %b3_p, align 2\n"
+            "  %c_p = getelementptr inbounds i8, ptr @g_underaligned, i64 4096\n"
+            "  %c = load i64, ptr %c_p, align 2\n"
+            "  %d = load i64, ptr @g_packed_default, align 1\n"
+            "  %e_p = getelementptr inbounds i8, ptr @g_aligned, i64 4096\n"
+            "  %e = load i64, ptr %e_p, align 8\n"
+            "  %s1 = add i64 %a0_64, %a1\n"
+            "  %s2 = add i64 %s1, %b0_64\n"
+            "  %s3 = add i64 %s2, %b1_64\n"
+            "  %s4 = add i64 %s3, %b2\n"
+            "  %s5 = add i64 %s4, %b3\n"
+            "  %s6 = add i64 %s5, %c\n"
+            "  %s7 = add i64 %s6, %d\n"
+            "  %s8 = add i64 %s7, %e\n"
+            "  %ret = trunc i64 %s8 to i32\n"
+            "  ret i32 %ret\n"
+            "}\n"
+        )
+        source = self.assemble("packed_align", ir)
+        result, output = self.run_pass("zero-fill-globals", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(5, json.loads(result.stdout)["zero_filled_globals"])
+        subprocess.run(
+            [str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(output)],
+            check=True,
+        )
+
+        dis = self.text(output)
+        body = dis[dis.index("define i32 @main()") :]
+        emitted: list[tuple[str, str, int]] = []
+        for match in re.finditer(
+            r"store\s+(i\d+\s+\d+),\s+ptr\s+([^,]+(?:,\s*[^,]+)*?),\s*align\s+(\d+)",
+            body,
+        ):
+            target = re.search(r"@(\w+)", match.group(2))
+            self.assertIsNotNone(target, match.group(0))
+            emitted.append((target.group(1), match.group(1), int(match.group(3))))
+
+        self.assertEqual(
+            [
+                ("g_packed", "i8 1", 1),
+                ("g_packed", "i64 42", 1),
+                ("g_packed_a8", "i8 3", 1),
+                ("g_packed_a8", "i16 5", 1),
+                ("g_packed_a8", "i64 11", 4),
+                ("g_packed_a8", "i64 13", 2),
+                ("g_underaligned", "i64 55", 2),
+                ("g_packed_default", "i64 17", 1),
+                ("g_aligned", "i64 23", 8),
+            ],
+            emitted,
+        )
+        self.assertEqual(170, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
 
 ERROR_NAMES = (
     '@n1 = internal unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
