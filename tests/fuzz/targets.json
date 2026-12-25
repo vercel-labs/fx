@@ -1687,6 +1687,12 @@
       "iterations": 300000
     },
     {
+      "name": "collapsed_paste_slash_command",
+      "module": "fx",
+      "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs",
+      "iterations": 400000
+    },
+    {
       "name": "glob_pattern_compile",
       "module": "fx",
       "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes",

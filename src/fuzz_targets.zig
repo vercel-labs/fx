@@ -57,6 +57,7 @@ test {
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/app/input_submit_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
     _ = @import("core/session/session_commands.zig");
     _ = @import("core/cli/doctor_child_status.zig");
