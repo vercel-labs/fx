@@ -262,18 +262,24 @@ outlined functions, the functions it found, and the callers it excluded.
 This is [llvm/llvm-project#239126](https://github.com/llvm/llvm-project/issues/239126).
 
 The pipeline starts from the module Zig generates, before any LLVM pass. Zig
-0.17.1's `-femit-llvm-bc`, which `zig build pgso-ir` installs, is written after
-LLVM's passes, and only `--verbose-llvm-bc=PATH` still writes the module before
-them. `zig build` can't pass that flag to one step, so `emit_bitcode` runs
-`pgso-ir` with `--verbose` and then runs the compile it printed again, with the
-flag and `-fno-emit-bin`, which stops before LLVM's passes. The step fails
-unless Zig's own writer wrote the file: LLVM's writer wraps Darwin bitcode, and
-Zig's never does. Two fresh compiles of one commit are not guaranteed to be byte-identical (for
-example, Zig 0.17 can number anonymous symbols differently across compiles;
-`fx` builds with `-fstrip` and emits no DWARF debug info in `fx.bc`). A later
-emit in the same run must match the first, so `emit_bitcode` keeps the module
-under the hash of the optimized one `pgso-ir` installed, and reuses it when a
-`zig build` cache hit installs that same file again.
+0.17.1's `-femit-llvm-bc` is written after LLVM's passes, and only
+`--verbose-llvm-bc=PATH` still writes the module before them. `zig build` can't
+pass that flag to one step, so `zig build pgso-ir` builds a no-emit twin
+(`-fno-emit-bin`, installing no `.bc` file) with `--verbose` to print the exact
+compile command. For `fx`, `build_control_and_bitcode` then runs that `zig
+build-exe` command once with `-femit-bin=control/bin/fx`, `--verbose-link`, and
+`--verbose-llvm-bc=ir/pgso/fx.bc`, producing the control binary, recorded link
+line, and unoptimized bitcode in one compiler pass. For benchmarks and unit
+tests (or a standalone bitcode emit), `emit_bitcode` runs the printed compile
+command with `--verbose-llvm-bc=PATH` and `-fno-emit-bin`, stopping before
+LLVM's passes. Both steps fail unless Zig's own writer wrote the file: LLVM's
+writer wraps Darwin bitcode, and Zig's never does. Two fresh compiles of one
+commit are not guaranteed to be byte-identical (for example, Zig 0.17 can number
+anonymous symbols differently across compiles; `fx` builds with `-fstrip` and
+emits no DWARF debug info in `fx.bc`). A later emit in the same run must match
+the first, so both steps keep the unoptimized module under the SHA-256 of the
+`pgso-ir` cache manifests (`cache/ir/h/`), and reuse it when a `zig build
+pgso-ir` cache hit produces the same manifest set again.
 
 Four size passes in [`ir_size.py`](ir_size.py) run through the pinned LLVM C
 library. Right after Zig emits bitcode, `outline-helpers` marks small shared

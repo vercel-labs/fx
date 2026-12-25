@@ -145,6 +145,7 @@ fn mapHttpError(
         .detail = detail,
         .retry_after_seconds = plan.retry_after_seconds,
         .resend_waits_ms = plan.resend_waits_ms,
+        .image_refusal = plan.image_refusal,
         .ownership = .owned,
     } };
 }
