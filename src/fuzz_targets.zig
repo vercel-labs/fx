@@ -47,6 +47,7 @@ test {
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/cli/ask_tool_call_json.zig");
+    _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/config_runtime.zig");

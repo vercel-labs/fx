@@ -737,6 +737,20 @@
       },
       "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
     },
+    "fuzz:cli_config_authority": {
+      "covers": [
+        "src/core/cli/cli_config.zig",
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cli_config_authority/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cli_config_authority"
+      },
+      "why": "Fuzz target cli_config_authority covering src/core/cli/cli_config.zig."
+    },
     "fuzz:cli_flags": {
       "covers": [
         "src/core/cli/cli_flags.zig"

@@ -1757,6 +1757,12 @@
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
       "iterations": 200000
+    },
+    {
+      "name": "cli_config_authority",
+      "module": "fx",
+      "test": "cli_config_authority: change and parseOverride never accept an authority key for fx's own agent on fuzzed bytes",
+      "iterations": 400000
     }
   ]
 }

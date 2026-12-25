@@ -887,7 +887,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
     expect(jsonRes.code).toBe(2);
     const parsed = JSON.parse(jsonRes.stdout);
     expect(parsed.code).toBe("RefusedConfigSetting");
-    expect(parsed.message).toContain(AGENT_REFUSAL);
+    expect(parsed.error).toContain(AGENT_REFUSAL);
     expect(readFileSync(settingsPath, "utf8")).toBe(before);
 
     const unsetKeys = [
@@ -914,7 +914,8 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
     const { result } = await ask(autoRoot, gw);
     expect(result.code, result.stderr).toBe(0);
     expect(readFileSync(autoSettings, "utf8")).toBe(autoBefore);
-    expect(modelSaw(gw)).toContain(AGENT_REFUSAL);
+    const lastBody = gw.requests[gw.requests.length - 1]?.body ?? "";
+    expect(lastBody.split(AGENT_REFUSAL).length - 1).toBe(dev ? 2 : 1);
   }, TIMEOUT * 2);
 
   test("fx's own agent cannot pass authority keys to fx ask --config, including from auto mode", async () => {
