@@ -5193,7 +5193,6 @@ describe("gateway stream lifecycle", () => {
     const readAgentsCallId = "wt_read_agents";
     const readDiffCallId = "wt_read_diff";
     const writeFirstCallId = "wt_write_first";
-    const writeSecondCallId = "wt_write_second";
     const wt2ExistsAtRequest: boolean[] = [];
     let responseIndex = 0;
     const gateway = startGateway(() => {
@@ -5208,8 +5207,6 @@ describe("gateway stream lifecycle", () => {
         case 3:
           return fakeGatewayToolCall(writeFirstCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
         case 4:
-          return fakeGatewayToolCall(writeSecondCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
-        case 5:
           return fakeGatewayFinalText("nested worktree reuse complete");
         default:
           return new Response("unexpected request", { status: 500 });
@@ -5224,8 +5221,8 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(JSON.parse(result.stdout).output).toBe("nested worktree reuse complete");
-      expect(gateway.requests).toHaveLength(6);
-      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, false, true]);
+      expect(gateway.requests).toHaveLength(5);
+      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, true]);
 
       // Request 0: root rules and its truncation notice appear once.
       const req0 = gateway.requests[0]!.body;
@@ -5254,17 +5251,15 @@ describe("gateway stream lifecycle", () => {
       expect(readDiffResult).toContain(rootSentinel);
       expect(readDiffResult).toContain('<context_limit name="project_instruction_file_bytes" action="truncated" source_file="tmp/wt-diff/AGENTS.md"');
 
-      // Request 4: first write into byte-identical tmp/wt-2 is still deferred with a short reference.
-      const deferredWriteResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
-      expect(deferredWriteResult.startsWith(
-        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
-      )).toBe(true);
-      expect(deferredWriteResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
-      expect(deferredWriteResult).not.toContain(rootSentinel);
-      expect(deferredWriteResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
-
-      // Request 5: reissued write executes cleanly.
-      expect(toolResultOutput(gateway.requests[5]!.body, writeSecondCallId)).not.toContain("Not executed");
+      // Request 4: first write into byte-identical tmp/wt-2 executes with a short reference.
+      const writeResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
+      expect(writeResult).not.toContain(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.",
+      );
+      expect(writeResult).not.toContain("Not executed");
+      expect(writeResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
+      expect(writeResult).not.toContain(rootSentinel);
+      expect(writeResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
       expect(readFileSync(wt2OutPath, "utf8")).toBe("written in wt-2\n");
       expect(result.stderr).toContain('/workspace/AGENTS.md" were cut:');
       expect(result.stderr).toContain('/workspace/tmp/wt-diff/AGENTS.md" were cut:');
@@ -27334,5 +27329,590 @@ describe("identical failure escalation", () => {
     expect(coverage.stdoutFailure).toBeGreaterThan(0);
     expect(coverage.stderrFailure).toBeGreaterThan(0);
     expect(coverage.durationJitterSameStreak).toBeGreaterThan(0);
+  }, 40_000);
+});
+
+describe("scoped rules execution gate", () => {
+  const CREDITS_DISCARD_URL = "http://127.0.0.1:9/coding-agent/v1/credits";
+  const TRACE_SCOPES = "agent,core,context,permission,tool";
+  const DEFERRED_NOTICE =
+    "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.";
+
+  type ToolCallSpec = { id: string; name: string; input: unknown };
+
+  function gateEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_HOME: join(root.home, ".fx"),
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: CREDITS_DISCARD_URL,
+      FX_TRACE_SCOPES: TRACE_SCOPES,
+      LC_ALL: "C",
+    };
+  }
+
+  function startGateGateway(
+    respond: (body: string, index: number) => Response | Promise<Response>,
+  ): GatewayFixture {
+    let index = 0;
+    return startDynamicFakeGateway((body) => respond(body, index++), {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+  }
+
+  function toolBatch(calls: ToolCallSpec[]): Response {
+    return fakeGatewaySse([
+      ...calls.map((call) => ({
+        type: "tool-call" as const,
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  function parseShellPrefix(output: string): ShellResult | null {
+    const marker = output.indexOf("\n\n<scoped-rules");
+    const prefix = marker >= 0 ? output.slice(0, marker) : output;
+    try {
+      return JSON.parse(prefix) as ShellResult;
+    } catch {
+      // Malformed or deferred non-JSON shell output is handled by the caller's assertion.
+      return null;
+    }
+  }
+
+  test("same-batch read-only calls do not defer on unseen scoped rules", async () => {
+    const root = createFixtureRoot("sr-ro-batch");
+    const tracePath = join(root.root, "trace.log");
+    mkdirSync(join(root.workspace, "sub"), { recursive: true });
+    writeFileSync(join(root.workspace, "root.txt"), "root-body\n");
+    writeFileSync(join(root.workspace, "sub", "AGENTS.md"), "SUB_READ_RULE\n");
+    writeFileSync(join(root.workspace, "sub", "a.txt"), "sub-a-body\n");
+
+    let firstOut = "";
+    let secondOut = "";
+    const gateway = startGateGateway((body, step) => {
+      if (step === 0) {
+        return toolBatch([
+          { id: "r1", name: "read_file", input: { path: "sub/a.txt" } },
+          { id: "r2", name: "read_file", input: { path: "root.txt" } },
+        ]);
+      }
+      firstOut = toolResultOutput(body, "r1");
+      secondOut = toolResultOutput(body, "r2");
+      return fakeGatewayFinalText("ok");
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Read both files."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(firstOut).not.toContain(DEFERRED_NOTICE);
+      expect(firstOut).toContain("sub-a-body");
+      expect(secondOut).not.toContain(DEFERRED_NOTICE);
+      expect(secondOut).toContain("root-body");
+      expect(secondOut).toContain('<scoped-rules from="sub/AGENTS.md" scope="sub">\nSUB_READ_RULE\n</scoped-rules>');
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("unseen distinct scoped rules defer edit_file, write_file, and mutating shell until retry", async () => {
+    const root = createFixtureRoot("sr-defer-retry");
+    const tracePath = join(root.root, "trace.log");
+    for (const dir of ["e", "w", "s", "m"]) {
+      mkdirSync(join(root.workspace, dir), { recursive: true });
+      writeFileSync(join(root.workspace, dir, "AGENTS.md"), `RULE_${dir.toUpperCase()}\n`);
+    }
+    writeFileSync(join(root.workspace, "root.txt"), "root-ok\n");
+    writeFileSync(join(root.workspace, "e", "f.txt"), "before\n");
+
+    const failures: string[] = [];
+    const gateway = startGateGateway((body, step) => {
+      switch (step) {
+        case 0:
+          return toolBatch([{ id: "e1", name: "edit_file", input: { path: "e/f.txt", old_string: "before", new_string: "after" } }]);
+        case 1:
+          if (!toolResultOutput(body, "e1").includes(DEFERRED_NOTICE)) failures.push("e1 not deferred");
+          if (readFileSync(join(root.workspace, "e/f.txt"), "utf8") !== "before\n") failures.push("e1 edited early");
+          return toolBatch([{ id: "e2", name: "edit_file", input: { path: "e/f.txt", old_string: "before", new_string: "after" } }]);
+        case 2:
+          if (toolResultOutput(body, "e2").includes(DEFERRED_NOTICE)) failures.push("e2 deferred on retry");
+          if (readFileSync(join(root.workspace, "e/f.txt"), "utf8") !== "after\n") failures.push("e2 did not edit");
+          return toolBatch([{ id: "w1", name: "write_file", input: { path: "w/f.txt", content: "written\n" } }]);
+        case 3:
+          if (!toolResultOutput(body, "w1").includes(DEFERRED_NOTICE)) failures.push("w1 not deferred");
+          if (existsSync(join(root.workspace, "w/f.txt"))) failures.push("w1 wrote early");
+          return toolBatch([{ id: "w2", name: "write_file", input: { path: "w/f.txt", content: "written\n" } }]);
+        case 4:
+          if (toolResultOutput(body, "w2").includes(DEFERRED_NOTICE)) failures.push("w2 deferred on retry");
+          if (readFileSync(join(root.workspace, "w/f.txt"), "utf8") !== "written\n") failures.push("w2 did not write");
+          return toolBatch([{ id: "s1", name: "shell", input: { action: "run", cwd: "s", command: "touch t.txt" } }]);
+        case 5:
+          if (!toolResultOutput(body, "s1").includes(DEFERRED_NOTICE)) failures.push("s1 not deferred");
+          if (existsSync(join(root.workspace, "s/t.txt"))) failures.push("s1 touched early");
+          return toolBatch([{ id: "s2", name: "shell", input: { action: "run", cwd: "s", command: "touch t.txt" } }]);
+        case 6: {
+          const out = toolResultOutput(body, "s2");
+          const parsed = parseShellPrefix(out);
+          if (!parsed || parsed.exit_code !== 0 || !existsSync(join(root.workspace, "s/t.txt"))) failures.push("s2 did not run");
+          return toolBatch([
+            { id: "m1", name: "write_file", input: { path: "m/b.txt", content: "batch\n" } },
+            { id: "mr", name: "read_file", input: { path: "root.txt" } },
+          ]);
+        }
+        case 7:
+          if (!toolResultOutput(body, "m1").includes(DEFERRED_NOTICE)) failures.push("m1 not deferred");
+          if (existsSync(join(root.workspace, "m/b.txt"))) failures.push("m1 wrote early");
+          if (toolResultOutput(body, "mr").includes(DEFERRED_NOTICE)) failures.push("mr deferred");
+          if (!toolResultOutput(body, "mr").includes("root-ok")) failures.push("mr missing root-ok");
+          return fakeGatewayFinalText("done");
+        default:
+          return new Response("unexpected step", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run mutations and retries."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 25_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(failures).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("shell run pwd defers on unseen scoped rules until retry", async () => {
+    const root = createFixtureRoot("sr-shell-defer");
+    const tracePath = join(root.root, "trace.log");
+    const ro1 = join(root.workspace, "ro1");
+    mkdirSync(ro1, { recursive: true });
+    writeFileSync(join(ro1, "AGENTS.md"), "RO1_RULE\n");
+
+    let firstOut = "";
+    let retryOut = "";
+    const gateway = startGateGateway((body, step) => {
+      if (step === 0) {
+        return toolBatch([{ id: "p1", name: "shell", input: { action: "run", cwd: "ro1", command: "pwd" } }]);
+      }
+      if (step === 1) {
+        firstOut = toolResultOutput(body, "p1");
+        return toolBatch([{ id: "p2", name: "shell", input: { action: "run", cwd: "ro1", command: "pwd" } }]);
+      }
+      retryOut = toolResultOutput(body, "p2");
+      return fakeGatewayFinalText("done");
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run pwd."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(firstOut).toContain(DEFERRED_NOTICE);
+      expect(firstOut).toContain("RO1_RULE");
+      expect(retryOut).not.toContain(DEFERRED_NOTICE);
+      expect(parseShellPrefix(retryOut)?.output_delta).toContain(realpathSync(ro1));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("exact root-identical AGENTS.md same-as does not defer mutations", async () => {
+    const root = createFixtureRoot("sr-same-as");
+    const tracePath = join(root.root, "trace.log");
+    const rootRule = "SHARED_ROOT_RULE\n";
+    writeFileSync(join(root.workspace, "AGENTS.md"), rootRule);
+    for (const dir of ["same1", "same2", "diff"]) {
+      mkdirSync(join(root.workspace, dir), { recursive: true });
+    }
+    writeFileSync(join(root.workspace, "same1", "AGENTS.md"), rootRule);
+    writeFileSync(join(root.workspace, "same2", "AGENTS.md"), rootRule);
+    writeFileSync(join(root.workspace, "diff", "AGENTS.md"), "DISTINCT_SUB_RULE\n");
+
+    const failures: string[] = [];
+    const gateway = startGateGateway((body, step) => {
+      switch (step) {
+        case 0:
+          return toolBatch([{ id: "solo", name: "write_file", input: { path: "same1/a.txt", content: "ok\n" } }]);
+        case 1: {
+          const out = toolResultOutput(body, "solo");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("solo same-as write deferred");
+          if (!existsSync(join(root.workspace, "same1/a.txt"))) failures.push("solo same-as write missing");
+          if (!out.includes('<scoped-rules from="same1/AGENTS.md" scope="same1" same-as="AGENTS.md">')) {
+            failures.push("solo missing same-as header");
+          }
+          if (out.includes("SHARED_ROOT_RULE")) failures.push("solo duplicated root rule body");
+          return toolBatch([
+            { id: "mix_same", name: "shell", input: { action: "run", cwd: "same2", command: "touch ok.txt" } },
+            { id: "mix_diff", name: "shell", input: { action: "run", cwd: "diff", command: "touch no.txt" } },
+          ]);
+        }
+        case 2: {
+          const sameOut = toolResultOutput(body, "mix_same");
+          const diffOut = toolResultOutput(body, "mix_diff");
+          if (sameOut.includes(DEFERRED_NOTICE)) failures.push("mix_same deferred");
+          if (!existsSync(join(root.workspace, "same2/ok.txt"))) failures.push("mix_same did not touch");
+          if (!diffOut.includes(DEFERRED_NOTICE)) failures.push("mix_diff not deferred");
+          if (existsSync(join(root.workspace, "diff/no.txt"))) failures.push("mix_diff touched early");
+          if (!diffOut.includes('<scoped-rules from="same2/AGENTS.md" scope="same2" same-as="AGENTS.md">')) {
+            failures.push("mix missing same2 same-as header");
+          }
+          if (!diffOut.includes("DISTINCT_SUB_RULE")) failures.push("mix missing DISTINCT_SUB_RULE");
+          return fakeGatewayFinalText("done");
+        }
+        default:
+          return new Response("unexpected step", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Write in same-as and distinct folders."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(failures).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("toolbox run read-only file tool does not defer while shell defers", async () => {
+    const root = createFixtureRoot("sr-toolbox");
+    const tracePath = join(root.root, "trace.log");
+    for (const dir of ["r", "s", "m"]) {
+      mkdirSync(join(root.workspace, dir), { recursive: true });
+      writeFileSync(join(root.workspace, dir, "AGENTS.md"), `TB_${dir.toUpperCase()}_RULE\n`);
+    }
+    writeFileSync(join(root.workspace, "r", "a.txt"), "tb-read-body\n");
+
+    const failures: string[] = [];
+    const gateway = startGateGateway((body, step) => {
+      switch (step) {
+        case 0:
+          return toolBatch([{ id: "tr", name: "toolbox", input: { run: "read_file", arguments: { path: "r/a.txt" } } }]);
+        case 1: {
+          const out = toolResultOutput(body, "tr");
+          if (out.includes(DEFERRED_NOTICE)) failures.push("toolbox read_file deferred");
+          if (!out.includes("tb-read-body")) failures.push("toolbox read_file missing body");
+          if (!out.includes("TB_R_RULE")) failures.push("toolbox read_file missing TB_R_RULE");
+          return toolBatch([{ id: "ts", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "s", command: "pwd" } } }]);
+        }
+        case 2: {
+          const out = toolResultOutput(body, "ts");
+          if (!out.includes(DEFERRED_NOTICE)) failures.push("toolbox shell pwd not deferred");
+          if (!out.includes("TB_S_RULE")) failures.push("toolbox shell pwd missing TB_S_RULE");
+          return toolBatch([{ id: "tm", name: "toolbox", input: { run: "shell", arguments: { action: "run", cwd: "m", command: "touch x.txt" } } }]);
+        }
+        case 3: {
+          const out = toolResultOutput(body, "tm");
+          if (!out.includes(DEFERRED_NOTICE)) failures.push("toolbox shell touch not deferred");
+          if (existsSync(join(root.workspace, "m/x.txt"))) failures.push("toolbox shell touch ran early");
+          if (!out.includes("TB_M_RULE")) failures.push("toolbox shell touch missing TB_M_RULE");
+          return fakeGatewayFinalText("done");
+        }
+        default:
+          return new Response("unexpected step", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Run tools through toolbox."], {
+        cwd: root.workspace,
+        env: gateEnv(root, gateway, tracePath),
+        timeoutMs: 25_000,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(failures).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("seeded outside fuzz verifies scoped-rules gating invariants (seed 0x5eed7417)", async () => {
+    let state = 0x5eed7417 >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+
+    type RuleKind = "none" | "blank" | "root_dup" | "distinct";
+    type OpKind = "read" | "pwd" | "ls" | "write" | "edit" | "touch";
+    type PlannedOp = { dir: string; kind: OpKind; isRetry?: boolean; retryId?: string; artifactRel?: string };
+    type BuiltOp = {
+      id: string;
+      dir: string;
+      kind: OpKind;
+      isRetry: boolean;
+      call: ToolCallSpec;
+      artifactRel?: string;
+      expectedContent?: string;
+      expectedEditAfter?: string;
+      expectedReusableDirs: string[];
+      expectedDistinctDirs: string[];
+      expectedDeferred: boolean;
+    };
+
+    const DIRS = ["a", "a/x", "a/y", "b", "b/x", "c"] as const;
+    const OP_KINDS: readonly OpKind[] = ["read", "pwd", "ls", "write", "edit", "touch"];
+    const SAMPLED_OPS: readonly OpKind[] = ["read", "read", "pwd", "ls", "write", "edit", "touch"];
+    const ROOT_RULE = "ROOT_FUZZ_RULE\n";
+    const failures: string[] = [];
+    const opCounts: Record<OpKind, number> = { read: 0, pwd: 0, ls: 0, write: 0, edit: 0, touch: 0 };
+    let deferredMutations = 0;
+    let retriedMutations = 0;
+    let reusedImmediateMutations = 0;
+    let readOnlyOnUnseen = 0;
+
+    for (let trial = 0; trial < 12; trial++) {
+      const root = createFixtureRoot(`sr-fuzz-${trial}`);
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(join(root.workspace, "AGENTS.md"), ROOT_RULE);
+      const ruleKind = new Map<string, RuleKind>();
+      const ruleBody = new Map<string, string>();
+      const realByDir = new Map<string, string>();
+      const editVersion = new Map<string, number>();
+
+      for (const dir of DIRS) {
+        const abs = join(root.workspace, dir);
+        mkdirSync(abs, { recursive: true });
+        realByDir.set(dir, realpathSync(abs));
+        writeFileSync(join(abs, "read.txt"), `read-${dir.replaceAll("/", "_")}-${trial}\n`);
+        writeFileSync(join(abs, "edit.txt"), "v0\n");
+        editVersion.set(dir, 0);
+        const topLevel = !dir.includes("/");
+        const roll = nextU32() % (topLevel ? 5 : 4);
+        const kind: RuleKind = roll === 0 ? "none" : roll === 1 ? "blank" : roll === 2 ? "root_dup" : roll === 3 ? "distinct" : "none";
+        ruleKind.set(dir, kind);
+        if (kind === "blank") {
+          writeFileSync(join(abs, "AGENTS.md"), "  \n\t\n");
+        } else if (kind === "root_dup") {
+          writeFileSync(join(abs, "AGENTS.md"), ROOT_RULE);
+          ruleBody.set(dir, ROOT_RULE.trim());
+        } else if (kind === "distinct") {
+          const body = `RULE_${trial}_${dir.replaceAll("/", "_")}`;
+          writeFileSync(join(abs, "AGENTS.md"), `${body}\n`);
+          ruleBody.set(dir, body);
+        }
+      }
+
+      const isNonBlank = (d: string): boolean => {
+        const k = ruleKind.get(d);
+        return k === "root_dup" || k === "distinct";
+      };
+      const chainFor = (dir: string): string[] => {
+        const parts = dir.split("/");
+        return parts.map((_, i) => parts.slice(0, i + 1).join("/"));
+      };
+
+      const queue: PlannedOp[] = [];
+      for (let i = 0; i < 6; i++) {
+        queue.push({ dir: DIRS[nextU32() % DIRS.length]!, kind: SAMPLED_OPS[nextU32() % SAMPLED_OPS.length]! });
+      }
+      const delivered = new Set<string>();
+      const executed: BuiltOp[] = [];
+      let seq = 0;
+
+      const buildOp = (planned: PlannedOp): BuiltOp => {
+        const id = planned.retryId ?? `t${trial}_${seq++}_${planned.kind}`;
+        const chain = chainFor(planned.dir);
+        const unseen = chain.filter((d) => isNonBlank(d) && !delivered.has(d));
+        const expectedReusableDirs: string[] = [];
+        const expectedDistinctDirs: string[] = [];
+        for (const d of unseen) {
+          const strictAnc = chain.slice(0, chain.indexOf(d));
+          if (ruleKind.get(d) === "root_dup" && strictAnc.every((anc) => !isNonBlank(anc))) {
+            expectedReusableDirs.push(d);
+          } else {
+            expectedDistinctDirs.push(d);
+          }
+        }
+        const isReadOnly = planned.kind === "read";
+        const expectedDeferred = !isReadOnly && expectedDistinctDirs.length > 0;
+        let call: ToolCallSpec;
+        let artifactRel = planned.artifactRel;
+        let expectedContent: string | undefined;
+        let expectedEditAfter: string | undefined;
+        switch (planned.kind) {
+          case "read":
+            call = { id, name: "read_file", input: { path: `${planned.dir}/read.txt` } };
+            break;
+          case "pwd":
+            call = { id, name: "shell", input: { action: "run", cwd: planned.dir, command: "pwd" } };
+            break;
+          case "ls":
+            call = { id, name: "shell", input: { action: "run", cwd: planned.dir, command: "ls" } };
+            break;
+          case "write":
+            artifactRel ??= `${planned.dir}/w_${id}.txt`;
+            expectedContent = `content-${id}\n`;
+            call = { id, name: "write_file", input: { path: artifactRel, content: expectedContent } };
+            break;
+          case "edit": {
+            const v = editVersion.get(planned.dir)!;
+            artifactRel = `${planned.dir}/edit.txt`;
+            expectedEditAfter = `v${v + 1}\n`;
+            call = { id, name: "edit_file", input: { path: artifactRel, old_string: `v${v}`, new_string: `v${v + 1}` } };
+            break;
+          }
+          case "touch": {
+            artifactRel ??= `${planned.dir}/t_${id}.txt`;
+            const base = artifactRel.split("/").pop()!;
+            call = { id, name: "shell", input: { action: "run", cwd: planned.dir, command: `touch ${base}` } };
+            break;
+          }
+        }
+        return {
+          id,
+          dir: planned.dir,
+          kind: planned.kind,
+          isRetry: planned.isRetry === true,
+          call,
+          artifactRel,
+          expectedContent,
+          expectedEditAfter,
+          expectedReusableDirs,
+          expectedDistinctDirs,
+          expectedDeferred,
+        };
+      };
+
+      const verifyLastOp = (body: string, op: BuiltOp): void => {
+        const tag = `trial=${trial} ${op.id} dir=${op.dir}`;
+        const out = toolResultOutput(body, op.id);
+        if (op.expectedDeferred) {
+          deferredMutations += 1;
+          if (!out.includes(DEFERRED_NOTICE)) failures.push(`${tag}: expected deferral`);
+          if ((op.kind === "write" || op.kind === "touch") && existsSync(join(root.workspace, op.artifactRel!))) {
+            failures.push(`${tag}: mutated on deferred op`);
+          }
+          if (op.kind === "edit") {
+            const v = editVersion.get(op.dir)!;
+            if (readFileSync(join(root.workspace, op.artifactRel!), "utf8") !== `v${v}\n`) {
+              failures.push(`${tag}: edited on deferred op`);
+            }
+          }
+        } else {
+          if (op.isRetry) retriedMutations += 1;
+          if (op.kind === "read" && op.expectedDistinctDirs.length > 0) {
+            readOnlyOnUnseen += 1;
+          }
+          if (op.kind !== "read" && op.expectedReusableDirs.length > 0) {
+            reusedImmediateMutations += 1;
+          }
+          if (out.includes(DEFERRED_NOTICE)) failures.push(`${tag}: unexpectedly deferred`);
+          if (op.kind === "read" && !out.includes(`read-${op.dir.replaceAll("/", "_")}-${trial}`)) {
+            failures.push(`${tag}: missing read_file content`);
+          } else if (op.kind === "pwd") {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.exit_code !== 0 || !parsed.output_delta.includes(realByDir.get(op.dir)!)) {
+              failures.push(`${tag}: bad pwd output`);
+            }
+          } else if (op.kind === "ls") {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.exit_code !== 0 || !parsed.output_delta.includes("read.txt")) {
+              failures.push(`${tag}: bad ls output`);
+            }
+          } else if (op.kind === "write") {
+            const abs = join(root.workspace, op.artifactRel!);
+            if (!existsSync(abs) || readFileSync(abs, "utf8") !== op.expectedContent) {
+              failures.push(`${tag}: write_file did not apply`);
+            }
+          } else if (op.kind === "edit") {
+            if (readFileSync(join(root.workspace, op.artifactRel!), "utf8") !== op.expectedEditAfter) {
+              failures.push(`${tag}: edit_file did not apply`);
+            } else {
+              editVersion.set(op.dir, editVersion.get(op.dir)! + 1);
+            }
+          } else if (op.kind === "touch") {
+            const parsed = parseShellPrefix(out);
+            if (!parsed || parsed.exit_code !== 0 || !existsSync(join(root.workspace, op.artifactRel!))) {
+              failures.push(`${tag}: touch did not apply`);
+            }
+          }
+        }
+        for (const d of op.expectedReusableDirs) {
+          if (!out.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}" same-as="AGENTS.md">`)) {
+            failures.push(`${tag}: missing same-as for ${d}`);
+          }
+          delivered.add(d);
+        }
+        for (const d of op.expectedDistinctDirs) {
+          if (!out.includes(`<scoped-rules from="${d}/AGENTS.md" scope="${d}">`) || !out.includes(ruleBody.get(d)!)) {
+            failures.push(`${tag}: missing distinct rule for ${d}`);
+          }
+          delivered.add(d);
+        }
+      };
+
+      const gateway = startGateGateway((body, step) => {
+        if (step > 0) {
+          const prev = executed[step - 1]!;
+          verifyLastOp(body, prev);
+          if (prev.expectedDeferred) {
+            queue.unshift({ dir: prev.dir, kind: prev.kind, isRetry: true, retryId: `${prev.id}_r`, artifactRel: prev.artifactRel });
+          }
+        }
+        const next = queue.shift();
+        if (!next) return fakeGatewayFinalText("done");
+        const op = buildOp(next);
+        opCounts[op.kind] += 1;
+        executed.push(op);
+        return toolBatch([op.call]);
+      });
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Execute seeded scoped-rules trial ${trial}.`],
+          { cwd: root.workspace, env: gateEnv(root, gateway, tracePath), timeoutMs: 25_000 },
+        );
+        expect(result.code, result.stderr).toBe(0);
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        for (const op of executed) {
+          const deferredInTrace = trace.includes(`call_id=${op.id} name=${op.call.name} result_kind=context_deferred`);
+          if (deferredInTrace !== op.expectedDeferred) {
+            failures.push(`trial=${trial} ${op.id}: trace deferred=${deferredInTrace}, expected=${op.expectedDeferred}`);
+          }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+
+    expect(failures).toEqual([]);
+    expect(deferredMutations).toBeGreaterThanOrEqual(4);
+    expect(retriedMutations).toBe(deferredMutations);
+    expect(reusedImmediateMutations).toBeGreaterThanOrEqual(2);
+    expect(readOnlyOnUnseen).toBeGreaterThanOrEqual(1);
+    for (const kind of OP_KINDS) {
+      expect(opCounts[kind]).toBeGreaterThan(0);
+    }
   }, 40_000);
 });
