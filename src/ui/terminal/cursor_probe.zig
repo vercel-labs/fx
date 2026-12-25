@@ -35,6 +35,10 @@ const min_resumed_late_window_ms: i64 = 50;
 /// gaps still discard the late CPR tail cleanly without affecting silent
 /// terminals (`RULES.md` R1.8, R3.8).
 const late_csi_discard_timeout_ms: i64 = 2_500;
+/// Normal escape idle timeout used to flush a lone held `0x1b` during
+/// `.discarding_late` without closing the late-reply window (matches
+/// `input_action.escape_timeout_ms`, `RULES.md` R2.1, R2.4).
+pub const lone_escape_idle_timeout_ms: i64 = 30;
 
 pub const ForwardBytes = struct {
     storage: [max_forward_bytes]u8 = undefined,
@@ -102,6 +106,9 @@ pub const Parser = struct {
     abandoned_col1_row: ?u16 = null,
     late_activity_now_ms: i64 = 0,
     late_extensions_remaining: u8 = 0,
+    lone_escape_deadline_ms: i64 = 0,
+    late_candidate_saved_deadline_ms: ?i64 = null,
+    late_candidate_saved_extensions: u8 = 0,
     /// Set whenever a CPR (or abandoned CPR tail) completes or mismatches across
     /// a read delivery boundary so focused decision surfaces latch their sticky
     /// dropped-input guard (`RULES.md` R4.1).
@@ -146,8 +153,11 @@ pub const Parser = struct {
         self.preserve_interleaved_typing = false;
         self.probes_started +|= 1;
         self.candidate_len = 0;
+        self.candidate_held_across_gap = false;
         self.pending_response_len = 0;
+        self.pending_held_across_gap = false;
         self.pending_position = null;
+        self.completed_across_gap = false;
     }
 
     pub fn canBeginOrQueue(self: *const Parser, protocol: Protocol) bool {
@@ -191,11 +201,12 @@ pub const Parser = struct {
     }
 
     /// Moves any held candidate bytes into the deferred queue without leaving
-    /// `.waiting`, so a lone Escape key flushes on its idle timeout while the
-    /// parser still accepts a later answer.
+    /// `.waiting` or `.discarding_late`, so a lone Escape key flushes on its
+    /// idle timeout while the parser still accepts or discards a later answer.
     pub fn flushPendingCandidate(self: *Parser) void {
-        if (self.mode != .waiting) return;
+        if (self.mode != .waiting and self.mode != .discarding_late) return;
         self.deferProbeBytes();
+        self.lone_escape_deadline_ms = 0;
     }
 
     pub fn canBegin(self: *const Parser) bool {
@@ -261,9 +272,13 @@ pub const Parser = struct {
             },
             .discarding_late => {
                 self.late_activity_now_ms = now_ms;
-                if (self.candidate_len > 1 or self.pending_response_len > 0) {
+                self.syncLoneEscapeDeadline();
+                if (candidateHasObservedCprBody(self.candidate[0..self.candidate_len]) or self.pending_response_len > 0) {
                     const next = addMillis(now_ms, self.idle_timeout_ms);
-                    if (next > self.deadline_ms) self.deadline_ms = next;
+                    if (next > self.deadline_ms) {
+                        self.saveLateCandidateDeadlineIfNeeded();
+                        self.deadline_ms = next;
+                    }
                 }
             },
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => {},
@@ -284,6 +299,7 @@ pub const Parser = struct {
         };
 
         self.deadline_ms = 0;
+        self.lone_escape_deadline_ms = 0;
         return interrupted_measurement;
     }
 
@@ -300,15 +316,44 @@ pub const Parser = struct {
             .idle, .waiting, .discarding_late => return false,
         };
         self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
+        if (self.mode == .discarding_late) {
+            self.late_activity_now_ms = now_ms;
+            self.syncLoneEscapeDeadline();
+        }
         return resumed_measurement;
     }
 
+    fn holdsLoneEscape(self: *const Parser) bool {
+        return self.candidate_len == 1 and
+            self.candidate[0] == 0x1b and
+            self.pending_response_len == 0;
+    }
+
+    fn syncLoneEscapeDeadline(self: *Parser) void {
+        if (self.mode == .discarding_late and self.holdsLoneEscape()) {
+            self.lone_escape_deadline_ms = addMillis(self.late_activity_now_ms, lone_escape_idle_timeout_ms);
+        } else {
+            self.lone_escape_deadline_ms = 0;
+        }
+    }
+
+    fn loneEscapeFlushDue(self: *const Parser, now_ms: i64) bool {
+        return self.mode == .discarding_late and
+            self.holdsLoneEscape() and
+            self.lone_escape_deadline_ms != 0 and
+            now_ms >= self.lone_escape_deadline_ms and
+            self.deferred_start == self.deferred_len and
+            !self.deferred_input_in_flight;
+    }
+
     /// Whether `poll` acts at `now_ms`: a probe or its late window has
-    /// reached its deadline.
+    /// reached its deadline, or a lone held Esc in `.discarding_late` is due
+    /// to flush.
     pub fn due(self: *const Parser, now_ms: i64) bool {
         return switch (self.mode) {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => false,
-            .waiting, .discarding_late => now_ms >= self.deadline_ms,
+            .waiting => now_ms >= self.deadline_ms,
+            .discarding_late => now_ms >= self.deadline_ms or self.loneEscapeFlushDue(now_ms),
         };
     }
 
@@ -331,6 +376,12 @@ pub const Parser = struct {
                 break :blk .probe_timed_out;
             },
             .discarding_late => blk: {
+                if (now_ms < self.deadline_ms) {
+                    if (self.loneEscapeFlushDue(now_ms)) {
+                        self.flushPendingCandidate();
+                    }
+                    break :blk .none;
+                }
                 self.deferAbandonedTailBytes();
                 self.deferProbeBytes();
                 self.clearAbandonedState();
@@ -373,6 +424,8 @@ pub const Parser = struct {
         else
             self.idle_timeout_ms;
         self.deadline_ms = addMillis(now_ms, window_ms);
+        self.late_activity_now_ms = now_ms;
+        self.late_candidate_saved_deadline_ms = null;
     }
 
     fn clearAbandonedState(self: *Parser) void {
@@ -382,6 +435,9 @@ pub const Parser = struct {
         self.abandoned_col1_row = null;
         self.late_activity_now_ms = 0;
         self.late_extensions_remaining = 0;
+        self.lone_escape_deadline_ms = 0;
+        self.late_candidate_saved_deadline_ms = null;
+        self.late_candidate_saved_extensions = 0;
     }
 
     /// Whether `bytes` is a prefix of the bracketed-paste start marker
@@ -445,11 +501,28 @@ pub const Parser = struct {
         self.abandoned_tail_held_across_gap = false;
     }
 
+    fn saveLateCandidateDeadlineIfNeeded(self: *Parser) void {
+        if (self.late_candidate_saved_deadline_ms != null) return;
+        if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null or self.pending_position != null) return;
+        self.late_candidate_saved_deadline_ms = self.deadline_ms;
+        self.late_candidate_saved_extensions = self.late_extensions_remaining;
+    }
+
+    fn restoreLateCandidateDeadline(self: *Parser) void {
+        const saved = self.late_candidate_saved_deadline_ms orelse return;
+        self.late_candidate_saved_deadline_ms = null;
+        if (self.mode == .discarding_late and self.pending_response_len == 0 and self.abandoned_col1_row == null) {
+            self.deadline_ms = saved;
+            self.late_extensions_remaining = self.late_candidate_saved_extensions;
+        }
+        self.late_candidate_saved_extensions = 0;
+    }
+
     fn extendLateWindowForObservedCpr(self: *Parser) void {
         if (self.mode != .discarding_late or self.late_extensions_remaining == 0) return;
-        const base = @max(self.late_activity_now_ms, self.deadline_ms - self.idle_timeout_ms);
-        const extended = addMillis(base, late_csi_discard_timeout_ms);
+        const extended = addMillis(self.late_activity_now_ms, late_csi_discard_timeout_ms);
         if (extended > self.deadline_ms) {
+            self.saveLateCandidateDeadlineIfNeeded();
             self.deadline_ms = extended;
             self.late_extensions_remaining -= 1;
         }
@@ -459,6 +532,12 @@ pub const Parser = struct {
         if (bytes.len == 0) return false;
         if (bytes[0] == 0x9b) return true;
         return bytes.len >= 2 and bytes[0] == 0x1b and bytes[1] == '[';
+    }
+
+    fn candidateHasObservedCprBody(bytes: []const u8) bool {
+        const param_start = csiParameterStart(bytes) orelse return false;
+        if (param_start == std.math.maxInt(usize)) return false;
+        return bytes.len > param_start;
     }
 
     fn isInterleavedUserByteInCsi(candidate: []const u8, byte: u8) bool {
@@ -632,7 +711,10 @@ pub const Parser = struct {
             self.candidate_len == 0 and
             self.pending_response_len == 0)
         {
-            if (self.feedAbandonedTail(byte)) |result| return result;
+            if (self.feedAbandonedTail(byte)) |result| {
+                self.syncLoneEscapeDeadline();
+                return result;
+            }
         }
         if (!self.decision_surface_active and self.preserve_interleaved_typing and (self.mode == .waiting or self.mode == .discarding_late)) {
             if (self.candidate_len > 0 and isInterleavedUserByteInCsi(self.candidate[0..self.candidate_len], byte)) {
@@ -646,7 +728,12 @@ pub const Parser = struct {
             .private => self.feedPrivate(byte),
             .ansi_tagged => self.feedAnsiTagged(byte),
         };
-        if (self.mode == .discarding_late and result == .pending and candidateHasCsiIntroducer(self.candidate[0..self.candidate_len])) {
+        self.syncLoneEscapeDeadline();
+        if (self.mode == .discarding_late and result == .pending and
+            (candidateHasObservedCprBody(self.candidate[0..self.candidate_len]) or
+                self.pending_position != null or
+                (self.abandoned_col1_row != null and candidateHasCsiIntroducer(self.candidate[0..self.candidate_len]))))
+        {
             self.extendLateWindowForObservedCpr();
         }
         return result;
@@ -781,6 +868,7 @@ pub const Parser = struct {
             }
             self.candidate_len = 0;
             self.candidate_held_across_gap = false;
+            self.restoreLateCandidateDeadline();
             return .{ .forward = forwarded };
         }
         self.storePendingPosition(position);
@@ -799,13 +887,20 @@ pub const Parser = struct {
         if (self.candidate_held_across_gap) self.completed_across_gap = true;
         self.candidate_len = 0;
         self.candidate_held_across_gap = false;
+        self.late_candidate_saved_deadline_ms = null;
+        self.late_candidate_saved_extensions = 0;
     }
 
     fn complete(self: *Parser, position: Position) FeedResult {
         const prior_mode = self.mode;
         self.candidate_len = 0;
+        self.candidate_held_across_gap = false;
         self.pending_response_len = 0;
+        self.pending_held_across_gap = false;
         self.pending_position = null;
+        self.lone_escape_deadline_ms = 0;
+        self.late_candidate_saved_deadline_ms = null;
+        self.late_candidate_saved_extensions = 0;
         if (prior_mode == .waiting or prior_mode == .waiting_for_paste_end) {
             if (self.waiting_count > 0) self.waiting_count -= 1;
             if (self.waiting_count == 0) {
@@ -826,11 +921,12 @@ pub const Parser = struct {
         const bytes = self.candidate[0..self.candidate_len];
         const suffix_start = prefixSuffixStart(bytes, protocol);
         const forward_len = suffix_start orelse bytes.len;
+        const prior_pending_len = self.pending_response_len;
+        const lone_bare_esc = prior_pending_len == 0 and forward_len == 1 and bytes[0] == 0x1b;
         const across_gap = self.candidate_held_across_gap or self.pending_held_across_gap;
-        if (across_gap) self.completed_across_gap = true;
+        if (across_gap and !lone_bare_esc) self.completed_across_gap = true;
 
         var forwarded = ForwardBytes{};
-        const prior_pending_len = self.pending_response_len;
         if (self.pending_response_len > 0) {
             @memcpy(
                 forwarded.storage[0..self.pending_response_len],
@@ -877,12 +973,16 @@ pub const Parser = struct {
             self.candidate_len = 0;
             self.candidate_held_across_gap = false;
         }
+        if (prior_pending_len == 0) {
+            self.restoreLateCandidateDeadline();
+        }
 
         return .{ .forward = forwarded };
     }
 
     fn forwardOverflow(self: *Parser, byte: u8) FeedResult {
         var forwarded = ForwardBytes{};
+        const prior_pending_len = self.pending_response_len;
         if (self.pending_response_len > 0) {
             @memcpy(
                 forwarded.storage[0..self.pending_response_len],
@@ -891,6 +991,7 @@ pub const Parser = struct {
             forwarded.len = self.pending_response_len;
             self.pending_response_len = 0;
             self.pending_position = null;
+            self.pending_held_across_gap = false;
         }
         @memcpy(
             forwarded.storage[forwarded.len..][0..self.candidate_len],
@@ -901,27 +1002,45 @@ pub const Parser = struct {
         forwarded.storage[forwarded.len] = byte;
         forwarded.len += 1;
         self.candidate_len = 0;
+        self.candidate_held_across_gap = false;
+        self.lone_escape_deadline_ms = 0;
+        if (prior_pending_len == 0) {
+            self.restoreLateCandidateDeadline();
+        }
         return .{ .forward = forwarded };
     }
 
     fn deferProbeBytes(self: *Parser) void {
         if (self.pending_response_len == 0 and self.candidate_len == 0) return;
-        std.debug.assert(self.deferred_start == self.deferred_len);
-        if (self.pending_response_len > 0) {
-            @memcpy(
-                self.deferred[0..self.pending_response_len],
-                self.pending_response[0..self.pending_response_len],
-            );
+        const unread_len: usize = self.deferred_len - self.deferred_start;
+        if (unread_len > 0 and self.deferred_start > 0) {
+            @memmove(self.deferred[0..unread_len], self.deferred[self.deferred_start..self.deferred_len]);
         }
-        @memcpy(
-            self.deferred[self.pending_response_len..][0..self.candidate_len],
-            self.candidate[0..self.candidate_len],
-        );
         self.deferred_start = 0;
-        self.deferred_len = self.pending_response_len + self.candidate_len;
+        self.deferred_len = @intCast(unread_len);
+        const add_len: usize = @as(usize, self.pending_response_len) + self.candidate_len;
+        if (unread_len + add_len <= self.deferred.len) {
+            if (self.pending_response_len > 0) {
+                @memcpy(
+                    self.deferred[self.deferred_len..][0..self.pending_response_len],
+                    self.pending_response[0..self.pending_response_len],
+                );
+                self.deferred_len += self.pending_response_len;
+            }
+            if (self.candidate_len > 0) {
+                @memcpy(
+                    self.deferred[self.deferred_len..][0..self.candidate_len],
+                    self.candidate[0..self.candidate_len],
+                );
+                self.deferred_len += self.candidate_len;
+            }
+        }
         self.pending_response_len = 0;
+        self.pending_held_across_gap = false;
         self.pending_position = null;
         self.candidate_len = 0;
+        self.candidate_held_across_gap = false;
+        self.lone_escape_deadline_ms = 0;
     }
 };
 
@@ -1886,4 +2005,157 @@ test "decxcpr private response helpers gate on waiting mode and tag columns" {
     try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;3"));
     try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;12"));
     try std.testing.expect(!isTaggedPrivateResponsePrefix("\x1b[?3;1R"));
+}
+
+test "lone user Esc split off before CPR across read gap does not latch completed_across_gap" {
+    // 1. Both `.waiting` (e.g. 150 ms SSH CPR) and `.discarding_late` (late CPR
+    //    after slow Turn 1) keep a lone bare user Esc separated from the CPR
+    //    without latching `completed_across_gap`.
+    for ([_]bool{ false, true }) |enter_late| {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+        if (enter_late) {
+            try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(1_000 + native_clear_idle_timeout_ms));
+            probe.noteInputActivity(1_450);
+        }
+
+        try std.testing.expectEqual(FeedResult.pending, probe.feed(0x1b));
+        probe.noteDeliveryEnd();
+
+        // CPR reply arrives in the next delivery; its leading 0x1b splits off
+        // the user's lone Esc cleanly without triggering the dropped-input guard.
+        if (enter_late) probe.noteInputActivity(1_460);
+        const esc_res = probe.feed(0x1b);
+        try std.testing.expect(esc_res == .forward);
+        try std.testing.expectEqualStrings("\x1b", esc_res.forward.slice());
+        try std.testing.expectEqual(@as(u8, 0), esc_res.forward.held_prefix_len);
+        try std.testing.expect(!probe.takeCompletedAcrossGap());
+
+        var finished = false;
+        for ("[6;1R\x1b[6;2R") |b| {
+            if (enter_late) probe.noteInputActivity(1_460);
+            switch (probe.feed(b)) {
+                .pending => {},
+                .position => |pos| {
+                    try std.testing.expect(!enter_late);
+                    try std.testing.expectEqual(Position{ .row = 6, .col = 1 }, pos);
+                    finished = true;
+                },
+                .late_response => {
+                    try std.testing.expect(enter_late);
+                    finished = true;
+                },
+                .forward => return error.TestUnexpectedFeedResult,
+            }
+        }
+        try std.testing.expect(finished);
+        try std.testing.expect(!probe.takeCompletedAcrossGap());
+    }
+
+    // 2. Multi-byte CSI candidates, pending col-1 responses, and 8-bit C1 CSI
+    //    candidates held across a gap still latch `completed_across_gap`.
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_000, native_clear_idle_timeout_ms);
+        for ("\x1b[3") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        const res = probe.feed('c');
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+    }
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 3_000, native_clear_idle_timeout_ms);
+        for ("\x1b[6;1R\x1b") |b| try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+        probe.noteDeliveryEnd();
+        const res = probe.feed(0x1b);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+    }
+    {
+        var probe = Parser{};
+        probe.setDecisionSurfaceActive(true);
+        try probe.beginOrQueueWithTimeout(.ansi_tagged, 4_000, native_clear_idle_timeout_ms);
+        try std.testing.expectEqual(FeedResult.pending, probe.feed(0x9b));
+        probe.noteDeliveryEnd();
+        const res = probe.feed(0x1b);
+        try std.testing.expect(res == .forward);
+        try std.testing.expect(probe.takeCompletedAcrossGap());
+    }
+}
+
+test "arrow key during discarding_late does not extend late window and following lone Esc flushes on escape timeout" {
+    const alloc = std.testing.allocator;
+    const esc_timeout_ms: i64 = lone_escape_idle_timeout_ms;
+    var probe = Parser{};
+    probe.setDecisionSurfaceActive(true);
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(1_000 + native_clear_idle_timeout_ms));
+    const initial_deadline = probe.deadline_ms;
+    try std.testing.expectEqual(@as(i64, 1_800), initial_deadline);
+
+    // Down arrow (`ESC [ B`), modified arrow (`ESC [ 1 ; 5 D`), and modified F3
+    // (`ESC [ 1 ; 2 R`) all disprove CPR and must leave `deadline_ms` unchanged.
+    for ([_]struct { seq: []const u8, at_ms: i64 }{
+        .{ .seq = "\x1b[B", .at_ms = 1_450 },
+        .{ .seq = "\x1b[1;5D", .at_ms = 1_460 },
+        .{ .seq = "\x1b[1;2R", .at_ms = 1_470 },
+    }) |sample| {
+        var forwarded: std.ArrayList(u8) = .empty;
+        defer forwarded.deinit(alloc);
+        for (sample.seq) |b| {
+            probe.noteInputActivity(sample.at_ms);
+            _ = try appendForwarded(probe.feed(b), &forwarded);
+        }
+        try std.testing.expectEqualStrings(sample.seq, forwarded.items);
+        try std.testing.expectEqual(initial_deadline, probe.deadline_ms);
+    }
+
+    // Pressing lone Esc right after Down arrow flushes at the normal escape
+    // idle timeout without closing `.discarding_late`.
+    probe.noteInputActivity(1_500);
+    try std.testing.expectEqual(FeedResult.pending, probe.feed(0x1b));
+    probe.noteDeliveryEnd();
+    try std.testing.expect(!probe.due(1_500 + esc_timeout_ms - 1));
+    try std.testing.expectEqual(PollResult.none, probe.poll(1_500 + esc_timeout_ms - 1));
+    try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
+
+    try std.testing.expect(probe.due(1_500 + esc_timeout_ms));
+    try std.testing.expectEqual(PollResult.none, probe.poll(1_500 + esc_timeout_ms));
+    try std.testing.expectEqual(@as(?u8, 0x1b), probe.takeDeferredByte());
+    try std.testing.expect(probe.consumeDeferredInputDispatch());
+    try std.testing.expectEqual(@as(?u8, null), probe.takeDeferredByte());
+    try std.testing.expect(probe.interceptsInput());
+
+    // A late CPR arriving afterwards is still discarded cleanly with no gap latch.
+    var saw_late = false;
+    for ("\x1b[6;1R\x1b[6;2R") |b| {
+        probe.noteInputActivity(1_650);
+        switch (probe.feed(b)) {
+            .pending => {},
+            .late_response => saw_late = true,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expect(saw_late);
+    try std.testing.expect(!probe.interceptsInput());
+    try std.testing.expect(!probe.takeCompletedAcrossGap());
+}
+
+test "extendLateWindowForObservedCpr anchors to late_activity_now_ms without self-ratcheting" {
+    var probe = Parser{};
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 1_000, native_clear_idle_timeout_ms);
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(1_000 + native_clear_idle_timeout_ms));
+
+    // Feeding multiple CPR digits/semicolon in a single 0 ms burst must extend
+    // only once from `late_activity_now_ms` (+2,500 ms), never ratcheting by
+    // +2,100 ms per extra byte.
+    for ("\x1b[12345;1") |b| {
+        probe.noteInputActivity(1_450);
+        try std.testing.expectEqual(FeedResult.pending, probe.feed(b));
+    }
+    try std.testing.expectEqual(@as(i64, 1_450 + late_csi_discard_timeout_ms), probe.deadline_ms);
 }
