@@ -325,6 +325,30 @@
       "iterations": 5000000
     },
     {
+      "name": "image_limits_policy",
+      "module": "fx",
+      "test": "image limits policy stays within valid tiers and ignores ASCII case on fuzzed model ids",
+      "iterations": 500000
+    },
+    {
+      "name": "project_native_images",
+      "module": "fx",
+      "test": "projectNativeImages keeps dimension, count, cliff, and block_sizes laws on fuzzed messages",
+      "iterations": 100000
+    },
+    {
+      "name": "content_contains_path",
+      "module": "fx",
+      "test": "contentContainsPath matches plain and JSON-quoted search on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "saved_images_notice",
+      "module": "fx",
+      "test": "projectSavedImagesNotice is strictly idempotent and prefixes only tool messages with handles on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
       "name": "clipboard_read",
       "module": "fx",
       "test": "clipboard reads keep one read at a time on fuzzed step sequences",

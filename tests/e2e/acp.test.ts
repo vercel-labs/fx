@@ -19124,6 +19124,69 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP sends 21 large tool images on OpenAI without applying the 20-image cliff",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-openai-21-images-");
+      const baseFrame = solidPng(2500, 2500);
+      const names: string[] = [];
+      const expectedData: string[] = [];
+      for (let index = 1; index <= 21; index++) {
+        const name = `acp-frame-${String(index).padStart(2, "0")}.png`;
+        const bytes = paddedPng(baseFrame, index);
+        writeFileSync(join(root.workspace, name), bytes);
+        names.push(name);
+        expectedData.push(bytes.toString("base64"));
+      }
+      const gateway = startFakeGateway(
+        [
+          fakeGatewaySse([
+            ...names.map((path, index) => ({
+              type: "tool-call",
+              toolCallId: `acp_img_${index + 1}`,
+              toolName: "read_file",
+              input: { path },
+            })),
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+          finalText("21 large images seen"),
+        ],
+        {
+          models: [{
+            id: FAKE_GATEWAY_MODEL,
+            type: "language",
+            tags: ["vision", "file-input", "tool-use"],
+            context_window: 400_000,
+          }],
+        },
+      );
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" },
+        });
+        await startAutoSession(client);
+        const prompted = await runPrompt(client, "Read all 21 images in the workspace.", TIMEOUT);
+        expect(prompted.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!.body;
+        const files = acpGatewayRequest(body).prompt
+          .flatMap((message) => (Array.isArray(message.content) ? message.content as Array<Record<string, any>> : []))
+          .filter((part) => part.type === "file");
+        const sent = files.map((part) => String(part.data?.data ?? part.data));
+        expect(sent, "ACP OpenAI 21 large image count").toHaveLength(21);
+        expect(sent, "ACP OpenAI 21 large images").toEqual(expectedData);
+        expect(body).not.toMatch(/this request permits at most \d+ per side/);
+        expect(body).not.toContain("not sent");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "image-only prompt publishes and reloads the shared image title",
     async () => {
       const root = createIsolatedRoot("fx-acp-image-only-title-");
