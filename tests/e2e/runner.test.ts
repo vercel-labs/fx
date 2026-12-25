@@ -48,13 +48,7 @@ const HAS_TMUX = tmuxAvailable();
 // (macRoots), so a command's mkdir and the push agree on one path.
 const testBase = realpathSync(mkdtempSync(join(tmpdir(), "fx-runner-e2e-")));
 
-// The built-in runner's login and setup go to one fake Vercel API for this file.
-let remoteSetup: RemoteSetupFixture;
-beforeAll(() => {
-  remoteSetup = startRemoteSetupFixture({ macRoots: [testBase] });
-});
 afterAll(() => {
-  remoteSetup?.stop();
   rmSync(testBase, { recursive: true, force: true });
 });
 
@@ -1826,6 +1820,369 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       );
     }
   }, TIMEOUT * 3);
+});
+
+describe("ACP session teardown after declining remote setup", () => {
+  const GUARD_MALLOC_LIB = "/usr/lib/libgmalloc.dylib";
+  const HAS_GUARD_MALLOC = process.platform === "darwin" && existsSync(GUARD_MALLOC_LIB);
+  const guardMallocEnv = (): Record<string, string> =>
+    HAS_GUARD_MALLOC ? { DYLD_INSERT_LIBRARIES: GUARD_MALLOC_LIB } : {};
+
+  type AcpExit = { code: number | null; signal: NodeJS.Signals | null };
+  type AcpReply =
+    | { kind: "result"; result: any }
+    | { kind: "error"; error: any }
+    | { kind: "exited"; exit: AcpExit };
+  type TeardownMode = "new" | "close" | "load" | "eof";
+
+  function openAcpServer(fixture: Fixture, answer: AcpAnswer, extraEnv: Record<string, string | undefined> = {}) {
+    const env: Record<string, string> = {};
+    const merged = {
+      ...gatewayEnv(fixture.home, fixture.gateway),
+      ...fixture.setup.env,
+      FX_PERMISSION_MODE: "full-access",
+      PATH: process.env.PATH,
+      ...extraEnv,
+    };
+    for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
+    const proc = spawnFx(["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+    children.push(proc);
+    proc.stdin!.on("error", () => {});
+
+    const pending = new Map<number, (reply: AcpReply) => void>();
+    const elicitations: Array<Record<string, any>> = [];
+    let stderr = "";
+    let buffer = "";
+    let nextId = 1;
+    let settledExit: AcpExit | undefined;
+
+    const exited = new Promise<AcpExit>((resolve) => {
+      proc.once("exit", (code, signal) => {
+        settledExit = { code, signal };
+        for (const [id, finish] of pending) {
+          pending.delete(id);
+          finish({ kind: "exited", exit: settledExit });
+        }
+        resolve(settledExit);
+      });
+    });
+
+    const send = (message: object) => {
+      if (settledExit || proc.stdin!.destroyed || proc.stdin!.writableEnded) return;
+      proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    };
+
+    proc.stderr!.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+      if (stderr.length > 8_192) stderr = stderr.slice(-8_192);
+    });
+
+    proc.stdout!.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const message = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, any>; result?: any; error?: any };
+        if (message.method === undefined && typeof message.id === "number") {
+          const finish = pending.get(message.id);
+          if (!finish) continue;
+          pending.delete(message.id);
+          finish(message.error !== undefined ? { kind: "error", error: message.error } : { kind: "result", result: message.result });
+        } else if (message.method === "elicitation/create" && message.id !== undefined) {
+          const params = message.params ?? {};
+          elicitations.push(params);
+          send({ id: message.id, result: answer(params) });
+        } else if (message.method === "session/request_permission" && message.id !== undefined) {
+          send({ id: message.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+        }
+      }
+    });
+
+    const request = (method: string, params: object): Promise<AcpReply> => {
+      if (settledExit) return Promise.resolve({ kind: "exited", exit: settledExit });
+      const id = nextId++;
+      return new Promise<AcpReply>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`ACP ${method} timed out; elicitations=${elicitations.length}\nstderr: ${stderr}`));
+        }, TIMEOUT);
+        pending.set(id, (reply) => {
+          clearTimeout(timer);
+          resolve(reply);
+        });
+        send({ id, method, params });
+      });
+    };
+
+    const close = async (): Promise<AcpExit & { stderr: string }> => {
+      if (!settledExit && !proc.stdin!.destroyed && !proc.stdin!.writableEnded) proc.stdin!.end();
+      const exit = await new Promise<AcpExit>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          reject(new Error(`fx acp did not exit after stdin closed\nstderr: ${stderr}`));
+        }, TIMEOUT);
+        exited.then((result) => {
+          clearTimeout(timer);
+          resolve(result);
+        });
+      });
+      return { ...exit, stderr };
+    };
+
+    return { request, close, elicitations, stderr: () => stderr };
+  }
+
+  async function runTeardownCase(options: {
+    mode: TeardownMode;
+    hasSandboxProject: boolean;
+    command: string;
+    runner: "remote" | "local";
+    answer: AcpAnswer;
+    repoName?: string;
+    env?: Record<string, string>;
+    textOnly?: boolean;
+  }) {
+    const teams = options.hasSandboxProject ? [teamWithSandbox(fakeTeam)] : [fakeTeam];
+    const responses: GatewayResponse[] = [];
+    if (options.mode === "load") responses.push(fakeGatewayFinalText("seed\n"));
+    if (options.textOnly) {
+      responses.push(fakeGatewayFinalText("plain\n"));
+    } else {
+      responses.push(fakeGatewayToolCall("call-1", "shell", { command: options.command }), fakeGatewayFinalText("done\n"));
+    }
+    let outcome!: {
+      elicitations: number;
+      teardown: AcpReply | null;
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      stderr: string;
+    };
+    await withSetup({ teams, requireSandboxTools: false }, async (setup) => {
+      await withSandboxFixture(
+        responses,
+        async (fixture) => {
+          const acp = openAcpServer(fixture, options.answer, options.env);
+          const init = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
+          expect(init.kind, acp.stderr()).toBe("result");
+
+          let seedSessionId: string | undefined;
+          if (options.mode === "load") {
+            const seeded = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+            expect(seeded.kind, acp.stderr()).toBe("result");
+            seedSessionId = (seeded as { kind: "result"; result: { sessionId: string } }).result.sessionId;
+            const seedPrompt = await acp.request("session/prompt", {
+              sessionId: seedSessionId,
+              prompt: [{ type: "text", text: "Seed session." }],
+            });
+            expect(seedPrompt.kind, acp.stderr()).toBe("result");
+          }
+
+          const created = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          expect(created.kind, acp.stderr()).toBe("result");
+          const sessionId = (created as { kind: "result"; result: { sessionId: string } }).result.sessionId;
+
+          const prompt = await acp.request("session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: "Run the step." }],
+          });
+          expect(prompt.kind, acp.stderr()).toBe("result");
+
+          let teardown: AcpReply | null = null;
+          if (options.mode === "new") {
+            teardown = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          } else if (options.mode === "close") {
+            teardown = await acp.request("session/close", { sessionId });
+          } else if (options.mode === "load") {
+            teardown = await acp.request("session/load", { sessionId: seedSessionId!, mcpServers: [] });
+          }
+
+          const exit = await acp.close();
+          outcome = {
+            elicitations: acp.elicitations.length,
+            teardown,
+            code: exit.code,
+            signal: exit.signal,
+            stderr: exit.stderr,
+          };
+        },
+        () => ({ remote: undefined, rules: options.textOnly ? [] : [{ command: options.command, runner: options.runner }] }),
+        true,
+        setup,
+        false,
+        "home",
+        options.repoName ?? "repo",
+      );
+    });
+    return outcome;
+  }
+
+  test("reloading a session after declining remote setup and replacing it prompts again and exits cleanly", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)], requireSandboxTools: false }, async (setup) => {
+      await withSandboxFixture(
+        [
+          fakeGatewayToolCall("call-1", "shell", { command: "echo first-reload", runner: "remote" }),
+          fakeGatewayFinalText("first done\n"),
+          fakeGatewayToolCall("call-2", "shell", { command: "echo second-reload", runner: "remote" }),
+          fakeGatewayFinalText("second done\n"),
+        ],
+        async (fixture) => {
+          const acp = openAcpServer(fixture, () => ({ action: "decline" }), guardMallocEnv());
+          const init = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
+          expect(init.kind, acp.stderr()).toBe("result");
+
+          const first = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          expect(first.kind, acp.stderr()).toBe("result");
+          const sid1 = (first as { kind: "result"; result: { sessionId: string } }).result.sessionId;
+
+          const p1 = await acp.request("session/prompt", { sessionId: sid1, prompt: [{ type: "text", text: "First run." }] });
+          expect(p1.kind, acp.stderr()).toBe("result");
+          expect(acp.elicitations).toHaveLength(1);
+
+          // Replacing sid1 destroys it and forgets its remote-setup decline mark before freeing its id.
+          const second = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
+          expect(second.kind, acp.stderr()).toBe("result");
+
+          const reloaded = await acp.request("session/load", { sessionId: sid1, mcpServers: [] });
+          expect(reloaded.kind, acp.stderr()).toBe("result");
+
+          const p2 = await acp.request("session/prompt", { sessionId: sid1, prompt: [{ type: "text", text: "Second run." }] });
+          expect(p2.kind, acp.stderr()).toBe("result");
+
+          const exit = await acp.close();
+          expect({ code: exit.code, signal: exit.signal }, exit.stderr).toEqual({ code: 0, signal: null });
+          expect(acp.elicitations.map((entry) => entry.message)).toEqual([
+            copyMessage(fakeTeam.name, "fx-sandbox"),
+            copyMessage(fakeTeam.name, "fx-sandbox"),
+          ]);
+          expect(callsWithResult(fixture.gateway, E8_DECLINED)).toBe(2);
+          expect(execEvents(fixture)).toEqual([]);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 4);
+
+  test.skipIf(!HAS_GUARD_MALLOC)("ending an ACP session after declining remote setup exits cleanly under GuardMalloc", async () => {
+    const modes: TeardownMode[] = ["new", "close", "load", "eof"];
+    const failures: Array<Record<string, unknown>> = [];
+    for (const mode of modes) {
+      const outcome = await runTeardownCase({
+        mode,
+        hasSandboxProject: true,
+        command: "echo teardown-decline",
+        runner: "remote",
+        answer: () => ({ action: "decline" }),
+        env: guardMallocEnv(),
+      });
+      const teardownOk = mode === "eof" ? outcome.teardown === null : outcome.teardown?.kind === "result";
+      if (outcome.elicitations !== 1 || !teardownOk || outcome.code !== 0 || outcome.signal !== null) {
+        failures.push({
+          mode,
+          elicitations: outcome.elicitations,
+          teardownKind: outcome.teardown?.kind ?? null,
+          code: outcome.code,
+          signal: outcome.signal,
+          stderr: outcome.stderr.slice(-600),
+        });
+      }
+    }
+    expect(failures).toEqual([]);
+  }, TIMEOUT * 6);
+
+  test.skipIf(!HAS_GUARD_MALLOC)("ending an ACP session without a remote-setup decline mark exits cleanly under GuardMalloc", async () => {
+    const textOnly = await runTeardownCase({
+      mode: "new",
+      hasSandboxProject: true,
+      command: "echo unused",
+      runner: "remote",
+      answer: () => ({ action: "decline" }),
+      env: guardMallocEnv(),
+      textOnly: true,
+    });
+    expect(
+      { elicitations: textOnly.elicitations, teardown: textOnly.teardown?.kind, code: textOnly.code, signal: textOnly.signal },
+      textOnly.stderr,
+    ).toEqual({ elicitations: 0, teardown: "result", code: 0, signal: null });
+
+    const localRule = await runTeardownCase({
+      mode: "new",
+      hasSandboxProject: true,
+      command: "echo control-local",
+      runner: "local",
+      answer: () => ({ action: "decline" }),
+      env: guardMallocEnv(),
+    });
+    expect(
+      { elicitations: localRule.elicitations, teardown: localRule.teardown?.kind, code: localRule.code, signal: localRule.signal },
+      localRule.stderr,
+    ).toEqual({ elicitations: 0, teardown: "result", code: 0, signal: null });
+  }, TIMEOUT * 4);
+
+  test("seeded randomized ACP session teardowns after declining remote setup exit cleanly", async () => {
+    let state = 0x5eed1a2b >>> 0;
+    const nextU32 = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+    const token = (len: number): string => {
+      const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+      let out = "";
+      for (let i = 0; i < len; i += 1) out += alphabet[nextU32() % alphabet.length]!;
+      return out;
+    };
+
+    const allModes: readonly TeardownMode[] = ["new", "close", "load", "eof"];
+    const schedule: TeardownMode[] = [...allModes, pick(allModes), pick(allModes)];
+    for (let i = schedule.length - 1; i > 0; i -= 1) {
+      const j = nextU32() % (i + 1);
+      [schedule[i], schedule[j]] = [schedule[j]!, schedule[i]!];
+    }
+
+    const replyKinds: ReadonlyArray<{ label: string; answer: AcpAnswer }> = [
+      { label: "decline", answer: () => ({ action: "decline" }) },
+      { label: "cancel", answer: () => ({ action: "cancel" }) },
+      { label: "no-copy", answer: answerCopy("No") },
+    ];
+
+    const failures: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < schedule.length; i += 1) {
+      const mode = schedule[i]!;
+      const reply = pick(replyKinds);
+      const hasSandboxProject = (nextU32() & 1) === 0;
+      const command = `echo ${token(8)}`;
+      const repoName = `repo-${token(6)}`;
+      const outcome = await runTeardownCase({
+        mode,
+        hasSandboxProject,
+        command,
+        runner: "remote",
+        answer: reply.answer,
+        repoName,
+        env: guardMallocEnv(),
+      });
+      const teardownOk = mode === "eof" ? outcome.teardown === null : outcome.teardown?.kind === "result";
+      if (outcome.elicitations !== 1 || !teardownOk || outcome.code !== 0 || outcome.signal !== null) {
+        failures.push({
+          caseIndex: i,
+          mode,
+          reply: reply.label,
+          projectStatus: hasSandboxProject ? 200 : 404,
+          elicitations: outcome.elicitations,
+          teardownKind: outcome.teardown?.kind ?? null,
+          code: outcome.code,
+          signal: outcome.signal,
+          stderr: outcome.stderr.slice(-600),
+        });
+      }
+    }
+    expect(failures).toEqual([]);
+  }, TIMEOUT * 8);
 });
 
 describe("remote setup without a channel, and the login refusals (AC-7, AC-18, AC-30, E10)", () => {
