@@ -139,11 +139,13 @@ _DATA_DIRECTIVE_SIZES: dict[str, int] = {
     ".short": 2,
     ".hword": 2,
     ".4byte": 4,
+    ".int": 4,
     ".long": 4,
     ".word": 4,
     ".8byte": 8,
     ".quad": 8,
     ".xword": 8,
+    ".octa": 16,
 }
 _REG_NUM = r"([0-9]|[12][0-9]|30)"
 _JT_LDRB_RE = re.compile(rf"^ldrb\s+w{_REG_NUM}\s*,\s*\[\s*x{_REG_NUM}\s*,\s*x{_REG_NUM}\s*\]$")
@@ -873,6 +875,7 @@ def _estimate_directive_bytes(directive: str, rest: str) -> int:
     an executable section. Non-constant or unbounded directives fail closed above
     `MAX_X16_OUTLINING_TEXT_BYTES`."""
     over = MAX_X16_OUTLINING_TEXT_BYTES + 1
+    directive = directive.lower()
     elem_size = _DATA_DIRECTIVE_SIZES.get(directive)
     if elem_size is not None:
         return elem_size * (rest.count(",") + 1) if rest else 0
@@ -896,7 +899,7 @@ def _estimate_directive_bytes(directive: str, rest: str) -> int:
         if repeat < 0 or size < 0:
             return over
         return repeat * min(size, 8)
-    if directive in (".p2align", ".align"):
+    if directive in (".p2align", ".p2alignw", ".p2alignl", ".align"):
         if not rest:
             return 0
         args = [part.strip() for part in rest.split(",")]
@@ -937,7 +940,7 @@ def _estimate_directive_bytes(directive: str, rest: str) -> int:
         return align
     if directive in (".ascii", ".asciz", ".string"):
         return len(rest) + 1
-    if directive in (".org", ".incbin"):
+    if directive in (".org", ".incbin", ".rept", ".irp", ".irpc", ".macro"):
         return over
     return 0
 
@@ -1101,7 +1104,9 @@ def _scan_cold_patterns(
                 pending_noncold_label = False
                 cur_sec, prev_sec = prev_sec, cur_sec
             else:
-                if (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
+                if directive.lower() == ".macro":
+                    est_text_bytes = MAX_X16_OUTLINING_TEXT_BYTES + 1
+                elif (cur_sec[0] or not seen_section) and est_text_bytes <= MAX_X16_OUTLINING_TEXT_BYTES:
                     est_text_bytes += _estimate_directive_bytes(
                         directive, parts[1].strip() if len(parts) > 1 else ""
                     )

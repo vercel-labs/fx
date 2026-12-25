@@ -2358,11 +2358,40 @@ OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29:
             ("over_64m_zero", "\t.zero\t67108868\n"),
             ("over_64m_fill", "\t.fill\t16777216, 4, 0\n"),
             ("over_64m_p2align", "\t.p2align\t27\n"),
+            ("over_64m_p2alignw", "\t.p2alignw\t27\n"),
+            ("over_64m_p2alignl", "\t.p2alignl\t27\n"),
             ("nonconst_space", "\t.space\t.Lend - .Lstart\n"),
             ("org_directive", "\t.org\t0x100\n"),
+            ("rept_directive", "\t.rept\t35000000\n\tnop\n\t.endr\n"),
+            ("irp_directive", "\t.irp\tx, 1, 2\n\tnop\n\t.endr\n"),
+            ("irpc_directive", "\t.irpc\tc, 0123\n\tnop\n\t.endr\n"),
+            ("macro_directive", "\t.macro\tbigpad\n\tnop\n\t.endm\n"),
+            ("upper_rept_directive", "\t.REPT\t4\n\tnop\n\t.endr\n"),
         ):
             with self.subTest(case=label):
                 blocked = outliner_suffix.rewrite_assembly(build_asm(directive), out, is_macos=False)
+                self.assertEqual(0, blocked["jt_helpers"], label)
+                self.assertEqual(0, blocked["prolog_helpers"], label)
+
+        # .macro defined in a non-executable section can still be invoked in .text: fail closed.
+        macro_ro = outliner_suffix.rewrite_assembly(
+            build_asm("", "\t.macro\tbigpad\n\tnop\n\t.endm\n"),
+            out,
+            is_macos=False,
+        )
+        self.assertEqual(0, macro_ro["jt_helpers"])
+        self.assertEqual(0, macro_ro["prolog_helpers"])
+
+        # .int (4 B) and .octa (16 B) count toward the 64 MiB executable limit.
+        self.assertEqual(4, outliner_suffix._estimate_directive_bytes(".int", "0"))
+        self.assertEqual(12, outliner_suffix._estimate_directive_bytes(".INT", "1, 2, 3"))
+        self.assertEqual(16, outliner_suffix._estimate_directive_bytes(".octa", "0"))
+        self.assertEqual(32, outliner_suffix._estimate_directive_bytes(".OCTA", "0, 1"))
+        int_pad = "\t.space\t67108000\n" + "\t.int\t" + ", ".join(["0"] * 256) + "\n"
+        octa_pad = "\t.space\t67108000\n" + "\t.octa\t" + ", ".join(["0"] * 64) + "\n"
+        for label, extra in (("over_64m_int", int_pad), ("over_64m_octa", octa_pad)):
+            with self.subTest(case=label):
+                blocked = outliner_suffix.rewrite_assembly(build_asm(extra), out, is_macos=False)
                 self.assertEqual(0, blocked["jt_helpers"], label)
                 self.assertEqual(0, blocked["prolog_helpers"], label)
 
