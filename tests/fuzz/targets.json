@@ -337,6 +337,12 @@
       "iterations": 300000
     },
     {
+      "name": "git_head_branch",
+      "module": "fx",
+      "test": "git HEAD branch parser accepts only valid refs or full commit ids on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
       "name": "mcp_elicitation",
       "module": "fx",
       "test": "elicitation request and response parsers stay bounded under fuzzed bytes",
@@ -1697,6 +1703,12 @@
       "module": "fx",
       "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets",
       "iterations": 100000
+    },
+    {
+      "name": "shell_validate_cwd",
+      "module": "fx",
+      "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently",
+      "iterations": 20000
     },
     {
       "name": "startup_settings",
