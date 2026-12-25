@@ -756,7 +756,7 @@ fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refu
         .no_team => |missing| noTeamText(arena, fx_bin, missing),
         .project_not_found => |missing| model_context_encoding.formatModelAndDisplay(
             arena,
-            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person to choose a project name and run `{f} config set {s} <name>`.",
+            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person to run `{f} config set {s} <name>` with their chosen project name.",
             .{
                 try outsideValue(arena, missing.name),
                 project_setting_key,
@@ -806,26 +806,26 @@ fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamM
         if (limit > 0) {
             return model_context_encoding.formatModelAndDisplay(
                 arena,
-                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person to choose one and run `{f} config set {s} <slug>`.",
+                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person to run `{f} config set {s} <slug>` with the team they choose.",
                 .{ try outsideValue(arena, slug), team_setting_key, listed, model_context_encoding.scalar(bin), team_setting_key },
             );
         }
         return model_context_encoding.formatModelAndDisplay(
             arena,
-            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person to choose a team slug and run `{f} config set {s} <slug>`.",
+            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person to run `{f} config set {s} <slug>` with their chosen team slug.",
             .{ try outsideValue(arena, slug), team_setting_key, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     if (limit > 0) {
         return model_context_encoding.formatModelAndDisplay(
             arena,
-            "fx did not run this command: no Vercel team is selected. Available teams: {f}. Ask the person to choose one and run `{f} config set {s} <slug>`.",
+            "fx did not run this command: no Vercel team is selected. Available teams: {f}. Ask the person to run `{f} config set {s} <slug>` with the team they choose.",
             .{ listed, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: no Vercel team was found for this login. Ask the person to choose a team slug and run `{f} config set {s} <slug>`.",
+        "fx did not run this command: no Vercel team was found for this login. Ask the person to run `{f} config set {s} <slug>` with their chosen team slug.",
         .{ model_context_encoding.scalar(bin), team_setting_key },
     );
 }
@@ -839,7 +839,7 @@ fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure
     };
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: could not create project `{s}` ({f}). Ask the person to choose a project name and run `{f} config set {s} <name>`.",
+        "fx did not run this command: could not create project `{s}` ({f}). Ask the person to run `{f} config set {s} <name>` with their chosen project name.",
         .{
             vercel.sandbox_project_name,
             model_context_encoding.scalar(detail),

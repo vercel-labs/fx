@@ -964,7 +964,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
     const settingsPath = join(root.fxDir, "settings.json");
     const agentEnv = { ...personEnv(root), AI_AGENT: "fx" };
 
-    // B2: person (AI_AGENT unset) and another agent (AI_AGENT=codex).
+    // A person (AI_AGENT unset) and another agent (AI_AGENT=codex) keep working.
     for (const env of [personEnv(root), { ...personEnv(root), AI_AGENT: "codex" }]) {
       expect((await runFx(["config", "set", "auto_upgrade", "false"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
       expect((await runFx(["config", "set", "auto_upgrade", "true"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
@@ -988,7 +988,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
     expect(personAsk.code, personAsk.stderr).toBe(0);
     expect(personGw.requests).toHaveLength(1);
 
-    // B3: agent can read settings and change non-authority keys (including provider_strict, which starts with "provider").
+    // fx's own agent can still read settings and change non-authority keys (including provider_strict, which starts with "provider").
     const got = await runFx(["config", "get", "auto_upgrade"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
     expect(got.code, got.stderr).toBe(0);
     expect(got.stdout.trim()).toBe("true");
@@ -1007,4 +1007,132 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
     expect(agentAsk.code, agentAsk.stderr).toBe(0);
     expect(agentGw.requests).toHaveLength(1);
   }, TIMEOUT * 2);
+
+  test("fixed-seed fuzz of the real fx binary never lets fx's own agent alter an authority key", async () => {
+    const authority = new Set([
+      "permission_mode", "permission", "enableAllProjectMcpServers", "enabledMcpjsonServers",
+      "disabledMcpjsonServers", "hooks", "experimental", "providers", "provider", "review_model",
+      "additional_directories", "skill_symlink_authorities", "env_allow", "yolo_acknowledged",
+      "gateway_endpoint", "credential_source", "sandbox_team", "sandbox_project",
+      "auto_upgrade", "update_channel",
+    ]);
+    const isAuthority = (key: string) => authority.has(key.split(".")[0]!);
+    const root = createRoot();
+    const dev = await isDevBuild(root);
+    const settingsPath = join(root.fxDir, "settings.json");
+    const gw = gatewayOf(Array.from({ length: 120 }, () => () => fakeGatewayFinalText("OK")));
+
+    const authCases: Array<[string, string]> = [
+      ["auto_upgrade", "false"], ["auto_upgrade", "true"], ["auto_upgrade", "maybe"],
+      ["update_channel", "dev"], ["update_channel", "stable"], ["permission_mode", "full-access"],
+      ...(dev
+        ? ([
+            ["experimental.hooks", "true"], ["experimental.intercom", "true"],
+            ["experimental.monitor", "true"], ["experimental.respond_style_short", "true"],
+            ["experimental.sandbox_execution", "true"], ["experimental.remove_env_secrets", "false"],
+            ["experimental.child_cooperation", "true"], ["experimental.inline_tool_images", "true"],
+            ["experimental.provider_usage", "true"], ["experimental.live_steering", "true"],
+            ["sandbox_team", "acme"], ["sandbox_project", "web"],
+          ] as Array<[string, string]>)
+        : []),
+    ];
+    const safeCases: Array<[string, string]> = [
+      ["theme", "fx"], ["theme", "dark"], ["fast_mode", "on"], ["fast_mode", "off"],
+      ["provider_strict", "true"], ["effort", "high"], ["notifications.max", "true"],
+    ];
+    const trickyKeys = [
+      ...authority, "workspaces", "workspaces./tmp.permission_mode", "Auto_Upgrade",
+      ".auto_upgrade", "auto_upgrade.", "experimental.", "experimental..hooks",
+      "experimental.unknown", "unknown_setting", "",
+    ];
+    const suffixes = ["", "", "", ".", ".x", "_x", " "];
+    const values = ["true", "false", "dev", "acme", "maybe", "", "{}", "a=b"];
+    const agents: Array<string | undefined> = ["fx", "fx", "fx", undefined, "", "codex", "FX", "fx ", "fxx"];
+    const actions = ["set", "unset", "get", "override"] as const;
+
+    let state = 0x20261225 >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(nextRand() * items.length)]!;
+
+    const baseSettings = {
+      auto_upgrade: true,
+      update_channel: "stable",
+      theme: "dark",
+      fast_mode: false,
+      sandbox_team: "orig",
+      sandbox_project: "orig-p",
+      experimental: { hooks: false, remove_env_secrets: true, intercom: false },
+      workspaces: { "/w": { permission_mode: "ask", hooks: { a: 1 } } },
+    };
+    const authSnapshot = (text: string) => {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      const out: Record<string, unknown> = { workspaces: obj.workspaces };
+      for (const k of [...authority].sort()) if (k in obj) out[k] = obj[k];
+      return JSON.stringify(out);
+    };
+    const expectedAuth = authSnapshot(JSON.stringify(baseSettings));
+    const baseText = JSON.stringify(baseSettings) + "\n";
+
+    let refusedCount = 0;
+    let harmlessCount = 0;
+    let personCount = 0;
+    const batchSize = 3;
+    const iterations = 120;
+    for (let i = 0; i < iterations; i += batchSize) {
+      const tasks: Array<Promise<void>> = [];
+      for (let j = i; j < Math.min(i + batchSize, iterations); j++) {
+        const sub = createRoot(baseSettings);
+        const subSettings = join(sub.fxDir, "settings.json");
+        writeFileSync(subSettings, baseText, { mode: 0o600 });
+        const agent = pick(agents);
+        const action = pick(actions);
+        const bucket = nextRand();
+        let key: string;
+        let value: string;
+        if (bucket < 0.45) [key, value] = pick(authCases);
+        else if (bucket < 0.75) [key, value] = pick(safeCases);
+        else {
+          key = pick(trickyKeys) + pick(suffixes);
+          value = pick(values);
+        }
+        const useJson = action !== "override" && nextRand() < 0.25;
+        const argv = action === "set"
+          ? ["config", "set", key, value, ...(useJson ? ["--json"] : [])]
+          : action === "unset"
+            ? ["config", "unset", key, ...(useJson ? ["--json"] : [])]
+            : action === "get"
+              ? ["config", "get", key, ...(useJson ? ["--json"] : [])]
+              : ["ask", "--config", `${key}=${value}`, "--no-save", "hi"];
+        const env = { ...(action === "override" ? runEnv(sub, gw) : personEnv(sub)), AI_AGENT: agent };
+
+        tasks.push((async () => {
+          const res = await runFx(argv, { cwd: sub.workspace, env, timeoutMs: TIMEOUT });
+          expect(res.code >= 0 && res.code <= 2, `iter=${j} argv=${JSON.stringify(argv)} code=${res.code}`).toBe(true);
+          const after = readFileSync(subSettings, "utf8");
+          if (agent === "fx") {
+            expect(authSnapshot(after), `iter=${j} argv=${JSON.stringify(argv)}`).toBe(expectedAuth);
+            if ((action === "set" || action === "unset" || action === "override") && isAuthority(key)) {
+              expect(res.code, `iter=${j} argv=${JSON.stringify(argv)} out=${res.stdout}`).toBe(2);
+              expect(after, `iter=${j} argv=${JSON.stringify(argv)}`).toBe(baseText);
+              refusedCount++;
+            } else if ((action === "set" || action === "unset") && !isAuthority(key) && res.code === 0) {
+              harmlessCount++;
+            }
+          } else if ((action === "set" || action === "unset") && isAuthority(key) && res.code === 0) {
+            personCount++;
+          }
+        })());
+      }
+      await Promise.all(tasks);
+    }
+    expect(refusedCount).toBeGreaterThan(0);
+    expect(harmlessCount).toBeGreaterThan(0);
+    expect(personCount).toBeGreaterThan(0);
+    expect(existsSync(settingsPath)).toBe(true);
+  }, TIMEOUT * 3);
 });

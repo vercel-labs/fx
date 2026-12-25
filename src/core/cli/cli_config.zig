@@ -7,7 +7,7 @@ const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const control_file_targets = @import("../permissions/control_file_targets.zig");
+const permissions = @import("../permissions/permissions.zig");
 const env_settings = @import("../config/env_settings.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
@@ -203,7 +203,7 @@ const agent_refusal_reason = "only a person can change this setting, not fx's ow
 /// fx's own agent, or a value the key can't take.
 pub fn change(options: Options, agent_is_fx: bool, problem: *WriteProblem) error{ RefusedConfigSetting, InvalidConfigValue }!Change {
     const key = options.key.?;
-    if (agent_is_fx and control_file_targets.isAuthorityKey(settings_keys.currentPath(key))) {
+    if (agent_is_fx and permissions.isAuthorityKey(settings_keys.currentPath(key))) {
         problem.* = .{ .refused = agent_refusal_reason };
         return error.RefusedConfigSetting;
     }
@@ -626,7 +626,7 @@ pub fn parseOverride(text: []const u8, agent_is_fx: bool, problem: *OverrideProb
     const value = text[at + 1 ..];
     if (key.len == 0) return overrideProblem(problem, .malformed);
     if (settings_keys.unknownPart(key)) |part| return overrideProblem(problem, .{ .unknown = part });
-    if (if (agent_is_fx and control_file_targets.isAuthorityKey(key)) agent_refusal_reason else oneRunOverrideRefusal(key)) |reason| {
+    if (if (agent_is_fx and permissions.isAuthorityKey(key)) agent_refusal_reason else oneRunOverrideRefusal(key)) |reason| {
         return overrideProblem(problem, .{ .write = .{
             .key = key,
             .value = value,
@@ -2090,7 +2090,7 @@ test "change and parseOverride refuse every authority key for fx's own agent and
             .string_or_null => "auto",
             else => return error.TestUnexpectedResult,
         };
-        if (control_file_targets.isAuthorityKey(path)) {
+        if (permissions.isAuthorityKey(path)) {
             var set_problem: WriteProblem = .none;
             try std.testing.expectError(error.RefusedConfigSetting, change(.{ .action = .set, .key = path, .value = sample }, true, &set_problem));
             try std.testing.expectEqualStrings(agent_refusal_reason, set_problem.refused);
@@ -2123,7 +2123,12 @@ test "change and parseOverride refuse every authority key for fx's own agent and
             defer outcome.deinit(alloc);
             const after = try tmp.dir.readFileAlloc(std.testing.io, "home/.fx/settings.json", alloc, .limited(64 * 1024));
             defer alloc.free(after);
-            try std.testing.expect(!try control_file_targets.settingsChangeNeedsPerson(alloc, "{}\n", after));
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+            defer parsed.deinit();
+            var it = parsed.value.object.iterator();
+            while (it.next()) |entry| {
+                try std.testing.expect(!permissions.isAuthorityKey(entry.key_ptr.*));
+            }
         }
     }
 
@@ -2157,15 +2162,15 @@ const cli_config_authority_buffer_bytes = 512;
 fn checkAuthorityAgentInput(raw: []const u8) !void {
     var ov_problem: OverrideProblem = .none;
     if (parseOverride(raw, true, &ov_problem)) |override| {
-        try std.testing.expect(!control_file_targets.isAuthorityKey(override.key));
-        try std.testing.expect(!control_file_targets.isAuthorityKey(settings_keys.currentPath(override.key)));
+        try std.testing.expect(!permissions.isAuthorityKey(override.key));
+        try std.testing.expect(!permissions.isAuthorityKey(settings_keys.currentPath(override.key)));
     } else |_| {}
 
     const sep = std.mem.findScalar(u8, raw, '=') orelse raw.len;
     const key = raw[0..sep];
     const value = if (sep < raw.len) raw[sep + 1 ..] else "true";
     const canonical = settings_keys.currentPath(key);
-    const is_auth = control_file_targets.isAuthorityKey(canonical);
+    const is_auth = permissions.isAuthorityKey(canonical);
 
     for ([_]Action{ .set, .unset }) |action| {
         var problem: WriteProblem = .none;
@@ -2174,7 +2179,7 @@ fn checkAuthorityAgentInput(raw: []const u8) !void {
             try std.testing.expectError(error.RefusedConfigSetting, result);
             try std.testing.expectEqualStrings(agent_refusal_reason, problem.refused);
         } else if (result) |_| {
-            try std.testing.expect(!control_file_targets.isAuthorityKey(key));
+            try std.testing.expect(!permissions.isAuthorityKey(key));
         } else |_| {}
     }
 }
@@ -2227,7 +2232,7 @@ test "fixed-seed fuzz of change and parseOverride keeps authority keys locked fo
     };
     const suffixes = [_][]const u8{ "", ".", ".x", ".a.b", "_x", "-x", " ", ".." };
     const values = [_][]const u8{ "true", "false", "on", "off", "dev", "stable", "acme", "maybe", "", "{}", "full-access", "\x1b[2J" };
-    var prng: std.Random.DefaultPrng = .init(0xF180_0001);
+    var prng: std.Random.DefaultPrng = .init(0xC0FF_EE01);
     const rng = prng.random();
     var buf: [256]u8 = undefined;
     for (0..10_000) |i| {
