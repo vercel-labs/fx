@@ -55,6 +55,7 @@ test {
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
+    _ = @import("core/session/session_commands.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/upgrade/update_target.zig");

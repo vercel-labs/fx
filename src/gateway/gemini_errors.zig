@@ -86,7 +86,7 @@ const api_key_invalid_phrase = "API key not valid";
 const too_large_phrases = [_][]const u8{"payload size exceeds"};
 /// "The input token count (1200000) exceeds the maximum number of tokens
 /// allowed (1048576)."
-const context_overflow_phrase = "exceeds the maximum number of tokens";
+const context_overflow_phrases = [_][]const u8{"exceeds the maximum number of tokens"};
 
 /// The codes of a policy or safety block
 /// (aistudio.google.com/docs/api-errors, "Generation blocked codes", and
@@ -97,7 +97,7 @@ const blocked_codes = [_][]const u8{
     "blocklist",                "jailbreak",   "content_blocked", "image_safety",       "image_recitation",
     "image_prohibited_content", "image_other",
 };
-const input_blocked_phrase = "Input blocked";
+const input_blocked_phrases = [_][]const u8{"Input blocked"};
 /// Codes that name a cause other than an image.
 const other_cause_codes = [_][]const u8{ "parameter_unknown", "failed_precondition", "model_not_found", "missing_thought_signature" };
 const image_phrases = [_][]const u8{ "image", "mime type", "mime_type", "inline_data", "inline data" };
@@ -202,7 +202,7 @@ fn classifyBadRequest(err: ErrorObject, message: []const u8) Classification {
 
 /// Whether Google's own wording says the conversation is too long.
 pub fn namesContextOverflow(message: []const u8) bool {
-    return containsIgnoreCase(message, context_overflow_phrase);
+    return containsAny(message, &context_overflow_phrases);
 }
 
 fn codeText(err: ErrorObject) ?[]const u8 {
@@ -212,7 +212,7 @@ fn codeText(err: ErrorObject) ?[]const u8 {
 
 fn isBlock(code: ?[]const u8, message: []const u8) bool {
     if (code) |name| if (isAny(name, &blocked_codes)) return true;
-    return containsIgnoreCase(message, input_blocked_phrase);
+    return containsAny(message, &input_blocked_phrases);
 }
 
 /// What a refusal with `code` and `message` says about the request's images.

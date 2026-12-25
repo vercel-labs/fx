@@ -711,7 +711,7 @@ const Reducer = struct {
             const fields = try object(item);
             const item_type = try string(fields.get("type") orelse return error.InvalidEvent);
             if (!std.mem.eql(u8, item_type, "text")) {
-                if (media_types.has(item_type)) self.dropped_media = true;
+                if (is_media(item_type)) self.dropped_media = true;
                 continue;
             }
             const text = try string(fields.get("text") orelse return error.InvalidEvent);
@@ -775,7 +775,7 @@ const Reducer = struct {
             .{ "arguments_delta", .arguments_delta },
         });
         const delta_kind = delta_kinds.get(kind) orelse {
-            if (media_types.has(kind)) self.dropped_media = true;
+            if (is_media(kind)) self.dropped_media = true;
             return .{};
         };
         if (step.kind == .ignored) return .{};
@@ -876,18 +876,25 @@ const Reducer = struct {
     }
 
     fn accept_error(self: *Reducer, data: []const u8, root: std.json.ObjectMap) Error!void {
-        const kind = if (error_code(root)) |code| failure_kind(code) else .provider_error;
+        const kind = if (cause_text(non_null(root, "error"), "code")) |code| failure_kind(code) else .provider_error;
         try self.set_failure(kind, data, non_null(root, "error"));
     }
 
     fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8, cause: ?std.json.Value) Allocator.Error!void {
-        if (gemini_errors.namesContextOverflow(error_message(cause))) {
-            self.failure = .{ .kind = .invalid_request, .detail = try self.alloc.dupe(u8, context_overflow_message), .image_refusal = .other_cause };
-            self.phase = .failed;
-            return;
-        }
-        const detail = try self.alloc.dupe(u8, if (data.len > max_error_detail_bytes) "Provider error details exceeded the local limit" else data);
-        self.failure = .{ .kind = kind, .detail = detail, .image_refusal = image_refusal(cause) };
+        const message = cause_text(cause, "message") orelse "";
+        const too_long = gemini_errors.namesContextOverflow(message);
+        // Copied first: a failed copy must leave no half-set failure.
+        const detail = try self.alloc.dupe(u8, if (too_long)
+            context_overflow_message
+        else if (data.len > max_error_detail_bytes)
+            "Provider error details exceeded the local limit"
+        else
+            data);
+        self.failure = .{
+            .kind = if (too_long) .invalid_request else kind,
+            .detail = detail,
+            .image_refusal = if (too_long) .other_cause else gemini_errors.imageRefusal(cause_text(cause, "code"), message),
+        };
         self.phase = .failed;
     }
 
@@ -1014,29 +1021,19 @@ fn first_error(interaction: std.json.ObjectMap) ?std.json.Value {
     return errors.array.items[0];
 }
 
-/// What an error object of the stream says about the request's images.
-fn image_refusal(value: ?std.json.Value) stream_provider.ImageRefusal {
-    const fields = value orelse return .unclear;
-    if (fields != .object) return .unclear;
-    const code = fields.object.get("code") orelse .null;
-    return gemini_errors.imageRefusal(if (code == .string) code.string else null, error_message(value));
+/// Whether a reply part holds an image, sound, or video, which fx has no use
+/// for (aistudio.google.com/docs/streaming).
+fn is_media(kind: []const u8) bool {
+    for ([_][]const u8{ "image", "audio", "video" }) |media| if (std.mem.eql(u8, media, kind)) return true;
+    return false;
 }
 
-fn error_message(value: ?std.json.Value) []const u8 {
-    const fields = value orelse return "";
-    if (fields != .object) return "";
-    const message = fields.object.get("message") orelse return "";
-    return if (message == .string) message.string else "";
-}
-
-/// Reply parts fx has no use for (aistudio.google.com/docs/streaming).
-const media_types = std.StaticStringMap(void).initComptime(.{ .{"image"}, .{"audio"}, .{"video"} });
-
-fn error_code(root: std.json.ObjectMap) ?[]const u8 {
-    const value = non_null(root, "error") orelse return null;
-    if (value != .object) return null;
-    const code = non_null(value.object, "code") orelse return null;
-    return if (code == .string) code.string else null;
+/// The text under `key` in an error object of the stream.
+fn cause_text(cause: ?std.json.Value, key: []const u8) ?[]const u8 {
+    const fields = cause orelse return null;
+    if (fields != .object) return null;
+    const value = fields.object.get(key) orelse return null;
+    return if (value == .string) value.string else null;
 }
 
 fn failure_kind(code: []const u8) stream_provider.FailureKind {
