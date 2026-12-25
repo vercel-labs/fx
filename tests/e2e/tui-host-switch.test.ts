@@ -11471,6 +11471,90 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:hooks] subagent settings: a resumed session's first host keeps an existing subagent's model when a trusted hook matches",
+  async () => {
+    const MODEL_A = "google/gemini-4-neon";
+    const MODEL_B = "deepseek/deepseek-v4.1-flash";
+    const SENTENCE = "A hook checks model changes, and a message cannot ask it, so the model stays.";
+    const results: Record<string, string> = {};
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          const latest = latestUserText(body);
+          if (latest.includes("DELIVER_MOVE_TASK_ONE")) return text("deliver_move_child1", "DELIVER_MOVE_CHILD_ONE");
+          if (latest.includes("DELIVER_MOVE_TASK_TWO")) return text("deliver_move_child2", "DELIVER_MOVE_CHILD_TWO");
+          return text("deliver_move_childx", "DELIVER_MOVE_CHILD_UNKNOWN");
+        }
+        for (const id of ["deliver_move_m2", "deliver_move_m1"]) {
+          if (!(id in results) && toolResultText(body, id)) {
+            results[id] = toolResultText(body, id);
+            return text(`deliver_move_s_${id}`, id === "deliver_move_m1" ? "DELIVER_MOVE_START_DONE" : "DELIVER_MOVE_SENT_TWO");
+          }
+        }
+        const latest = latestUserText(body);
+        if (latest.includes(REPORT_HEADER)) {
+          if (latest.includes("DELIVER_MOVE_CHILD_ONE")) return text("deliver_move_after", "DELIVER_MOVE_AFTER_REPORT");
+          if (latest.includes("DELIVER_MOVE_CHILD_TWO")) return text("deliver_move_done", "DELIVER_MOVE_DONE");
+          return text("deliver_move_other_report", "DELIVER_MOVE_OTHER_REPORT");
+        }
+        if (latest.includes("DELIVER_MOVE_START")) {
+          return toolCall("deliver_move_m1", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_MOVE_TASK_ONE", model: MODEL_A, effort: "low" } });
+        }
+        if (latest.includes("DELIVER_MOVE_FOLLOWUP")) {
+          return toolCall("deliver_move_m2", "subagent", { request: { action: "message", agent: "reviewer", message: "DELIVER_MOVE_TASK_TWO", model: MODEL_B } });
+        }
+        return text("deliver_move_other", "DELIVER_MOVE_OTHER");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER DELIVER_MOVE_START");
+        await session.waitForPane((pane) => pane.includes("DELIVER_MOVE_START_DONE") && pane.includes("DELIVER_MOVE_AFTER_REPORT"), 45_000);
+        mkdirSync(join(context.workspace, ".fx"), { recursive: true });
+        const marker = join(context.workspace, "resume-model-hook-ran");
+        writeFileSync(join(context.workspace, ".fx", "hooks.json"), JSON.stringify({
+          hooks: { PreModelSwitch: [{ hooks: [{ type: "command", id: "resume-model-guard", command: `touch '${marker}'; exit 2` }] }] },
+        }));
+        const trust = await runFx(["hook", "trust", "--json"], {
+          cwd: context.workspace,
+          env: { HOME: context.home, AI_AGENT: undefined },
+          timeoutMs: TIMEOUT,
+        });
+        expect(trust.code, trust.stderr).toBe(0);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const resumed = await context.launch("--resume last");
+        await resumed.waitForComposer(30_000);
+        await resumed.sendText("SWITCH_USER DELIVER_MOVE_FOLLOWUP");
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_MOVE_SENT_TWO") || pane.includes("DELIVER_MOVE_DONE"), 45_000);
+        expect(results.deliver_move_m2, results.deliver_move_m2).toBeDefined();
+        const reply = settingsToolReply(results.deliver_move_m2!);
+        expect(reply.ok, results.deliver_move_m2).toBe(true);
+        expect(reply.result, "the reply says why the model stays").toContain(SENTENCE);
+        expect(reply.result, "the reply names the old model").toContain(MODEL_A);
+        await resumed.waitForPane((pane) => pane.includes("DELIVER_MOVE_DONE"), 45_000);
+        const second = tuiChildSettings(context.requests, "DELIVER_MOVE_TASK_TWO");
+        expect(second.length, "the model message reached the subagent once").toBe(1);
+        expect(second[0]!.model, "the resumed host kept the old model").toBe(MODEL_A);
+        expect(second[0]!.effort, "the resumed host kept the effort").toBe("low");
+        expect(existsSync(marker)).toBe(false);
+      },
+      (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", experimental: { hooks: true } }));
+      },
+      false,
+      {},
+      {
+        models: [
+          tuiSettingsCatalogModel(FAKE_GATEWAY_MODEL),
+          tuiSettingsCatalogModel(MODEL_A),
+          tuiSettingsCatalogModel(MODEL_B),
+        ],
+      },
+    );
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "subagent settings: an effort the person chose on the subagent's screen stays when a message asks for another model and effort, and it stays for the next message too",
   async () => {
     const MODEL_A = "google/gemini-4-neon";

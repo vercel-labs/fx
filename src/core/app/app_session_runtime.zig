@@ -6380,14 +6380,18 @@ pub fn Runtime(comptime App: type) type {
             }
             const host = agent.session_persistence.subagent_host orelse return;
             host.rebindHost(app, subagentAuthorityResolver(app));
-            bindToolboxBehind(app, host);
+            bindAppFields(app, host);
         }
 
-        /// Points `host`'s children at the app's tools behind toolbox, so a
-        /// child whose profile lists one keeps toolbox to reach it. Bound
-        /// again after the app moves, as the host's callbacks are.
-        fn bindToolboxBehind(app: *App, host: *subagent_tool_host.Runtime) void {
+        /// Points `host` at what it borrows from the app: the tools behind
+        /// toolbox, so a child whose profile lists one keeps toolbox to reach
+        /// it, and the hooks runtime. Bound again after the app moves, as the
+        /// host's callbacks are.
+        fn bindAppFields(app: *App, host: *subagent_tool_host.Runtime) void {
             if (comptime @hasField(App, "toolbox_behind")) host.authority_resolver.toolbox_behind = &app.toolbox_behind;
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                host.hooks_runtime = if (app.user_hooks) |*rt| rt else null;
+            }
         }
 
         /// Stops the subagent host, joining its child threads, before the
@@ -8982,7 +8986,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             agent.session_persistence.v2_children = children;
-            bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
+            bindAppFields(app, agent.session_persistence.subagent_host.?);
             // The person answers every agent's prompts in the terminal, so a
             // child's change that only a person may allow can reach them.
             agent.session_persistence.subagent_host.?.managed.person_at_root = true;
@@ -8990,9 +8994,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "postSubagentReport")) {
                 const host = agent.session_persistence.subagent_host.?;
                 host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting };
-                if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
-                    host.hooks_runtime = if (app.user_hooks) |*rt| rt else null;
-                }
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;
@@ -10067,9 +10068,11 @@ const ReplayEvent = enum {
 const TestApp = struct {
     alloc: Allocator,
     workspace_root: []u8,
+    user_hooks: ?@import("../hooks_host/hooks_host.zig").Runtime = null,
     /// For a switch's cancellation, which clears it (`beginLiveSessionCancellation`).
     pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
     main_agent: struct {
+        role: agents.Role = .instance,
         session_title: std.ArrayList(u8) = .empty,
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         next_image_id: usize = 1,
@@ -10161,6 +10164,12 @@ const TestApp = struct {
             .alloc = alloc,
             .workspace_root = try alloc.dupe(u8, workspace_root),
         };
+    }
+
+    pub fn postSubagentReport(_: ?*anyopaque, _: *subagent_tool_host.Runtime, _: subagent_tool_host.Delivery) subagent_tool_host.PostReportError!void {}
+
+    pub fn subagentMailWaiting(_: ?*anyopaque, _: *subagent_tool_host.Runtime) bool {
+        return false;
     }
 
     pub fn restoreStartupPickerGroup(self: *TestApp) void {
@@ -11972,6 +11981,48 @@ test "the startup session keeps its store, and the store's notice the app, after
         .user = .{ .text = @constCast("after the copy") },
         .assistant = @constCast("saved"),
     } }, types.ConversationLanguage.default());
+}
+
+test "rebindAfterMove rebinds the subagent host's hooks runtime to the moved app" {
+    if (comptime !experiment_build.included or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    const Launch = struct {
+        fn open(a: Allocator, workspace: []const u8) !TestApp {
+            var app = try TestApp.init(a, workspace);
+            errdefer app.deinit();
+            try configureTestPreferences(&app);
+            app.user_hooks = try @import("../hooks_host/hooks_host.zig").Runtime.init(a, .{
+                .enabled = false,
+                .home = null,
+                .workspace_root = workspace,
+            });
+            try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+            try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+            Runtime(TestApp).enableSessionStores(&app, (&app).agent());
+            return app;
+        }
+    };
+    var app = try Launch.open(alloc, paths.workspace);
+    defer app.deinit();
+    var saved_hooks = app.user_hooks;
+    defer if (saved_hooks) |*rt| rt.deinit();
+    Runtime(TestApp).rebindAfterMove(&app, (&app).agent());
+    const host = app.agent().session_persistence.subagent_host.?;
+    const expected: @TypeOf(host.hooks_runtime) = if (app.user_hooks) |*rt| rt else null;
+    try std.testing.expect(expected != null);
+    try std.testing.expectEqual(expected, host.hooks_runtime);
+    app.user_hooks = null;
+    Runtime(TestApp).rebindAfterMove(&app, (&app).agent());
+    try std.testing.expect(host.hooks_runtime == null);
 }
 
 test "beginFresh and enableSessionStores create per-session stores" {
