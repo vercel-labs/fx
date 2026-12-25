@@ -1432,6 +1432,29 @@
       ],
       "test_file": "gateway-replay.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-subagent-failure-diagnostics",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-failure-diagnostics.test.ts"
+      ],
+      "test_file": "subagent-failure-diagnostics.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-subagent-failure-diagnostics",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-failure-diagnostics.test.ts"
+      ],
+      "test_file": "tui-subagent-failure-diagnostics.test.ts"
     }
   ]
 }
