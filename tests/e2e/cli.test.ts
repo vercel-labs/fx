@@ -53,6 +53,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  nonRepeatingText,
   tokenPassServedRouting,
   tokenPassUsedUpRouting,
 } from "./tmux-helpers";
@@ -7273,7 +7274,7 @@ describe("cli: resumed token calibration", () => {
       // The reply is about 153 KB of words, which fx estimates at about one
       // token per 3.6 bytes. The fake reports one input token per 16 request
       // bytes, so the measured count is far below the raw estimate.
-      const reply = "calibration words ".repeat(8_500);
+      const reply = nonRepeatingText("calibration words ".length * 8_500, 0, "calibration words ");
       const gateway = startDynamicFakeGateway(
         (body) =>
           fakeGatewaySse([
@@ -7328,7 +7329,7 @@ describe("cli: resumed token calibration", () => {
 
   // About 238 KB of words, which fx estimates at about 66,000 tokens. Sent
   // without usage, so the turn after it starts uncalibrated.
-  const longReply = "alpha beta gamma ".repeat(14_000);
+  const longReply = nonRepeatingText("alpha beta gamma ".length * 14_000, 0, "alpha beta gamma ");
   const refused = () =>
     new Response(JSON.stringify({ error: { message: "request refused", type: "invalid_request_error" } }), {
       status: 400,
@@ -10454,7 +10455,7 @@ describe("cli: models", () => {
   test("fx models lists Google's lineup first, and reads the short tier keywords only as words", async () => {
     const home = createIsolatedTestHome();
     // The acme/test-* names hold pro, o3, lite, and beta inside longer words.
-    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
+    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-helium", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
     const gateway = startFakeGateway([], {
       models: () => ids.map((id, index) => ({ id, type: "language", released: 100 + index, tags: ["tool-use"] })),
     });
@@ -10465,6 +10466,7 @@ describe("cli: models", () => {
       expect(JSON.parse(result.stdout.trim()).ids).toEqual([
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
+        "google/gemini-helium",
         "google/gemini-4-hydrogen",
         "google/gemini-2.5-pro",
         "google/gemma-4-31b-it",
@@ -13846,6 +13848,101 @@ describe("cli: ask success", () => {
     );
   }
 
+  // A subagent in `fx ask` has `ask_user_question` routed to its parent, so
+  // its prompt must omit the contradictory noninteractive no-question-UI note
+  // while the root `fx ask` agent keeps it.
+  for (const [placement, settings, call] of [
+    ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
+    ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+  ] as const) {
+    test(
+      `fx ask omits the noninteractive question-UI note for a subagent with ask_user_question routed to its parent (${placement})`,
+      async () => {
+        const home = realpathSync(createIsolatedTestHome());
+        const workspace = join(home, "workspace");
+        const noQuestionUiNote = "noninteractive run with no question UI";
+        const parentBodies: string[] = [];
+        const childBodies: string[] = [];
+        const gateway = startDynamicFakeGateway((body: string) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Subagent question");
+          const parsed = JSON.parse(body) as { tools?: unknown[] };
+          if ((parsed.tools ?? []).length === 0) return fakeGatewayFinalText("OK");
+          if (body.includes("You are the subagent")) {
+            childBodies.push(body);
+            if (childBodies.length === 1) {
+              return fakeGatewayToolCall("child_ask_1", call.name, call.input);
+            }
+            return fakeGatewayFinalText("CHILD_WAITS");
+          }
+          parentBodies.push(body);
+          if (parentBodies.length === 1) {
+            return fakeGatewayToolCall("delegate_1", "subagent", {
+              request: { action: "message", agent: "helper", message: "Ask the parent one question." },
+            });
+          }
+          return fakeGatewayFinalText("PARENT_DONE");
+        }, { classifierDecision: "clear" });
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+
+          const result = await runFx(["ask", "--json", "--auto", "Delegate the question."], {
+            cwd: workspace,
+            env: {
+              HOME: home,
+              FX_HOME: join(home, ".fx"),
+              AI_GATEWAY_API_KEY: "fake-subagent-question-note-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_SOUND: "0",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+
+          const toolNames = (body: string) =>
+            ((JSON.parse(body).tools ?? []) as Array<{ name?: string }>).map((tool) => tool.name);
+          const systemText = (body: string) =>
+            ((JSON.parse(body).prompt ?? []) as Array<{ role: string; content: unknown }>)
+              .filter((message) => message.role === "system")
+              .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+              .join("\n");
+
+          expect(parentBodies.length).toBeGreaterThanOrEqual(1);
+          for (const body of parentBodies) {
+            expect(toolNames(body)).not.toContain("ask_user_question");
+            expect(systemText(body)).not.toContain("ask_user_question");
+            expect(systemText(body)).toContain(noQuestionUiNote);
+          }
+
+          expect(childBodies.length).toBeGreaterThanOrEqual(2);
+          if (placement === "direct") {
+            expect(toolNames(childBodies[0]!)).toContain("ask_user_question");
+          } else {
+            expect(toolNames(childBodies[0]!)).not.toContain("ask_user_question");
+            expect(systemText(childBodies[0]!)).toContain("- ask_user_question:");
+          }
+          expect(systemText(childBodies[0]!)).toContain("ask_user_question sends them to it");
+          expect(systemText(childBodies[0]!)).toContain("<fx-turn-context>");
+          expect(systemText(childBodies[0]!)).toContain("Runtime context: permission mode is auto.");
+          expect(childBodies[1]!).toContain("fx sent your question to your parent, not to the user.");
+          for (const body of childBodies) {
+            expect(body).not.toContain(noQuestionUiNote);
+          }
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx ask stdin prompts above the old 1 MiB limit reach Gateway byte-for-byte",
     async () => {
@@ -15055,7 +15152,7 @@ describe("cli: ask success", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-cache-free-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
-      const unrelatedReply = `unrelated saved turn ${"x".repeat(64 * 1024)}`;
+      const unrelatedReply = `unrelated saved turn ${nonRepeatingText(64 * 1024)}`;
       const gateway = startFakeGateway([
         fakeGatewayFinalText(unrelatedReply),
         fakeGatewayFinalText("first saved turn"),

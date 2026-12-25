@@ -115,6 +115,16 @@ pub const State = union(enum) {
         return if (self.* == .route_recovery) types.LiveRecovery.fromStatus(self.route_recovery.status) else null;
     }
 
+    /// Whether the status shown is a timed retry countdown after a failed model
+    /// request, which one Esc cancels (`stopsFailedRequest`). Safety review
+    /// waits stay active work.
+    pub fn waitsForRetry(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.kind == .waiting and !status.status.safety_review,
+            .none, .api => false,
+        };
+    }
+
     /// Whether Enter on an empty composer answers the wait shown, which
     /// resends the request. A daily limit or monthly allowance takes no
     /// resend: only its own picker, a switch, or Esc ends it
@@ -285,6 +295,17 @@ test "Enter answers a wait for the user, but not a daily limit, which takes no r
         // Esc still ends every wait for the user.
         try std.testing.expectEqual(case.status != null and case.status.?.kind == .need_user, state.waitsForUser());
     }
+
+    var retry_state: State = .none;
+    retry_state.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try std.testing.expect(retry_state.waitsForRetry());
+    try std.testing.expect(!retry_state.waitsForUser());
+    retry_state.set_route_recovery(.{ .kind = .waiting, .attempt = 1, .safety_review = true });
+    try std.testing.expect(!retry_state.waitsForRetry());
+    retry_state.set_route_recovery(.{ .kind = .retrying, .attempt = 2, .own_resend = true });
+    try std.testing.expect(!retry_state.waitsForRetry());
+    retry_state.set_route_recovery(.{ .kind = .need_user, .need = .quota });
+    try std.testing.expect(!retry_state.waitsForRetry());
 }
 
 test "live retrying: State.liveRecovery tracks retrying/need_user while keeping waitsForUser narrow" {

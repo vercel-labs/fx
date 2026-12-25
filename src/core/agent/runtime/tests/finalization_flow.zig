@@ -2730,6 +2730,14 @@ const provider_search_calls = [_]ToolCall{.{
     .provenance = .provider_executed,
 }};
 
+const provider_code_calls = [_]ToolCall{.{
+    .id = "call_code",
+    .name = "code_execution",
+    .arguments_json = "{}",
+    .provider_result = "code result",
+    .provenance = .provider_executed,
+}};
+
 /// The Stop hooks a turn of the tests below runs. The user's hook lets every reply end and keeps each input it
 /// was given (`WorkerTurn.userStopLog`).
 const StopHooks = enum {
@@ -2761,10 +2769,18 @@ const ProviderSearchReply = enum {
     streamed_only,
 
     fn completion(self: ProviderSearchReply, steer: *test_support.StreamSteer) FakeCompletion {
+        return self.forCalls(&provider_search_calls, steer);
+    }
+
+    fn codeCompletion(self: ProviderSearchReply, steer: *test_support.StreamSteer) FakeCompletion {
+        return self.forCalls(&provider_code_calls, steer);
+    }
+
+    fn forCalls(self: ProviderSearchReply, calls: []const ToolCall, steer: *test_support.StreamSteer) FakeCompletion {
         return .{
             .content = "First answer",
-            .tool_calls = if (self == .listed) &provider_search_calls else &.{},
-            .streamed_tool_starts = &provider_search_calls,
+            .tool_calls = if (self == .listed) calls else &.{},
+            .streamed_tool_starts = calls,
             .steer_after_tool_starts = steer,
             .finish_reason = .stop,
         };
@@ -2864,7 +2880,7 @@ const WorkerTurn = struct {
     }
 };
 
-test "a steer typed while a reply with a provider-run tool streams joins the turn, whatever Stop hooks run" {
+test "a steer typed while a reply with a read-only provider search streams cuts the stream short" {
     const alloc = std.testing.allocator;
     for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
         errdefer std.debug.print("stop hooks: {s}, reply: {s}\n", .{ @tagName(stop_hooks), @tagName(shape) });
@@ -2877,19 +2893,42 @@ test "a steer typed while a reply with a provider-run tool streams joins the tur
 
         try turn.run(alloc, &gateway);
 
-        // The provider-run tool's start held the steer until the reply ended.
+        try std.testing.expect(steer.admitted);
+        try std.testing.expect(!steer.in_tools_phase);
+        try std.testing.expect(steer.cut_short);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "user_steering", "STEER_DURING_PROVIDER_SEARCH" });
+        if (stop_hooks.runsUser()) try turn.expectUserStopRuns(alloc, "Updated answer", 1);
+        try turn.expectOneCompletedTurn("Updated answer", 0);
+    };
+}
+
+test "a steer typed while a reply with provider code execution streams joins the turn, whatever Stop hooks run" {
+    const alloc = std.testing.allocator;
+    for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
+        errdefer std.debug.print("stop hooks: {s}, reply: {s}\n", .{ @tagName(stop_hooks), @tagName(shape) });
+        var turn: WorkerTurn = undefined;
+        try turn.init(alloc, stop_hooks);
+        defer turn.deinit(alloc);
+        var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "STEER_DURING_PROVIDER_CODE" };
+        var gateway = FakeGateway.init(alloc, &.{ shape.codeCompletion(&steer), .{ .content = "Updated answer" } });
+        defer gateway.deinit();
+
+        try turn.run(alloc, &gateway);
+
+        // Unrepeatable provider tool start holds the steer until the reply ends.
         try std.testing.expect(steer.admitted);
         try std.testing.expect(steer.in_tools_phase);
         try std.testing.expect(!steer.cut_short);
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-        try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_DURING_PROVIDER_SEARCH" });
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_DURING_PROVIDER_CODE" });
         // The user's Stop hook judges the reply that ends the turn.
         if (stop_hooks.runsUser()) try turn.expectUserStopRuns(alloc, "Updated answer", 1);
         try turn.expectOneCompletedTurn("Updated answer", 0);
     };
 }
 
-test "an image typed while a reply with a provider-run tool streams runs next, and the reply's turn completes" {
+test "an image typed while a reply with provider code execution streams runs next, and the reply's turn completes" {
     const alloc = std.testing.allocator;
     for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
         errdefer std.debug.print("stop hooks: {s}, reply: {s}\n", .{ @tagName(stop_hooks), @tagName(shape) });
@@ -2897,7 +2936,7 @@ test "an image typed while a reply with a provider-run tool streams runs next, a
         try turn.init(alloc, stop_hooks);
         defer turn.deinit(alloc);
         var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "look at this screenshot", .image = true };
-        var gateway = FakeGateway.init(alloc, &.{shape.completion(&steer)});
+        var gateway = FakeGateway.init(alloc, &.{shape.codeCompletion(&steer)});
         defer gateway.deinit();
 
         try turn.run(alloc, &gateway);
@@ -2913,7 +2952,7 @@ test "an image typed while a reply with a provider-run tool streams runs next, a
     };
 }
 
-test "a prompt that waited for a reply with a provider-run tool on the turn's last step runs next, and the reply's turn completes" {
+test "a prompt that waited for a reply with provider code execution on the turn's last step runs next, and the reply's turn completes" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |image| for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
         errdefer std.debug.print("image: {}, stop hooks: {s}, reply: {s}\n", .{ image, @tagName(stop_hooks), @tagName(shape) });
@@ -2922,7 +2961,7 @@ test "a prompt that waited for a reply with a provider-run tool on the turn's la
         defer turn.deinit(alloc);
         turn.step_limit = 1;
         var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "PROMPT_ON_THE_LAST_STEP", .image = image };
-        var gateway = FakeGateway.init(alloc, &.{shape.completion(&steer)});
+        var gateway = FakeGateway.init(alloc, &.{shape.codeCompletion(&steer)});
         defer gateway.deinit();
 
         try turn.run(alloc, &gateway);

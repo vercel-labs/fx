@@ -1179,9 +1179,12 @@ fn prepareExecutionOutputIn(
         skill_prepared.memory.truncated = false;
         break :blk skill_prepared;
     };
-    if (execution.status == .success and std.mem.eql(u8, tool_call.name, types.user_question_tool_name)) {
+    if (execution.status == .success and
+        tool_call.executionProvenance() == .fx_local and
+        std.mem.eql(u8, tool_call.name, types.user_question_tool_name))
+    {
         const clean_answer = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-        if (try types.isUserAnswer(arena, tool_call.name, .success, clean_answer)) {
+        if (try types.isUserAnswer(arena, tool_call.name, .fx_local, .success, clean_answer)) {
             prepared.memory.user_answer_text = clean_answer;
         } else {
             arena.free(clean_answer);
@@ -1462,6 +1465,7 @@ fn testImageConfig(cancel: *std.atomic.Value(bool)) Config {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = cancel,
+        .recovery_retry_budget_ms = null,
     };
 }
 
@@ -2110,6 +2114,16 @@ test "an answer a host took outside a turn keeps the result size limit and stays
     try std.testing.expect(prepared.model_output.len <= limit);
     try std.testing.expectEqual(answer.len, prepared.memory.output_bytes);
     try std.testing.expectEqualStrings(answer, prepared.memory.user_answer_text.?);
+
+    var provider_call = call;
+    provider_call.provenance = .provider_executed;
+    const provider_prepared = try prepareHostAnswer(arena, null, limit, provider_call, answer);
+    try std.testing.expect(provider_prepared.memory.user_answer_text == null);
+
+    var payload_call = call;
+    payload_call.provider_result = answer;
+    const payload_prepared = try prepareHostAnswer(arena, null, limit, payload_call, answer);
+    try std.testing.expect(payload_prepared.memory.user_answer_text == null);
 }
 
 test "command sidebands merge without file-view metadata" {
@@ -2216,6 +2230,7 @@ test "exact command sources delete replay and missing handles retain it" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
             .session_child_capability = &capability,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2454,6 +2469,7 @@ test "required terminal exec stores large output only as replay" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &capability,
     }, tool_result_limits.min_configured_tool_result_bytes, tool_call, raw_output, capture);
     try std.testing.expect(prepared.memory.output_handle == null);
@@ -2499,6 +2515,7 @@ test "saved preparation stores complete output verbatim on cap loss" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.min_configured_tool_result_bytes,
@@ -2537,6 +2554,7 @@ test "no-save preparation preserves capped output verbatim without a result hand
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
         },
         tool_result_limits.min_configured_tool_result_bytes,
         toolCall("call_no_save_output", "read_file", "{}"),
@@ -2574,6 +2592,7 @@ test "saved read_tool_result preparation preserves exact secret-like output" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2619,6 +2638,7 @@ test "retrieved output remains backed across the inline cap" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = if (storage == .legacy) dir else null,
             .session_child_capability = if (storage == .managed) &capability else null,
         }, case.cap, toolCall("retrieval-cap", "read_tool_result", "{}"), raw);
@@ -2655,6 +2675,7 @@ test "retrieved output storage failure does not publish an unbacked result" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &readonly,
     }, 1024, toolCall("retrieval-store-error", "read_tool_result", "{}"), text_utils.repeat("x", 1025)));
 }
@@ -2679,6 +2700,7 @@ test "saved tool output preparation keeps builtins and dynamic tools compactable
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = dir,
         }, 1024, toolCall("tool-preparation", name, "{}"), raw);
         const handle = prepared.memory.output_handle orelse return error.TestExpectedStoredOutput;
@@ -2708,6 +2730,7 @@ test "saved preparation externalizes complete output verbatim without cap loss" 
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2809,6 +2832,7 @@ test "saved inline read retains full file evidence with its external copy" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .tool_result_dir = result_dir,
     }, tool_result_limits.default_max_tool_result_bytes, call, "all file contents");
     applyToolResultMemory(&prepared.memory, .{ .model_view_covers_full_file = true });
@@ -2856,6 +2880,7 @@ test "common execution memory does not mark stored read previews as full" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
+            .recovery_retry_budget_ms = null,
             .tool_result_dir = result_dir,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -2965,6 +2990,7 @@ test "large result storage persists secret-bearing output verbatim in preview an
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
+        .recovery_retry_budget_ms = null,
         .tool_result_dir = dir,
     }, tool_result_limits.default_max_tool_result_bytes, toolCall("call_secret_large", "run_command", "{}"), raw.items);
 

@@ -1722,7 +1722,10 @@ pub fn Runtime(comptime App: type) type {
             const run = if (child.agent.child_run) |*value| value else return;
             if (run.inFlight() or run.turn_work_id.len > 0) return;
             const host = hostOf(app, child) orelse return;
-            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| run.turn_work_id = work_id;
+            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| {
+                run.resetTurnState();
+                run.turn_work_id = work_id;
+            }
         }
 
         /// Installs a run admitted for a turn the user starts on `child`'s
@@ -5870,7 +5873,22 @@ pub fn Runtime(comptime App: type) type {
         /// The parent's messages and the user's turns started on an idle
         /// subagent open theirs where they are admitted.
         pub fn noteChildTurnBegun(app: *App, agent: *AppAgent, author: types.MessageAuthor) void {
-            if (runInFlight(app, agent) != null or userWorkRun(app, agent) != null) return;
+            if (runInFlight(app, agent) != null) return;
+            if (userWorkRun(app, agent)) |open_run| {
+                const ended = open_run.ended_as orelse return;
+                const open_child = hostedOf(app, agent) orelse {
+                    open_run.resetTurnState();
+                    return;
+                };
+                const open_host = hostOf(app, open_child) orelse {
+                    open_run.resetTurnState();
+                    return;
+                };
+                // Settle the prior turn (e.g. a failed turn with no
+                // `.finish_prompt` while this queued turn was already pending)
+                // before opening the new turn's work on the same `ChildRun`.
+                endUserWork(app.alloc, open_host, open_run, workOutcome(open_run.handed_off, ended), "");
+            }
             const child = hostedOf(app, agent) orelse return;
             if (child.agent.role != .subagent) return;
             const run = if (child.agent.child_run) |*value| value else return;
@@ -5884,7 +5902,10 @@ pub fn Runtime(comptime App: type) type {
             // begins no next turn before the loop saves this one's end, so the
             // turn that runs now is this one, or none once it ended.
             const turn_id = child.agent.worker.activeTurnId();
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null)) |work_id| run.turn_work_id = work_id;
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null)) |work_id| {
+                run.resetTurnState();
+                run.turn_work_id = work_id;
+            }
         }
 
         /// Records how a child's turn ended. The finished turn can still be
@@ -5898,6 +5919,9 @@ pub fn Runtime(comptime App: type) type {
             // limit, in place of `agent_turn_failed`. A provider's own error
             // the worker kept stays first.
             if (run.failure == null) run.failure = types.turnFailureFor(finished);
+            if (finished.outcome == .completed and finished.recovered_from_retry) {
+                run.recovered_from_retry = true;
+            }
             if (finished.outcome == .interrupted and agent.worker.handedOff(finished.turn_id)) {
                 run.handed_off = true;
                 debug_trace.eventf("host", "child_turn_handed_off", .{}, "agent={s} work_id={s} turn_id={d}", .{ run.child_id, run.work_id, finished.turn_id });
@@ -5961,12 +5985,13 @@ pub fn Runtime(comptime App: type) type {
         fn endUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             if (run.turn_work_id.len == 0) return;
             const work_id = run.turn_work_id;
+            const failure = if (outcome == .failed) run.failure else null;
+            const recovered_from_retry = outcome == .completed and run.recovered_from_retry;
             run.turn_work_id = &.{};
-            run.ended_as = null;
-            run.handed_off = false;
+            run.resetTurnState();
             defer alloc.free(work_id);
             debug_trace.eventf("host", "user_work_ended", .{}, "agent={s} work_id={s} outcome={s}", .{ run.child_id, work_id, @tagName(outcome) });
-            host.endUserWork(run.child_id, work_id, outcome, reply);
+            host.endUserWorkWithDetails(run.child_id, work_id, outcome, reply, failure, recovered_from_retry);
         }
 
         /// A subagent's request that starts waiting for the user waits for
@@ -6059,8 +6084,16 @@ pub fn Runtime(comptime App: type) type {
         /// Keeps a child's terminal provider error for the parent.
         pub fn noteChildFailure(app: *App, agent: *AppAgent, status: types.RouteRecoveryStatus) void {
             if (status.kind != .terminal_provider_error) return;
-            const run = runInFlight(app, agent) orelse return;
-            run.failure = status.diagnostic orelse return;
+            const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
+            const diagnostic = status.diagnostic orelse return;
+            if (run.failure == null) run.failure = diagnostic;
+        }
+
+        /// Keeps a hosted subagent's terminal HTTP error when its worker ran
+        /// without a slot `turn` pointer (user- or child-initiated turn).
+        pub fn noteChildHttpFailure(app: *App, agent: *AppAgent, diagnostic: types.ModelFailureDiagnostic) void {
+            const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
+            if (run.failure == null) run.failure = diagnostic;
         }
 
         /// Ends `run` and releases its slot thread, tracing how it ended.
@@ -6072,12 +6105,15 @@ pub fn Runtime(comptime App: type) type {
 
         fn endRun(run: *agents.ChildRun, outcome: types.TurnPresentationOutcome) void {
             const ended = workOutcome(run.handed_off, outcome);
-            if (ended == .failed) {
+            if (run.turn) |turn| {
                 // Keeps the provider's own error when the worker set one.
-                if (run.turn) |turn| if (turn.failureDiagnostic() == null) {
+                if (ended == .failed and turn.failureDiagnostic() == null) {
                     turn.failure_diagnostic = run.failure orelse
                         types.ModelFailureDiagnostic.init("agent_turn_failed");
-                };
+                }
+                if (ended == .completed and run.recovered_from_retry) {
+                    turn.recovered_from_retry = true;
+                }
             }
             finishRun(run, completionOf(ended));
         }

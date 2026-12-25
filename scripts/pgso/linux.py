@@ -349,25 +349,41 @@ def link_instrumented(
     toolchain: Toolchain,
     paths: PipelinePaths,
     control: Mapping[str, object],
+    *,
+    objects: Sequence[pathlib.Path] | None = None,
 ) -> None:
+    link_objects = tuple(objects) if objects is not None else (paths.instrumented_object,)
+    if not link_objects:
+        raise PgsoError("instrumented link requires at least one object file")
     # clang adds this reference on Linux; without it the static link drops the
     # runtime's registration and the instrumented binary writes no profile.
-    keep_runtime = ("-u", "__llvm_profile_runtime")
+    # llvm-split externalizes __llvm_prf_nm without SHF_GNU_RETAIN, so keep it
+    # alive under --gc-sections when linking split shard objects.
+    keep_runtime = (
+        ("-u", "__llvm_profile_runtime", "-u", "__llvm_prf_nm")
+        if len(link_objects) > 1
+        else ("-u", "__llvm_profile_runtime")
+    )
     if paths.selector == "fx":
         argv: Sequence[str] = relink_argv(
             toolchain,
             paths,
-            paths.instrumented_object,
+            link_objects[0],
             paths.instrumented_binary,
             flags=keep_runtime,
-            inputs=(toolchain.profile_runtime,),
+            inputs=(*link_objects[1:], toolchain.profile_runtime),
         )
     else:
+        zig_keep = (
+            ("-Wl,-u,__llvm_profile_runtime", "-Wl,-u,__llvm_prf_nm")
+            if len(link_objects) > 1
+            else ("-Wl,-u,__llvm_profile_runtime",)
+        )
         argv = _zig_cc_argv(
             toolchain,
-            (paths.instrumented_object, toolchain.profile_runtime),
+            (*link_objects, toolchain.profile_runtime),
             paths.instrumented_binary,
-            "-Wl,-u,__llvm_profile_runtime",
+            *zig_keep,
         )
     run_checked(
         argv,
@@ -386,7 +402,10 @@ def link_instrumented(
         "--wide",
     )
     names = _section_names(sections)
-    missing = [section for section in PROFILE_SECTIONS if section not in names]
+    required_sections = (
+        (*PROFILE_SECTIONS, "__llvm_prf_names") if len(link_objects) > 1 else PROFILE_SECTIONS
+    )
+    missing = [section for section in required_sections if section not in names]
     if missing:
         raise PgsoError(f"instrumented executable lacks profile sections: {missing}")
 

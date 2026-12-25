@@ -951,6 +951,7 @@ pub fn Runtime(comptime App: type) type {
                 .notification,
                 .question_requested,
                 .clear_route_recovery_status,
+                .child_failure,
                 .provider_resolved,
                 .api_status_text,
                 .context_compaction,
@@ -2502,6 +2503,11 @@ pub fn Runtime(comptime App: type) type {
                             app.shell.render_requests.request(.footer);
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) agent.worker.parent_may_continue.store(false, .seq_cst);
+                    },
+                    .child_failure => |diagnostic| {
+                        if (comptime agents.hasAgentField(App, "child_run")) {
+                            app_agents_runtime.Runtime(App).noteChildHttpFailure(app, agent, diagnostic.*);
+                        }
                     },
                     // The serving provider already appears on the ctrl+o
                     // network record; nothing interactive consumes the event
