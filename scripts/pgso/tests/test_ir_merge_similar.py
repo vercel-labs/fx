@@ -2859,6 +2859,198 @@ attributes #0 = { minsize nounwind }
         self.assertIn("define internal i32 @excl_k0(", out_ir)
         self.assertIn("call i32 @excl_k0(i32 1)", out_ir)
 
+    def test_target_and_unwind_fn_attrs_require_exact_match(self) -> None:
+        def _pair_ir(attr_a: str, attr_b: str) -> str:
+            return f"""
+define internal i32 @fn_a(i32 %x) #0 {{
+  %a = add i32 %x, 11
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}}
+
+define internal i32 @fn_b(i32 %x) #1 {{
+  %a = add i32 %x, 22
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}}
+
+define i32 @main() #2 {{
+  %r0 = call i32 @fn_a(i32 1)
+  %r1 = call i32 @fn_b(i32 1)
+  %s = add i32 %r0, %r1
+  ret i32 %s
+}}
+
+attributes #0 = {{ {attr_a} }}
+attributes #1 = {{ {attr_b} }}
+attributes #2 = {{ minsize nounwind }}
+"""
+
+        mismatch_cases = [
+            (
+                "target-features-subset",
+                'minsize nounwind "target-features"="+aes,+neon"',
+                'minsize nounwind "target-features"="+neon"',
+            ),
+            (
+                "target-features-present-vs-absent",
+                'minsize nounwind "target-features"="+neon"',
+                "minsize nounwind",
+            ),
+            (
+                "target-cpu-mismatch",
+                'minsize nounwind "target-cpu"="apple-m1"',
+                'minsize nounwind "target-cpu"="generic"',
+            ),
+            (
+                "target-cpu-present-vs-absent",
+                'minsize nounwind "target-cpu"="generic"',
+                "minsize nounwind",
+            ),
+            (
+                "frame-pointer-mismatch",
+                'minsize nounwind "frame-pointer"="all"',
+                'minsize nounwind "frame-pointer"="non-leaf"',
+            ),
+            (
+                "frame-pointer-present-vs-absent",
+                'minsize nounwind "frame-pointer"="non-leaf"',
+                "minsize nounwind",
+            ),
+            (
+                "uwtable-async-vs-sync",
+                "minsize nounwind uwtable(async)",
+                "minsize nounwind uwtable(sync)",
+            ),
+            (
+                "uwtable-present-vs-absent",
+                "minsize nounwind uwtable(async)",
+                "minsize nounwind",
+            ),
+        ]
+
+        for label, attr_a, attr_b in mismatch_cases:
+            with self.subTest(case=label):
+                summary, out_ir, _ = self._run_pass(_pair_ir(attr_a, attr_b), min_insts=4)
+                self.assertEqual(0, summary["merged_groups"], f"{label}: {summary}\n{out_ir}")
+                self.assertNotIn("@_pgso.merged.", out_ir, label)
+
+        matching_cases = [
+            (
+                "exact-match-uwtable-sync",
+                'minsize nounwind uwtable(sync) "target-cpu"="generic" "target-features"="+aes,+neon" "frame-pointer"="non-leaf"',
+                (
+                    "uwtable(sync)",
+                    '"target-cpu"="generic"',
+                    '"target-features"="+aes,+neon"',
+                    '"frame-pointer"="non-leaf"',
+                ),
+            ),
+            (
+                "exact-match-uwtable-async",
+                'minsize nounwind uwtable(async) "target-cpu"="generic" "target-features"="+neon" "frame-pointer"="all"',
+                (
+                    "uwtable",
+                    '"target-cpu"="generic"',
+                    '"target-features"="+neon"',
+                    '"frame-pointer"="all"',
+                ),
+            ),
+        ]
+
+        for label, attrs, expected_tokens in matching_cases:
+            with self.subTest(case=label):
+                summary, out_ir, _ = self._run_pass(_pair_ir(attrs, attrs), min_insts=4)
+                self.assertEqual(1, summary["merged_groups"], f"{label}: {summary}")
+                self.assertEqual(2, summary["merged_fns"], f"{label}: {summary}")
+                merged_line = next(
+                    ln for ln in out_ir.splitlines() if "define internal i32 @_pgso.merged.0(" in ln
+                )
+                attr_ref = merged_line.rsplit("#", 1)[-1].split()[0]
+                attr_line = next(
+                    ln for ln in out_ir.splitlines() if ln.startswith(f"attributes #{attr_ref} =")
+                )
+                for token in expected_tokens:
+                    self.assertIn(token, attr_line, f"{label}: missing {token} in {attr_line}")
+
+        partition_ir = """
+define internal i32 @tf_a1(i32 %x) #0 {
+  %a = add i32 %x, 11
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}
+
+define internal i32 @tf_a2(i32 %x) #0 {
+  %a = add i32 %x, 22
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}
+
+define internal i32 @tf_b(i32 %x) #1 {
+  %a = add i32 %x, 33
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}
+
+define i32 @main() #2 {
+  %r0 = call i32 @tf_a1(i32 1)
+  %r1 = call i32 @tf_a2(i32 1)
+  %r2 = call i32 @tf_b(i32 1)
+  %s0 = add i32 %r0, %r1
+  %s1 = add i32 %s0, %r2
+  %rc = and i32 %s1, 127
+  ret i32 %rc
+}
+
+attributes #0 = { minsize nounwind "target-features"="+aes,+neon" }
+attributes #1 = { minsize nounwind "target-features"="+neon" }
+attributes #2 = { minsize nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(partition_ir, min_insts=4)
+        self.assertEqual(1, summary["merged_groups"], summary)
+        self.assertEqual(2, summary["merged_fns"], summary)
+        self.assertEqual(0, summary["skipped_text_mismatch"], summary)
+        merged_line = next(
+            ln for ln in out_ir.splitlines() if "define internal i32 @_pgso.merged.0(" in ln
+        )
+        attr_ref = merged_line.rsplit("#", 1)[-1].split()[0]
+        attr_line = next(
+            ln for ln in out_ir.splitlines() if ln.startswith(f"attributes #{attr_ref} =")
+        )
+        self.assertIn('"target-features"="+aes,+neon"', attr_line)
+        m_tf_b = re.search(r"define internal i32 @tf_b\(.*?^\}", out_ir, re.M | re.S)
+        assert m_tf_b is not None
+        self.assertNotIn("_pgso.merged.", m_tf_b.group(0))
 
 
 class IrMergeSimilarErrorTests(unittest.TestCase):
