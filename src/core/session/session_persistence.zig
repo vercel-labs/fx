@@ -2909,6 +2909,8 @@ pub const Persistence = struct {
     /// launch (`personChose`), so `FX_PROVIDER` no longer moves a session
     /// it resumes (RULES H7).
     chose_pair: bool = false,
+    /// Newline-joined visible startup config warnings to re-show after a picker replaces the transcript.
+    startup_config_warnings: []u8 = &.{},
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
     /// The picker's open of the session Enter chose, off the UI thread.
@@ -3007,7 +3009,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 61) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 62) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -3034,6 +3036,7 @@ pub const Persistence = struct {
         storage.launch_effort_choice = null;
         storage.launch_pair_choice = null;
         storage.chose_pair = false;
+        storage.startup_config_warnings = &.{};
         storage.session_picker = .{};
         storage.session_picker_load = .{};
         storage.session_picker_open = .{};
@@ -3184,6 +3187,7 @@ pub const Persistence = struct {
         if (self.process_model_override) |model| alloc.free(model);
         if (self.launch_choices.pair) |pair| alloc.free(pair.model);
         if (self.launch_pair_choice) |pair| alloc.free(pair.model);
+        if (self.startup_config_warnings.len > 0) alloc.free(self.startup_config_warnings);
         self.session_picker.deinit(alloc);
         self.session_picker_load.deinit();
         self.session_picker_open.deinit();

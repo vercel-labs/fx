@@ -20271,7 +20271,14 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           // The call is released only after the hang-up, so no question can be on screen before it.
           expect(await fileAppears(callHold.started)).toBe(true);
         } else {
-          const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
+          // Wait until both the question heading and the final input prompt
+          // line have flushed; each line is a separate stderr write in cli_ask,
+          // so hanging up as soon as the title appears can catch the trailing
+          // option/prompt lines in `afterHangUp`.
+          const shown = await holderErr.waitForOutput((output) => {
+            const text = plainText(output);
+            return text.includes(question) && text.includes(`${MCP_QUESTION}:`);
+          }, 20_000);
           expect(shown).toBe(true);
         }
         if (siblingStarted) {

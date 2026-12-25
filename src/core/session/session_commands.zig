@@ -178,12 +178,7 @@ fn postCommitResolutionError(
             .durable_path_unsafe => return error.DurablePathUnsafe,
             .private_state_permissions_unsupported => return error.PrivateStatePermissionsUnsupported,
             .invalid_model_id => return error.InvalidModelValue,
-            .retired_skill_match_fuzzy => return error.InvalidSettingsFormat,
-            .invalid_context_limits => return error.InvalidSettingsFormat,
-            .invalid_tool_placement => return error.InvalidSettingsFormat,
-            .invalid_additional_directories => return error.InvalidSettingsFormat,
-            .invalid_skill_symlink_authorities,
-            .invalid_env_allow,
+            .invalid_additional_directories,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -192,6 +187,11 @@ fn postCommitResolutionError(
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
+            .retired_skill_match_fuzzy,
+            .invalid_context_limits,
+            .invalid_tool_placement,
+            .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             .invalid_shortcuts,
             .invalid_intercom,
             .older_tool_placement_words,
@@ -5508,24 +5508,12 @@ test "allowlist view rejects unreadable, invalid, and oversized settings without
         .{ .payload = "{\"models\":\"bad\"}", .reason = "can't read it as settings" },
         .{ .payload = "{\"provider\":\"no-such-provider\"}", .reason = "can't read it as settings" },
         .{ .payload = "{\"model\":\"\"}", .reason = "not a model id" },
-        .{ .payload = "{\"skill_match_fuzzy\":true}", .reason = "skill_match_fuzzy" },
-        .{ .payload = "{\"tool_placement\":123}", .reason = "tool_placement" },
-        .{ .payload = "{\"context_limits\":\"bad\"}", .reason = "context_limits" },
-        .{ .payload = "{\"skill_symlink_authorities\":\"bad\"}", .reason = "skill_symlink_authorities" },
     };
     for (cases) |case| {
         try fx.writeSettings(case.payload);
         fx.app.clearTranscript();
         try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
         try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", case.reason);
-        try expectBaselineRules(&fx.app);
-    }
-
-    if (comptime @import("../config/experiment_build.zig").included) {
-        try fx.writeSettings("{\"env_allow\":[\"BAD*\"]}");
-        fx.app.clearTranscript();
-        try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view");
-        try expectAllowlistErrorNotice(&fx.app, "~/.fx/settings.json", "env_allow");
         try expectBaselineRules(&fx.app);
     }
 }

@@ -167,6 +167,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "gateway-replay.test.ts",
     "subagent-failure-diagnostics.test.ts",
     "tui-subagent-failure-diagnostics.test.ts",
+    "shell-action-repair.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
