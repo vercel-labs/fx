@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
@@ -836,94 +837,119 @@ def build_control(
 # Zig 0.17.1 writes `-femit-llvm-bc` after LLVM has optimized the module, but
 # PGSO instruments and optimizes the module Zig generated, which is what 0.17.0
 # wrote there. Only `--verbose-llvm-bc=PATH` still writes that module, and
-# `zig build` can't pass it to one step, so `pgso-ir` runs with `--verbose` and
-# the compile it printed runs again with the flag. With no binary to emit, that
-# compile stops before LLVM's passes.
-def unoptimized_bitcode_argv(build_output: str, bitcode: pathlib.Path) -> tuple[str, ...]:
+# `zig build` can't pass it to one step, so `pgso-ir` runs a no-emit check
+# (`-fno-emit-bin`) with `--verbose` and the compile it printed runs again with
+# `--verbose-llvm-bc=PATH` (either `-fno-emit-bin` for bitcode-only builds or
+# `-femit-bin=CONTROL` to emit both the ReleaseSafe control binary and
+# unoptimized bitcode in one `zig build-exe` pass).
+def unoptimized_bitcode_argv(
+    build_output: str,
+    bitcode: pathlib.Path,
+    *,
+    control_binary: pathlib.Path | None = None,
+    control_cache: pathlib.Path | None = None,
+    control_flags: Sequence[str] = (),
+) -> tuple[str, ...]:
     """The compile `zig build pgso-ir --verbose` printed, changed to write the
-    module Zig generated to `bitcode` and nothing else."""
-    compiles = [command for command in zig_verbose.commands(build_output) if " -femit-llvm-bc" in command]
+    module Zig generated to `bitcode` (and optionally the ReleaseSafe control
+    binary in the same `zig build-exe` pass)."""
+    compiles = [
+        command
+        for command in zig_verbose.commands(build_output)
+        if " -fno-emit-bin" in command or " -femit-llvm-bc" in command
+    ]
     if len(compiles) != 1:
         raise PgsoError(f"pgso-ir must print one compile that emits LLVM bitcode, found {len(compiles)}")
     argv = shlex.split(compiles[0])
-    if argv.count("-femit-llvm-bc") != 1 or argv.count("--listen=-") != 1:
+    emit_markers = argv.count("-fno-emit-bin") + argv.count("-femit-llvm-bc")
+    if emit_markers != 1 or argv.count("--listen=-") != 1:
         raise PgsoError(f"unexpected pgso-ir compile: {compiles[0]}")
-    kept = [
-        argument
-        for argument in argv
-        if argument not in ("-femit-llvm-bc", "--listen=-", "-fno-emit-bin")
-        and not argument.startswith("-femit-bin")
-    ]
+    kept: list[str] = []
+    index = 0
+    while index < len(argv):
+        argument = argv[index]
+        if argument in ("-femit-llvm-bc", "--listen=-", "-fno-emit-bin") or argument.startswith("-femit-bin"):
+            index += 1
+            continue
+        if control_cache is not None and argument == "--cache-dir" and index + 1 < len(argv):
+            kept.extend(("--cache-dir", str(control_cache)))
+            index += 2
+            continue
+        if control_cache is not None and argument.startswith("--cache-dir="):
+            kept.append(f"--cache-dir={control_cache}")
+            index += 1
+            continue
+        kept.append(argument)
+        index += 1
     # Without `--listen=-`, `zig test` would run the tests it built.
     no_exec = ("--test-no-exec",) if kept[1:2] == ["test"] else ()
+    if control_binary is not None:
+        return (
+            *kept,
+            *no_exec,
+            f"-femit-bin={control_binary}",
+            f"--verbose-llvm-bc={bitcode}",
+            *control_flags,
+        )
     return (*kept, *no_exec, "-fno-emit-bin", f"--verbose-llvm-bc={bitcode}")
 
 
-def emit_bitcode(
+def _pgso_ir_cache_key(ir_cache: pathlib.Path) -> str:
+    """Hash Zig's local cache manifests for `pgso-ir` so a repeated emit on
+    unchanged sources reuses the first unoptimized bitcode, while any source or
+    option change invalidates the cache key."""
+    manifest_dir = ir_cache / "h"
+    try:
+        entries = sorted(
+            entry.name
+            for entry in manifest_dir.iterdir()
+            if entry.name != "timestamp"
+        )
+    except OSError as error:
+        raise PgsoError(
+            f"could not read pgso-ir cache manifests: {path_error(manifest_dir, error)}"
+        ) from error
+    if not entries:
+        raise PgsoError(f"pgso-ir cache manifests are missing: {manifest_dir}")
+    digest = hashlib.sha256()
+    for name in entries:
+        manifest_path = manifest_dir / name
+        try:
+            data = manifest_path.read_bytes()
+        except OSError as error:
+            raise PgsoError(
+                f"could not read pgso-ir cache manifest: {path_error(manifest_path, error)}"
+            ) from error
+        digest.update(name.encode("utf-8", errors="surrogateescape"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _store_kept_unoptimized_bitcode(bitcode: pathlib.Path, kept: pathlib.Path) -> None:
+    make_folder(kept.parent, "unoptimized bitcode cache")
+    staged = kept.with_name(kept.name + ".staged")
+    made = False
+    try:
+        copy_file(bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
+        made = True
+        move_file(staged, kept, "kept unoptimized bitcode")
+    except PgsoError as error:
+        if made:
+            remove_left_file(staged, "staged unoptimized bitcode", error, made=True)
+        raise
+    except BaseException as error:
+        remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
+        raise
+
+
+def _finalize_emitted_bitcode(
     toolchain: Toolchain,
-    spec: ArtifactSpec,
     paths: PipelinePaths,
     *,
     expected_sha256: str | None = None,
 ) -> str:
-    build = run_checked(
-        (*zig_build_argv(toolchain, spec, paths, emit_ir=True), "--verbose"),
-        cwd=spec.repo_root,
-        env=zig_build_env(paths),
-        timeout_s=ZIG_BUILD_TIMEOUT_S,
-        log_path=paths.logs / "emit-bitcode.json",
-    )
-    if build.stdout_truncated or build.stderr_truncated:
-        raise PgsoError("pgso-ir output was truncated before its compile command")
-    compile_argv = unoptimized_bitcode_argv(build.stdout + "\n" + build.stderr, paths.bitcode)
-    # A compile is not byte-identical to the one before it: the path of the
-    # builtin.zig Zig generates, which the debug info records, changes on
-    # every fresh compile. A later emit in the same run must match the first,
-    # so the module is kept under the hash of the optimized one `pgso-ir`
-    # installed, which a `zig build` cache hit installs again unchanged.
-    _require_nonempty_file(paths.bitcode, "pgso-ir bitcode")
-    kept = paths.ir_cache / "pgso-unoptimized" / f"{read_sha256(paths.bitcode, 'pgso-ir bitcode')}.bc"
-    # `pgso-ir` installed the optimized module here; it must not survive.
-    remove_file(paths.bitcode, "pgso-ir bitcode")
-    try:
-        # is_file() is False on Python 3.14 for a module it cannot check,
-        # which would compile again and keep that compile instead.
-        kept_found = checked_is_file(kept)
-    except OSError as error:
-        raise PgsoError(f"could not read kept unoptimized bitcode: {path_error(kept, error)}") from error
-    if kept_found:
-        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
-    else:
-        run_checked(
-            compile_argv,
-            cwd=spec.repo_root,
-            env=zig_build_env(paths),
-            timeout_s=ZIG_BUILD_TIMEOUT_S,
-            log_path=paths.logs / "emit-unoptimized-bitcode.json",
-        )
-    _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
-    # Zig's own writer never wraps; LLVM's wraps Darwin bitcode.
-    if read_start(paths.bitcode, 4, "ReleaseSafe LLVM bitcode") != BITCODE_MAGICS[0]:
-        raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
-    if not kept_found:
-        make_folder(kept.parent, "unoptimized bitcode cache")
-        staged = kept.with_name(kept.name + ".staged")
-        made = False
-        try:
-            copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
-            made = True
-            move_file(staged, kept, "kept unoptimized bitcode")
-        except PgsoError as error:
-            # A copy that failed was removed by copy_file, or named in its
-            # error as a partial copy that stays, so it is reported once. A
-            # whole copy whose move failed is removed here.
-            if made:
-                remove_left_file(staged, "staged unoptimized bitcode", error, made=True)
-            raise
-        except BaseException as error:
-            # Ctrl+C during or right after the copy: no copy is left behind.
-            remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
-            raise
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
     staged = paths.bitcode.with_name(paths.bitcode.name + ".staged")
@@ -949,6 +975,101 @@ def emit_bitcode(
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
     return digest
+
+
+def build_control_and_bitcode(
+    toolchain: Toolchain,
+    spec: ArtifactSpec,
+    paths: PipelinePaths,
+) -> tuple[pathlib.Path, str]:
+    """Emit the ReleaseSafe control binary and unoptimized LLVM bitcode in one
+    `zig build-exe` pass after discovering the compile command via the no-emit
+    `pgso-ir` check."""
+    build = run_checked(
+        (*zig_build_argv(toolchain, spec, paths, emit_ir=True), "--verbose"),
+        cwd=spec.repo_root,
+        env=zig_build_env(paths),
+        timeout_s=ZIG_BUILD_TIMEOUT_S,
+        log_path=paths.logs / "emit-bitcode.json",
+    )
+    if build.stdout_truncated or build.stderr_truncated:
+        raise PgsoError("pgso-ir output was truncated before its compile command")
+    cache_key = _pgso_ir_cache_key(paths.ir_cache)
+    kept = paths.ir_cache / "pgso-unoptimized" / f"{cache_key}.bc"
+    compile_argv = unoptimized_bitcode_argv(
+        build.stdout + "\n" + build.stderr,
+        paths.bitcode,
+        control_binary=paths.control_binary,
+        control_cache=paths.control_cache,
+        control_flags=toolchain.platform.CONTROL_BUILD_FLAGS,
+    )
+    make_folder(paths.control_binary.parent, "control binary folder")
+    remove_file(paths.bitcode, "stale bitcode", missing_ok=True)
+    result = run_checked(
+        compile_argv,
+        cwd=spec.repo_root,
+        env=zig_build_env(paths),
+        timeout_s=ZIG_BUILD_TIMEOUT_S,
+        log_path=paths.logs / "build-control.json",
+    )
+    _require_nonempty_file(paths.control_binary, "ReleaseSafe control")
+    toolchain.platform.record_control_build(toolchain, result, paths)
+    _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
+    if read_start(paths.bitcode, 4, "ReleaseSafe LLVM bitcode") != BITCODE_MAGICS[0]:
+        raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
+    _store_kept_unoptimized_bitcode(paths.bitcode, kept)
+    digest = _finalize_emitted_bitcode(toolchain, paths)
+    return paths.control_binary, digest
+
+
+def emit_bitcode(
+    toolchain: Toolchain,
+    spec: ArtifactSpec,
+    paths: PipelinePaths,
+    *,
+    expected_sha256: str | None = None,
+) -> str:
+    build = run_checked(
+        (*zig_build_argv(toolchain, spec, paths, emit_ir=True), "--verbose"),
+        cwd=spec.repo_root,
+        env=zig_build_env(paths),
+        timeout_s=ZIG_BUILD_TIMEOUT_S,
+        log_path=paths.logs / "emit-bitcode.json",
+    )
+    if build.stdout_truncated or build.stderr_truncated:
+        raise PgsoError("pgso-ir output was truncated before its compile command")
+    compile_argv = unoptimized_bitcode_argv(build.stdout + "\n" + build.stderr, paths.bitcode)
+    # A compile is not byte-identical to the one before it: the path of the
+    # builtin.zig Zig generates, which the debug info records, changes on
+    # every fresh compile. A later emit in the same run must match the first,
+    # so the module is kept under the hash of Zig's `pgso-ir` cache manifests,
+    # which stays unchanged on a cache hit and changes on any source edit.
+    cache_key = _pgso_ir_cache_key(paths.ir_cache)
+    kept = paths.ir_cache / "pgso-unoptimized" / f"{cache_key}.bc"
+    try:
+        # is_file() is False on Python 3.14 for a module it cannot check,
+        # which would compile again and keep that compile instead.
+        kept_found = checked_is_file(kept)
+    except OSError as error:
+        raise PgsoError(f"could not read kept unoptimized bitcode: {path_error(kept, error)}") from error
+    if kept_found:
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
+    else:
+        remove_file(paths.bitcode, "stale bitcode", missing_ok=True)
+        run_checked(
+            compile_argv,
+            cwd=spec.repo_root,
+            env=zig_build_env(paths),
+            timeout_s=ZIG_BUILD_TIMEOUT_S,
+            log_path=paths.logs / "emit-unoptimized-bitcode.json",
+        )
+    _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
+    # Zig's own writer never wraps; LLVM's wraps Darwin bitcode.
+    if read_start(paths.bitcode, 4, "ReleaseSafe LLVM bitcode") != BITCODE_MAGICS[0]:
+        raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
+    if not kept_found:
+        _store_kept_unoptimized_bitcode(paths.bitcode, kept)
+    return _finalize_emitted_bitcode(toolchain, paths, expected_sha256=expected_sha256)
 
 
 def _removed(path: pathlib.Path) -> bool:
@@ -2834,14 +2955,16 @@ def _converge_cold_pre_minsize(
                     callee_hops=min(attempt + 1, 4),
                 )
                 if unmark_targets:
+                    previous_cold_mark = frozenset(cold_mark)
                     pinned_unmarked |= unmark_targets
                     for target in unmark_targets:
                         cold_mark -= (
                             expand_hash_warning_cone(target, ctx.prep_callees, ctx.prep_insns, hops=1)
                             - force_cold_warned
                         )
-                    cand_info = None
-                    continue
+                    if cold_mark != previous_cold_mark:
+                        cand_info = None
+                        continue
             break
         if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
             require_zero_hash_warnings(probe_stderr)
@@ -2849,6 +2972,12 @@ def _converge_cold_pre_minsize(
             raise PgsoError(
                 f"cold pre-minsize did not converge within {COLD_PRE_MINSIZE_MAX_ROUNDS} rounds"
             )
+        previous_warning_state = (
+            frozenset(cold_mark),
+            frozenset(pinned_unmarked),
+            frozenset(force_cold_warned),
+            frozenset(hot_cone_pinned),
+        )
         apply_warning_round_update(
             converge_targets,
             attempt=attempt,
@@ -2861,6 +2990,21 @@ def _converge_cold_pre_minsize(
             prep_insns=ctx.prep_insns,
             hot_cone_pinned=hot_cone_pinned,
         )
+        current_warning_state = (
+            frozenset(cold_mark),
+            frozenset(pinned_unmarked),
+            frozenset(force_cold_warned),
+            frozenset(hot_cone_pinned),
+        )
+        # apply_warning_round_update expands hops = min(attempt, 4), so only
+        # once attempt >= 4 and all four mutable sets are unchanged is the next
+        # warning round guaranteed to repeat identically.
+        if attempt >= 4 and current_warning_state == previous_warning_state:
+            require_zero_hash_warnings(probe_stderr)
+            validate_stderr(probe_stderr)
+            raise PgsoError(
+                f"cold pre-minsize did not converge after round {attempt}: warning state unchanged"
+            )
 
     _require_bitcode_header(candidate_bc)
     if cand_info is None:
