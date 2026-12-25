@@ -629,7 +629,8 @@ fn requestRefreshToken(
     }
     if (response.disposition != .accepted) {
         debug_trace.logf("auth", "Codex refresh request rejected status={d}", .{response.status});
-        if (response.refusedByIssuer() and chatGptRefreshRequiresSignIn(response.body)) {
+        const refusal_status = response.status == 400 or response.status == 401;
+        if (refusal_status and try chatGptRefreshRequiresSignIn(alloc, response.body)) {
             return error.CredentialRefreshRejected;
         }
         return error.ChatGptOAuthRequestFailed;
@@ -663,17 +664,14 @@ fn requestRefreshToken(
     };
 }
 
-fn chatGptRefreshRequiresSignIn(body: []const u8) bool {
+fn chatGptRefreshRequiresSignIn(alloc: Allocator, body: []const u8) Allocator.Error!bool {
     const terminal_codes = [_][]const u8{
-        "\"refresh_token_expired\"",
-        "\"refresh_token_reused\"",
-        "\"refresh_token_invalidated\"",
-        "\"invalid_grant\"",
+        "refresh_token_expired",
+        "refresh_token_reused",
+        "refresh_token_invalidated",
+        "invalid_grant",
     };
-    for (terminal_codes) |code| {
-        if (std.mem.find(u8, body, code) != null) return true;
-    }
-    return false;
+    return oauth_transport.hasOAuthErrorCode(alloc, body, true, &terminal_codes);
 }
 
 fn accessTokenExpiresAtMs(alloc: Allocator, token: []const u8) !i64 {
@@ -1026,6 +1024,50 @@ test "a Codex refresh that gets a redirect fails as a request and keeps the logi
         }
         var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
         try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "{}"));
+    }
+}
+
+test "a Codex refresh retires only on HTTP 400 or 401 with a parsed terminal JSON error code" {
+    const alloc = std.testing.allocator;
+    const terminal_bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}",
+        "{\"error\":\"refresh_token_reused\"}",
+        "{\"error\":\"refresh_token_expired\"}",
+        "{\"error\":\"refresh_token_invalidated\"}",
+        "{\"error\":{\"code\":\"refresh_token_reused\"}}",
+        "{\"error\":{\"code\":\"refresh_token_expired\"}}",
+        "{\"error\":{\"code\":\"refresh_token_invalidated\"}}",
+        "{\"error\":{\"code\":\"invalid_grant\"}}",
+    };
+    for ([_]u16{ 400, 401 }) |status| {
+        for (terminal_bodies) |body| {
+            var refusal: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(alloc, refusal.provider(), "{}"));
+        }
+    }
+
+    for ([_]u16{ 0, 403, 404, 429, 500, 503 }) |status| {
+        for ([_][]const u8{ "{\"error\":\"invalid_grant\"}", "{\"error\":{\"code\":\"refresh_token_reused\"}}" }) |body| {
+            var refusal: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.ChatGptOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "{}"));
+        }
+    }
+
+    for ([_]u16{ 400, 401 }) |status| {
+        for ([_][]const u8{
+            "<html>\"invalid_grant\"</html>",
+            "not json",
+            "{\"error_description\":\"invalid_grant\"}",
+            "{\"error_description\":\"refresh_token_expired\"}",
+            "{\"error\":\"access_denied\"}",
+            "{\"error\":\"temporarily_unavailable\"}",
+            "{\"error\":{\"message\":\"invalid_grant\"}}",
+            "[]",
+        }) |body| {
+            var refusal: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.ChatGptOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "{}"));
+        }
     }
 }
 
