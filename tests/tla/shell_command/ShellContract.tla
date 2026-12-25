@@ -26,11 +26,13 @@ CONSTANTS
   Design,          \* "current" | "proposed"
   AdmissionReads,  \* "normalized" | "raw": what permission admission parses
   GuessAmbiguous,  \* TRUE makes the decoder guess on ambiguous calls (mutation)
+  RepairCorrupted, \* TRUE repairs leaked-markup action into run (mutation)
   MaxCalls         \* bound on shell calls per turn
 
 ASSUME Design \in {"current", "proposed"}
 ASSUME AdmissionReads \in {"normalized", "raw"}
 ASSUME GuessAmbiguous \in BOOLEAN
+ASSUME RepairCorrupted \in BOOLEAN
 ASSUME MaxCalls \in Nat /\ MaxCalls >= 1
 
 (* What the model meant.                                                    *)
@@ -56,15 +58,16 @@ Intents == {"run", "run_eq", "run_bash", "run_bash_tty", "type", "observe", "sto
 (*   action_command  a command line written as the action (DeepSeek V4.1)    *)
 (*   action_word     one bare word as the action: a command such as ls, or a *)
 (*                   misspelled action, so ambiguous                          *)
+(*   action_corrupted action with leaked markup, bad prefix, or NUL           *)
 Shapes == {"flat_new", "flat_action", "wrapped", "wrapped_string", "wrapped_broken",
            "invalid_json", "legacy_names", "with_irrelevant", "both_input", "both_bare",
-           "action_command", "action_word"}
+           "action_command", "action_word", "action_corrupted"}
 
 Encodable(i, s) ==
   CASE s = "both_input" -> i = "type"
     [] s = "both_bare"  -> i = "observe"
     [] s = "action_command" -> i \in {"run", "run_eq"}
-    [] s = "action_word" -> i \in {"run", "stop"}
+    [] s \in {"action_word", "action_corrupted"} -> i \in {"run", "stop"}
     [] OTHER            -> TRUE
 
 Emits == {e \in [intent : Intents, shape : Shapes] : Encodable(e.intent, e.shape)}
@@ -72,9 +75,10 @@ NoCall == [intent |-> "none", shape |-> "none"]
 
 Unreadable == {"wrapped_broken", "invalid_json"}
 Ambiguous  == {"both_bare", "action_word"}
+Corrupted  == {"action_corrupted"}
 
 (* The intent can be read from the bytes exactly, without guessing.         *)
-ExactlyReadable(e) == e.shape \notin (Unreadable \cup Ambiguous)
+ExactlyReadable(e) == e.shape \notin (Unreadable \cup Ambiguous \cup Corrupted)
 
 (* current: a call without action whose fields fit exactly one action gets *)
 (*   that action before it is stored or admitted                             *)
@@ -95,6 +99,7 @@ Repaired(e) ==
   /\ Design = "current"
   /\ \/ e.shape = "action_command"
      \/ GuessAmbiguous /\ e.shape = "action_word"
+     \/ RepairCorrupted /\ e.shape = "action_corrupted"
 
 CurrentReadable(e) == e.shape \in {"flat_action", "wrapped"} \/ Inferred(e) \/ Repaired(e)
 
@@ -109,8 +114,8 @@ Accepted(e) ==
   ELSE \/ ExactlyReadable(e)
        \/ (GuessAmbiguous /\ e.shape \in Ambiguous)
 
-(* A guessing decoder reads "both_bare" as a new command.                    *)
-Decoded(e) == IF e.shape \in Ambiguous THEN "run" ELSE e.intent
+(* A guessing or corrupt-repairing decoder reads ambiguity as a new run.    *)
+Decoded(e) == IF e.shape \in (Ambiguous \cup Corrupted) THEN "run" ELSE e.intent
 
 (* What permission admission sees. Today the orchestrator unwraps the exact  *)
 (* wrapper and adds an inferred action before admission, so admission and   *)
@@ -161,34 +166,44 @@ Record(e) ==
    history  |-> HistoryEntry(e, Accepted(e)),
    outcome  |-> Outcome(e)]
 
-VARIABLES phase, pending, calls, lastRejected
-vars == <<phase, pending, calls, lastRejected>>
+NoError == "none"
+
+(* Models SHA-256 of the validation error output: distinct corrupted/word   *)
+(* actions produce distinct problem strings; generic shapes share one.      *)
+ErrorKey(e) ==
+  IF e.shape \in {"action_corrupted", "action_word"}
+  THEN e.shape \o ":" \o e.intent
+  ELSE e.shape
+
+VARIABLES phase, pending, calls, lastError
+vars == <<phase, pending, calls, lastError>>
 
 Init ==
   /\ phase = "model"
   /\ pending = NoCall
   /\ calls = << >>
-  /\ lastRejected = NoCall
+  /\ lastError = NoError
 
 ModelEmit ==
   /\ phase = "model"
   /\ Len(calls) < MaxCalls
   /\ \E e \in Emits : pending' = e
   /\ phase' = "pipeline"
-  /\ UNCHANGED <<calls, lastRejected>>
+  /\ UNCHANGED <<calls, lastError>>
 
 ModelFinish ==
   /\ phase = "model"
   /\ phase' = "done"
-  /\ UNCHANGED <<pending, calls, lastRejected>>
+  /\ UNCHANGED <<pending, calls, lastError>>
 
 Process ==
   /\ phase = "pipeline"
-  /\ LET e   == pending
-         acc == Accepted(e)
-         repeatedInvalid == ~acc /\ e = lastRejected
+  /\ LET e               == pending
+         acc             == Accepted(e)
+         err             == IF acc THEN NoError ELSE ErrorKey(e)
+         repeatedInvalid == ~acc /\ err = lastError
      IN /\ calls' = Append(calls, Record(e))
-        /\ lastRejected' = IF acc THEN NoCall ELSE e
+        /\ lastError' = err
         /\ pending' = NoCall
         /\ phase' = IF repeatedInvalid \/ Len(calls) + 1 = MaxCalls THEN "done" ELSE "model"
 
@@ -204,7 +219,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Process) /\ WF_vars(ModelFinish)
 TypeOK ==
   /\ phase \in {"model", "pipeline", "done"}
   /\ pending \in Emits \cup {NoCall}
-  /\ lastRejected \in Emits \cup {NoCall}
+  /\ lastError \in {ErrorKey(e) : e \in Emits} \cup {NoError}
   /\ Len(calls) <= MaxCalls
 
 Calls == 1..Len(calls)
@@ -231,10 +246,11 @@ HistoryFidelity ==
 ZshForgiving ==
   \A k \in Calls : (calls[k].accepted /\ calls[k].decoded = "run_eq") => calls[k].outcome = "bash_equivalent"
 
-(* Loop guard: two identical rejected calls in a row end the turn.           *)
+(* Loop guard: two matching rejected outputs in a row end the turn.         *)
 GuardBound ==
   \A k \in 1..(Len(calls) - 1) :
-    (~calls[k].accepted /\ ~calls[k + 1].accepted /\ calls[k].e = calls[k + 1].e)
+    (~calls[k].accepted /\ ~calls[k + 1].accepted
+      /\ ErrorKey(calls[k].e) = ErrorKey(calls[k + 1].e))
       => (k + 1 = Len(calls) /\ phase = "done")
 
 (* Every processed call has exactly one recorded result.                     *)

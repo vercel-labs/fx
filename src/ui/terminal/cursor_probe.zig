@@ -638,7 +638,7 @@ pub const Parser = struct {
             if (self.candidate_len > 0 and isInterleavedUserByteInCsi(self.candidate[0..self.candidate_len], byte)) {
                 return self.forwardUserByteTrackingUtf8(byte);
             }
-            if (self.candidate_len == 0 and self.pending_position != null and byte >= 0x20 and byte != 0x7f and byte != 0x9b) {
+            if (self.candidate_len == 0 and self.pending_position != null and ((byte >= 0x20 and byte != 0x7f and byte != 0x9b) or byte == 0x1a or byte == 0x03 or byte == 0x04)) {
                 return self.forwardUserByteTrackingUtf8(byte);
             }
         }

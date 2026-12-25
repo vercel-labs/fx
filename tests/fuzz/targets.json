@@ -1,5 +1,6 @@
 {
   "targets": [
+    {"name": "pty_partial_write_outcome", "module": "fx", "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input", "iterations": 200000},
     {"name": "talker_reply", "module": "fx", "test": "a Talker reply decodes or is refused on fuzzed bytes", "iterations": 200000},
     {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 100000},
     {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 480000},
@@ -32,6 +33,7 @@
     {"name": "intercom_contact", "module": "fx", "test": "an Intercom contact record decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
     {"name": "control_dir_command", "module": "fx", "test": "control dir command decoder parses or rejects fuzzed bytes", "iterations": 100000},
     {"name": "mcp_add_reader_agree", "module": "fx", "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files", "iterations": 60000},
+    {"name": "mcp_server_name_and_menu_dispatch", "module": "fx", "test": "MCP server names and menu dispatch reject empty or leading-dash names and never re-parse menu targets on fuzzed bytes", "iterations": 200000},
     {"name": "fx_login_replace_rejected", "module": "fx", "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
     {"name": "subscription_replace_rejected", "module": "fx", "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
     {"name": "mcp_store_lock_wait", "module": "fx", "test": "the store and refresh locks' wait rules hold for fuzzed stamps and times", "iterations": 100000},
@@ -56,6 +58,7 @@
     {"name": "earlier_image_notes", "module": "fx", "test": "earlier images withheld from a request always leave a note", "iterations": 100000},
     {"name": "subagent_image_names", "module": "fx", "test": "image placeholders in a message to a subagent keep their laws on fuzzed text", "iterations": 200000},
     {"name": "attached_selection", "module": "fx", "test": "attached files and carried-in omissions keep the selection bounded and inside the workspace", "iterations": 300000},
+    {"name": "git_head_branch", "module": "fx", "test": "git HEAD branch parser accepts only valid refs or full commit ids on fuzzed bytes", "iterations": 400000},
     {"name": "mcp_elicitation", "module": "fx", "test": "elicitation request and response parsers stay bounded under fuzzed bytes", "iterations": 480000},
     {"name": "mcp_argument_repair", "module": "fx", "test": "MCP argument repair keeps its laws on fuzzed schemas and arguments", "iterations": 200000},
     {"name": "mcp_invalid_params_cause", "module": "fx", "test": "an invalid-params cause keeps its laws on fuzzed messages", "iterations": 20000},
@@ -284,6 +287,6 @@
     {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
     {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
     {"name": "shell_validate_cwd", "module": "fx", "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently", "iterations": 20000},
-    {"name": "pty_partial_write_outcome", "module": "fx", "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input", "iterations": 200000}
+    {"name": "shell_action_repair", "module": "fx", "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes", "iterations": 200000}
   ]
 }
