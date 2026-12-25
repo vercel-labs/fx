@@ -1586,6 +1586,40 @@ class FastReleaseGuardTests(unittest.TestCase):
         self.assertLess(comp.candidate_p95, max(cand_with_one_outlier))
         self.assertTrue(comp.passed)
 
+    def test_full_mode_rejects_missing_aa_noise_or_fast_release_flag(self) -> None:
+        binary = make_binary("aarch64-linux", 4096)
+        bpath = self.root / "fx-full-check"
+        bpath.write_bytes(binary)
+        mpath = self.root / "manifest-full-check.json"
+
+        m_no_aa = make_manifest(target="aarch64-linux", binary=binary, corpus_sha=self.corpus_sha, eligible=True)
+        m_no_aa["evidence"].pop("aa_noise")  # type: ignore[union-attr]
+        mpath.write_text(json.dumps(m_no_aa), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "evidence.aa_noise.interactive is missing"):
+            rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode="full",
+            )
+
+        m_fast_flag = make_manifest(target="aarch64-linux", binary=binary, corpus_sha=self.corpus_sha, eligible=True)
+        m_fast_flag["fast_release"] = True
+        mpath.write_text(json.dumps(m_fast_flag), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "must not set fast_release=true"):
+            rg.check_candidate(
+                manifest_path=mpath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=self.corpus,
+                mode="full",
+            )
+
     def test_interactive_gate_failure_prints_and_saves_aa_noise_unmocked(self) -> None:
         import contextlib as _contextlib
         import subprocess as _subprocess

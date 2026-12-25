@@ -894,6 +894,8 @@ def verify_manifest(
     if mode == "full":
         if manifest.get("command") not in ("distributed", "all"):
             errors.append(f"{label}: unsupported command {manifest.get('command')!r}")
+        if manifest.get("fast_release") is True:
+            errors.append(f"{label}: full release manifest must not set fast_release=true")
         if manifest.get("eligible") is not True:
             errors.append(f"{label}: manifest eligible is {manifest.get('eligible')!r}, expected true")
     else:
@@ -953,19 +955,18 @@ def verify_manifest(
     )
     if mode == "full":
         aa_noise = evidence.get("aa_noise")
-        if aa_noise is not None:
-            if not isinstance(aa_noise, dict) or not isinstance(aa_noise.get("interactive"), dict):
-                errors.append(f"{label}: evidence.aa_noise.interactive is missing")
-            else:
-                errors.extend(
-                    _check_aa_noise_section(
-                        {"startup": {}, "heavy_workloads": {}, "interactive": aa_noise["interactive"]},
-                        startup_names=(),
-                        heavy_names=(),
-                        interactive_names=FAST_INTERACTIVE_WORKLOADS,
-                        label=label,
-                    )
+        if not isinstance(aa_noise, dict) or not isinstance(aa_noise.get("interactive"), dict):
+            errors.append(f"{label}: evidence.aa_noise.interactive is missing")
+        else:
+            errors.extend(
+                _check_aa_noise_section(
+                    {"startup": {}, "heavy_workloads": {}, "interactive": aa_noise["interactive"]},
+                    startup_names=(),
+                    heavy_names=(),
+                    interactive_names=FAST_INTERACTIVE_WORKLOADS,
+                    label=label,
                 )
+            )
     if mode == "fast":
         artifacts_ev = evidence.get("artifacts")
         control_ev = artifacts_ev.get("control") if isinstance(artifacts_ev, dict) else None
@@ -1578,7 +1579,7 @@ def fast_verify(
 
     aa_summary = qualify.format_aa_noise_summary(aa_noise_payload)
     if aa_summary:
-        show(sys.stderr, aa_summary + "\n")
+        show(sys.stderr, entry_text(aa_summary) + "\n")
 
     failed_interactive = [
         item for item in interactive_payload if not isinstance(item, dict) or item.get("passed") is not True

@@ -1791,8 +1791,8 @@ def _measure_first_frame_case(
 ) -> tuple[MeasurementResult, dict[str, object]]:
     home = work_dir / f"{name}-home"
     ws = work_dir / f"{name}-ws"
-    home.mkdir(parents=True, exist_ok=True)
-    ws.mkdir(parents=True, exist_ok=True)
+    make_folder(home, f"{name} measurement home")
+    make_folder(ws, f"{name} measurement workspace")
     env = _sanitized_interactive_env(home)
     env["FX_TEST_SKIP_ONBOARDING"] = "1"
     if is_bare:
@@ -1819,8 +1819,9 @@ def _measure_first_frame_case(
         if fixture.returncode != 0:
             raise PgsoError(f"{name}: session fixture failed: {fixture.stderr[:300]}")
         fx_dir = home / ".fx"
-        fx_dir.mkdir(parents=True, exist_ok=True)
-        (fx_dir / "settings.json").write_text(
+        make_folder(fx_dir, f"{name} fx config folder")
+        write_text_replacing(
+            fx_dir / "settings.json",
             json.dumps({
                 "auto_upgrade": False,
                 "effort": "high",
@@ -1828,32 +1829,35 @@ def _measure_first_frame_case(
                 "permission_mode": "auto",
                 "workspaces": {str(ws): {"effort": "medium", "model": "openai/gpt-5.4"}},
             }) + "\n",
-            encoding="utf-8",
+            f"{name} settings fixture",
         )
-        (fx_dir / "mcp.json").write_text(
+        write_text_replacing(
+            fx_dir / "mcp.json",
             json.dumps({
                 "mcpServers": {
                     "local_tool": {"command": "echo", "args": ["ok"]},
                     "remote_docs": {"url": "http://127.0.0.1:9/mcp"},
                 }
             }) + "\n",
-            encoding="utf-8",
+            f"{name} mcp fixture",
         )
-        (ws / ".fx.json").write_text(
+        write_text_replacing(
+            ws / ".fx.json",
             json.dumps({"mcpServers": {"workspace_tool": {"command": "echo", "args": ["ws"]}}}) + "\n",
-            encoding="utf-8",
+            f"{name} workspace config fixture",
         )
         skill_dir = fx_dir / "skills" / "startup-probe-skill"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        (skill_dir / "SKILL.md").write_text(
+        make_folder(skill_dir, f"{name} skill fixture folder")
+        write_text_replacing(
+            skill_dir / "SKILL.md",
             "---\nname: startup-probe-skill\ndescription: Synthetic skill.\n---\nBody.\n",
-            encoding="utf-8",
+            f"{name} skill fixture",
         )
 
     aa_record: dict[str, object] = {}
 
     def attempt(attempt_logs: pathlib.Path) -> MeasurementResult:
-        attempt_logs.mkdir(parents=True, exist_ok=True)
+        make_folder(attempt_logs, f"{name} attempt logs folder")
         jout = attempt_logs / f"{name}.json"
         ff_argv: list[str] = [
             sys.executable,
@@ -1960,7 +1964,7 @@ def _measure_ask_case(
     aa_record: dict[str, object] = {}
 
     def run_ask(attempt_logs: pathlib.Path) -> MeasurementResult:
-        attempt_logs.mkdir(parents=True, exist_ok=True)
+        make_folder(attempt_logs, f"{name} attempt logs folder")
         arms = (("control", control_binary), ("aa", aa_control_binary), ("candidate", candidate_binary))
         for _ in range(warmup):
             for _lbl, b in arms:
