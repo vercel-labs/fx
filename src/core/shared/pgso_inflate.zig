@@ -877,7 +877,7 @@ test "__pgso_zstd_once_ro decodes empty, short, compressed, and multi-block fram
         try std.testing.expectEqual(@as(u8, 2), state);
         try std.testing.expectEqualSlices(u8, expected, dst);
     }
-    // Multi-block frame larger than zstd_decompress.block_size_max (256 KiB).
+    // Multi-block frame larger than zstd_decompress.block_size_max (128 KiB).
     {
         const len = zstd_multiblock_unit.len * zstd_multiblock_repeats;
         try std.testing.expect(len > zstd_decompress.block_size_max);
