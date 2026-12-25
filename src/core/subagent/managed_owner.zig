@@ -125,6 +125,8 @@ const Slot = struct {
     /// turns too: stopping the turn cancels it instead of shutting it down.
     hosted: bool = false,
     work_id: ?[]const u8 = null,
+    /// Whether the current work carries settings to mark used at its turn.
+    mark_settings: bool = false,
     /// References a resolution holds to this slot's route. `pinWorkerRoute`
     /// takes one without the owner's lock, because a resolution holds the
     /// registry's mutex there and a stop holds the owner's while it waits for
@@ -415,6 +417,19 @@ pub const Owner = struct {
         for (self.joined_settings.items) |entry| {
             if (!std.mem.eql(u8, entry.child_id, child_id)) continue;
             return try entry.settings.clone(alloc);
+        }
+        return null;
+    }
+    pub noinline fn takeJoinedSettings(self: *Owner, child_id: []const u8) ?child_state.ChildSettings {
+        if (comptime host_target.is_wasm) return null;
+        self.lockJoined();
+        defer self.unlockJoined();
+        var index: usize = 0;
+        while (index < self.joined_settings.items.len) : (index += 1) {
+            if (!std.mem.eql(u8, self.joined_settings.items[index].child_id, child_id)) continue;
+            const removed = self.joined_settings.swapRemove(index);
+            self.alloc.free(removed.child_id);
+            return removed.settings;
         }
         return null;
     }
@@ -2292,6 +2307,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     }
     slot.begun_messages = 0;
     slot.work_id = turn.active_work_id;
+    slot.mark_settings = snapshot.active.carried != null or snapshot.active.settings != null;
     owner.noteStartChange();
     if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown, false);
     owner.mutex.unlock(io_mod.getIo());
@@ -2332,7 +2348,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     if (comptime !host_target.is_wasm) if (child) |*value| {
         if (preferences_changed) value.session.setPreferences(value.preferences) catch |err|
             return failedOutcome(work_id, "preferences", err);
-        markSettingsUsed(owner, slot.child_id, snapshot.active.id);
+        if (slot.mark_settings) markSettingsUsed(owner, slot.child_id, snapshot.active.id);
     };
 
     const result = owner.services.run(
@@ -2697,7 +2713,7 @@ fn hostedTurnTaken(raw: *anyopaque) void {
     owner.mutex.lockUncancelable(io_mod.getIo());
     defer owner.mutex.unlock(io_mod.getIo());
     slot.turn_begun = true;
-    if (comptime !host_target.is_wasm) if (slot.work_id) |work_id| markSettingsUsed(owner, slot.child_id, work_id);
+    if (comptime !host_target.is_wasm) if (slot.mark_settings) if (slot.work_id) |work_id| markSettingsUsed(owner, slot.child_id, work_id);
     if (slot.prompt_turn == .queueing) debug_trace.logf("subagent", "hosted turn taken unnamed child={s}: a stop of the work reaches no turn", .{slot.child_id});
 }
 
@@ -3918,6 +3934,41 @@ test "markSettingsUsed waits for the registry lock" {
     var after = try store.load(alloc);
     defer after.deinit(alloc);
     try std.testing.expect(after.findById("child").?.active.?.settings_used);
+}
+
+test "hostedTurnTaken of a work without settings does not wait for the registry lock" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = parent.stateStore(),
+        .services = undefined,
+        .authority_resolver = undefined,
+        .approvals = undefined,
+    };
+    defer owner.deinit();
+    const child_id = try alloc.dupe(u8, "child");
+    defer alloc.free(child_id);
+    var slot: Slot = .{ .owner = &owner, .child_id = child_id, .hosted = true, .work_id = "work" };
+    const Runner = struct {
+        slot: *Slot,
+        done: std.Io.Event,
+        fn run(self: *@This()) void {
+            hostedTurnTaken(self.slot);
+            self.done.set(io_mod.getIo());
+        }
+    };
+    var runner = Runner{ .slot = &slot, .done = .unset };
+    var lock = owner.state_store.acquireLock();
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&runner});
+    const returned = if (runner.done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } })) |_| true else |_| false;
+    lock.release();
+    if (!returned) runner.done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {};
+    thread.join();
+    try std.testing.expect(returned);
 }
 
 fn readTestTrace(alloc: Allocator, path: []const u8) ![]u8 {

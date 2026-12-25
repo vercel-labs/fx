@@ -938,13 +938,11 @@ pub const Runtime = struct {
         var preferences = try managed_owner.readChildPreferences(&self.managed, child_id);
         defer preferences.deinit(self.managed.alloc);
         var joined: ?child_state.ChildSettings = null;
-        defer if (joined) |*settings| settings.deinit(self.managed.alloc);
-        if (comptime !host_target.is_wasm) {
-            joined = try self.managed.peekJoinedSettings(self.managed.alloc, child_id);
-            if (joined) |settings| {
-                const choices = self.children.parent.store.childChoices(child_id) catch |err| return err;
-                _ = try settings.apply(self.managed.alloc, &preferences, choices);
-            }
+        defer if (joined) |*settings| self.managed.restoreJoinedSettings(child_id, settings.*);
+        if (comptime !host_target.is_wasm) joined = self.managed.takeJoinedSettings(child_id);
+        if (joined) |settings| {
+            const choices = self.children.parent.store.childChoices(child_id) catch |err| return err;
+            _ = try settings.apply(self.managed.alloc, &preferences, choices);
         }
         var snapshot = try self.authority_resolver.resolveForUser(alloc, child_id, permission_mode);
         defer snapshot.deinit(alloc);
@@ -954,7 +952,10 @@ pub const Runtime = struct {
             .source_id = self.managed.state_store.parent_id,
             .preferences = managed_owner.turnPreferencesForDurable(preferences),
         }, &snapshot);
-        if (comptime !host_target.is_wasm) if (joined != null) self.managed.forgetJoinedSettings(child_id);
+        if (comptime !host_target.is_wasm) if (joined) |*settings| {
+            settings.deinit(self.managed.alloc);
+            joined = null;
+        };
         return .{ .admission = admission, .instructions = instructions };
     }
 
@@ -2210,6 +2211,8 @@ pub const Runtime = struct {
             .replaces = old_work_id,
         };
         defer child_state.ActiveWork.freeChildSettingsPair(&active.settings, &active.carried, self.alloc);
+        var adopted = AdoptedSettings{ .owner = &self.managed, .alloc = self.alloc, .child_id = child.id };
+        defer if (comptime !host_target.is_wasm) adopted.finish(false);
 
         {
             var lock = self.managed.state_store.acquireLock();
@@ -2221,7 +2224,7 @@ pub const Runtime = struct {
             defer registry.deinit(self.alloc);
             const current = registry.findById(child.id) orelse return;
             if (yieldedContinuationCandidate(current.*, self.closingIndexLocked(child.id) != null) != .ready) return;
-            if (comptime !host_target.is_wasm) adoptJoinedSettings(self, self.alloc, child.id, &active) catch |err| {
+            if (comptime !host_target.is_wasm) adopted.take(&active) catch |err| {
                 traceContinueSkipped(child.id, old_work_id, "settings", err);
                 return;
             };
@@ -2233,7 +2236,7 @@ pub const Runtime = struct {
                 traceContinueSkipped(child.id, old_work_id, "state_save", err);
                 return;
             };
-            if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child.id);
+            if (comptime !host_target.is_wasm) adopted.finish(true);
         }
 
         self.holdContinueLocked(child.id, old_work_id, new_work_id) catch |err| {
@@ -2638,16 +2641,18 @@ pub const Runtime = struct {
     /// `dropStart` asks the owner whether its tree is closed, and the owner's
     /// lock comes before the registry's (`managed_owner.zig`, the slot's end).
     fn saveNextWorkLocked(self: *Runtime, item: *Pending) !void {
+        var adopted = AdoptedSettings{ .owner = &self.managed, .alloc = self.alloc, .child_id = item.child_id };
+        defer if (comptime !host_target.is_wasm) adopted.finish(false);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = try self.managed.state_store.load(self.alloc);
         defer registry.deinit(self.alloc);
         // The work's spawn line writes the newest rule its messages name.
         if (item.rule) |rule| try registry.setReportRule(item.child_id, rule);
-        if (comptime !host_target.is_wasm) try adoptJoinedSettings(self, self.alloc, item.child_id, &item.work);
+        if (comptime !host_target.is_wasm) try adopted.take(&item.work);
         _ = try registry.startPersistentWork(self.alloc, item.agent, null, item.work);
         try self.managed.state_store.save(self.alloc, registry);
-        if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(item.child_id);
+        if (comptime !host_target.is_wasm) adopted.finish(true);
     }
 
     /// The messages waiting for `head`'s child behind it join the turn it
@@ -2812,6 +2817,8 @@ pub const Runtime = struct {
     /// Starts `work_id` as the child's work in the parent's log, saying who
     /// started it.
     fn startTurnWorkInLog(self: *Runtime, child_id: []const u8, work_id: []const u8, started_by: reports.StartedBy) !void {
+        var adopted = AdoptedSettings{ .owner = &self.managed, .alloc = self.alloc, .child_id = child_id };
+        defer if (comptime !host_target.is_wasm) adopted.finish(false);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = try self.managed.state_store.load(self.alloc);
@@ -2825,10 +2832,10 @@ pub const Runtime = struct {
             .started_by = started_by,
         };
         defer child_state.ActiveWork.freeChildSettingsPair(&active.settings, &active.carried, self.alloc);
-        if (comptime !host_target.is_wasm) try adoptJoinedSettings(self, self.alloc, child_id, &active);
+        if (comptime !host_target.is_wasm) try adopted.take(&active);
         _ = try registry.startPersistentWork(self.alloc, agent, null, active);
         try self.managed.state_store.save(self.alloc, registry);
-        if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child_id);
+        if (comptime !host_target.is_wasm) adopted.finish(true);
     }
 
     /// Opens the turn work that waited for `child_id`'s ending work, as
@@ -4740,6 +4747,8 @@ pub const Runtime = struct {
                         .create_persistent => unreachable,
                     }
                     var reply: ?SettingsReply = null;
+                    var adopted = AdoptedSettings{ .owner = &self.managed, .alloc = alloc, .child_id = child.id };
+                    defer if (comptime !host_target.is_wasm) adopted.finish(false);
                     if (comptime !host_target.is_wasm) {
                         if (request.override().model != null or request.override().effort != null) {
                             const carried: ?*const child_state.ChildSettings = if (child.active) |work| work.carried else null;
@@ -4748,7 +4757,7 @@ pub const Runtime = struct {
                             if (settings_plan.work) |settings| try setActiveWorkSettings(alloc, &active, settings);
                             reply = settings_plan.reply;
                         }
-                        try adoptJoinedSettings(self, alloc, child.id, &active);
+                        try adopted.take(&active);
                     }
                     // The new work's spawn line writes the rule.
                     if (message.report) |rule| try registry.setReportRule(child.id, rule);
@@ -4766,7 +4775,7 @@ pub const Runtime = struct {
                     var ready = try managedAdmissionReady(alloc, started.id, false, reply);
                     errdefer ready.deinit(alloc);
                     try self.managed.state_store.save(alloc, registry);
-                    if (comptime !host_target.is_wasm) self.managed.forgetJoinedSettings(child.id);
+                    if (comptime !host_target.is_wasm) adopted.finish(true);
                     return ready;
                 }
                 if (lookup_had_existing) return .lookup_again;
@@ -5219,6 +5228,10 @@ const MailboxFixture = struct {
     /// is already set, as the app's does, before it looks at `bind_fails`.
     bind_honors_cancel: bool = false,
     release: FixtureRelease = .{},
+    /// A user-turn admission waits inside authority resolution until released.
+    resolve_entered: ?*std.Io.Event = null,
+    resolve_release: ?*std.Io.Event = null,
+    resolve_fails: bool = false,
     /// How many runs started; `waitForRuns` waits on `runs_changed`.
     runs: std.atomic.Value(usize) = .init(0),
     runs_mutex: std.Io.Mutex = .init,
@@ -5291,7 +5304,13 @@ const MailboxFixture = struct {
         return number;
     }
 
-    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+    fn resolve(raw: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        if (raw) |context| {
+            const self: *MailboxFixture = @ptrCast(@alignCast(context));
+            if (self.resolve_entered) |event| event.set(io_mod.getIo());
+            if (self.resolve_release) |event| event.waitTimeout(io_mod.getIo(), test_hold_limit) catch return error.HostAuthorityUnavailable;
+            if (self.resolve_fails) return error.HostAuthorityUnavailable;
+        }
         return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
     }
 
@@ -5472,13 +5491,13 @@ const MailboxFixture = struct {
 
 /// A host whose children run on an agent of their own, as the app's do.
 fn hostedMailboxRuntime(alloc: Allocator, fixture: *MailboxFixture, parent: *child_state.TestParent) !*Runtime {
-    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .bind_fn = MailboxFixture.bind, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .context = fixture, .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .bind_fn = MailboxFixture.bind, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     runtime.report_sink = .{ .context = fixture, .post_fn = MailboxFixture.post };
     return runtime;
 }
 
 fn mailboxRuntime(alloc: Allocator, fixture: *MailboxFixture, parent: *child_state.TestParent) !*Runtime {
-    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .context = fixture, .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     runtime.report_sink = .{ .context = fixture, .post_fn = MailboxFixture.post };
     return runtime;
 }
@@ -13742,11 +13761,22 @@ noinline fn setActiveWorkSettings(
 noinline fn traceContinueSkipped(child_id: []const u8, work_id: []const u8, reason: []const u8, err: anyerror) void {
     debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason={s} err={s}", .{ child_id, work_id, reason, @errorName(err) });
 }
-noinline fn adoptJoinedSettings(self: *Runtime, alloc: Allocator, child_id: []const u8, work: *child_state.ActiveWork) !void {
-    var joined = try self.managed.peekJoinedSettings(alloc, child_id);
-    defer if (joined) |*value| value.deinit(alloc);
-    if (joined) |*value| work.carried = try value.cloneOwned(alloc);
-}
+const AdoptedSettings = struct {
+    owner: *managed_owner.Owner,
+    alloc: Allocator,
+    child_id: []const u8,
+    settings: ?child_state.ChildSettings = null,
+    noinline fn take(self: *AdoptedSettings, work: *child_state.ActiveWork) !void {
+        self.settings = self.owner.takeJoinedSettings(self.child_id);
+        if (self.settings) |value| work.carried = try value.cloneOwned(self.alloc);
+    }
+    noinline fn finish(self: *AdoptedSettings, used: bool) void {
+        if (self.settings) |*value| {
+            if (used) value.deinit(self.owner.alloc) else self.owner.restoreJoinedSettings(self.child_id, value.*);
+            self.settings = null;
+        }
+    }
+};
 
 noinline fn mergePendingWorkSettings(alloc: Allocator, head: *child_state.ActiveWork, next: *child_state.ActiveWork) void {
     const incoming = next.settings orelse return;
@@ -20013,6 +20043,131 @@ test "a typed turn's admission uses joined settings" {
     try std.testing.expect(admitted.admission.effort.eql(.literal("high")));
     fixture.hold = false;
     fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
+test "a joined setting taken by a user turn keeps a newer setting that arrives meanwhile" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var hosted_worker = worker_runtime.WorkerRuntime{};
+    defer hosted_worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .steerable = true, .reads_steering = true, .hosted = &hosted_worker };
+    defer fixture.deinit();
+    defer fixture.release.set(io_mod.getIo());
+    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "take-1", null);
+    try waitForRuns(&fixture, 1);
+    const child_id = try reviewerId(runtime, arena);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b", .effort = "high" } }, "take-2", null);
+    const io = io_mod.getIo();
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    defer release.set(io);
+    fixture.resolve_entered = &entered;
+    fixture.resolve_release = &release;
+    defer {
+        fixture.resolve_entered = null;
+        fixture.resolve_release = null;
+    }
+    const Call = struct {
+        runtime: *Runtime,
+        child_id: []const u8,
+        admitted: ?Runtime.UserTurnAdmission = null,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.admitted = self.runtime.admitUserTurn(std.testing.allocator, self.child_id, .ask) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    var call = Call{ .runtime = runtime, .child_id = child_id };
+    var thread = try TestThread.start(.none, Call.run, .{&call});
+    defer thread.end();
+    entered.waitTimeout(io, test_wait_limit) catch return error.AdmissionNeverResolved;
+    runtime.managed.restoreJoinedSettings(child_id, .{
+        .model = try alloc.dupe(u8, "openai/model-c"),
+        .effort = types.ReasoningEffort.literal("high"),
+    });
+    release.set(io);
+    thread.join();
+    try std.testing.expect(call.err == null);
+    try std.testing.expect(call.admitted != null);
+    defer call.admitted.?.deinit(alloc);
+    try std.testing.expectEqualStrings("openai/model-b", call.admitted.?.admission.model);
+    var left = try runtime.managed.peekJoinedSettings(alloc, child_id);
+    defer if (left) |*value| value.deinit(alloc);
+    try std.testing.expect(left != null);
+    try std.testing.expectEqualStrings("openai/model-c", left.?.model.?);
+    fixture.hold = false;
+    fixture.release.set(io);
+    try waitUntilQuiet(runtime);
+}
+
+test "a failed user turn admission gives the taken joined setting back" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var hosted_worker = worker_runtime.WorkerRuntime{};
+    defer hosted_worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .steerable = true, .reads_steering = true, .hosted = &hosted_worker };
+    defer fixture.deinit();
+    defer fixture.release.set(io_mod.getIo());
+    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one", .model = "openai/model-a", .effort = "low" } }, "fail-1", null);
+    try waitForRuns(&fixture, 1);
+    const child_id = try reviewerId(runtime, arena);
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "two", .model = "openai/model-b", .effort = "high" } }, "fail-2", null);
+    const io = io_mod.getIo();
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    defer release.set(io);
+    fixture.resolve_entered = &entered;
+    fixture.resolve_release = &release;
+    fixture.resolve_fails = true;
+    defer {
+        fixture.resolve_entered = null;
+        fixture.resolve_release = null;
+        fixture.resolve_fails = false;
+    }
+    const Call = struct {
+        runtime: *Runtime,
+        child_id: []const u8,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            _ = self.runtime.admitUserTurn(std.testing.allocator, self.child_id, .ask) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    var call = Call{ .runtime = runtime, .child_id = child_id };
+    var thread = try TestThread.start(.none, Call.run, .{&call});
+    defer thread.end();
+    entered.waitTimeout(io, test_wait_limit) catch return error.AdmissionNeverResolved;
+    var during = try runtime.managed.peekJoinedSettings(alloc, child_id);
+    defer if (during) |*value| value.deinit(alloc);
+    try std.testing.expect(during == null);
+    release.set(io);
+    thread.join();
+    try std.testing.expect(call.err != null);
+    var back = try runtime.managed.peekJoinedSettings(alloc, child_id);
+    defer if (back) |*value| value.deinit(alloc);
+    try std.testing.expect(back != null);
+    try std.testing.expectEqualStrings("openai/model-b", back.?.model.?);
+    fixture.hold = false;
+    fixture.release.set(io);
     try waitUntilQuiet(runtime);
 }
 test "non-root caller calling subagent wait is refused as not_owner without overwriting root waiter" {
