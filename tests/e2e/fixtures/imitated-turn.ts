@@ -72,7 +72,7 @@ export function expectNoImitation(text: string) {
   for (const piece of [IMITATED_MARK, "Monitor event", "Subagent message", "Subagent report", "fx-context-update", "The runtime context changed"]) {
     expect(text).not.toContain(piece);
   }
-  expect(text).not.toMatch(/^[ \t]*user[ \t]*$/m);
+  expect(text).not.toMatch(/^[ \t]*(?:user|media)[ \t]*$/m);
 }
 
 /// Fails when a request to the fake AI Gateway carries an imitated part. fx
