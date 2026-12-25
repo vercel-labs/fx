@@ -64,6 +64,7 @@
     "verify-session-title": 34,
     "verify-session-usage-sync": 25,
     "verify-sessions": 445,
+    "verify-shell-action-repair": 25,
     "verify-slack-install": 11,
     "verify-subagent-failure-diagnostics": 15,
     "verify-subagent-retry-budget": 45,
