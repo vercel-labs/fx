@@ -560,6 +560,9 @@ class Llvm:
         if self.WriteBC(mod, os.fsencode(path)):
             raise PassError(f"cannot write bitcode {path}")
 
+    def copy_unchanged(self, source: pathlib.Path, output: pathlib.Path) -> None:
+        _copy_unchanged(source, output)
+
     def name(self, value) -> str:
         n = C.c_size_t()
         s = self.GetValueName2(value, C.byref(n))
@@ -2399,12 +2402,12 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
     except _Skip as reason:
-        _copy_unchanged(source, output)
+        llvm.copy_unchanged(source, output)
         summary["skipped"] = str(reason)
         return summary
 
     if not plans and summary["skipped_auto_root_reads"]:
-        _copy_unchanged(source, output)
+        llvm.copy_unchanged(source, output)
         summary["names"] = len(names)
         return summary
 
@@ -2956,6 +2959,7 @@ def cold_arm64_scheduling(
     output: pathlib.Path,
     *,
     exclude_functions: pathlib.Path | None = None,
+    exclude_flag: str = "--exclude-functions",
 ) -> dict:
     """Disable post-RA and latency-driven scheduling on Linux arm64 `minsize`
     functions so instruction sequences stay canonical for the machine outliner.
@@ -2966,7 +2970,7 @@ def cold_arm64_scheduling(
     so no instruction on any startup path changes.
     """
     excluded = (
-        _function_names(exclude_functions, flag="--exclude-functions")
+        _function_names(exclude_functions, flag=exclude_flag)
         if exclude_functions is not None
         else set()
     )
@@ -5078,6 +5082,7 @@ def compress_cold_rodata(
     output: pathlib.Path,
     *,
     exclude_functions: pathlib.Path | None = None,
+    exclude_flag: str = "--exclude-functions",
     max_chunk_bytes: int = COLD_RODATA_MAX_CHUNK_BYTES,
 ) -> dict:
     """Packs cold-only strings, non-relocated constants, and (when
@@ -5105,7 +5110,7 @@ def compress_cold_rodata(
 
     explicit_excluded: set[str] = set()
     if exclude_functions is not None:
-        explicit_excluded = _function_names(exclude_functions, flag="--exclude-functions")
+        explicit_excluded = _function_names(exclude_functions, flag=exclude_flag)
 
     fn_map: dict[str, object] = {}
     protected: set[str] = set()
@@ -5561,6 +5566,9 @@ class _SharedModuleLlvm:
     def save(self, mod, path: pathlib.Path) -> None:
         self._mod = mod
 
+    def copy_unchanged(self, source: pathlib.Path, output: pathlib.Path) -> None:
+        pass
+
 
 FUSABLE_PASSES = (
     "sparse-constants",
@@ -5576,6 +5584,18 @@ FUSABLE_PASSES = (
     "compress-cold-rodata",
     "cold-arm64-scheduling",
 )
+
+
+def _duplicate_passes(passes: list[str] | tuple[str, ...]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for name in passes:
+        if name in seen:
+            if name not in duplicates:
+                duplicates.append(name)
+        else:
+            seen.add(name)
+    return duplicates
 
 
 def run_passes(
@@ -5597,6 +5617,9 @@ def run_passes(
     unknown = [name for name in passes if name not in FUSABLE_PASSES]
     if unknown:
         raise PassError(f"unsupported pass for run-passes: {', '.join(unknown)}")
+    duplicates = _duplicate_passes(passes)
+    if duplicates:
+        raise PassError(f"duplicate --pass in run-passes: {', '.join(duplicates)}")
     ctx, mod = llvm.load(source)
     session = _SharedModuleLlvm(llvm, ctx, mod)
     simple = {
@@ -5612,33 +5635,38 @@ def run_passes(
     }
     summaries: dict[str, dict] = {}
     for name in passes:
-        if name == "cold-memops":
-            summaries[name] = cold_memops(
-                session,
-                source,
-                output,
-                min_bytes=min_bytes,
-                fixed_helpers=fixed_helpers,
-                max_helper_bytes=max_helper_bytes,
-                min_helper_uses=min_helper_uses,
-            )
-        elif name == "compress-cold-rodata":
-            summaries[name] = compress_cold_rodata(
-                session,
-                source,
-                output,
-                exclude_functions=cold_rodata_exclude_functions,
-                max_chunk_bytes=max_chunk_bytes,
-            )
-        elif name == "cold-arm64-scheduling":
-            summaries[name] = cold_arm64_scheduling(
-                session,
-                source,
-                output,
-                exclude_functions=cold_sched_exclude_functions,
-            )
-        else:
-            summaries[name] = simple[name](session, source, output)
+        try:
+            if name == "cold-memops":
+                summaries[name] = cold_memops(
+                    session,
+                    source,
+                    output,
+                    min_bytes=min_bytes,
+                    fixed_helpers=fixed_helpers,
+                    max_helper_bytes=max_helper_bytes,
+                    min_helper_uses=min_helper_uses,
+                )
+            elif name == "compress-cold-rodata":
+                summaries[name] = compress_cold_rodata(
+                    session,
+                    source,
+                    output,
+                    exclude_functions=cold_rodata_exclude_functions,
+                    exclude_flag="--cold-rodata-exclude-functions",
+                    max_chunk_bytes=max_chunk_bytes,
+                )
+            elif name == "cold-arm64-scheduling":
+                summaries[name] = cold_arm64_scheduling(
+                    session,
+                    source,
+                    output,
+                    exclude_functions=cold_sched_exclude_functions,
+                    exclude_flag="--cold-sched-exclude-functions",
+                )
+            else:
+                summaries[name] = simple[name](session, source, output)
+        except (OSError, PassError) as error:
+            raise PassError(f"{name}: {error}") from error
     llvm.save(session._mod, output)
     return {"pass": "run-passes", "passes": summaries}
 
@@ -5692,6 +5720,9 @@ def main(argv: list[str] | None = None) -> int:
     if (args.passes is None) == (args.command == "run-passes"):
         parser.error("--pass goes with run-passes, and only with it")
     active_passes = tuple(args.passes or ())
+    duplicates = _duplicate_passes(active_passes)
+    if duplicates:
+        parser.error(f"duplicate --pass in run-passes: {', '.join(duplicates)}")
     if args.exclude_functions is not None and args.command not in (
         "cold-arm64-scheduling",
         "compress-cold-rodata",

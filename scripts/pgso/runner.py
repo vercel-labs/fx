@@ -338,7 +338,7 @@ def cancellation_guard() -> Iterator[None]:
         yield
 
 
-def _write_log(
+def write_command_log(
     path: pathlib.Path,
     *,
     argv: tuple[str, ...],
@@ -376,6 +376,9 @@ def _write_log(
             stream.write("\n")
     except OSError as error:
         raise PgsoError(f"could not write command log: {path_error(path, error)}") from error
+
+
+_write_log = write_command_log
 
 
 class _Shown:

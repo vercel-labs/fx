@@ -622,7 +622,7 @@ class PgsoPipelineTests(unittest.TestCase):
     def write_ir_size(self, actions: pathlib.Path, *, output: bytes = b"BC\xc0\xdestaged") -> pathlib.Path:
         return self.write_executable(
             "fake-ir-size",
-            f"""import pathlib,sys
+            f"""import json,pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('ir_size ' + ' '.join(sys.argv[1:]) + '\\n')
 if 'dropped-outputs' in sys.argv:
@@ -630,7 +630,11 @@ if 'dropped-outputs' in sys.argv:
     sys.exit(0)
 if 'check-outlined' not in sys.argv:
     pathlib.Path(sys.argv[-1]).write_bytes({output!r})
-print('{{}}')""",
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({{"pass": "run-passes", "passes": {{name: {{"pass": name}} for name in passes}}}}))
+else:
+    print('{{}}')""",
         )
 
     def write_bitcode_zig(
@@ -3289,6 +3293,11 @@ if 'dropped-outputs' in args:
     print('{{"pass": "dropped-outputs", "instances": [], "callers": []}}')
 elif 'check-outlined' in args:
     print('{{"pass": "check-outlined", "outlined_functions": 0}}')
+elif 'run-passes' in args:
+    import json
+    pathlib.Path(args[-1]).write_bytes(b'BC\\xc0\\xde')
+    passes = [args[i + 1] for i in range(len(args) - 1) if args[i] == '--pass']
+    print(json.dumps({{"pass": "run-passes", "passes": {{p: {{"pass": p}} for p in passes}}}}))
 else:
     pathlib.Path(args[-1]).write_bytes(b'BC\\xc0\\xde')
     print('{{"pass": "ok"}}')""",
@@ -3915,6 +3924,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 path = pathlib.Path(argument)
                 if str(path).startswith(str(self.paths.root)) and not path.exists():
                     path.write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         def rewrite():
@@ -4108,6 +4123,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 path = pathlib.Path(argument)
                 if str(path).startswith(str(self.paths.root)) and not path.exists():
                     path.write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         # Both the read and, before Python 3.14, is_file() in a folder
@@ -4152,6 +4173,12 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 path = pathlib.Path(argument)
                 if str(path).startswith(str(self.paths.root)) and not path.exists():
                     path.write_bytes(b"BC\xc0\xde")
+            if "run-passes" in argv:
+                passes = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--pass"]
+                return mock.Mock(
+                    stdout=json.dumps({"pass": "run-passes", "passes": {p: {"pass": p} for p in passes}}),
+                    stderr="",
+                )
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         with mock.patch.object(pipeline, "run_checked", side_effect=run_checked), self.assertRaises(PgsoError) as caught:
@@ -4271,13 +4298,17 @@ if 'check-outlined' in sys.argv:
     print('{}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
-if 'compact-error-names' in sys.argv:
-    print(json.dumps({
-        "pass": "compact-error-names",
-        "skipped": "error name table used other than by indexing it",
-        "function": "demo.fn",
-        "user_kind": "constant_expr(gep)",
-    }))
+skip = {
+    "pass": "compact-error-names",
+    "skipped": "error name table used other than by indexing it",
+    "function": "demo.fn",
+    "user_kind": "constant_expr(gep)",
+}
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({"pass": "run-passes", "passes": {p: (skip if p == "compact-error-names" else {"pass": p}) for p in passes}}))
+elif 'compact-error-names' in sys.argv:
+    print(json.dumps(skip))
 else:
     print('{}')""",
         )
@@ -4307,13 +4338,17 @@ if 'check-outlined' in sys.argv:
     print('{}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
-if 'compact-error-names' in sys.argv:
-    print(json.dumps({
-        "pass": "compact-error-names",
-        "skipped": "error name table used other than by indexing it",
-        "function": "demo.test_fn",
-        "user_kind": "constant_expr(gep)",
-    }))
+skip = {
+    "pass": "compact-error-names",
+    "skipped": "error name table used other than by indexing it",
+    "function": "demo.test_fn",
+    "user_kind": "constant_expr(gep)",
+}
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({"pass": "run-passes", "passes": {p: (skip if p == "compact-error-names" else {"pass": p}) for p in passes}}))
+elif 'compact-error-names' in sys.argv:
+    print(json.dumps(skip))
 else:
     print('{}')""",
         )
@@ -4360,8 +4395,12 @@ if 'check-outlined' in sys.argv:
     print('{}')
     sys.exit(0)
 pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
-if 'compact-error-names' in sys.argv:
-    print(json.dumps({"pass": "compact-error-names", "skipped": "no error name table"}))
+skip = {"pass": "compact-error-names", "skipped": "no error name table"}
+if 'run-passes' in sys.argv:
+    passes = [sys.argv[i + 1] for i in range(1, len(sys.argv) - 1) if sys.argv[i] == '--pass']
+    print(json.dumps({"pass": "run-passes", "passes": {p: (skip if p == "compact-error-names" else {"pass": p}) for p in passes}}))
+elif 'compact-error-names' in sys.argv:
+    print(json.dumps(skip))
 else:
     print('{}')""",
         )
@@ -4932,6 +4971,121 @@ out.write_text(
         with mock.patch.object(pipeline, "_refine_cold_pre_minsize", return_value=()) as refine:
             apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode), **extra_opt)
         self.assertIs(allow_stale, refine.call_args.kwargs["check_stderr"])
+
+    def test_fused_ir_size_unwritable_pass_log_raises_pgso_error(self) -> None:
+        from scripts.pgso import pipeline
+
+        source = self.paths.profile_use_bitcode
+        source.write_bytes(b"BC\xc0\xdeinput")
+        output = self.paths.candidate / "out.bc"
+        fake_ir = self.write_executable(
+            "fake-ir-size-unwritable",
+            """import json, pathlib, sys
+args = sys.argv[1:]
+passes = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--pass"]
+pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
+print(json.dumps({"pass": "run-passes", "passes": {name: {"pass": name} for name in passes}}))
+""",
+        )
+        toolchain = dataclasses.replace(self.toolchain, ir_size=fake_ir)
+        blocked_log = self.paths.logs / "sparse-constants.json"
+        blocked_log.mkdir()
+        with self.assertRaisesRegex(PgsoError, "could not write command log"):
+            pipeline._run_fused_ir_size_passes(
+                toolchain,
+                self.paths,
+                ("sparse-constants", "overlay-constants"),
+                source,
+                output,
+                log_path=self.paths.logs / "size-pre-merge.json",
+            )
+
+    def test_fused_ir_size_missing_pass_summary_raises_pgso_error(self) -> None:
+        from scripts.pgso import pipeline
+
+        source = self.paths.profile_use_bitcode
+        source.write_bytes(b"BC\xc0\xdeinput")
+        output = self.paths.candidate / "out-missing.bc"
+        cases = (
+            ("missing-passes-key", '{"pass": "run-passes"}', "passes"),
+            (
+                "missing-one-pass",
+                '{"pass": "run-passes", "passes": {"sparse-constants": {"pass": "sparse-constants"}}}',
+                "overlay-constants",
+            ),
+        )
+        for label, payload, expected in cases:
+            with self.subTest(case=label):
+                fake_ir = self.write_executable(
+                    f"fake-ir-size-{label}",
+                    f"""import pathlib, sys
+args = sys.argv[1:]
+pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
+print({payload!r})
+""",
+                )
+                toolchain = dataclasses.replace(self.toolchain, ir_size=fake_ir)
+                with self.assertRaisesRegex(PgsoError, expected):
+                    pipeline._run_fused_ir_size_passes(
+                        toolchain,
+                        self.paths,
+                        ("sparse-constants", "overlay-constants"),
+                        source,
+                        output,
+                        log_path=self.paths.logs / f"{label}.json",
+                    )
+
+    def test_fused_ir_size_per_pass_log_keeps_full_command_log_schema(self) -> None:
+        from scripts.pgso import pipeline
+
+        source = self.paths.profile_use_bitcode
+        source.write_bytes(b"BC\xc0\xdeinput")
+        output = self.paths.candidate / "out-schema.bc"
+        fake_ir = self.write_executable(
+            "fake-ir-size-schema",
+            """import json, pathlib, sys
+args = sys.argv[1:]
+passes = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--pass"]
+pathlib.Path(args[-1]).write_bytes(pathlib.Path(args[-2]).read_bytes())
+print(json.dumps({"pass": "run-passes", "passes": {name: {"pass": name, "changed": 1} for name in passes}}))
+""",
+        )
+        toolchain = dataclasses.replace(self.toolchain, ir_size=fake_ir)
+        fused_log = self.paths.logs / "size-schema.json"
+        pipeline._run_fused_ir_size_passes(
+            toolchain,
+            self.paths,
+            ("sparse-constants", "overlay-constants"),
+            source,
+            output,
+            log_path=fused_log,
+        )
+        expected_keys = set(json.loads(fused_log.read_text(encoding="utf-8")).keys())
+        self.assertEqual(
+            {
+                "argv",
+                "command_class",
+                "elapsed_seconds",
+                "returncode",
+                "status",
+                "stderr",
+                "stderr_total_chars",
+                "stderr_truncated",
+                "stdout",
+                "stdout_total_chars",
+                "stdout_truncated",
+            },
+            expected_keys,
+        )
+        for name in ("sparse-constants", "overlay-constants"):
+            entry = json.loads((self.paths.logs / f"{name}.json").read_text(encoding="utf-8"))
+            self.assertEqual(expected_keys, set(entry.keys()))
+            self.assertEqual("passed", entry["status"])
+            self.assertEqual(len(entry["stdout"]), entry["stdout_total_chars"])
+            self.assertFalse(entry["stdout_truncated"])
+            self.assertEqual(0, entry["stderr_total_chars"])
+            self.assertFalse(entry["stderr_truncated"])
+            self.assertEqual(1, json.loads(entry["stdout"])["changed"])
 
 
 if __name__ == "__main__":

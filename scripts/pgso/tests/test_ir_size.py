@@ -6063,3 +6063,150 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         self.assertEqual(strip_header(self._dis_verified(seq_out)), strip_header(self._dis_verified(fused_out)))
         self.assertEqual(seq_out.read_bytes(), fused_out.read_bytes())
 
+    def test_run_passes_skip_does_not_overwrite_output_when_later_pass_fails(self) -> None:
+        source = self.assemble(
+            "fuse_skip_fail",
+            'define i32 @f() {\n  ret i32 1\n}\n',
+        )
+        missing_out = self.root / "never_created.bc"
+        res_new = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--pass",
+                "sparse-constants",
+                "--pass",
+                "compact-error-names",
+                "--pass",
+                "cold-memops",
+                "--min-bytes",
+                "-1",
+                "run-passes",
+                str(source),
+                str(missing_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, res_new.returncode)
+        self.assertFalse(missing_out.exists(), "mid-fusion skip must not create output before later pass fails")
+
+        existing_out = self.root / "earlier_good.bc"
+        existing_out.write_bytes(b"EARLIER-GOOD-OUTPUT")
+        res_existing = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--pass",
+                "sparse-constants",
+                "--pass",
+                "compact-error-names",
+                "--pass",
+                "cold-memops",
+                "--min-bytes",
+                "-1",
+                "run-passes",
+                str(source),
+                str(existing_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, res_existing.returncode)
+        self.assertEqual(
+            b"EARLIER-GOOD-OUTPUT",
+            existing_out.read_bytes(),
+            "mid-fusion skip must keep earlier good output when a later pass fails",
+        )
+
+    def test_run_passes_errors_name_failing_pass_and_flag(self) -> None:
+        source = self.assemble(
+            "fuse_err_name",
+            'define void @__pgso_inflate_once_ro(ptr %a, ptr %b, i64 %c, i64 %d, ptr %e, i64 %f, ptr %g, ptr %h) {\n'
+            '  ret void\n'
+            '}\n'
+            'define i32 @f() {\n  ret i32 1\n}\n',
+        )
+        out = self.root / "err_name.bc"
+        res_memops = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--pass",
+                "sparse-constants",
+                "--pass",
+                "cold-memops",
+                "--min-bytes",
+                "-1",
+                "run-passes",
+                str(source),
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, res_memops.returncode)
+        self.assertIn("cold-memops", res_memops.stderr)
+
+        missing_list = self.root / "does-not-exist-exclude.txt"
+        res_rodata = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--pass",
+                "compress-cold-rodata",
+                "--pass",
+                "overlay-pointer-constants",
+                "--cold-rodata-exclude-functions",
+                str(missing_list),
+                "run-passes",
+                str(source),
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, res_rodata.returncode)
+        self.assertIn("compress-cold-rodata", res_rodata.stderr)
+        self.assertIn("--cold-rodata-exclude-functions", res_rodata.stderr)
+
+    def test_run_passes_rejects_duplicate_pass(self) -> None:
+        source = self.assemble(
+            "fuse_dup_pass",
+            'define i32 @f() {\n  ret i32 1\n}\n',
+        )
+        out = self.root / "dup_pass.bc"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "--pass",
+                "sparse-constants",
+                "--pass",
+                "sparse-constants",
+                "run-passes",
+                str(source),
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, res.returncode)
+        self.assertIn("duplicate", res.stderr.lower())
+        self.assertIn("sparse-constants", res.stderr)
+

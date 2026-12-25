@@ -69,6 +69,7 @@ from scripts.pgso.runner import (
     hermetic_environment,
     run_build_steps,
     run_checked,
+    write_command_log,
 )
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
@@ -1160,48 +1161,39 @@ def _run_fused_ir_size_passes(
         require_empty_stderr=True,
     )
     summaries: dict[str, str] = {}
-    parsed: object = None
     try:
         parsed = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        parsed = None
-    pass_map = (
-        parsed.get("passes")
-        if isinstance(parsed, dict) and isinstance(parsed.get("passes"), dict)
-        else None
-    )
-    single_pass = (
-        parsed.get("pass")
-        if pass_map is None and isinstance(parsed, dict) and isinstance(parsed.get("pass"), str)
-        else None
-    )
+    except json.JSONDecodeError as error:
+        raise PgsoError(
+            f"ir_size run-passes printed invalid JSON: {error.msg}"
+        ) from error
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("pass") != "run-passes"
+        or not isinstance(parsed.get("passes"), dict)
+    ):
+        raise PgsoError(
+            "ir_size run-passes output is missing its 'passes' summary map"
+        )
+    pass_map = parsed["passes"]
     elapsed = result.elapsed_seconds if isinstance(result.elapsed_seconds, (int, float)) else 0.0
     returncode = result.returncode if isinstance(result.returncode, int) else 0
     stderr = result.stderr if isinstance(result.stderr, str) else ""
     log_names = tuple(per_pass_log_names) if per_pass_log_names is not None else tuple(pass_names)
     for pass_name, log_name in zip(pass_names, log_names):
-        if pass_map is not None and pass_name in pass_map:
-            pass_stdout = json.dumps(pass_map[pass_name], sort_keys=True) + "\n"
-        elif single_pass is not None and single_pass != pass_name:
-            pass_stdout = json.dumps({"pass": pass_name}, sort_keys=True) + "\n"
-        else:
-            pass_stdout = result.stdout
+        entry = pass_map.get(pass_name)
+        if not isinstance(entry, dict):
+            raise PgsoError(f"ir_size run-passes omitted summary for {pass_name}")
+        pass_stdout = json.dumps(entry, sort_keys=True) + "\n"
         summaries[pass_name] = pass_stdout
-        pass_log = paths.logs / f"{log_name}.json"
-        pass_log.write_text(
-            json.dumps(
-                {
-                    "argv": list(argv),
-                    "elapsed_seconds": elapsed,
-                    "returncode": returncode,
-                    "stderr": stderr,
-                    "stdout": pass_stdout,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
+        write_command_log(
+            paths.logs / f"{log_name}.json",
+            argv=tuple(argv),
+            elapsed_seconds=elapsed,
+            returncode=returncode,
+            stdout=pass_stdout,
+            stderr=stderr,
+            status="passed",
         )
     return summaries
 
