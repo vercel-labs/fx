@@ -798,8 +798,14 @@ def build_benchmark_pair(
     repo_root: pathlib.Path,
     output_root: pathlib.Path,
     plan: BenchmarkPlan,
+    *,
+    global_cache: pathlib.Path | None = None,
 ) -> BenchmarkPair:
-    paths = PipelinePaths.create(output_root, selector=plan.selector)
+    paths = PipelinePaths.create(
+        output_root,
+        selector=plan.selector,
+        global_cache=global_cache,
+    )
     spec = ArtifactSpec(repo_root=repo_root, target=toolchain.target, selector=plan.selector)
     bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
     external_control = build_external_o2_control(toolchain, paths)
@@ -961,6 +967,7 @@ def build_profile_linked_benchmarks(
             repo_root,
             production_paths.root / "heavy" / plan.selector,
             plan,
+            global_cache=production_paths.global_cache,
         )
         if pair.merged_profile is None or pair.profile_use_ir is None:
             raise PgsoError(
@@ -1028,6 +1035,7 @@ def relink_profile_linked_benchmark(
     pair_paths = PipelinePaths.open(
         pair_root if pair_root is not None else production_paths.root / "heavy" / plan.selector,
         selector=plan.selector,
+        global_cache=production_paths.global_cache,
     )
     mapped_text = pair_paths.profiles / "production.proftext"
     mapped_profile_path = pair_paths.profiles / "production.profdata"
@@ -1560,6 +1568,7 @@ def measure_heavy_workloads(
     make_folder(logs, "measurement logs folder", parents=False, exist_ok=False)
     results: list[MeasurementResult] = []
 
+    shared_global_cache = output_dir / "cache" / "global"
     for plan in select_benchmark_plans(workload_names):
         if prebuilt_pairs is None:
             if toolchain is None:
@@ -1569,6 +1578,7 @@ def measure_heavy_workloads(
                 repo_root,
                 output_dir / plan.selector,
                 plan,
+                global_cache=shared_global_cache,
             )
         else:
             pair = prebuilt_pairs.get(plan.selector)
