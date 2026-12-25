@@ -1759,6 +1759,12 @@
       "iterations": 500000
     },
     {
+      "name": "session_codec_execution_schema_versions",
+      "module": "fx",
+      "test": "session_codec_execution_schema_versions round-trips durable tool results across schema versions 10 through current on fuzzed inputs",
+      "iterations": 200000
+    },
+    {
       "name": "identical_failure_escalation_observe",
       "module": "fx",
       "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input",
