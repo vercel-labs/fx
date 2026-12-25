@@ -47,6 +47,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/ask_presentation.zig", "settleOpenPasteAtExitOn", /fixed_descriptor/, "initialization_teardown", "ask exit reads a paste or a line it read part of to its end, and says what it waits for on its terminal, before the shell gets the terminal"),
   rule("src/ui/ask_presentation.zig", "readPromptPasteToEnd", /fixed_descriptor/, "initialization_teardown", "a [y/N] prompt outside fx ask reads a paste or a line it read part of to its end, and says what it waits for on its terminal, before the shell gets the terminal"),
   rule("src/acp/jsonrpc.zig", ".+", /stdio_(?:acquisition|write)/, "acp_protocol_transport", "ACP JSON-RPC transport"),
+  rule("src/acp/prompt.zig", "sendStartupNotes", /^stdio_acquisition_write$/, "noninteractive_output", "ACP stderr fallback for startup warning notices when the client lacks session.notices, keeping stdout JSON-RPC framed"),
   rule("src/core/execution/command_runner.zig", "(?:runForegroundSessionBootstrap|writeForegroundSessionReplaceFailure)", /stdio_acquisition_write/, "subprocess_protocol_transport", "foreground command bootstrap protocol"),
   rule("src/core/terminal/native_session.zig", "(?:acceptMarker|runLauncher)", /fixed_descriptor/, "subprocess_protocol_transport", "private native launcher PTY and control descriptors"),
   rule("src/core/shared/darwin_process_spawn.zig", "process_spawn_inheriting_fd", /fixed_descriptor/, "subprocess_protocol_transport", "child stdio and witness file-action mapping"),
