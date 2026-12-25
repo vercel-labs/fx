@@ -65,6 +65,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     .fixed_efforts_fn = fixedEfforts,
     .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
     .tool_image_types = &gemini_interactions_protocol.tool_image_types,
+    .fallback_models = &google_gemini_models.fallback_models,
 };
 
 /// The thinking levels Google's table fixes for `model`
@@ -349,6 +350,7 @@ fn resendWaitsForServerError(route: Route, status: std.http.Status) ?[]const u32
 pub fn classifyHttpFailure(
     alloc: Allocator,
     route: Route,
+    model: []const u8,
     status: std.http.Status,
     raw_body: []const u8,
     retry_after_header: ?[]const u8,
@@ -394,8 +396,8 @@ pub fn classifyHttpFailure(
         },
         .model_unavailable => |unavail| .{
             .kind = .invalid_request,
-            .message = if (unavail.model) |model|
-                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{model})
+            .message = if (unavail.model) |named|
+                try secret.allocPrint(alloc, "Gemini model {s} is unavailable on this route. Switch to a supported Gemini model.", .{named})
             else
                 try alloc.dupe(u8, "This Gemini model is unavailable on this route. Switch to a supported Gemini model."),
             .retry_after_seconds = parsed_retry_after,
@@ -443,6 +445,13 @@ pub fn classifyHttpFailure(
                 .image_refusal = other.image,
                 .retry_after_seconds = parsed_retry_after,
             };
+        },
+        // Worded as `gateway_error_format.namesModelNotFound` reads it, so a
+        // waiting chat goes on with the model the person picks.
+        .model_not_found => .{
+            .kind = .provider_error,
+            .message = try alloc.print("The model {s} is not available on this Google account (HTTP {d}).", .{ model, status_code }),
+            .retry_after_seconds = parsed_retry_after,
         },
         .scope_missing,
         .unauthenticated,
@@ -801,6 +810,7 @@ pub fn streamPrepared(
         const plan = try classifyHttpFailure(
             alloc,
             route,
+            request.model,
             response.head.status,
             body orelse "",
             retry_after_str,
@@ -1720,7 +1730,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
 
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s} route, {s}, {s}\n", .{ @tagName(case.route), @tagName(case.status), case.body });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, case.body, case.retry_after, case.secret_value);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, case.body, case.retry_after, case.secret_value);
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
         try std.testing.expectEqual(case.kind, plan.kind);
@@ -1740,7 +1750,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             try std.testing.expect(plan.interactive_message == null);
         }
     }
-    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
+    const plan_not_entitled = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, "{\"error\":{\"message\":\"Plan required.\"}}", null, null);
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
@@ -1903,7 +1913,7 @@ test "a Gemini 429 allowance message shows no piece of a key with a space that i
         "{\"error\":{\"message\":\"You've reached today's limit for \\u0041Iza-hostile kqx-0123456789abcdef\"}}",
     };
     for (bodies) |body| for ([_]Route{ .api_key, .plan }) |route| {
-        const plan = try classifyHttpFailure(alloc, route, .too_many_requests, body, null, key);
+        const plan = try classifyHttpFailure(alloc, route, "gemini-4-hydrogen", .too_many_requests, body, null, key);
         defer secret.zeroAndFree(alloc, plan.message);
         defer if (plan.interactive_message) |text| secret.zeroAndFree(alloc, text);
         try std.testing.expect(plan.daily_limit);
@@ -2319,7 +2329,7 @@ test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other f
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
-        const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
+        const plan = try classifyHttpFailure(alloc, case.route, "gemini-4-hydrogen", case.status, unavailable_body, "30", null);
         defer alloc.free(plan.message);
         try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
         try std.testing.expectEqualSlices(u32, case.waits orelse &.{}, plan.resend_waits_ms orelse &.{});
@@ -2345,7 +2355,7 @@ test "a project permission 403 on the plan route says Google is still setting up
     const body =
         \\{"error":{"message":"Caller does not have required permission to use project example-project-123. Grant the caller the roles/serviceusage.serviceUsageConsumer role, or a custom role with the serviceusage.services.use permission, by visiting https://console.developers.google.com/iam-admin/iam?project=example-project-123 and then retry. Propagation of the new permission may take a few minutes.","code":"permission_denied"}}
     ;
-    const plan = try classifyHttpFailure(alloc, .plan, .forbidden, body, null, null);
+    const plan = try classifyHttpFailure(alloc, .plan, "gemini-4-hydrogen", .forbidden, body, null, null);
     defer alloc.free(plan.message);
     defer if (plan.interactive_message) |msg| alloc.free(msg);
     try std.testing.expectEqualStrings("Google is still setting up your plan for fx. Try again in a few minutes.", plan.message);
@@ -2456,7 +2466,7 @@ fn expectThinkingLevel(body: []const u8, want: ?[]const u8) !void {
     try std.testing.expectEqualDeep(want, level);
 }
 
-test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low before any catalog answers, and never reaches AI Gateway" {
+test "a Gemini API key Fast Talker request keeps the key, sends Helium at minimal before any catalog answers, and never reaches AI Gateway" {
     const alloc = std.testing.allocator;
     const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{.{ .events = talker_replies.status }});
     defer harness.stop();
@@ -2473,8 +2483,8 @@ test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low 
     try std.testing.expectEqualStrings("gemini-key-1", request.header("x-goog-api-key").?);
     try std.testing.expectEqual(null, request.header("authorization"));
     const body = request.body;
-    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
-    try expectThinkingLevel(body, "low");
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-helium\"") != null);
+    try expectThinkingLevel(body, "minimal");
     // A fresh interaction: nothing stored, no earlier one, one user input.
     try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, body, "previous_interaction_id") == null);
@@ -2498,12 +2508,12 @@ test "a Gemini plan Fast Talker request goes to the plan with its token, at the 
     const cases = [_]Case{
         // Flash-Lite takes minimal, so its default is minimal.
         .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .level = "minimal" },
-        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-4-hydrogen", .level = "high" },
+        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-helium", .level = "high" },
         // A fixed minimal would fail on Hydrogen: it gets its lowest level.
-        .{ .settings = "{\"google\":{\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-4-hydrogen\",\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
         .{ .settings = "{\"google\":{\"model\":\"gemini-4-carbon\",\"effort\":\"medium\"}}", .model = "gemini-4-carbon", .level = "medium" },
         // auto names no level, so Google picks the model's own.
-        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-4-hydrogen", .level = null },
+        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-helium", .level = null },
     };
     for (cases, 1..) |case, input| {
         errdefer std.debug.print("failed case: {s}\n", .{case.settings});

@@ -16,6 +16,8 @@ pub const Classification = union(enum) {
     plan_setup_pending,
     service_disabled,
     project_not_allowlisted,
+    /// The account cannot use the request's model.
+    model_not_found,
     unsupported_location,
     stateless_required,
     unauthenticated,
@@ -89,20 +91,14 @@ const context_overflow_phrase = "exceeds the maximum number of tokens";
 /// (aistudio.google.com/docs/api-errors, "Generation blocked codes", and
 /// aistudio.google.com/docs/safety-settings). The `image_` ones are about an
 /// image Google makes, not one the person sent.
-const blocked_codes = std.StaticStringMap(void).initComptime(.{
-    .{"safety"},                   .{"recitation"},
-    .{"language"},                 .{"prohibited_content"},
-    .{"spii"},                     .{"blocklist"},
-    .{"jailbreak"},                .{"content_blocked"},
-    .{"image_safety"},             .{"image_recitation"},
-    .{"image_prohibited_content"}, .{"image_other"},
-});
+const blocked_codes = [_][]const u8{
+    "safety",                   "recitation",  "language",        "prohibited_content", "spii",
+    "blocklist",                "jailbreak",   "content_blocked", "image_safety",       "image_recitation",
+    "image_prohibited_content", "image_other",
+};
 const input_blocked_phrase = "Input blocked";
 /// Codes that name a cause other than an image.
-const other_cause_codes = std.StaticStringMap(void).initComptime(.{
-    .{"parameter_unknown"}, .{"failed_precondition"},
-    .{"model_not_found"},   .{"missing_thought_signature"},
-});
+const other_cause_codes = [_][]const u8{ "parameter_unknown", "failed_precondition", "model_not_found", "missing_thought_signature" };
 const image_phrases = [_][]const u8{ "image", "mime type", "mime_type", "inline_data", "inline data" };
 const other_cause_phrases = [_][]const u8{
     "thinking",          "function call",     "function_call", "tool",
@@ -156,7 +152,7 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     if (status == status_forbidden) return classifyForbidden(err.details, message);
     if (status == status_payment_required) return .not_entitled;
     if (status == status_unauthorized) return .unauthenticated;
-    if (status == status_not_found) return .project_not_allowlisted;
+    if (status == status_not_found) return if (namesModel(err, message)) .model_not_found else .project_not_allowlisted;
     if (status >= status_server_error_min and status <= status_server_error_max) return .server_error;
     return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message) } };
 }
@@ -216,7 +212,7 @@ fn codeText(err: ErrorObject) ?[]const u8 {
 /// What a refusal with `code` and `message` says about the request's images.
 /// Google documents no code for a refused image, so its words decide.
 pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
-    if (code) |name| if (blocked_codes.has(name) or other_cause_codes.has(name)) return .other_cause;
+    if (code) |name| if (isAny(name, &blocked_codes) or isAny(name, &other_cause_codes)) return .other_cause;
     if (containsIgnoreCase(message, input_blocked_phrase)) return .other_cause;
     const names_image = containsAny(message, &image_phrases);
     const names_other = containsAny(message, &other_cause_phrases);
@@ -227,6 +223,14 @@ pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
 
 fn isApiKeyInvalid(details: []const ErrorDetail, message: []const u8) bool {
     return reasonIs(errorInfoReason(details), api_key_invalid_reason) or containsIgnoreCase(message, api_key_invalid_phrase);
+}
+
+/// Google words a missing model as "The specified model was not found" with
+/// this code, or on older APIs as "models/<id> is not found for API version
+/// v1beta" and "models/<id> is no longer available to new users".
+fn namesModel(err: ErrorObject, message: []const u8) bool {
+    if (err.code) |code| if (code == .string and std.mem.eql(u8, code.string, "model_not_found")) return true;
+    return containsIgnoreCase(message, "models/");
 }
 
 fn classifyForbidden(details: []const ErrorDetail, message: []const u8) Classification {
@@ -503,7 +507,12 @@ fn nonEmpty(text: ?[]const u8) ?[]const u8 {
     return if (value.len > 0) value else null;
 }
 
-fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
+fn isAny(name: []const u8, names: []const []const u8) bool {
+    for (names) |known| if (std.mem.eql(u8, known, name)) return true;
+    return false;
+}
+
+noinline fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
     for (needles) |needle| {
         if (containsIgnoreCase(haystack, needle)) return true;
     }
@@ -927,6 +936,14 @@ test "gemini errors: 401 is unauthenticated" {
         .unauthenticated => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "gemini errors: a 404 that names the model is model_not_found" {
+    for ([_][]const u8{
+        "{\"error\":{\"code\":\"model_not_found\",\"message\":\"The specified model was not found.\"}}",
+        "{\"error\":{\"code\":404,\"message\":\"models/gemini-x is not found for API version v1beta.\",\"status\":\"NOT_FOUND\"}}",
+        "{\"error\":{\"code\":404,\"message\":\"This model models/gemini-x is no longer available to new users.\"}}",
+    }) |body| try std.testing.expect(classify(status_not_found, body, null) == .model_not_found);
 }
 
 test "gemini errors: 404 is project_not_allowlisted" {

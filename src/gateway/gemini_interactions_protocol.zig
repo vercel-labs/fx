@@ -5,6 +5,7 @@
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const request_image_budget = @import("../core/agent/runtime/request_image_budget.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const error_codes = @import("error_codes.zig");
@@ -1530,6 +1531,96 @@ test "gemini interactions puts a tool's images in its result, after the text, un
     }
     try std.testing.expectEqual(@as(usize, 1), results[1].object.get("result").?.array.items.len);
     try std.testing.expectEqualStrings(denial, results[2].object.get("result").?.object.get("content").?.string);
+}
+
+const gemini_tool_images_buffer_bytes = 512;
+
+/// Random results of parallel calls, each with random images, go through the
+/// type check and into a request. Each result keeps its call, its text, and in
+/// order the images of a type Google takes, and a denied call keeps none.
+fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw_buf: [gemini_tool_images_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    const known = [_][]const u8{ "image/png", "IMAGE/JPEG", "image/webp", "image/gif", "", "image/png; q=1" };
+
+    const Result = struct { text: []const u8, denied: bool, taken: []const types.ToolImage };
+    var results: [3]Result = undefined;
+    const count = smith.valueRangeAtMost(u8, 1, results.len);
+    var calls: [results.len]types.ToolCall = undefined;
+    var messages: [results.len + 2]types.ChatMessage = undefined;
+    for (results[0..count], calls[0..count], messages[2..][0..count], 0..) |*result, *call, *message, at| {
+        call.* = .{ .id = try arena.print("call_{d}", .{at}), .name = "read_file", .arguments_json = "{}" };
+        const images = try arena.alloc(types.ToolImage, smith.valueRangeAtMost(u8, 0, 3));
+        var taken: std.ArrayList(types.ToolImage) = .empty;
+        for (images) |*image| {
+            const from = smith.valueRangeAtMost(usize, 0, raw.len);
+            const pick = smith.valueRangeAtMost(usize, 0, known.len);
+            const encoder = std.base64.standard.Encoder;
+            const data = try arena.alloc(u8, encoder.calcSize(raw[from..].len));
+            _ = encoder.encode(data, raw[from..]);
+            image.* = .{
+                .data = data,
+                // Another tool's server names the type, so it can be any text.
+                .mime_type = try arena.dupe(u8, if (pick < known.len) known[pick] else try arena.print("{f}", .{std.unicode.fmtUtf8(raw[from..])})),
+            };
+            for (tool_image_types) |name| if (std.ascii.eqlIgnoreCase(name, image.mime_type)) try taken.append(arena, image.*);
+        }
+        const denied = smith.boolWeighted(3, 1);
+        const text = if (denied) denial else try arena.print("{f}", .{std.unicode.fmtUtf8(raw)});
+        result.* = .{ .text = text, .denied = denied, .taken = taken.items };
+        message.* = .{
+            .role = .tool,
+            .tool_call_id = call.id,
+            .tool_name = "read_file",
+            .content = text,
+            .tool_result_status = if (denied) .failure else .success,
+            .tool_result_memory = .{ .tool_images = images },
+        };
+    }
+    messages[0] = .{ .role = .user, .content = "read them" };
+    messages[1] = .{ .role = .assistant, .tool_calls = calls[0..count] };
+
+    var request = test_tool_request();
+    const checked = try request_image_budget.withholdToolImageTypes(arena, messages[0 .. count + 2], &tool_image_types, 4096);
+    request.messages = checked.messages;
+    var body = try build_parsed(std.testing.allocator, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    for (results[0..count], calls[0..count], steps[steps.len - count ..]) |result, call, step| {
+        try std.testing.expectEqualStrings(call.id, step.object.get("call_id").?.string);
+        const content = step.object.get("result").?;
+        if (result.denied or result.taken.len == 0) {
+            try std.testing.expect(std.mem.endsWith(u8, content.object.get("content").?.string, result.text));
+            continue;
+        }
+        const parts = content.array.items;
+        const texts = parts.len - result.taken.len;
+        try std.testing.expect(texts <= 1);
+        if (texts == 1) try std.testing.expect(std.mem.endsWith(u8, parts[0].object.get("text").?.string, result.text));
+        for (result.taken, parts[texts..]) |image, part| {
+            try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+            try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+        }
+    }
+}
+
+test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
+    // Three calls with an image each, once of each type Google takes, and a denied call.
+    const reads: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{
+        .{ .int = 3 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 },
+        .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 },
+        .{ .int = 0 }, .{ .int = 2 }, .{ .int = 1 },
+    } };
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "an image", "\xff\"\\\n\x00" }, reads);
+    try std.testing.fuzz({}, fuzzToolImages, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_tool_images.*) });
+}
+
+test "every saved input of the gemini_tool_images fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_tool_images, gemini_tool_images_buffer_bytes);
 }
 
 test "gemini interactions serializes user images and verified snapshots" {
