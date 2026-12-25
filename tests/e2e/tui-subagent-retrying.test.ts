@@ -855,13 +855,19 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
             if (!isMainRequest(body)) return sseText("other", "OTHER");
             if (latestUserText(body).includes(REPORT_HEAD)) return sseText("m_rep", "MAIN_SAW_FAIL4");
             if (!hasToolResult(body, "m_i")) {
-              return sseToolCalls([
-                { id: "m_i", tool: "subagent", input: { request: { action: "message", agent: "idler", message: "TASK_I", report: "never" } } },
-                { id: "m_1", tool: "subagent", input: { request: { action: "message", agent: "worker1", message: "TASK_1", report: "never" } } },
-                { id: "m_2", tool: "subagent", input: { request: { action: "message", agent: "retry2", message: "TASK_2", report: "never" } } },
-                { id: "m_3", tool: "subagent", input: { request: { action: "message", agent: "worker3", message: "TASK_3", report: "never" } } },
-                { id: "m_4", tool: "subagent", input: { request: { action: "message", agent: "fail4", message: "TASK_4" } } },
-              ]);
+              return sseToolCalls([{ id: "m_i", tool: "subagent", input: { request: { action: "message", agent: "idler", message: "TASK_I", report: "never" } } }]);
+            }
+            if (!hasToolResult(body, "m_1")) {
+              return sseToolCalls([{ id: "m_1", tool: "subagent", input: { request: { action: "message", agent: "worker1", message: "TASK_1", report: "never" } } }]);
+            }
+            if (!hasToolResult(body, "m_2")) {
+              return sseToolCalls([{ id: "m_2", tool: "subagent", input: { request: { action: "message", agent: "retry2", message: "TASK_2", report: "never" } } }]);
+            }
+            if (!hasToolResult(body, "m_3")) {
+              return sseToolCalls([{ id: "m_3", tool: "subagent", input: { request: { action: "message", agent: "worker3", message: "TASK_3", report: "never" } } }]);
+            }
+            if (!hasToolResult(body, "m_4")) {
+              return sseToolCalls([{ id: "m_4", tool: "subagent", input: { request: { action: "message", agent: "fail4", message: "TASK_4" } } }]);
             }
             return sseText("m_idle", "MAIN_IDLE_B65A");
           },
@@ -1043,7 +1049,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
   );
 
   test(
-    "C6.1: single Escape on main or on a retrying subagent screen does not cancel automatic retry and no wait card pops up",
+    "C6.1: single Escape on main keeps automatic retry running with no wait card, while single Escape on worker cancels its timed retry countdown",
     async () => {
       let workerCalls = 0;
       await withTui(
@@ -1079,19 +1085,14 @@ describe.skipIf(!tmuxAvailable())("TUI subagent live retrying status and need_us
           expect(proxy.tried).toEqual([]);
           expect(sawAttempt2).toBe(true);
 
-          // Switch to worker's screen during attempt 2's 10s backoff; single Esc only arms interrupt.
+          // Switch to worker's screen during attempt 2's 10s countdown; single Esc cancels it (`waitsForRetry`).
           await showAgentByFilter(session, "worker");
           await session.waitForPane((p) => /Gateway error · in \d+s \(try 3\)/.test(p), 10_000);
           await session.sendKeys("Escape");
-          await session.waitForText("esc again to interrupt", 10_000);
-
-          // Do not press Esc again: retry 3 fires and succeeds; no need-user wait note is sent to parent.
-          await session.waitForText("WORKER_C61_DONE", 25_000);
-          const donePane = await session.capturePane();
+          await session.waitForText("\u25aa Cancelled", 10_000);
           const joinedBodies = allBodies.join("\n");
           expect(proxy.tried).toEqual([]);
-          expect(workerCalls).toBe(3);
-          expect(donePane).not.toContain("\u25aa Cancelled");
+          expect(workerCalls).toBe(2);
           expect(joinedBodies).not.toContain("waits for the user");
           expect(joinedBodies).not.toContain("Only the user can continue it");
           expect(joinedBodies).not.toContain("waits for a follow-up");
