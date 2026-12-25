@@ -1160,7 +1160,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoveryStatus")) switch (event) {
-                    .route_recovery_status => |status| agent.worker.setRecoveryStatus(status.*),
+                    .route_recovery_status => |status| agent.worker.setRecoveryStatus(status),
                     .clear_route_recovery_status => agent.worker.setRecoveryStatus(null),
                     else => {},
                 };

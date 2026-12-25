@@ -22,6 +22,7 @@ const close_test_controls = @import("close_test_controls.zig");
 const publish_test_controls = @import("publish_test_controls.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -3251,11 +3252,12 @@ pub const Runtime = struct {
             if (waiting_for == null and recovery == null) continue;
             try waits.append(alloc, .{ .child_id = work.child_id, .wait = waiting_for, .recovery = recovery });
         }
-        try waits.appendSlice(alloc, try self.managed.userWaits(alloc));
+        try self.managed.userWaits(alloc, &waits);
         return waits.items;
     }
 
-    fn retryingCause(waits: []const managed_owner.Owner.UserWaiting, child_id: []const u8) []const u8 {
+    noinline fn retryingCause(state: ChildState, waits: []const managed_owner.Owner.UserWaiting, child_id: []const u8) []const u8 {
+        if (state != .retrying) return "";
         for (waits) |*entry| if (entry.recovery) |*rec| if (rec.* == .retrying and std.mem.eql(u8, entry.child_id, child_id)) return rec.retrying.slice();
         return "";
     }
@@ -3272,11 +3274,11 @@ pub const Runtime = struct {
         if (self.isBusyLocked(child.id)) {
             // A wait counts only while the child works, so one a turn's end
             // left behind could not outlast it.
-            for (waits) |entry| if (entry.wait) |wait| if (std.mem.eql(u8, entry.child_id, child.id)) return switch (wait) {
+            for (waits) |*entry| if (entry.wait) |wait| if (std.mem.eql(u8, entry.child_id, child.id)) return switch (wait) {
                 .approval => .awaiting_approval,
                 .question => .awaiting_answer,
             };
-            for (waits) |entry| if (entry.recovery) |rec| if (std.mem.eql(u8, entry.child_id, child.id)) return if (rec == .need_user) .need_user else .retrying;
+            for (waits) |*entry| if (entry.recovery) |*rec| if (std.mem.eql(u8, entry.child_id, child.id)) return if (rec.* == .need_user) .need_user else .retrying;
             return .working;
         }
         return switch (child.phase) {
@@ -3377,8 +3379,9 @@ pub const Runtime = struct {
             const name = child.agentName() orelse continue;
             if (self.closingIndexLocked(child.id) != null) continue;
             const state = self.childStateLocked(child, waits);
-            const cause = if (state == .retrying) retryingCause(waits, child.id) else "";
-            const state_text = if (cause.len > 0) try alloc.print("{s} ({s})", .{ state.noteLabel(kind), cause }) else state.noteLabel(kind);
+            const label = state.noteLabel(kind);
+            const cause = retryingCause(state, waits, child.id);
+            const state_text = if (cause.len > 0) try fmt_rt.allocPrint(alloc, "{s} ({s})", .{ label, cause }) else label;
             try rows.append(alloc, .{
                 .name = name,
                 .state = state_text,
@@ -3423,8 +3426,8 @@ pub const Runtime = struct {
             if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
             const state = self.childStateLocked(child, waits);
             out.writer.print("{s}: {s}", .{ name, state.label() }) catch return error.OutOfMemory;
-            const cause = if (state == .retrying) retryingCause(waits, child.id) else "";
-            if (cause.len > 0) out.writer.print(" ({s})", .{cause}) catch return error.OutOfMemory;
+            const cause = retryingCause(state, waits, child.id);
+            if (cause.len > 0) fmt_rt.print(&out.writer, " ({s})", .{cause}) catch return error.OutOfMemory;
             var showed_call = false;
             if (self.isBusyLocked(child.id)) for (calls) |entry| {
                 if (!std.mem.eql(u8, entry.child_id, child.id)) continue;
@@ -12623,13 +12626,13 @@ test "live retrying: ChildState need_user and retrying, noteLabel kept, hosted t
 
     const work_id = runtime.beginUserWork(alloc, child_id, &hosted, 11).?;
     defer alloc.free(work_id);
-    hosted.setRecoveryStatus(.{ .kind = .waiting, .failure = .server });
+    hosted.setRecoveryStatus(&.{ .kind = .waiting, .failure = .server });
     const retrying_status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
     try std.testing.expect(std.mem.find(u8, retrying_status, "reviewer: retrying (Gateway error)") != null);
     const fresh_note = (try runtime.teamNote(arena, 0)).?;
     try std.testing.expect(std.mem.find(u8, fresh_note, "- reviewer: retrying (Gateway error)") != null);
 
-    hosted.setRecoveryStatus(.{ .kind = .need_user, .need = .rejected });
+    hosted.setRecoveryStatus(&.{ .kind = .need_user, .need = .rejected });
     const need_status = try callTool(runtime, arena, .{ .status = .{} }, "call-3", null);
     try std.testing.expect(std.mem.find(u8, need_status, "reviewer: waiting for the user") != null);
 

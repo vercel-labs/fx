@@ -6,6 +6,7 @@ const credentials = @import("../../core/auth/credentials.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const types = @import("../../core/shared/types.zig");
@@ -727,26 +728,27 @@ const BackgroundForm = enum { whole, short_cause, count_only, retrying_only };
 /// The background work as the right side names it, such as "2 subagents
 /// working · 1 monitor", "1 retrying · Gateway error", or degraded shorter
 /// forms; empty when nothing runs. `buf` holds the text.
-fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: []u8) []const u8 {
+noinline fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: []u8) []const u8 {
     if (form == .retrying_only and work.retrying_subagents == 0) return "";
     var writer: std.Io.Writer = .fixed(buf);
     if (work.retrying_subagents > 0) {
-        if (form != .retrying_only and work.working_subagents > 0) writer.print("{d} working, ", .{work.working_subagents}) catch return "";
-        writer.print("{d} retrying", .{work.retrying_subagents}) catch return "";
+        if (form != .retrying_only and work.working_subagents > 0) fmt_rt.print(&writer, "{d} working, ", .{work.working_subagents}) catch return "";
         var cut_buf: [max_background_note_len]u8 = undefined;
         const cause = if (form == .whole) work.retrying_cause else if (form == .short_cause) cutNote(work.retrying_cause, 20, &cut_buf) else "";
-        if (cause.len > 0) for ([_][]const u8{ " · ", cause }) |p| writer.writeAll(p) catch return "";
+        const sep: []const u8 = if (cause.len > 0) " · " else "";
+        fmt_rt.print(&writer, "{d} retrying{s}{s}", .{ work.retrying_subagents, sep, cause }) catch return "";
     } else if (work.working_subagents > 0) {
-        writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
-        if (form == .whole) writer.writeAll(" working") catch return "";
+        const plural: []const u8 = if (work.working_subagents == 1) "" else "s";
+        const verb: []const u8 = if (form == .whole) " working" else "";
+        fmt_rt.print(&writer, "{d} subagent{s}{s}", .{ work.working_subagents, plural, verb }) catch return "";
     }
-    if (form != .retrying_only and experiment_build.included and work.monitors > 0) {
-        if (writer.end > 0) writer.writeAll(" · ") catch return "";
-        writer.print("{d} monitor{s}", .{ work.monitors, if (work.monitors == 1) "" else "s" }) catch return "";
-    }
-    if (form != .retrying_only and experiment_build.included and work.reminders > 0) {
-        if (writer.end > 0) writer.writeAll(" · ") catch return "";
-        writer.print("{d} reminder{s}", .{ work.reminders, if (work.reminders == 1) "" else "s" }) catch return "";
+    if (form != .retrying_only and experiment_build.included) {
+        for ([_]struct { usize, []const u8 }{ .{ work.monitors, "monitor" }, .{ work.reminders, "reminder" } }) |item| {
+            if (item[0] == 0) continue;
+            const sep: []const u8 = if (writer.end > 0) " · " else "";
+            const plural: []const u8 = if (item[0] == 1) "" else "s";
+            fmt_rt.print(&writer, "{s}{d} {s}{s}", .{ sep, item[0], item[1], plural }) catch return "";
+        }
     }
     return writer.buffered();
 }

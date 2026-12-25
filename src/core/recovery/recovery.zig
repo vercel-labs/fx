@@ -1087,7 +1087,7 @@ const seconds_per_day: u64 = 24 * seconds_per_hour;
 
 /// Fixed safe display name for a failure kind, or null for kinds named only in
 /// their user-facing question.
-pub fn failureLabel(kind: Failure.Kind) ?[]const u8 {
+pub noinline fn failureLabel(kind: Failure.Kind) ?[]const u8 {
     return switch (kind) {
         .offline => "Offline",
         .dropped => "Connection lost",
@@ -1110,7 +1110,7 @@ fn causeName(state: *const State) ?[]const u8 {
     return failureLabel(state.cause orelse return null);
 }
 
-fn leadingCauseLen(text: *const Text, cause: ?[]const u8) u8 {
+noinline fn leadingCauseLen(text: *const Text, cause: ?[]const u8) u8 {
     const name = cause orelse return 0;
     return if (std.mem.startsWith(u8, text.slice(), name)) @intCast(name.len) else 0;
 }
@@ -1133,8 +1133,13 @@ fn reasonText(state: *const State) []const u8 {
 fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
-    const text = textOf("{s} · in {s} (try {d})", .{ reasonText(state), next.slice(), state.attempt +| 1 });
-    return .{ .kind = .waiting, .text = text, .cause_len = leadingCauseLen(&text, causeName(state)) };
+    const cause = causeName(state);
+    var status: Status = .{
+        .kind = .waiting,
+        .text = textOf("{s} · in {s} (try {d})", .{ cause orelse "Retrying", next.slice(), state.attempt +| 1 }),
+    };
+    status.cause_len = leadingCauseLen(&status.text, cause);
+    return status;
 }
 
 fn retryingStatus(state: *const State, now_ms: u64) Status {

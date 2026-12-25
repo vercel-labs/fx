@@ -285,9 +285,19 @@ pub fn run(
     admission: domain.AdmissionSnapshot,
     cancel: *std.atomic.Value(bool),
 ) execution.ServiceError!execution.RunOutcome {
+    defer turn.workerRuntime().setRecoveryStatus(null);
+    return runInner(config, turn, message, admission, cancel);
+}
+
+noinline fn runInner(
+    config: Config,
+    turn: *execution.TurnContext,
+    message: domain.QueuedMessage,
+    admission: domain.AdmissionSnapshot,
+    cancel: *std.atomic.Value(bool),
+) execution.ServiceError!execution.RunOutcome {
     var arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer mem_utils.deinit_arena(arena_state);
-    defer turn.workerRuntime().setRecoveryStatus(null);
     const arena = arena_state.allocator();
     var routed_credential: ?credentials.Credential = null;
     defer if (routed_credential) |*credential| credential.deinit(turn.alloc);
@@ -1646,7 +1656,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.workerRuntime().setRecoveryStatus(status);
+    context.turn.workerRuntime().setRecoveryStatus(&status);
     context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 

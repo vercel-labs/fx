@@ -571,10 +571,10 @@ pub const Owner = struct {
     /// which should be an arena. It reads each worker's wait with no worker
     /// lock but takes the owner's, so call it with no state-store lock held:
     /// an approval commit takes the owner's lock first (`submitWorkerApproval`).
-    pub fn userWaits(self: *Owner, alloc: Allocator) Allocator.Error![]const UserWaiting {
-        var waits: std.ArrayList(UserWaiting) = .empty;
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
+    pub fn userWaits(self: *Owner, alloc: Allocator, waits: *std.ArrayList(UserWaiting)) Allocator.Error!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         for (self.slots.items) |slot| {
             const worker = slot.worker orelse continue;
             const waiting_for = worker.userWait();
@@ -582,7 +582,6 @@ pub const Owner = struct {
             if (waiting_for == null and recovery == null) continue;
             try waits.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .wait = waiting_for, .recovery = recovery });
         }
-        return waits.items;
     }
 
     /// Starts child `child_id`'s slot. `unstarted` is how many of the parent's

@@ -18,6 +18,7 @@ const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
@@ -1119,7 +1120,22 @@ pub fn frameOwnedActivityProjection(
     return turn;
 }
 
-const WaitFmt = struct { prefix: bool = true, cause: []const u8 = "", ellipsis: bool = false, clock: bool = false, hint: bool = false };
+const wait_prefix: u8 = 1;
+const wait_ellipsis: u8 = 2;
+const wait_clock: u8 = 4;
+const wait_hint: u8 = 8;
+const wait_fit: u8 = 16;
+const wait_cause: u8 = 32;
+const wait_cut: u8 = 64;
+
+const wait_steps = [_]u8{
+    wait_prefix | wait_cause | wait_clock | wait_hint | wait_fit,
+    wait_prefix | wait_cause | wait_clock | wait_fit,
+    wait_prefix | wait_cause | wait_fit,
+    wait_prefix | wait_cut | wait_ellipsis | wait_fit,
+    wait_prefix | wait_fit,
+    0,
+};
 
 fn balanceParensPrefix(text: []const u8) []const u8 {
     var trimmed = std.mem.trimEnd(u8, text, " ");
@@ -1132,35 +1148,43 @@ fn balanceParensPrefix(text: []const u8) []const u8 {
     return trimmed;
 }
 
-fn formatWaitLabel(buf: []u8, label: WaitLabel, opts: WaitFmt) ?[]const u8 {
+noinline fn formatWaitLabel(buf: []u8, label: *const WaitLabel, flags: u8, cause: []const u8) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     const prefix = "• waiting on ";
-    w.writeAll(if (!opts.prefix and std.mem.startsWith(u8, label.base, prefix)) label.base[prefix.len..] else label.base) catch return null;
+    w.writeAll(if ((flags & wait_prefix) == 0 and std.mem.startsWith(u8, label.base, prefix)) label.base[prefix.len..] else label.base) catch return null;
     if (label.retrying_count > 0) {
-        w.print(" ({d} retrying", .{label.retrying_count}) catch return null;
-        if (opts.cause.len > 0) for ([_][]const u8{ " · ", opts.cause, if (opts.ellipsis) "…" else "" }) |p| w.writeAll(p) catch return null;
-        w.writeByte(')') catch return null;
+        fmt_rt.print(&w, " ({d} retrying", .{label.retrying_count}) catch return null;
+        if (cause.len > 0) {
+            w.writeAll(" · ") catch return null;
+            w.writeAll(cause) catch return null;
+            if ((flags & wait_ellipsis) != 0) w.writeAll("…") catch return null;
+        }
+        w.writeAll(")") catch return null;
     }
-    for ([_][]const u8{ label.after, if (opts.clock) label.clock else "", if (opts.hint) label.hint else "" }) |p| w.writeAll(p) catch return null;
+    w.writeAll(label.after) catch return null;
+    if ((flags & wait_clock) != 0) w.writeAll(label.clock) catch return null;
+    if ((flags & wait_hint) != 0) w.writeAll(label.hint) catch return null;
     return w.buffered();
 }
 
 /// Drop ladder into `buf` (clamped to `buf.len`): hint, clock, truncated cause
 /// with ellipsis and balanced parens, cause, then prefix.
-fn fitWaitStatusLabel(buf: []u8, label: WaitLabel, cols: u16) ActivityProjection {
+noinline fn fitWaitStatusLabel(buf: []u8, label: WaitLabel, cols: u16) ActivityProjection {
     const out = fit: {
-        for ([_]WaitFmt{ .{ .cause = label.cause, .clock = true, .hint = true }, .{ .cause = label.cause, .clock = true }, .{ .cause = label.cause } }) |opts| {
-            if (formatWaitLabel(buf, label, opts)) |v| if (cols == 0 or fitsColumns(v, cols)) break :fit v;
-        }
-        if (label.retrying_count > 0 and label.cause.len > 0 and cols > 0) if (formatWaitLabel(buf, label, .{})) |frame| {
-            const overhead = display_width.visibleWidthIgnoringAnsi(frame) + display_width.visibleWidth(" · …");
-            if (cols > overhead) {
-                const cut = balanceParensPrefix(display_width.prefixByWidthIgnoringAnsi(label.cause, cols - overhead));
-                if (cut.len > 0) if (formatWaitLabel(buf, label, .{ .cause = cut, .ellipsis = true })) |v| if (fitsColumns(v, cols)) break :fit v;
+        for (&wait_steps) |flags| {
+            var cause: []const u8 = if ((flags & wait_cause) != 0) label.cause else "";
+            if ((flags & wait_cut) != 0) {
+                if (label.retrying_count == 0 or label.cause.len == 0 or cols == 0) continue;
+                const frame = formatWaitLabel(buf, &label, wait_prefix, "") orelse continue;
+                const overhead = display_width.visibleWidthIgnoringAnsi(frame) + 4;
+                if (cols <= overhead) continue;
+                cause = balanceParensPrefix(display_width.prefixByWidthIgnoringAnsi(label.cause, cols - overhead));
+                if (cause.len == 0) continue;
             }
-        };
-        if (formatWaitLabel(buf, label, .{})) |v| if (cols == 0 or fitsColumns(v, cols)) break :fit v;
-        if (formatWaitLabel(buf, label, .{ .prefix = false })) |v| break :fit v;
+            if (formatWaitLabel(buf, &label, flags, cause)) |v| {
+                if ((flags & wait_fit) == 0 or cols == 0 or fitsColumns(v, cols)) break :fit v;
+            }
+        }
         const clamped = text_utils.utf8PrefixByBytes(label.base, buf.len);
         @memcpy(buf[0..clamped.len], clamped);
         break :fit buf[0..clamped.len];
@@ -2261,7 +2285,7 @@ fn fuzzLiveRetryingCause(_: void, smith: *std.testing.Smith) anyerror!void {
         .failure = failure,
         .safety_review = safety_review,
     };
-    const live = types.LiveRecovery.fromStatus(status);
+    const live = types.LiveRecovery.fromStatus(&status);
     if (safety_review) {
         try std.testing.expect(live == null);
     } else switch (kind) {
@@ -2286,12 +2310,12 @@ fn fuzzLiveRetryingCause(_: void, smith: *std.testing.Smith) anyerror!void {
 
     var review_status = status;
     review_status.safety_review = true;
-    try std.testing.expect(types.LiveRecovery.fromStatus(review_status) == null);
+    try std.testing.expect(types.LiveRecovery.fromStatus(&review_status) == null);
 
     var need_status = status;
     need_status.safety_review = false;
     need_status.kind = .need_user;
-    try std.testing.expectEqual(types.LiveRecovery.need_user, types.LiveRecovery.fromStatus(need_status).?);
+    try std.testing.expectEqual(types.LiveRecovery.need_user, types.LiveRecovery.fromStatus(&need_status).?);
     try std.testing.expectEqual(@as(usize, 0), @sizeOf(@FieldType(types.LiveRecovery, "need_user")));
 
     const balanced_safe = balanceParensPrefix(safe.slice());

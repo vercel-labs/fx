@@ -111,8 +111,8 @@ pub const State = union(enum) {
     }
 
     /// Live recovery state for the shown status row, excluding `safety_review`.
-    pub fn liveRecovery(self: *const State) ?types.LiveRecovery {
-        return if (self.* == .route_recovery) types.LiveRecovery.fromStatus(self.route_recovery.status) else null;
+    pub noinline fn liveRecovery(self: *const State) ?types.LiveRecovery {
+        return if (self.* == .route_recovery) types.LiveRecovery.fromStatus(&self.route_recovery.status) else null;
     }
 
     /// Whether the status shown is a timed retry countdown after a failed model

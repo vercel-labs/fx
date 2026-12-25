@@ -988,13 +988,19 @@ pub const SafeCause = struct {
 
     fn initWithScratch(raw: []const u8, scratch: []u8) SafeCause {
         var out: SafeCause = .{};
-        if (raw.len == 0) return out;
-        var fixed = std.heap.FixedBufferAllocator.init(scratch);
-        const masked = text_utils.maskSecretsCutShort(fixed.allocator(), raw) catch return out;
-        const encoded = text_utils.encodeTerminalSafeInline(fixed.allocator(), masked, max_bytes) catch return out;
-        out.len = @intCast(@min(encoded.bytes.len, max_bytes));
-        @memcpy(out.bytes[0..out.len], encoded.bytes[0..out.len]);
+        initInto(&out, raw, scratch);
         return out;
+    }
+
+    fn initInto(out: *SafeCause, raw: []const u8, scratch: []u8) void {
+        if (raw.len == 0) return;
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const alloc = fixed.allocator();
+        const masked = text_utils.maskSecretsCutShort(alloc, raw) catch return;
+        const encoded = text_utils.encodeTerminalSafeInline(alloc, masked, max_bytes) catch return;
+        const n: u8 = @intCast(@min(encoded.bytes.len, max_bytes));
+        out.len = n;
+        @memcpy(out.bytes[0..n], encoded.bytes[0..n]);
     }
 
     pub fn slice(self: *const SafeCause) []const u8 {
@@ -1007,13 +1013,22 @@ pub const LiveRecovery = union(enum) {
     retrying: SafeCause,
     need_user,
 
-    pub fn fromStatus(status: RouteRecoveryStatus) ?LiveRecovery {
+    pub noinline fn fromStatus(status: *const RouteRecoveryStatus) ?LiveRecovery {
         if (status.safety_review) return null;
-        const text = status.text.slice();
-        const fallback = if (status.cause_len > text.len or text.len == 0 or std.mem.eql(u8, text, "Recovering")) (if (status.failure) |kind| recovery.failureLabel(kind) orelse "" else "") else "";
-        const raw = if (status.cause_len > 0 and status.cause_len <= text.len) text[0..status.cause_len] else fallback;
         return switch (status.kind) {
-            .waiting, .retrying => .{ .retrying = SafeCause.init(raw) },
+            .waiting, .retrying => {
+                const text = status.text.slice();
+                const raw: []const u8 = if (status.cause_len > 0 and status.cause_len <= text.len)
+                    text[0..status.cause_len]
+                else if (status.cause_len > text.len or text.len == 0 or std.mem.eql(u8, text, "Recovering"))
+                    (if (status.failure) |kind| recovery.failureLabel(kind) orelse "" else "")
+                else
+                    "";
+                var out: LiveRecovery = .{ .retrying = .{} };
+                var scratch: [2048]u8 = undefined;
+                SafeCause.initInto(&out.retrying, raw, &scratch);
+                return out;
+            },
             .need_user => .need_user,
             .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => null,
         };
@@ -1352,11 +1367,11 @@ test "live retrying: SafeCause masks secrets and escapes controls with empty fal
     try std.testing.expectEqualStrings("", empty.slice());
 
     // safety_review is always ignored.
-    try std.testing.expect(LiveRecovery.fromStatus(.{ .kind = .waiting, .safety_review = true, .failure = .server }) == null);
-    try std.testing.expect(LiveRecovery.fromStatus(.{ .kind = .retrying, .safety_review = true, .failure = .server }) == null);
+    try std.testing.expect(LiveRecovery.fromStatus(&.{ .kind = .waiting, .safety_review = true, .failure = .server }) == null);
+    try std.testing.expect(LiveRecovery.fromStatus(&.{ .kind = .retrying, .safety_review = true, .failure = .server }) == null);
 
     // need_user carries zero text.
-    try std.testing.expectEqual(LiveRecovery.need_user, LiveRecovery.fromStatus(.{
+    try std.testing.expectEqual(LiveRecovery.need_user, LiveRecovery.fromStatus(&.{
         .kind = .need_user,
         .need = .rejected,
         .text = testRecoveryText("secret detail"),
@@ -1369,23 +1384,23 @@ test "live retrying: SafeCause masks secrets and escapes controls with empty fal
         .cause_len = "Gateway error".len,
         .failure = .server,
     };
-    const r1 = LiveRecovery.fromStatus(with_len).?;
+    const r1 = LiveRecovery.fromStatus(&with_len).?;
     try std.testing.expectEqualStrings("Gateway error", r1.retrying.slice());
 
     const recovering: RouteRecoveryStatus = .{ .kind = .waiting, .text = testRecoveryText("Recovering"), .failure = .rate_limited };
-    try std.testing.expectEqualStrings("Rate limited", LiveRecovery.fromStatus(recovering).?.retrying.slice());
+    try std.testing.expectEqualStrings("Rate limited", LiveRecovery.fromStatus(&recovering).?.retrying.slice());
 
     const empty_text: RouteRecoveryStatus = .{ .kind = .retrying, .failure = .dropped };
-    try std.testing.expectEqualStrings("Connection lost", LiveRecovery.fromStatus(empty_text).?.retrying.slice());
+    try std.testing.expectEqualStrings("Connection lost", LiveRecovery.fromStatus(&empty_text).?.retrying.slice());
 
     const bad_len: RouteRecoveryStatus = .{ .kind = .waiting, .text = testRecoveryText("hi"), .cause_len = 50, .failure = .offline };
-    try std.testing.expectEqualStrings("Offline", LiveRecovery.fromStatus(bad_len).?.retrying.slice());
+    try std.testing.expectEqualStrings("Offline", LiveRecovery.fromStatus(&bad_len).?.retrying.slice());
 
     const non_failure: RouteRecoveryStatus = .{ .kind = .retrying, .text = testRecoveryText("Signed in · retrying (try 2)"), .failure = .server };
-    try std.testing.expectEqualStrings("", LiveRecovery.fromStatus(non_failure).?.retrying.slice());
+    try std.testing.expectEqualStrings("", LiveRecovery.fromStatus(&non_failure).?.retrying.slice());
 
     for ([_]RouteRecoveryStatus.Kind{ .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter }) |kind| {
-        try std.testing.expect(LiveRecovery.fromStatus(.{ .kind = kind, .failure = .server }) == null);
+        try std.testing.expect(LiveRecovery.fromStatus(&.{ .kind = kind, .failure = .server }) == null);
     }
 }
 

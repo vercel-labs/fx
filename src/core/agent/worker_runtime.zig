@@ -2097,16 +2097,21 @@ pub const WorkerRuntime = struct {
         self.setRecoveryStatus(null);
     }
 
-    pub fn setRecoveryStatus(self: *WorkerRuntime, status: ?types.RouteRecoveryStatus) void {
-        if (status) |s| if (s.safety_review) return;
-        self.live_recovery_mutex.lockUncancelable(io_mod.getIo());
-        defer self.live_recovery_mutex.unlock(io_mod.getIo());
-        self.live_recovery = if (status) |s| types.LiveRecovery.fromStatus(s) else null;
+    pub noinline fn setRecoveryStatus(self: *WorkerRuntime, status: ?*const types.RouteRecoveryStatus) void {
+        const next: ?types.LiveRecovery = if (status) |s| blk: {
+            if (s.safety_review) return;
+            break :blk types.LiveRecovery.fromStatus(s);
+        } else null;
+        const io = io_mod.getIo();
+        self.live_recovery_mutex.lockUncancelable(io);
+        defer self.live_recovery_mutex.unlock(io);
+        self.live_recovery = next;
     }
 
-    pub fn liveRecovery(self: *WorkerRuntime) ?types.LiveRecovery {
-        self.live_recovery_mutex.lockUncancelable(io_mod.getIo());
-        defer self.live_recovery_mutex.unlock(io_mod.getIo());
+    pub noinline fn liveRecovery(self: *WorkerRuntime) ?types.LiveRecovery {
+        const io = io_mod.getIo();
+        self.live_recovery_mutex.lockUncancelable(io);
+        defer self.live_recovery_mutex.unlock(io);
         return self.live_recovery;
     }
 
@@ -14821,18 +14826,18 @@ test "live retrying: LiveRecoveryCell sets, ignores safety_review, and clears on
     defer runtime.deinit(std.testing.allocator);
     try std.testing.expect(runtime.liveRecovery() == null);
 
-    runtime.setRecoveryStatus(.{ .kind = .waiting, .failure = .server });
+    runtime.setRecoveryStatus(&.{ .kind = .waiting, .failure = .server });
     try std.testing.expectEqualStrings("Gateway error", runtime.liveRecovery().?.retrying.slice());
     try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, null), runtime.userWait());
 
     // safety_review does not set live recovery.
     runtime.setRecoveryStatus(null);
-    runtime.setRecoveryStatus(.{ .kind = .waiting, .safety_review = true, .failure = .server });
+    runtime.setRecoveryStatus(&.{ .kind = .waiting, .safety_review = true, .failure = .server });
     try std.testing.expect(runtime.liveRecovery() == null);
 
     const clears = [_]enum { cont, pick, closed, end, began, finish }{ .cont, .pick, .closed, .end, .began, .finish };
     for (clears) |how| {
-        runtime.setRecoveryStatus(.{ .kind = .need_user, .need = .rejected });
+        runtime.setRecoveryStatus(&.{ .kind = .need_user, .need = .rejected });
         try std.testing.expectEqual(types.LiveRecovery.need_user, runtime.liveRecovery().?);
         switch (how) {
             .cont => runtime.requestRecoveryContinue(),
