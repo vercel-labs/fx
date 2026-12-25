@@ -222,6 +222,39 @@ const PendingCardProjection = struct {
     }
 };
 
+/// Function-scoped cleanup for `Runtime.renderFrameAttempt`, released in the
+/// exact reverse order of the locals it tracks so exit edges share one call.
+const FrameAttemptScope = struct {
+    alloc: std.mem.Allocator,
+    shell: *transcript_runtime.TranscriptRuntime,
+    steering: *SteeringProjection,
+    pending_card: *?PendingCardProjection,
+    prepared_transcript: *?transcript_painter.PreparedTranscriptSurfacePaint,
+    owned_transcript_source: *?transcript_runtime.TranscriptPreparationSource,
+    transcript_transition: *?transcript_runtime.TranscriptTransition,
+    footer_measurement: *?surface_frame.SurfaceFooterMeasurement,
+    footer_frame: *surface_frame.SurfaceFooterFrame,
+    footer_frame_initialized: *const bool,
+    restore_footer_prepare_state: *const bool,
+    extra_input_rows_before: u16 = 0,
+    footer_reserved_base_rows_before: u16 = 0,
+
+    noinline fn deinit(self: *const FrameAttemptScope) void {
+        if (self.footer_frame_initialized.*) self.footer_frame.deinit(self.alloc);
+        if (self.restore_footer_prepare_state.*) {
+            self.shell.extra_input_rows = self.extra_input_rows_before;
+            self.shell.footer_reserved_base_rows = self.footer_reserved_base_rows_before;
+        }
+        if (self.footer_measurement.*) |*measurement| measurement.deinit(self.alloc);
+        if (self.transcript_transition.*) |*transition| transition.deinit(self.alloc);
+        if (self.owned_transcript_source.*) |*source| source.deinit(self.alloc);
+        if (self.prepared_transcript.*) |*prepared| prepared.deinit(self.alloc);
+        if (self.pending_card.*) |*card| card.deinit(self.alloc);
+        self.steering.deinit(self.alloc);
+        self.shell.frame_checkpoint = null;
+    }
+};
+
 const PendingCardPaintContext = struct {
     bytes: []const u8,
     row: u16,
@@ -880,17 +913,23 @@ pub fn Runtime(comptime App: type) type {
                     } else theme;
                 }
             }
-            const target = resolved_target orelse if (shared_theme.sourcePin() == .off)
-                shared_theme.off(light)
-            else
-                shared_theme.builtin(light);
+            var fallback_theme: shared_theme.Theme = undefined;
+            const target: *const shared_theme.Theme = if (resolved_target) |*loaded|
+                loaded
+            else blk: {
+                fallback_theme = if (shared_theme.sourcePin() == .off)
+                    shared_theme.off(light)
+                else
+                    shared_theme.builtin(light);
+                break :blk &fallback_theme;
+            };
             const prior_rgb = ui_render.activeTerminalBackground();
 
             // Sent messages draw from the active styles, so the new theme goes
             // in before the retint rebuilds the transcript from its entries.
-            ui_render.applyTheme(target, rgb);
+            ui_render.applyTheme(target.*, rgb);
             app.shell.setCommandOutputRenderPolicy(shellStyles());
-            app.shell.retintEntriesForTheme(app.alloc, prior_theme, target) catch |err| {
+            app.shell.retintEntriesForTheme(app.alloc, prior_theme, target.*) catch |err| {
                 debug_trace.logf("theme", "theme_transcript_retint_failed err={s} kept=old_colors", .{@errorName(err)});
                 // The source first: applying a theme reads whether one is named.
                 shared_theme.restoreSource(prior_source);
@@ -908,12 +947,12 @@ pub fn Runtime(comptime App: type) type {
                 // an edit made before its next check still applies.
                 if (comptime @hasField(App, "theme_sync")) app.theme_sync.noteShownFiles(&app.theme_source);
             }
-            app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
+            app.pacer.retintForTheme(app.alloc, prior_theme, target.*) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
             };
             // Each hidden agent keeps its own transcript and paced text.
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
-                @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
+                @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target.*);
             }
             if (from_launch_probe and !switching and comptime @hasDecl(@TypeOf(app.shell), "repaintInlineInActiveStyles")) {
                 // A late launch background probe reply must never emit
@@ -2001,8 +2040,30 @@ pub fn Runtime(comptime App: type) type {
         fn renderFrameAttempt(app: *App, agent: *AppAgent, snapshot: render_request.AttemptSnapshot) !FrameAttemptResult {
             var checkpoint_storage = transcriptBuildCheckpoint(app);
             const checkpoint = if (checkpoint_storage) |*value| value else null;
+            var steering: SteeringProjection = .{};
+            var pending_card: ?PendingCardProjection = null;
+            var prepared_transcript: ?transcript_painter.PreparedTranscriptSurfacePaint = null;
+            var owned_transcript_source: ?transcript_runtime.TranscriptPreparationSource = null;
+            var transcript_transition: ?transcript_runtime.TranscriptTransition = null;
+            var footer_measurement: ?surface_frame.SurfaceFooterMeasurement = null;
+            var footer_frame: surface_frame.SurfaceFooterFrame = undefined;
+            var footer_frame_initialized = false;
+            var restore_footer_prepare_state = false;
             app.shell.frame_checkpoint = checkpoint;
-            defer app.shell.frame_checkpoint = null;
+            var scope: FrameAttemptScope = .{
+                .alloc = app.alloc,
+                .shell = &app.shell,
+                .steering = &steering,
+                .pending_card = &pending_card,
+                .prepared_transcript = &prepared_transcript,
+                .owned_transcript_source = &owned_transcript_source,
+                .transcript_transition = &transcript_transition,
+                .footer_measurement = &footer_measurement,
+                .footer_frame = &footer_frame,
+                .footer_frame_initialized = &footer_frame_initialized,
+                .restore_footer_prepare_state = &restore_footer_prepare_state,
+            };
+            defer scope.deinit();
             // Frame-fresh producer fact for the finality floor: the trailing
             // assistant entry stays non-final while the stream is open or
             // the pacer still holds undelivered output, unless process exit
@@ -2023,8 +2084,7 @@ pub fn Runtime(comptime App: type) type {
             const render_requests = activeRenderRequests(app);
             var upgrade_status_buf: [64]u8 = undefined;
             var waiting_note_buf: [128]u8 = undefined;
-            var steering = try buildSteeringProjection(App, app);
-            defer steering.deinit(app.alloc);
+            steering = try buildSteeringProjection(App, app);
             const shimmer_pos = if (snapshot.animation_candidate) |candidate|
                 candidate.phase
             else
@@ -2051,7 +2111,7 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.committed_frame_layout;
             const pending_prompt_awaiting_frame = presentation_commits_transcript and
                 pendingPromptAwaitingPresentation(App, app);
-            var pending_card = if (pending_prompt_awaiting_frame)
+            pending_card = if (pending_prompt_awaiting_frame)
                 try buildPendingCardProjection(App, app, presentation_shell, checkpoint)
             else
                 null;
@@ -2059,7 +2119,6 @@ pub fn Runtime(comptime App: type) type {
             if (pending_card == null and !pending_prompt_awaiting_frame and presentation_commits_transcript) {
                 pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering, checkpoint);
             }
-            defer if (pending_card) |*card| card.deinit(app.alloc);
 
             var attempt_invalidations = snapshot.invalidations;
             if (render_reconciliation.terminal_transition == .restore_normal_screen and
@@ -2083,10 +2142,6 @@ pub fn Runtime(comptime App: type) type {
             else
                 presentation_shell.layout.content_bottom;
 
-            var prepared_transcript: ?transcript_painter.PreparedTranscriptSurfacePaint = null;
-            defer if (prepared_transcript) |*prepared| prepared.deinit(app.alloc);
-            var owned_transcript_source: ?transcript_runtime.TranscriptPreparationSource = null;
-            defer if (owned_transcript_source) |*source| source.deinit(app.alloc);
             var transcript_source: ?*transcript_runtime.TranscriptPreparationSource = null;
             var full_transcript_projection: ?*full_transcript_screen.Projection = null;
             var full_transcript_capability: ?*session_child_store.SessionChildCapability = if (comptime @hasDecl(
@@ -2096,19 +2151,9 @@ pub fn Runtime(comptime App: type) type {
                 app.fullTranscriptSidecarCapability(agent)
             else
                 null;
-            var transcript_transition: ?transcript_runtime.TranscriptTransition = null;
-            defer if (transcript_transition) |*transition| transition.deinit(app.alloc);
-            var footer_measurement: ?surface_frame.SurfaceFooterMeasurement = null;
-            defer if (footer_measurement) |*measurement| measurement.deinit(app.alloc);
-            const extra_input_rows_before_footer_prepare = presentation_shell.extra_input_rows;
-            const footer_reserved_base_rows_before_footer_prepare = presentation_shell.footer_reserved_base_rows;
-            var restore_footer_prepare_state = true;
-            defer {
-                if (restore_footer_prepare_state) {
-                    presentation_shell.extra_input_rows = extra_input_rows_before_footer_prepare;
-                    presentation_shell.footer_reserved_base_rows = footer_reserved_base_rows_before_footer_prepare;
-                }
-            }
+            scope.extra_input_rows_before = presentation_shell.extra_input_rows;
+            scope.footer_reserved_base_rows_before = presentation_shell.footer_reserved_base_rows;
+            restore_footer_prepare_state = true;
             const visible_approval = shownApproval(app, agent);
             {
                 footer_ctx.transcript_depth = presentation_shell.transcriptPresentationDepth();
@@ -2176,9 +2221,6 @@ pub fn Runtime(comptime App: type) type {
             else
                 false;
 
-            var footer_frame: surface_frame.SurfaceFooterFrame = undefined;
-            var footer_frame_initialized = false;
-            defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
             const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)

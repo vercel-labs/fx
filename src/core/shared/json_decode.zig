@@ -13,8 +13,8 @@
 //! to the same value, and every document it rejects fails with the same
 //! error. The tests below check that against `std.json` itself. Types with a
 //! `jsonParse` method still parse through that method, and the few shapes
-//! without byte-addressable fields (tuples, packed structs, sentinel arrays
-//! and slices) parse through `std.json`.
+//! without byte-addressable fields (tuples, packed structs with non-bool
+//! fields, sentinel arrays and slices) parse through `std.json`.
 //!
 //! `text_only` holds the same three functions with one difference: a byte
 //! slice or array reads only from a JSON string, never from an array of
@@ -22,6 +22,7 @@
 //! `jsonParse`, and a shape that parses through `std.json`, reads its own
 //! text, so use `Text` in it.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
@@ -364,6 +365,8 @@ const Desc = union(enum) {
     scalar: ParseScalar,
     optional: Optional,
     object: Object,
+    /// A `packed struct` whose fields are all `bool`.
+    packed_bools: PackedBools,
     slice: Sequence,
     array: Sequence,
     one: Sequence,
@@ -412,6 +415,28 @@ const FieldLayout = packed struct(u64) {
     name_len: u8,
     align_log2: u4,
 };
+
+const packed_bool_has_default: u8 = 1 << 0;
+const packed_bool_default_true: u8 = 1 << 1;
+
+/// Flat byte descriptor for a `packed struct` whose fields are all `bool`.
+/// Each entry in `fields` is `[bit_offset: u8, flags: u8, name_len: u8, name...]`.
+const PackedBools = struct {
+    fields: []const u8,
+    byte_size: u16,
+};
+
+fn fitsPackedBoolLayout(comptime T: type) bool {
+    const info = @typeInfo(T).@"struct";
+    if (info.field_names.len == 0 or info.field_names.len > max_fields) return false;
+    if (@sizeOf(T) == 0 or @sizeOf(T) > std.math.maxInt(u16)) return false;
+    for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
+        if (attrs.@"comptime" or FieldType != bool) return false;
+        if (name.len > std.math.maxInt(u8)) return false;
+        if (@bitOffsetOf(T, name) > std.math.maxInt(u8)) return false;
+    }
+    return true;
+}
 
 /// Whether a struct fits `FieldLayout`; one that does not parses through
 /// `std.json`.
@@ -506,11 +531,37 @@ fn build(comptime T: type) Desc {
             return .{ .tagged = .{ .variants = variants, .init = Helpers(T).initVariant } };
         },
         .@"struct" => |info| {
-            // Tuples and packed structs, whose fields have no byte offsets,
-            // parse through `std.json` itself.
+            // Tuples and packed structs with non-bool fields have no byte
+            // offsets and parse through `std.json` itself.
             if (info.is_tuple) return .{ .custom = Helpers(T).parseWithStd };
             if (std.meta.hasFn(T, "jsonParse")) return .{ .custom = Helpers(T).parseCustom };
-            if (info.layout == .@"packed" or !fitsFieldLayout(T)) return .{ .custom = Helpers(T).parseWithStd };
+            if (info.layout == .@"packed") {
+                if (!fitsPackedBoolLayout(T)) return .{ .custom = Helpers(T).parseWithStd };
+                const packed_fields = comptime packed_fields: {
+                    var total: usize = 0;
+                    for (info.field_names) |name| total += 3 + name.len;
+                    var out: [total]u8 = undefined;
+                    var pos: usize = 0;
+                    for (info.field_names, info.field_attrs) |name, attrs| {
+                        const flags: u8 = if (attrs.defaultValue(bool)) |default|
+                            packed_bool_has_default | (if (default) packed_bool_default_true else 0)
+                        else
+                            0;
+                        out[pos] = @intCast(@bitOffsetOf(T, name));
+                        out[pos + 1] = flags;
+                        out[pos + 2] = @intCast(name.len);
+                        @memcpy(out[pos + 3 ..][0..name.len], name);
+                        pos += 3 + name.len;
+                    }
+                    const final = out;
+                    break :packed_fields &final;
+                };
+                return .{ .packed_bools = .{
+                    .fields = packed_fields,
+                    .byte_size = @intCast(@sizeOf(T)),
+                } };
+            }
+            if (!fitsFieldLayout(T)) return .{ .custom = Helpers(T).parseWithStd };
             const object = comptime object: {
                 var list: [info.field_names.len]Field = undefined;
                 var names: []const u8 = "";
@@ -672,11 +723,7 @@ fn parseInto(
     switch (desc.*) {
         .boolean => {
             const value: *bool = @ptrCast(out);
-            value.* = switch (try source.next()) {
-                .true => true,
-                .false => false,
-                else => return error.UnexpectedToken,
-            };
+            value.* = try parseBoolToken(source);
         },
         .scalar => |parse| {
             const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
@@ -695,6 +742,7 @@ fn parseInto(
             else => try optional.parse_some(allocator, source, options, optional.child, out),
         },
         .object => |object| try parseObject(allocator, source, options, object, @ptrCast(out)),
+        .packed_bools => |packed_bools| try parsePackedBools(allocator, source, options, packed_bools, @ptrCast(out)),
         .slice => |seq| try parseSlice(allocator, source, options, seq, out),
         .array => |seq| try parseArray(allocator, source, options, seq, @ptrCast(out)),
         .one => |seq| {
@@ -774,9 +822,92 @@ fn parseObject(
     }
 }
 
-/// Parses one value, handling strings and scalars, most of what fx parses,
-/// without a call; anything else goes through `parseInto`.
-inline fn parseLeaf(
+fn parseBoolToken(source: *Scanner) Error!bool {
+    return switch (try source.next()) {
+        .true => true,
+        .false => false,
+        else => error.UnexpectedToken,
+    };
+}
+
+noinline fn parsePackedBools(
+    allocator: Allocator,
+    source: *Scanner,
+    options: *const Options,
+    packed_bools: PackedBools,
+    base: [*]u8,
+) Error!void {
+    if (.object_begin != try source.next()) return error.UnexpectedToken;
+
+    const bytes = base[0..packed_bools.byte_size];
+    @memset(bytes, 0);
+    const endian = builtin.target.cpu.arch.endian();
+    var seen: std.bit_set.Static(max_fields) = .empty;
+    const stream = packed_bools.fields;
+
+    while (true) {
+        const name_token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
+        const field_name = switch (name_token) {
+            inline .string, .allocated_string => |slice| slice,
+            .object_end => break,
+            else => return error.UnexpectedToken,
+        };
+
+        var pos: usize = 0;
+        var index: usize = 0;
+        var matched = false;
+        while (pos < stream.len) : (index += 1) {
+            const bit_offset: usize = stream[pos];
+            const name_len: usize = stream[pos + 2];
+            const name = stream[pos + 3 ..][0..name_len];
+            pos += 3 + name_len;
+            if (!nameEql(name, field_name)) continue;
+
+            freeAllocated(allocator, name_token);
+            if (seen.isSet(index)) switch (options.std_options.duplicate_field_behavior) {
+                .use_first => {
+                    _ = try parseBoolToken(source);
+                    matched = true;
+                    break;
+                },
+                .@"error" => return error.DuplicateField,
+                .use_last => {},
+            };
+            const value = try parseBoolToken(source);
+            std.mem.writePackedInt(u1, bytes, bit_offset, @intFromBool(value), endian);
+            seen.set(index);
+            matched = true;
+            break;
+        }
+        if (!matched) {
+            freeAllocated(allocator, name_token);
+            if (options.std_options.ignore_unknown_fields) {
+                try source.skipValue();
+            } else {
+                return error.UnknownField;
+            }
+        }
+    }
+
+    var pos: usize = 0;
+    var index: usize = 0;
+    while (pos < stream.len) : (index += 1) {
+        const bit_offset: usize = stream[pos];
+        const flags = stream[pos + 1];
+        const name_len: usize = stream[pos + 2];
+        pos += 3 + name_len;
+        if (seen.isSet(index)) continue;
+        if ((flags & packed_bool_has_default) == 0) return error.MissingField;
+        if ((flags & packed_bool_default_true) != 0) {
+            std.mem.writePackedInt(u1, bytes, bit_offset, 1, endian);
+        }
+    }
+}
+
+/// Parses one value, handling strings and scalars directly; anything else goes
+/// through `parseInto`. Marked `noinline` so `Helpers(?T).parseSome` and loop
+/// bodies share one copy instead of repeating it per optional leaf type.
+noinline fn parseLeaf(
     allocator: Allocator,
     source: *Scanner,
     options: *const Options,
@@ -1964,4 +2095,131 @@ test "parseFromValueLeaky matches std.json on scalars, structs, optionals, and s
     try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.nan(f64) }, .{}));
     try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = std.math.inf(f64) }, .{}));
     try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = -std.math.inf(f64) }, .{}));
+}
+
+test "packed struct of bools matches std.json without parseWithStd" {
+    const Controls = packed struct {
+        read: bool = false,
+        screen: bool = false,
+        write: bool = false,
+        wait: bool = false,
+        monitor: bool = false,
+        inspect: bool = false,
+        list: bool = false,
+        resize: bool = false,
+        signal: bool = false,
+        close: bool = false,
+    };
+    const Mixed = packed struct {
+        req: bool,
+        def_true: bool = true,
+        def_false: bool = false,
+    };
+    const Single = packed struct {
+        only: bool = true,
+    };
+    const Wide = packed struct {
+        b0: bool = false,
+        b1: bool = true,
+        b2: bool = false,
+        b3: bool = false,
+        b4: bool = false,
+        b5: bool = false,
+        b6: bool = false,
+        b7: bool = true,
+        b8: bool = true,
+        b9: bool = false,
+        b10: bool = false,
+        b11: bool = false,
+        b12: bool = false,
+        b13: bool = false,
+        b14: bool = false,
+        b15: bool = true,
+        b16: bool = true,
+    };
+    const Holder = struct {
+        controls: Controls = .{},
+        maybe: ?Controls = null,
+        list: []const Controls = &.{},
+    };
+    const CustomPacked = packed struct {
+        flag: bool = false,
+
+        pub fn jsonParse(alloc: Allocator, source: anytype, options: json.ParseOptions) !@This() {
+            const raw = try json.innerParse(bool, alloc, source, options);
+            return .{ .flag = !raw };
+        }
+    };
+
+    try testing.expect(describe(Controls).* == .packed_bools);
+    try testing.expect(describe(Mixed).* == .packed_bools);
+    try testing.expect(describe(Single).* == .packed_bools);
+    try testing.expect(describe(Wide).* == .packed_bools);
+    try testing.expect(describe(CustomPacked).* == .custom);
+    try testing.expect(describe(TestFlags).* == .custom);
+
+    const control_docs = [_][]const u8{
+        "{}",
+        "{\"read\":true,\"close\":true}",
+        "{\"read\":true,\"screen\":true,\"write\":true,\"wait\":true,\"monitor\":true,\"inspect\":true,\"list\":true,\"resize\":true,\"signal\":true,\"close\":true}",
+        "{\"\\u0072ead\":true,\"signal\":false}",
+        "{\"read\":true,\"extra\":123}",
+        "{\"read\":true,\"\\u0065xtra\":{\"nested\":[1,2]}}",
+        "{\"read\":true,\"read\":false}",
+        "{\"read\":false,\"\\u0072ead\":true}",
+        "{\"read\":true,\"read\":1}",
+        "{\"read\":1}",
+        "{\"read\":0}",
+        "{\"read\":\"true\"}",
+        "{\"read\":null}",
+        "[]",
+        "true",
+    };
+    for (control_docs) |doc| {
+        for (test_options) |opts| {
+            try expectSameParse(Controls, doc, opts);
+        }
+    }
+
+    const mixed_docs = [_][]const u8{
+        "{}",
+        "{\"req\":false}",
+        "{\"req\":true,\"def_true\":false,\"def_false\":true}",
+        "{\"def_true\":false}",
+        "{\"req\":true,\"req\":false}",
+        "{\"req\":true,\"req\":\"bad\"}",
+        "{\"req\":true,\"unknown\":true}",
+        "{\"unknown\":true}",
+    };
+    for (mixed_docs) |doc| {
+        for (test_options) |opts| {
+            try expectSameParse(Mixed, doc, opts);
+        }
+    }
+
+    for ([_][]const u8{ "{}", "{\"only\":false}", "{\"only\":true}" }) |doc| {
+        try expectSameParse(Single, doc, .{});
+    }
+
+    for ([_][]const u8{
+        "{}",
+        "{\"b0\":true,\"b7\":false,\"b8\":false,\"b15\":false,\"b16\":false}",
+        "{\"b16\":true,\"b1\":false,\"b10\":true}",
+    }) |doc| {
+        try expectSameParse(Wide, doc, .{});
+    }
+
+    for ([_][]const u8{
+        "{}",
+        "{\"controls\":{\"read\":true,\"close\":true},\"maybe\":{\"write\":true},\"list\":[{},{\"resize\":true}]}",
+        "{\"maybe\":null}",
+        "{\"maybe\":{\"bad\":true}}",
+    }) |doc| {
+        try expectSameParse(Holder, doc, .{});
+        try expectSameParse(Holder, doc, .{ .ignore_unknown_fields = true });
+    }
+
+    const custom_parsed = try parseFromSlice(CustomPacked, testing.allocator, "false", .{});
+    defer custom_parsed.deinit();
+    try testing.expect(custom_parsed.value.flag);
 }

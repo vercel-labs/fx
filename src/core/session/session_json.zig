@@ -609,23 +609,15 @@ fn parseOptionalToolCall(alloc: Allocator, maybe_value: ?std.json.Value) !?sessi
 
 fn parseToolCall(alloc: Allocator, value: std.json.Value) !session.ToolCall {
     const object = try requireObject(value);
-    const id = try alloc.dupe(u8, try requireString(object, "id"));
-    errdefer mem_utils.free(alloc, id);
-    const name = try alloc.dupe(u8, try requireString(object, "name"));
-    errdefer mem_utils.free(alloc, name);
+    var call: session.ToolCall = .{ .id = "", .name = "", .arguments_json = "" };
+    errdefer session.freeToolCall(alloc, call);
+    call.id = try alloc.dupe(u8, try requireString(object, "id"));
+    call.name = try alloc.dupe(u8, try requireString(object, "name"));
     const raw_arguments_json = try requireString(object, "arguments_json");
-    const argument_integrity = try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, raw_arguments_json);
-    const arguments_json = try alloc.dupe(u8, if (argument_integrity == .malformed_json) "{}" else raw_arguments_json);
-    errdefer mem_utils.free(alloc, arguments_json);
-    const provider_result = try optionalStringDup(alloc, object.get("provider_result"));
-    errdefer if (provider_result) |result| mem_utils.free(alloc, result);
-    return .{
-        .id = id,
-        .name = name,
-        .arguments_json = arguments_json,
-        .argument_integrity = argument_integrity,
-        .provider_result = provider_result,
-    };
+    call.argument_integrity = try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, raw_arguments_json);
+    call.arguments_json = try alloc.dupe(u8, if (call.argument_integrity == .malformed_json) "{}" else raw_arguments_json);
+    call.provider_result = try optionalStringDup(alloc, object.get("provider_result"));
+    return call;
 }
 
 fn parseOptionalExecutionMemory(alloc: Allocator, maybe_value: ?std.json.Value) !session.ExecutionMemory {
@@ -638,21 +630,21 @@ fn parseOptionalExecutionMemory(alloc: Allocator, maybe_value: ?std.json.Value) 
         }
         break :blk version.integer;
     } else 1;
-    const tool_steps = try parseToolExecutionSteps(
+    var mem: session.ExecutionMemory = .{};
+    errdefer session.freeExecutionMemory(alloc, mem);
+    mem.tool_steps = try parseToolExecutionSteps(
         alloc,
         object.get("tool_steps"),
         schema_version,
     );
-    errdefer session.freeExecutionMemory(alloc, .{ .tool_steps = tool_steps });
-    const steering = try parseOptionalSteering(
+    mem.steering = try parseOptionalSteering(
         alloc,
         object.get("steering"),
         schema_version,
-        tool_steps.len,
+        mem.tool_steps.len,
     );
-    errdefer types.freePersistedSteering(alloc, steering);
-    const files = try parseFileEvidenceSlice(alloc, object.get("files"));
-    return .{ .tool_steps = tool_steps, .files = files, .steering = steering };
+    mem.files = try parseFileEvidenceSlice(alloc, object.get("files"));
+    return mem;
 }
 
 fn parseOptionalSteering(
@@ -727,22 +719,17 @@ fn parseToolExecutionSteps(
 
     for (value.array.items, 0..) |item, i| {
         const object = try requireObject(item);
-        const assistant = try optionalStringDup(alloc, object.get("assistant"));
-        errdefer if (assistant) |text| mem_utils.free(alloc, text);
-        const tool_calls = try parseToolCallArray(alloc, object.get("tool_calls"));
-        errdefer session.freeToolCallSlice(alloc, tool_calls);
-        const tool_results = try parsePersistedToolResultArray(
+        var step: session.ToolExecutionStep = .{};
+        errdefer freeParsedToolExecutionStep(alloc, step);
+        step.assistant = try optionalStringDup(alloc, object.get("assistant"));
+        step.tool_calls = try parseToolCallArray(alloc, object.get("tool_calls"));
+        step.tool_results = try parsePersistedToolResultArray(
             alloc,
             object.get("tool_results"),
             schema_version,
         );
-        errdefer session.freePersistedToolResults(alloc, tool_results);
-        try session.repairPersistedToolArguments(alloc, tool_calls, tool_results, .legacy);
-        steps[i] = .{
-            .assistant = assistant,
-            .tool_calls = tool_calls,
-            .tool_results = tool_results,
-        };
+        try session.repairPersistedToolArguments(alloc, step.tool_calls, step.tool_results, .legacy);
+        steps[i] = step;
         parsed_count += 1;
     }
     return steps;
@@ -784,7 +771,7 @@ fn parsePersistedToolResultArray(
     var parsed_count: usize = 0;
     errdefer {
         var i: usize = 0;
-        while (i < parsed_count) : (i += 1) freeParsedPersistedToolResult(alloc, results[i]);
+        while (i < parsed_count) : (i += 1) types.freePersistedToolResult(alloc, results[i]);
     }
 
     for (value.array.items, 0..) |item, i| {
@@ -800,46 +787,35 @@ fn parsePersistedToolResult(
     schema_version: i64,
 ) !session.PersistedToolResult {
     const object = try requireObject(value);
-    const tool_call_id = try alloc.dupe(u8, try requireString(object, "tool_call_id"));
-    errdefer mem_utils.free(alloc, tool_call_id);
-    const tool_name = try alloc.dupe(u8, try requireString(object, "tool_name"));
-    errdefer mem_utils.free(alloc, tool_name);
-    const output = try alloc.dupe(u8, try requireString(object, "output"));
-    errdefer mem_utils.free(alloc, output);
-    const output_handle = try optionalStringDup(alloc, object.get("output_handle"));
-    errdefer if (output_handle) |handle| mem_utils.free(alloc, handle);
-    const preview = try optionalStringDup(alloc, object.get("preview"));
-    errdefer if (preview) |text| mem_utils.free(alloc, text);
-    const permission_feedback: [][]u8 = if (schema_version == 1)
-        &.{}
-    else blk: {
+    var result: session.PersistedToolResult = .{
+        .tool_call_id = &.{},
+        .tool_name = &.{},
+        .status = .success,
+        .output = &.{},
+        .output_bytes = 0,
+        .stored_output_bytes = 0,
+    };
+    errdefer types.freePersistedToolResult(alloc, result);
+    result.tool_call_id = try alloc.dupe(u8, try requireString(object, "tool_call_id"));
+    result.tool_name = try alloc.dupe(u8, try requireString(object, "tool_name"));
+    result.output = try alloc.dupe(u8, try requireString(object, "output"));
+    result.output_handle = try optionalStringDup(alloc, object.get("output_handle"));
+    result.preview = try optionalStringDup(alloc, object.get("preview"));
+    if (schema_version != 1) {
         const feedback_value = object.get("permission_feedback") orelse return error.InvalidSessionFormat;
         if (feedback_value != .array) return error.InvalidSessionFormat;
-        break :blk try parseOptionalStringArray(alloc, feedback_value);
-    };
-    errdefer types.freePermissionFeedback(alloc, permission_feedback);
-    const committed_file_presentation = if (object.get("committed_file_presentation")) |presentation_value|
-        try parseCommittedFilePresentation(alloc, presentation_value)
-    else
-        null;
-    errdefer if (committed_file_presentation) |presentation| {
-        types.freeCommittedFilePresentation(alloc, presentation);
-    };
-    return .{
-        .tool_call_id = tool_call_id,
-        .tool_name = tool_name,
-        .status = try parsePersistedToolStatus(try requireString(object, "status")),
-        .output = output,
-        .output_handle = output_handle,
-        .preview = preview,
-        .output_bytes = try requireUsize(object, "output_bytes"),
-        .stored_output_bytes = try requireUsize(object, "stored_output_bytes"),
-        .truncated = try requireBool(object, "truncated"),
-        .provider_native = try requireBool(object, "provider_native"),
-        .created_at_ms = try requireI64(object, "created_at_ms"),
-        .permission_feedback = permission_feedback,
-        .committed_file_presentation = committed_file_presentation,
-    };
+        result.permission_feedback = try parseOptionalStringArray(alloc, feedback_value);
+    }
+    if (object.get("committed_file_presentation")) |presentation_value| {
+        result.committed_file_presentation = try parseCommittedFilePresentation(alloc, presentation_value);
+    }
+    result.status = try parsePersistedToolStatus(try requireString(object, "status"));
+    result.output_bytes = try requireUsize(object, "output_bytes");
+    result.stored_output_bytes = try requireUsize(object, "stored_output_bytes");
+    result.truncated = try requireBool(object, "truncated");
+    result.provider_native = try requireBool(object, "provider_native");
+    result.created_at_ms = try requireI64(object, "created_at_ms");
+    return result;
 }
 
 fn parseCommittedFilePresentation(
@@ -847,33 +823,25 @@ fn parseCommittedFilePresentation(
     value: std.json.Value,
 ) !types.CommittedFilePresentation {
     const object = try requireObject(value);
-    const path = try alloc.dupe(u8, try requireString(object, "path"));
-    errdefer mem_utils.free(alloc, path);
-    const lines = try parseCommittedFilePresentationLines(alloc, object.get("lines"));
-    errdefer {
-        for (lines) |line| alloc.free(@constCast(line.text));
-        if (lines.len > 0) alloc.free(@constCast(lines));
-    }
-    const previous_content = try optionalStringDup(alloc, object.get("previous_content"));
-    errdefer if (previous_content) |content| mem_utils.free(alloc, content);
-    const after_content = try optionalStringDup(alloc, object.get("after_content"));
-    errdefer if (after_content) |content| mem_utils.free(alloc, content);
-    const lifecycle_id = try parseOptionalLifecycleId(alloc, object.get("lifecycle_id"));
-    errdefer if (lifecycle_id) |id| mem_utils.free(alloc, @constCast(id.call_id));
-    const content_handle = try optionalStringDup(alloc, object.get("content_handle"));
-    errdefer if (content_handle) |handle| mem_utils.free(alloc, handle);
-    const presentation = types.CommittedFilePresentation{
-        .path = path,
-        .kind = try parseCommittedFilePresentationKind(try requireString(object, "kind")),
-        .lines = lines,
-        .additions = try requireUsize(object, "additions"),
-        .deletions = try requireUsize(object, "deletions"),
-        .truncated = try requireBool(object, "truncated"),
-        .previous_content = previous_content,
-        .after_content = after_content,
-        .lifecycle_id = lifecycle_id,
-        .content_handle = content_handle,
+    var presentation: types.CommittedFilePresentation = .{
+        .path = "",
+        .kind = .added,
+        .lines = &.{},
+        .additions = 0,
+        .deletions = 0,
+        .truncated = false,
     };
+    errdefer types.freeCommittedFilePresentation(alloc, presentation);
+    presentation.path = try alloc.dupe(u8, try requireString(object, "path"));
+    presentation.lines = try parseCommittedFilePresentationLines(alloc, object.get("lines"));
+    presentation.previous_content = try optionalStringDup(alloc, object.get("previous_content"));
+    presentation.after_content = try optionalStringDup(alloc, object.get("after_content"));
+    presentation.lifecycle_id = try parseOptionalLifecycleId(alloc, object.get("lifecycle_id"));
+    presentation.content_handle = try optionalStringDup(alloc, object.get("content_handle"));
+    presentation.kind = try parseCommittedFilePresentationKind(try requireString(object, "kind"));
+    presentation.additions = try requireUsize(object, "additions");
+    presentation.deletions = try requireUsize(object, "deletions");
+    presentation.truncated = try requireBool(object, "truncated");
     if (!types.committedFilePresentationContentSourceValid(presentation)) {
         return error.InvalidSessionFormat;
     }
@@ -972,7 +940,7 @@ fn parseFileEvidenceSlice(alloc: Allocator, maybe_value: ?std.json.Value) ![]ses
     var parsed_count: usize = 0;
     errdefer {
         var i: usize = 0;
-        while (i < parsed_count) : (i += 1) freeParsedFileEvidence(alloc, files[i]);
+        while (i < parsed_count) : (i += 1) types.freeFileEvidence(alloc, files[i]);
     }
 
     for (value.array.items, 0..) |item, i| {
@@ -984,24 +952,21 @@ fn parseFileEvidenceSlice(alloc: Allocator, maybe_value: ?std.json.Value) ![]ses
 
 fn parseFileEvidence(alloc: Allocator, value: std.json.Value) !session.FileEvidence {
     const object = try requireObject(value);
-    const path = try alloc.dupe(u8, try requireString(object, "path"));
-    errdefer mem_utils.free(alloc, path);
-    const new_path = try optionalStringDup(alloc, object.get("new_path"));
-    errdefer if (new_path) |path_copy| mem_utils.free(alloc, path_copy);
-    const tool_call_id = try alloc.dupe(u8, try requireString(object, "tool_call_id"));
-    errdefer mem_utils.free(alloc, tool_call_id);
-    const tool_name = try alloc.dupe(u8, try requireString(object, "tool_name"));
-    errdefer mem_utils.free(alloc, tool_name);
-    return .{
-        .path = path,
-        .new_path = new_path,
-        .tool_call_id = tool_call_id,
-        .tool_name = tool_name,
-        .action = try parseFileEvidenceAction(try requireString(object, "action")),
-        .status = try parsePersistedToolStatus(try requireString(object, "status")),
-        .model_view_covers_full_file = try requireBool(object, "model_view_covers_full_file"),
-        .stale = try requireBool(object, "stale"),
+    var file: session.FileEvidence = .{
+        .path = &.{},
+        .tool_call_id = &.{},
+        .tool_name = &.{},
     };
+    errdefer types.freeFileEvidence(alloc, file);
+    file.path = try alloc.dupe(u8, try requireString(object, "path"));
+    file.new_path = try optionalStringDup(alloc, object.get("new_path"));
+    file.tool_call_id = try alloc.dupe(u8, try requireString(object, "tool_call_id"));
+    file.tool_name = try alloc.dupe(u8, try requireString(object, "tool_name"));
+    file.action = try parseFileEvidenceAction(try requireString(object, "action"));
+    file.status = try parsePersistedToolStatus(try requireString(object, "status"));
+    file.model_view_covers_full_file = try requireBool(object, "model_view_covers_full_file");
+    file.stale = try requireBool(object, "stale");
+    return file;
 }
 
 fn parsePersistedToolStatus(value: []const u8) !session.PersistedToolStatus {
@@ -1027,25 +992,6 @@ fn freeParsedToolExecutionStep(alloc: Allocator, step: session.ToolExecutionStep
     if (step.assistant) |assistant| alloc.free(assistant);
     session.freeToolCallSlice(alloc, step.tool_calls);
     session.freePersistedToolResults(alloc, step.tool_results);
-}
-
-fn freeParsedPersistedToolResult(alloc: Allocator, result: session.PersistedToolResult) void {
-    alloc.free(result.tool_call_id);
-    alloc.free(result.tool_name);
-    alloc.free(result.output);
-    if (result.output_handle) |handle| alloc.free(handle);
-    if (result.preview) |preview| alloc.free(preview);
-    types.freePermissionFeedback(alloc, result.permission_feedback);
-    if (result.committed_file_presentation) |presentation| {
-        types.freeCommittedFilePresentation(alloc, presentation);
-    }
-}
-
-fn freeParsedFileEvidence(alloc: Allocator, file: session.FileEvidence) void {
-    alloc.free(file.path);
-    if (file.new_path) |new_path| alloc.free(new_path);
-    alloc.free(file.tool_call_id);
-    alloc.free(file.tool_name);
 }
 
 fn parseUserTurn(alloc: Allocator, value: std.json.Value) !session.UserTurn {

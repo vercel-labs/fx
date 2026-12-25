@@ -1491,6 +1491,152 @@ fn applyUserPatchToRoot(
     return applyUserPatchToRootFor(arena, root, patch, experiment_build.included);
 }
 
+const PatchField = struct {
+    key: []const u8,
+    offset: u16,
+    kind: Kind,
+
+    const Kind = enum(u8) { bool_val, string_val, u32_val, u8_val };
+};
+
+const NestedObjectMode = enum(u8) { require_object, replace_group };
+
+fn patchField(comptime name: []const u8, comptime key: []const u8) PatchField {
+    const FieldType = @FieldType(UserSettingsPatch, name);
+    const kind: PatchField.Kind = switch (FieldType) {
+        ?bool => .bool_val,
+        ?[]const u8 => .string_val,
+        ?u32 => .u32_val,
+        ?u8 => .u8_val,
+        else => @compileError("unsupported UserSettingsPatch field type"),
+    };
+    const offset = @offsetOf(UserSettingsPatch, name);
+    comptime {
+        std.debug.assert(offset <= std.math.maxInt(u16));
+        std.debug.assert(offset % @alignOf(FieldType) == 0);
+    }
+    return .{ .key = key, .offset = offset, .kind = kind };
+}
+
+fn readPatchField(comptime T: type, base: [*]const u8, offset: u16) T {
+    const bytes = base + offset;
+    if (@alignOf(T) == 1) return @as(*const T, @ptrCast(bytes)).*;
+    return @as(*const T, @ptrCast(@alignCast(bytes))).*;
+}
+
+fn patchFieldPresent(base: [*]const u8, field: PatchField) bool {
+    return switch (field.kind) {
+        .bool_val => readPatchField(?bool, base, field.offset) != null,
+        .string_val => readPatchField(?[]const u8, base, field.offset) != null,
+        .u32_val => readPatchField(?u32, base, field.offset) != null,
+        .u8_val => readPatchField(?u8, base, field.offset) != null,
+    };
+}
+
+fn applyOnePatchField(
+    arena: Allocator,
+    object: *std.json.ObjectMap,
+    base: [*]const u8,
+    field: PatchField,
+    changed: *bool,
+) !void {
+    const updated = switch (field.kind) {
+        .bool_val => if (readPatchField(?bool, base, field.offset)) |v| try putBool(arena, object, field.key, v) else return,
+        .string_val => if (readPatchField(?[]const u8, base, field.offset)) |v| try putString(arena, object, field.key, v) else return,
+        .u32_val => if (readPatchField(?u32, base, field.offset)) |v| try putInteger(arena, object, field.key, v) else return,
+        .u8_val => if (readPatchField(?u8, base, field.offset)) |v| try putInteger(arena, object, field.key, v) else return,
+    };
+    changed.* = updated or changed.*;
+}
+
+noinline fn applyPatchFields(
+    arena: Allocator,
+    object: *std.json.ObjectMap,
+    patch: *const UserSettingsPatch,
+    fields: []const PatchField,
+    changed: *bool,
+) !void {
+    const base: [*]const u8 = @ptrCast(patch);
+    for (fields) |field| {
+        try applyOnePatchField(arena, object, base, field, changed);
+    }
+}
+
+noinline fn applyNestedPatchFields(
+    arena: Allocator,
+    root: *std.json.ObjectMap,
+    section: []const u8,
+    mode: NestedObjectMode,
+    patch: *const UserSettingsPatch,
+    fields: []const PatchField,
+    changed: *bool,
+) !void {
+    const base: [*]const u8 = @ptrCast(patch);
+    var target: ?*std.json.ObjectMap = null;
+    for (fields) |field| {
+        if (!patchFieldPresent(base, field)) continue;
+        const object = target orelse blk: {
+            const created = switch (mode) {
+                .require_object => try ensureObject(arena, root, section),
+                .replace_group => try ensureGroup(arena, root, section, changed),
+            };
+            target = created;
+            break :blk created;
+        };
+        try applyOnePatchField(arena, object, base, field, changed);
+    }
+}
+
+noinline fn applyOptString(
+    arena: Allocator,
+    object: *std.json.ObjectMap,
+    key: []const u8,
+    value: ?[]const u8,
+    changed: *bool,
+) !void {
+    const text = value orelse return;
+    changed.* = try putString(arena, object, key, text) or changed.*;
+}
+
+/// The object at `key`, created when missing. Returns `error.InvalidSettingsFormat`
+/// when `key` already exists with a non-object value.
+noinline fn ensureObject(
+    arena: Allocator,
+    object: *std.json.ObjectMap,
+    key: []const u8,
+) !*std.json.ObjectMap {
+    if (object.getPtr(key)) |value| {
+        if (value.* != .object) return error.InvalidSettingsFormat;
+        return &value.object;
+    }
+    try object.put(arena, key, .{ .object = .empty });
+    return &object.getPtr(key).?.object;
+}
+
+const experimental_patch_fields = [_]PatchField{
+    patchField("experimental_hooks", "hooks"),
+    patchField("experimental_intercom", "intercom"),
+    patchField("experimental_sandbox_execution", "sandbox_execution"),
+    patchField("experimental_respond_style_short", "respond_style_short"),
+    patchField("experimental_inline_tool_images", "inline_tool_images"),
+    patchField("experimental_child_cooperation", "child_cooperation"),
+    patchField("experimental_remove_env_secrets", "remove_env_secrets"),
+    patchField("experimental_provider_usage", "provider_usage"),
+    patchField("experimental_live_steering", "live_steering"),
+} ++ (if (host_target.is_wasm) [_]PatchField{} else [_]PatchField{
+    patchField("experimental_monitor", "monitor"),
+});
+
+const prompt_history_patch_fields = [_]PatchField{
+    patchField("prompt_history_enabled", "enabled"),
+};
+
+const sound_patch_fields = [_]PatchField{
+    patchField("notification_turn_end", "turn_end"),
+    patchField("notification_attention_required", "attention_required"),
+    patchField("notification_max", "max"),
+};
+
 fn applyUserPatchToRootFor(
     arena: Allocator,
     root: *std.json.Value,
@@ -1501,62 +1647,40 @@ fn applyUserPatchToRootFor(
     if (patch.model_preference) |preference| {
         application.changed = try putModelPreference(arena, &root.object, preference) or application.changed;
     }
-    if (patch.provider) |value| application.changed = try putString(arena, &root.object, "provider", value.label()) or application.changed;
-    if (patch.permission_mode) |value| application.changed = try putString(arena, &root.object, "permission_mode", value.label()) or application.changed;
-    if (patch.credential_source) |value| application.changed = try putString(arena, &root.object, "credential_source", @tagName(value)) or application.changed;
+    try applyOptString(arena, &root.object, "provider", if (patch.provider) |*value| value.label() else null, &application.changed);
+    try applyOptString(arena, &root.object, "permission_mode", if (patch.permission_mode) |value| value.label() else null, &application.changed);
+    try applyOptString(arena, &root.object, "credential_source", if (patch.credential_source) |value| @tagName(value) else null, &application.changed);
     if (patch.clear_credential_source and root.object.contains("credential_source")) {
         _ = root.object.orderedRemove("credential_source");
         application.changed = true;
     }
-    if (patch.yolo_acknowledged) |value| application.changed = try putBool(arena, &root.object, "yolo_acknowledged", value) or application.changed;
-    if (patch.effort) |value| application.changed = try putString(arena, &root.object, "effort", value.label()) or application.changed;
-    if (patch.fast_mode) |value| application.changed = try putBool(arena, &root.object, "fast_mode", value) or application.changed;
-    if (patch.ultrafast_mode) |value| application.changed = try putBool(arena, &root.object, "ultrafast_mode", value) or application.changed;
+    try applyPatchFields(arena, &root.object, &patch, &.{
+        patchField("yolo_acknowledged", "yolo_acknowledged"),
+    }, &application.changed);
+    try applyOptString(arena, &root.object, "effort", if (patch.effort) |value| value.label() else null, &application.changed);
+    try applyPatchFields(arena, &root.object, &patch, &.{
+        patchField("fast_mode", "fast_mode"),
+        patchField("ultrafast_mode", "ultrafast_mode"),
+    }, &application.changed);
     if (patch.model_preference != null and patch.fast_mode != null) {
         application.changed = try putBool(arena, &root.object, "fast_mode_model_bound", true) or application.changed;
     } else if ((patch.model_preference != null or patch.fast_mode != null) and root.object.contains("fast_mode_model_bound")) {
         _ = root.object.orderedRemove("fast_mode_model_bound");
         application.changed = true;
     }
-    if (patch.slash_menu_categories) |value| application.changed = try putBool(arena, &root.object, "slash_menu_categories", value) or application.changed;
-    if (patch.collapse_tool_calls) |value| application.changed = try putBool(arena, &root.object, "collapse_tool_calls", value) or application.changed;
-    if (patch.update_channel) |value| application.changed = try putString(arena, &root.object, "update_channel", value.label()) or application.changed;
-    if (patch.session_titles) |value| application.changed = try putBool(arena, &root.object, "session_titles", value) or application.changed;
+    try applyPatchFields(arena, &root.object, &patch, &.{
+        patchField("slash_menu_categories", "slash_menu_categories"),
+        patchField("collapse_tool_calls", "collapse_tool_calls"),
+    }, &application.changed);
+    try applyOptString(arena, &root.object, "update_channel", if (patch.update_channel) |value| value.label() else null, &application.changed);
+    try applyPatchFields(arena, &root.object, &patch, &.{
+        patchField("session_titles", "session_titles"),
+    }, &application.changed);
 
-    if (patch.prompt_history_enabled) |enabled| {
-        var prompt_history = if (root.object.getPtr("prompt_history")) |value| blk: {
-            if (value.* != .object) return error.InvalidSettingsFormat;
-            break :blk value;
-        } else blk: {
-            try root.object.put(arena, "prompt_history", .{ .object = .empty });
-            break :blk root.object.getPtr("prompt_history").?;
-        };
-        application.changed = try putBool(arena, &prompt_history.object, "enabled", enabled) or application.changed;
-    }
+    try applyNestedPatchFields(arena, &root.object, "prompt_history", .require_object, &patch, &prompt_history_patch_fields, &application.changed);
 
     if (comptime include_experiments) {
-        for ([_]struct { name: []const u8, enabled: ?bool }{
-            .{ .name = "hooks", .enabled = patch.experimental_hooks },
-            .{ .name = "intercom", .enabled = patch.experimental_intercom },
-            .{ .name = "sandbox_execution", .enabled = patch.experimental_sandbox_execution },
-            .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
-            .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
-            .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
-            .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
-            .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
-            .{ .name = "live_steering", .enabled = patch.experimental_live_steering },
-            .{ .name = "monitor", .enabled = if (host_target.is_wasm) null else patch.experimental_monitor },
-        }) |setting| {
-            const enabled = setting.enabled orelse continue;
-            var experimental = if (root.object.getPtr("experimental")) |value| blk: {
-                if (value.* != .object) return error.InvalidSettingsFormat;
-                break :blk value;
-            } else blk: {
-                try root.object.put(arena, "experimental", .{ .object = .empty });
-                break :blk root.object.getPtr("experimental").?;
-            };
-            application.changed = try putBool(arena, &experimental.object, setting.name, enabled) or application.changed;
-        }
+        try applyNestedPatchFields(arena, &root.object, "experimental", .require_object, &patch, &experimental_patch_fields, &application.changed);
     }
 
     if (patch.statusline_item) |item_patch| {
@@ -1564,45 +1688,30 @@ fn applyUserPatchToRootFor(
         application.changed = try putBool(arena, statusline, @tagName(item_patch.item), item_patch.enabled) or application.changed;
     }
 
-    if (patch.notification_turn_end != null or
-        patch.notification_attention_required != null or
-        patch.notification_max != null)
-    {
-        const notifications = try ensureGroup(arena, &root.object, "sound", &application.changed);
-        if (patch.notification_turn_end) |enabled| {
-            application.changed = try putBool(arena, notifications, "turn_end", enabled) or application.changed;
-        }
-        if (patch.notification_attention_required) |enabled| {
-            application.changed = try putBool(arena, notifications, "attention_required", enabled) or application.changed;
-        }
-        if (patch.notification_max) |enabled| {
-            application.changed = try putBool(arena, notifications, "max", enabled) or application.changed;
-        }
-    }
-    if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
-    if (comptime include_experiments) {
-        if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
-        if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
-    }
-    if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
-    if (patch.rex_resume_rule) |value| application.changed = try putBool(arena, &root.object, "rex_resume_rule", value) or application.changed;
-    if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
-    if (patch.max_tool_result_bytes) |value| application.changed = try putInteger(arena, &root.object, "max_tool_result_bytes", value) or application.changed;
-    if (patch.auto_compact_percent) |value| application.changed = try putInteger(arena, &root.object, "auto_compact_percent", value) or application.changed;
-    if (patch.provider_strict) |value| application.changed = try putBool(arena, &root.object, "provider_strict", value) or application.changed;
-    if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
-    if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
-    if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
-    if (patch.message_background) |value| application.changed = try putBool(arena, &root.object, "message_background", value) or application.changed;
+    try applyNestedPatchFields(arena, &root.object, "sound", .replace_group, &patch, &sound_patch_fields, &application.changed);
+
+    const tail_patch_fields = [_]PatchField{
+        patchField("theme", "theme"),
+    } ++ (if (include_experiments) [_]PatchField{
+        patchField("sandbox_team", "sandbox_team"),
+        patchField("sandbox_project", "sandbox_project"),
+    } else [_]PatchField{}) ++ [_]PatchField{
+        patchField("auto_upgrade", "auto_upgrade"),
+        patchField("rex_resume_rule", "rex_resume_rule"),
+        patchField("max_agent_steps", "max_agent_steps"),
+        patchField("max_tool_result_bytes", "max_tool_result_bytes"),
+        patchField("auto_compact_percent", "auto_compact_percent"),
+        patchField("provider_strict", "provider_strict"),
+        patchField("context", "context"),
+        patchField("cache_warming", "cache_warming"),
+        patchField("rex_session_rename", "rex_session_rename"),
+        patchField("message_background", "message_background"),
+    };
+    try applyPatchFields(arena, &root.object, &patch, &tail_patch_fields, &application.changed);
+
     if (patch.tool_placement) |entry| {
-        const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
-            if (value.* != .object) return error.InvalidSettingsFormat;
-            break :blk value;
-        } else blk: {
-            try root.object.put(arena, "tool_placement", .{ .object = .empty });
-            break :blk root.object.getPtr("tool_placement").?;
-        };
-        application.changed = try putString(arena, &placements.object, entry.tool, entry.placement) or application.changed;
+        const placements = try ensureObject(arena, &root.object, "tool_placement");
+        application.changed = try putString(arena, placements, entry.tool, entry.placement) or application.changed;
     }
     if (patch.shortcut) |shortcut| application.changed = try applyShortcutPatch(arena, &root.object, shortcut) or application.changed;
     if (patch.remove) |path| application.changed = removePath(&root.object, path) or application.changed;

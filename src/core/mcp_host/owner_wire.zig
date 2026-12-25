@@ -191,11 +191,9 @@ pub fn decode(arena: Allocator, json: []const u8) DecodeError!Message {
 }
 
 fn writeObject(writer: *std.Io.Writer, message: anytype) std.Io.Writer.Error!void {
-    try writer.writeAll("{\"v\":");
-    try text_utils.writeJsonCompact(version, writer);
+    try fmt_rt.print(writer, "{{\"v\":{d},\"t\":\"{s}\"", .{ version, @tagName(message) });
     switch (message) {
         inline else => |m, tag| {
-            try writer.writeAll(",\"t\":\"" ++ @tagName(tag) ++ "\"");
             if (comptime @TypeOf(message) == ClientMessage) {
                 try writeClientFields(writer, tag, m);
             } else {
