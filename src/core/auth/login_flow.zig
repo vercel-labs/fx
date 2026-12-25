@@ -2063,7 +2063,7 @@ pub const LoginCheck = struct {
 };
 
 /// Formats the CLI device-authorization prompt with terminal-safe escaping on
-/// issuer-supplied URLs and user codes (`RULES.md` R4.6). Caller owns the
+/// issuer-supplied URLs and user codes (`RULES.md` S8). Caller owns the
 /// returned bytes and frees them with `alloc`.
 fn formatDevicePrompt(alloc: Allocator, display_url: []const u8, user_code: []const u8) Allocator.Error![]u8 {
     return alloc.print("Open {f}\nCode: {f}\n\n", .{

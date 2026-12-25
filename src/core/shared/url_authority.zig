@@ -47,7 +47,7 @@ pub fn authorityPortIsBad(url: []const u8) bool {
 /// Whether `url` is a lowercase `https://` URL with a non-empty host (no
 /// userinfo, port 0, or backslash in the authority) or a lowercase `http://`
 /// URL on `127.0.0.1`, `[::1]`, or `localhost` with an explicit non-zero port,
-/// and no ASCII control bytes, DEL, or whitespace (`RULES.md` R4.4). Because
+/// and no ASCII control bytes, DEL, or whitespace (`RULES.md` S2). Because
 /// every accepted URL begins with `https://` or `http://`, it cannot start with
 /// `-`. Pure; nothing allocates.
 pub fn isAllowedOpenUrl(url: []const u8) bool {
