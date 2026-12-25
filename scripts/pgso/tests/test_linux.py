@@ -4,6 +4,8 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
+import subprocess
 import tempfile
 import types
 import time
@@ -36,6 +38,31 @@ Program Headers:
   GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x1000000 RW  0x0
 """
 CONTROL_SECTIONS = "  [ 1] .rodata PROGBITS\n  [ 2] .text PROGBITS\n"
+
+
+def _find_llvm_tool(name: str) -> pathlib.Path | None:
+    """Locate an LLVM/LLD tool in `FX_PGSO_TEST_LLVM_BIN`, Homebrew, or `PATH`."""
+    candidates: list[pathlib.Path] = []
+    if env := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
+        candidates.append(pathlib.Path(env))
+    candidates.extend((
+        pathlib.Path("/opt/homebrew/opt/llvm@22/bin"),
+        pathlib.Path("/opt/homebrew/opt/lld/bin"),
+        pathlib.Path("/usr/local/opt/llvm@22/bin"),
+        pathlib.Path("/usr/local/opt/lld/bin"),
+    ))
+    if found := shutil.which(name):
+        candidates.append(pathlib.Path(found).parent)
+    for root in candidates:
+        tool = root / name
+        if tool.is_file() and os.access(tool, os.X_OK):
+            return tool
+    return None
+
+
+_LLVM_MC = _find_llvm_tool("llvm-mc")
+_LD_LLD = _find_llvm_tool("ld.lld")
+_LLVM_READELF = _find_llvm_tool("llvm-readelf")
 
 
 class LinuxPlatformTests(unittest.TestCase):
@@ -659,6 +686,235 @@ class LinuxPlatformTests(unittest.TestCase):
                     "platform.machine", return_value=other
                 ), self.assertRaisesRegex(PgsoError, f"requires an {platform.HOST_ARCH} host, not {other}"):
                     platform.check_host()
+
+    def test_ordered_candidate_link_passes_got_alignment_script_and_keeps_icf_safe(self) -> None:
+        self.write_control_link(inputs=(self.root / "start.o",))
+        obj = self.paths.profile_use_object
+        self.paths.startup_order.write_text("fx.main\n", encoding="utf-8")
+        self.paths.profile_use_ir.write_text("define internal void @fx.main() {\n  ret void\n}\n", encoding="utf-8")
+        link_map = f"    1000  1000  10  4         {obj}:(.text.fx.main)\n    1000  1000  10  1                 fx.main\n"
+        seen_argv: list[str] = []
+
+        def run(argv, **_):
+            argv_list = list(argv)
+            stdout = ""
+            if "order" in argv_list:
+                pathlib.Path(argv_list[argv_list.index("-o") + 1]).write_text("fx.main\n", encoding="utf-8")
+            elif "--symbols" in argv_list:
+                stdout = "     1: 0000000000000000    16 FUNC    LOCAL  DEFAULT    3 fx.main\n"
+            else:
+                seen_argv[:] = argv_list
+                map_arg = next(item for item in argv_list if item.startswith("-Map="))
+                pathlib.Path(map_arg.removeprefix("-Map=")).write_text(link_map, encoding="utf-8")
+                pathlib.Path(argv_list[argv_list.index("-o") + 1]).write_bytes(b"candidate")
+            return CommandResult(argv=tuple(argv_list), returncode=0, stdout=stdout, stderr="", elapsed_seconds=0.1)
+
+        with mock.patch.object(linux, "run_checked", side_effect=run):
+            linux.link_candidate_binary(self.toolchain(), self.paths)
+
+        script = self.paths.logs / "candidate-got-align.ld"
+        self.assertEqual(linux._GOT_ALIGN_SCRIPT, script.read_text(encoding="utf-8"))
+        self.assertIn("--icf=safe", seen_argv)
+        self.assertNotIn("--icf=all", seen_argv)
+        script_arg = f"--script={script}"
+        self.assertIn(script_arg, seen_argv)
+        self.assertLess(seen_argv.index(script_arg), seen_argv.index("-o"))
+
+        # Benchmark (`zig cc`) and instrumented links do not receive the script.
+        benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
+        bench_argv: list[str] = []
+
+        def run_bench(argv, **_):
+            bench_argv[:] = list(argv)
+            pathlib.Path(bench_argv[bench_argv.index("-o") + 1]).write_bytes(b"bench")
+            return CommandResult(argv=tuple(bench_argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.1)
+
+        with mock.patch.object(linux, "run_checked", side_effect=run_bench):
+            linux.link_candidate_binary(self.toolchain(), benchmark)
+        self.assertFalse(any(item.startswith("--script=") for item in bench_argv))
+
+        inst_argv: list[str] = []
+
+        def run_inst(argv, **_):
+            inst_argv[:] = list(argv)
+            pathlib.Path(inst_argv[inst_argv.index("-o") + 1]).write_bytes(b"inst")
+            return CommandResult(argv=tuple(inst_argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.1)
+
+        with mock.patch.object(linux, "run_checked", side_effect=run_inst), mock.patch.object(
+            linux, "_readelf", return_value="  [ 1] __llvm_prf_cnts PROGBITS\n  [ 2] __llvm_prf_data PROGBITS\n"
+        ):
+            linux.link_instrumented(self.toolchain(), self.paths, {})
+        self.assertFalse(any(item.startswith("--script=") for item in inst_argv))
+        self.assertNotIn("__llvm_prf_nm", inst_argv)
+
+        shard0 = self.paths.instrumented / "split" / "fx.0.o"
+        shard1 = self.paths.instrumented / "split" / "fx.1.o"
+        with mock.patch.object(linux, "run_checked", side_effect=run_inst), mock.patch.object(
+            linux,
+            "_readelf",
+            return_value="  [ 1] __llvm_prf_cnts PROGBITS\n  [ 2] __llvm_prf_data PROGBITS\n  [ 3] __llvm_prf_names PROGBITS\n",
+        ):
+            linux.link_instrumented(self.toolchain(), self.paths, {}, objects=(shard0, shard1))
+        self.assertIn(str(shard0), inst_argv)
+        self.assertIn(str(shard1), inst_argv)
+        self.assertIn("__llvm_prf_nm", inst_argv)
+        self.assertNotIn(str(self.paths.instrumented_object), inst_argv)
+        self.assertEqual(inst_argv.index(str(shard0)) + 1, inst_argv.index(str(shard1)))
+
+        with mock.patch.object(linux, "run_checked", side_effect=run_inst), mock.patch.object(
+            linux, "_readelf", return_value="  [ 1] __llvm_prf_cnts PROGBITS\n  [ 2] __llvm_prf_data PROGBITS\n"
+        ), self.assertRaisesRegex(PgsoError, "__llvm_prf_names"):
+            linux.link_instrumented(self.toolchain(), self.paths, {}, objects=(shard0, shard1))
+
+    @unittest.skipUnless(
+        _LLVM_MC is not None and _LD_LLD is not None and _LLVM_READELF is not None,
+        "llvm-mc, ld.lld, and llvm-readelf are required",
+    )
+    def test_got_alignment_script_eliminates_tbss_page_wrap_in_lld(self) -> None:
+        assert _LLVM_MC is not None and _LD_LLD is not None and _LLVM_READELF is not None
+        script = self.root / "candidate-got-align.ld"
+        script.write_text(linux._GOT_ALIGN_SCRIPT, encoding="utf-8")
+        order = self.root / "order.txt"
+        order.write_text("f_b\nf_a\n_start\n", encoding="utf-8")
+
+        def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+        def inspect(binary: pathlib.Path) -> tuple[dict[str, object], list[tuple[int, int, int, str, int]], int]:
+            headers = run([str(_LLVM_READELF), "--file-header", "--program-headers", "--wide", str(binary)])
+            self.assertEqual(0, headers.returncode, headers.stderr)
+            sections = run([str(_LLVM_READELF), "--sections", "--wide", str(binary)])
+            self.assertEqual(0, sections.returncode, sections.stderr)
+            layout = linux.parse_elf_layout(headers.stdout, "", sections.stdout)
+            loads: list[tuple[int, int, int, str, int]] = []
+            for line in headers.stdout.splitlines():
+                fields = line.split()
+                if fields and fields[0] == "LOAD" and len(fields) >= 8:
+                    loads.append((
+                        int(fields[1], 16),
+                        int(fields[2], 16),
+                        int(fields[4], 16),
+                        " ".join(fields[6:-1]),
+                        int(fields[-1], 16),
+                    ))
+            prev_end = 0
+            max_gap = 0
+            for off, vaddr, filesz, _flags, align in loads:
+                self.assertEqual(vaddr % align, off % align)
+                max_gap = max(max_gap, off - prev_end)
+                prev_end = max(prev_end, off + filesz)
+            return layout, loads, max_gap
+
+        def got_bytes(binary: pathlib.Path) -> list[list[str]]:
+            dump = run([str(_LLVM_READELF), "-x", ".got", str(binary)])
+            self.assertEqual(0, dump.returncode, dump.stderr)
+            return [line.split()[1:5] for line in dump.stdout.splitlines() if line.startswith("0x")]
+
+        def link_obj(obj: pathlib.Path, out: pathlib.Path, emul: str, *extra: str) -> None:
+            result = run([
+                str(_LD_LLD), "-O3", "--entry", "_start", "-z", "stack-size=16777216",
+                "--build-id=none", "--image-base=16777216", "--gc-sections", "-s", "-znow",
+                "-m", emul, "-static", "-no-pie", f"--symbol-ordering-file={order}",
+                "--icf=safe", "--no-warn-symbol-ordering", "--fatal-warnings",
+                *extra, "-o", str(out), str(obj),
+            ])
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("", result.stderr)
+
+        # AArch64: sweep all 4 mod-16 `.text` endings with `.tbss` align 16.
+        max_base_gap = 0
+        for pad in range(4):
+            asm = (
+                '.section .rodata.str1.1,"aMS",@progbits,1\nro: .asciz "hi"\n'
+                '.section .text._start,"ax",@progbits\n.globl _start\n.type _start,@function\n'
+                "_start:\n"
+                "  adrp x0, :got:w0\n  ldr x0, [x0, :got_lo12:w0]\n"
+                "  adrp x1, :got:w1\n  ldr x1, [x1, :got_lo12:w1]\n"
+                "  adrp x2, ro\n  adrp x3, da\n  adrp x4, ba\n"
+                "  mrs x5, tpidr_el0\n  add x5, x5, #:tprel_hi12:ta\n"
+                "  bl f_a\n  bl f_b\n  bl f_c\n  ret\n"
+                ".size _start, .-_start\n"
+                '.section .text.hot.f_a,"ax",@progbits\n.type f_a,@function\nf_a: mov x0, #1; ret\n.size f_a, .-f_a\n'
+                '.section .text.unlikely.f_b,"ax",@progbits\n.type f_b,@function\nf_b: mov x0, #2; ret\n.size f_b, .-f_b\n'
+                f'.section .text.f_c,"ax",@progbits\n.type f_c,@function\nf_c: {"nop; " * pad}ret\n.size f_c, .-f_c\n'
+                '.section .text.dup1,"ax",@progbits\n.type dup1,@function\ndup1: mov x0, #7; ret\n.size dup1, .-dup1\n'
+                '.section .text.dup2,"ax",@progbits\n.type dup2,@function\ndup2: mov x0, #7; ret\n.size dup2, .-dup2\n'
+                '.section .text.w1,"ax",@progbits\n.weak w0, w1\nw1: ret\n'
+                '.section .tbss.a,"awT",@nobits\n.p2align 4\nta: .space 32\n'
+                '.section .data.a,"aw",@progbits\n.p2align 3\nda: .quad dup1\n.quad dup2\n'
+                '.section .bss.pgso_rodata,"aw",@nobits\n.p2align 16\nba: .space 0x10000\n'
+                ".addrsig\n"
+            )
+            src, obj = self.root / f"a{pad}.s", self.root / f"a{pad}.o"
+            src.write_text(asm, encoding="utf-8")
+            mc = run([str(_LLVM_MC), "-triple=aarch64-unknown-linux-musl", "-filetype=obj", str(src), "-o", str(obj)])
+            self.assertEqual(0, mc.returncode, mc.stderr)
+            base, fixed, link_map = self.root / f"a{pad}-base", self.root / f"a{pad}-fix", self.root / f"a{pad}.map"
+            link_obj(obj, base, "aarch64linux")
+            link_obj(obj, fixed, "aarch64linux", f"--script={script}", f"-Map={link_map}")
+            base_layout, _base_loads, base_gap = inspect(base)
+            fix_layout, fix_loads, fix_gap = inspect(fixed)
+            max_base_gap = max(max_base_gap, base_gap)
+            self.assertEqual(base_layout, fix_layout)
+            self.assertEqual(["R", "R E", "RW", "RW"], [load[3] for load in fix_loads])
+            self.assertEqual([0x10000] * 4, [load[4] for load in fix_loads])
+            self.assertLessEqual(fix_gap, 12)
+            self.assertEqual(got_bytes(base), got_bytes(fixed))
+            addrs = linux.map_addresses(link_map.read_text(encoding="utf-8"), ["f_b", "f_a", "_start", "dup1", "dup2"])
+            self.assertLess(addrs["f_b"], addrs["f_a"])
+            self.assertLess(addrs["f_a"], addrs["_start"])
+            self.assertEqual(addrs["dup1"], addrs["dup2"])
+        self.assertGreaterEqual(max_base_gap, 65536)
+
+        # AArch64: `.tbss` align 32 scales automatically; missing `.tbss` stays identical.
+        for label, tbss_decl, expect_gap in (
+            ("tbss32", '.section .tbss.a,"awT",@nobits\n.p2align 5\nta: .space 32\n', 28),
+            ("notbss", "", 12),
+        ):
+            tls_ref = "  mrs x1, tpidr_el0\n  add x1, x1, #:tprel_hi12:ta\n" if tbss_decl else ""
+            asm = (
+                '.section .text._start,"ax",@progbits\n.globl _start\n'
+                f"_start:\n  adrp x0, :got:w0\n  ldr x0, [x0, :got_lo12:w0]\n{tls_ref}  nop\n  ret\n"
+                f".weak w0\n{tbss_decl}.addrsig\n"
+            )
+            src, obj = self.root / f"{label}.s", self.root / f"{label}.o"
+            src.write_text(asm, encoding="utf-8")
+            self.assertEqual(0, run([str(_LLVM_MC), "-triple=aarch64-unknown-linux-musl", "-filetype=obj", str(src), "-o", str(obj)]).returncode)
+            base, fixed = self.root / f"{label}-base", self.root / f"{label}-fix"
+            link_obj(obj, base, "aarch64linux")
+            link_obj(obj, fixed, "aarch64linux", f"--script={script}")
+            base_layout, _, _ = inspect(base)
+            fix_layout, _, fix_gap = inspect(fixed)
+            self.assertEqual(base_layout, fix_layout)
+            self.assertLessEqual(fix_gap, expect_gap)
+            if not tbss_decl:
+                self.assertEqual(base.stat().st_size, fixed.stat().st_size)
+
+        # x86_64: relaxed 0-byte `.got` with `.tbss` align 16 wraps by 4 KiB without the script.
+        max_x86_base_gap = 0
+        for pad in range(16):
+            asm = (
+                '.section .text._start,"ax",@progbits\n.globl _start\n'
+                "_start:\n  movq loc@GOTPCREL(%rip), %rax\n  leaq da(%rip), %rdi\n"
+                f"  leaq ta@TPOFF, %rsi\n  .space {pad}, 0x90\n  ret\n"
+                ".globl loc\nloc: ret\n"
+                '.section .tbss.a,"awT",@nobits\n.p2align 4\nta: .space 16\n'
+                '.section .data.a,"aw",@progbits\n.p2align 3\nda: .quad 1\n'
+                ".addrsig\n"
+            )
+            src, obj = self.root / f"x{pad}.s", self.root / f"x{pad}.o"
+            src.write_text(asm, encoding="utf-8")
+            mc = run([str(_LLVM_MC), "-triple=x86_64-unknown-linux-musl", "-x86-relax-relocations", "-filetype=obj", str(src), "-o", str(obj)])
+            self.assertEqual(0, mc.returncode, mc.stderr)
+            base, fixed = self.root / f"x{pad}-base", self.root / f"x{pad}-fix"
+            link_obj(obj, base, "elf_x86_64")
+            link_obj(obj, fixed, "elf_x86_64", f"--script={script}")
+            base_layout, _, base_gap = inspect(base)
+            fix_layout, _, fix_gap = inspect(fixed)
+            max_x86_base_gap = max(max_x86_base_gap, base_gap)
+            self.assertEqual(base_layout, fix_layout)
+            self.assertLessEqual(fix_gap, 15)
+        self.assertGreaterEqual(max_x86_base_gap, 4096)
 
 
 if __name__ == "__main__":

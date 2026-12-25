@@ -616,7 +616,7 @@ test "agent requests carry delivered rules in the tool result for every family, 
     }
 }
 
-test "agent requests to Qwen send the instructions as one system message" {
+test "agent requests to Qwen and Google models send the instructions as one system message" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -628,6 +628,7 @@ test "agent requests to Qwen send the instructions as one system message" {
     const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
     for ([_]struct { model: []const u8, systems: usize }{
         .{ .model = "alibaba/qwen3.8-max", .systems = 1 },
+        .{ .model = "google/gemini-4-neon", .systems = 1 },
         .{ .model = "zai/glm-5.3", .systems = 2 },
     }) |case| {
         const body = try buildAgentRequest(arena, .{
@@ -638,6 +639,7 @@ test "agent requests to Qwen send the instructions as one system message" {
             .provider_options = resolveGatewayProviderOptions(case.model, .auto, false),
         });
         try std.testing.expectEqual(case.systems, std.mem.count(u8, body, "{\"role\":\"system\""));
+        try std.testing.expectEqual(case.systems == 1, std.mem.find(u8, body, "stable base\\n\\nturn context") != null);
     }
 }
 
@@ -827,9 +829,11 @@ fn streamAgentCompletion(
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
         .on_reasoning_start = agent_stream_provider_contract.EventSink.onReasoningStart,
         .on_early_tool_start = agent_stream_provider_contract.EventSink.onEarlyToolStart,
+        .on_stream_tool_start = agent_stream_provider_contract.EventSink.onStreamToolStart,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
         .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
+        .on_provider_tool_start = agent_stream_provider_contract.EventSink.onProviderToolStart,
         .provider_attempt_owner = switch (request.provider_attempt_owner) {
             .transport => .transport,
             .agent => .agent,
@@ -840,6 +844,7 @@ fn streamAgentCompletion(
         .stopped_receipt = &request.attempt_evidence.stopped_receipt,
         .stage = request.stage,
         .attempt_evidence = request.attempt_evidence,
+        .relaxed_repetition_limit = request.relaxed_repetition_limit,
     };
     request.attempt_evidence.request_bytes = @intCast(@min(payload.len, std.math.maxInt(u32)));
     if (std.Uri.parse(stream_request.chat_url)) |parsed_uri| {
