@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -2988,5 +2989,406 @@ describe("shell PTY partial write error", () => {
     }
     expect(sawSmall).toBe(true);
     expect(sawPartial).toBe(true);
+  }, TIMEOUT * 3);
+});
+
+describe("terminal checkpoint combining suffix bounds", () => {
+  const MAX_CELL_TEXT_BYTES = 64;
+  const CHECKPOINT_REVISIONS = [1, 2, 3, 4] as const;
+
+  class BinWriter {
+    private readonly chunks: Buffer[] = [];
+    bytes(value: Buffer | Uint8Array | string): void {
+      this.chunks.push(typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value));
+    }
+    u8(value: number): void {
+      const b = Buffer.alloc(1);
+      b.writeUInt8(value, 0);
+      this.chunks.push(b);
+    }
+    bool(value: boolean): void {
+      this.u8(value ? 1 : 0);
+    }
+    u16(value: number): void {
+      const b = Buffer.alloc(2);
+      b.writeUInt16LE(value, 0);
+      this.chunks.push(b);
+    }
+    u32(value: number): void {
+      const b = Buffer.alloc(4);
+      b.writeUInt32LE(value, 0);
+      this.chunks.push(b);
+    }
+    u64(value: bigint): void {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(value, 0);
+      this.chunks.push(b);
+    }
+    sized(value: Buffer | Uint8Array): void {
+      this.u32(value.length);
+      this.bytes(value);
+    }
+    finish(): Buffer {
+      return Buffer.concat(this.chunks);
+    }
+  }
+
+  function makeSuffix(length: number): Buffer {
+    const out = Buffer.alloc(length);
+    for (let i = 0; i < length; i += 2) {
+      if (i + 1 < length) {
+        out[i] = 0xcc;
+        out[i + 1] = 0x81;
+      } else {
+        out[i] = 0x20;
+      }
+    }
+    return out;
+  }
+
+  function encodeCheckpoint(opts: {
+    rows: number;
+    cols: number;
+    revision: 1 | 2 | 3 | 4;
+    codepoint?: number;
+    cellWidth?: number;
+    suffixLen: number;
+    referenced: boolean;
+    hyperlinkUri?: string;
+    pendingUtf8?: Uint8Array;
+    pendingUtf8Expected?: number;
+  }): Buffer {
+    const e = new BinWriter();
+    const codepoint = opts.codepoint ?? "a".charCodeAt(0);
+    const width = opts.cellWidth ?? (codepoint > 0xffff ? 2 : 1);
+    const linkId = opts.hyperlinkUri ? 1 : 0;
+    const count = opts.rows * opts.cols;
+    e.bytes("FXTE");
+    e.u16(opts.revision);
+    e.u16(opts.rows);
+    e.u16(opts.cols);
+    e.u32(count);
+    for (let i = 0; i < count; i += 1) {
+      if (i === 0) {
+        e.u32(codepoint);
+        e.u8(width);
+        e.u32(opts.suffixLen > 0 && opts.referenced ? 1 : 0);
+        e.u8(0);
+        e.u8(0);
+        e.u8(0);
+        e.u32(linkId);
+      } else if (i === 1 && width === 2) {
+        e.u32(0);
+        e.u8(0);
+        e.u32(0);
+        e.u8(0);
+        e.u8(0);
+        e.u8(0);
+        e.u32(linkId);
+      } else {
+        e.u32(" ".charCodeAt(0));
+        e.u8(1);
+        e.u32(0);
+        e.u8(0);
+        e.u8(0);
+        e.u8(0);
+        e.u32(0);
+      }
+    }
+    e.u16(0); // row_origin
+    e.u16(1); // cursor_row
+    e.u16(Math.min(opts.cols, width + 1)); // cursor_col
+    e.bool(true); // autowrap
+    e.bool(false); // pending_wrap
+    e.bool(true); // cursor_visible
+    e.u8(0); // cursor_shape
+    e.bool(false); // cursor_blinking
+    e.u16(1); // scroll_top
+    e.u16(opts.rows); // scroll_bottom
+    e.bool(false); // origin_mode
+    e.bool(false); // insert_mode
+    e.bool(false); // bracketed_paste
+    e.u16(0); // mouse_modes
+    e.bool(false); // focus_tracking
+    e.bool(false); // application_cursor_keys
+    e.bool(false); // application_keypad
+    e.bool(false); // keyboard_protocol
+    for (let c = 0; c < opts.cols; c += 1) e.bool(c % 8 === 0);
+    e.bool(false); // sync_active
+    e.bool(false); // defer_sync_updates
+    e.sized(Buffer.alloc(0)); // sync_buffer
+    e.u8(0); e.u8(0); e.u8(0); e.u32(0); // current_style
+    e.u8(0); // state = normal
+    for (let i = 0; i < 16; i += 1) e.u16(0);
+    e.u8(0); // csi_param_count
+    e.bool(false); // csi_has_digit
+    e.u8(0); // csi_private
+    e.bytes(Buffer.alloc(2)); // csi_intermediates
+    e.u8(0); // csi_intermediate_count
+    e.bool(false); // osc_saw_esc
+    e.sized(Buffer.alloc(0)); // osc_buffer
+    e.bool(false); // dcs_saw_esc
+    e.sized(Buffer.alloc(0)); // dcs_buffer
+    const utf8 = Buffer.alloc(4);
+    if (opts.pendingUtf8) Buffer.from(opts.pendingUtf8).copy(utf8, 0, 0, Math.min(4, opts.pendingUtf8.length));
+    e.bytes(utf8);
+    e.u8(opts.pendingUtf8?.length ?? 0);
+    e.u8(opts.pendingUtf8Expected ?? 0);
+    if (opts.hyperlinkUri) {
+      e.u32(1);
+      e.sized(Buffer.from(opts.hyperlinkUri, "utf8"));
+      if (opts.revision >= 2) e.sized(Buffer.alloc(0));
+    } else {
+      e.u32(0);
+    }
+    if (opts.suffixLen > 0) {
+      e.u32(1);
+      e.sized(makeSuffix(opts.suffixLen));
+    } else {
+      e.u32(0);
+    }
+    e.sized(Buffer.alloc(0)); // active_hyperlink_params
+    e.bool(false); // saved_normal_screen
+    e.bool(false); // saved_cursor
+    e.bool(true); // last_printable_idx present
+    e.u64(0n); // idx = 0
+    if (opts.revision >= 3) e.bool(false); // last_column_write
+    return e.finish();
+  }
+
+  function wrapCheckpoint(payload: Buffer, revision: number, segment: bigint, offset: bigint) {
+    const digest = createHash("sha256").update(payload).digest();
+    const e = new BinWriter();
+    e.bytes("FXCP");
+    e.u16(1);
+    e.u16(revision);
+    e.u64(segment);
+    e.u64(offset);
+    e.u32(payload.length);
+    e.bytes(digest);
+    e.bytes(payload);
+    return { bytes: e.finish(), checksum: Array.from(digest) };
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  async function createExitedTtyTemplate() {
+    const fixture = createFixture("fx-term-cp-tpl-");
+    let ttyId = "";
+    const command = "printf '\\033[0ma\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201'";
+    const gateway = startFakeGateway([
+      () => ttyRun("cp_tpl_run", command, { yield_time_ms: 0 }),
+      async (body) => {
+        ttyId = findSessionId(JSON.parse(body)) ?? "";
+        const exited = await waitForCondition(
+          () => ttyId.length > 0 && terminalRecords(fixture.home).some((r) => r.session_id === ttyId && r.lifecycle === "exited"),
+          TIMEOUT,
+        );
+        expect(exited).toBe(true);
+        return fakeGatewayFinalText("TPL_DONE");
+      },
+    ]);
+    gateways.push(gateway);
+    const res = await runFx(["ask", "--json", "seed tty"], {
+      cwd: fixture.workspace,
+      env: askEnv(fixture, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(res.code).toBe(0);
+    const sessionId = readdirSync(join(fixture.home, ".fx", "terminal"))[0]!;
+    const stateDir = join(fixture.home, ".fx", "terminal", sessionId, "terminal", "state");
+    const recName = readdirSync(stateDir).find((n) => n.startsWith("record-") && n.endsWith(".json"))!;
+    const record = JSON.parse(readFileSync(join(stateDir, recName), "utf8")) as Record<string, any>;
+    expect(record.lifecycle).toBe("exited");
+    expect(record.authority_revoked).toBe(false);
+    return { fixture, sessionId, ttyId: String(record.session_id), recName, record };
+  }
+
+  async function runResumeCase(
+    tpl: Awaited<ReturnType<typeof createExitedTtyTemplate>>,
+    opts: {
+      revision: 1 | 2 | 3 | 4;
+      codepoint?: number;
+      cellWidth?: number;
+      suffixLen: number;
+      referenced: boolean;
+      tailBytes: number;
+      rawReplayExact: boolean;
+      hyperlinkUri?: string;
+      pendingUtf8?: Uint8Array;
+      pendingUtf8Expected?: number;
+    },
+  ) {
+    const runRoot = realpathSync(mkdtempSync(join("/tmp", "fx-term-cp-run-")));
+    roots.push(runRoot);
+    const home = join(runRoot, "home");
+    const tracePath = join(runRoot, "trace.log");
+    cpSync(tpl.fixture.home, home, { recursive: true });
+    writeFileSync(tracePath, "");
+    const stateDir = join(home, ".fx", "terminal", tpl.sessionId, "terminal", "state");
+    const recPath = join(stateDir, tpl.recName);
+    const rec = JSON.parse(readFileSync(recPath, "utf8")) as Record<string, any>;
+    const rows = Number(rec.dimensions.rows);
+    const cols = Number(rec.dimensions.columns);
+    const segment = BigInt(rec.output_cursor.segment);
+    const appliedOffset = Math.max(0, Number(rec.output_cursor.offset) - opts.tailBytes);
+    const payload = encodeCheckpoint({
+      rows,
+      cols,
+      revision: opts.revision,
+      codepoint: opts.codepoint,
+      cellWidth: opts.cellWidth,
+      suffixLen: opts.suffixLen,
+      referenced: opts.referenced,
+      hyperlinkUri: opts.hyperlinkUri,
+      pendingUtf8: opts.pendingUtf8,
+      pendingUtf8Expected: opts.pendingUtf8Expected,
+    });
+    const wrapped = wrapCheckpoint(payload, opts.revision, segment, BigInt(appliedOffset));
+    const gen = Number(rec.checkpoint_generation ?? 0) + 1;
+    const cpPath = join(stateDir, `checkpoint-${tpl.ttyId}-${gen}.bin`);
+    writeFileSync(cpPath, wrapped.bytes, { mode: 0o600 });
+    chmodSync(cpPath, 0o600);
+    rec.checkpoint_generation = gen;
+    rec.checkpoint_payload_bytes = payload.length;
+    rec.raw_replay_exact = opts.rawReplayExact;
+    rec.screen_recovery = {
+      available: {
+        engine_schema_revision: opts.revision,
+        applied_cursor: { segment: Number(segment), offset: appliedOffset },
+        payload_len: payload.length,
+        checksum: wrapped.checksum,
+      },
+    };
+    writeFileSync(recPath, JSON.stringify(rec) + "\n", { mode: 0o600 });
+    chmodSync(recPath, 0o600);
+
+    const gateway = startFakeGateway([
+      () => fakeGatewayToolCall("cp_interact", "shell", {
+        request: { action: "interact", session_id: tpl.ttyId, yield_time_ms: 0 },
+      }),
+      fakeGatewayFinalText("CP_RESUMED"),
+    ]);
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--json", "--resume", tpl.sessionId, "resume tty"], {
+      cwd: tpl.fixture.workspace,
+      env: askEnv({ ...tpl.fixture, home, tracePath }, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    const after = JSON.parse(readFileSync(recPath, "utf8")) as Record<string, any>;
+    const toolText = gateway.requests.length >= 2 ? toolResultEnvelope(gateway.requests[1]!.body, "cp_interact") : "";
+    return { result, after, toolText, trace: readFileSync(tracePath, "utf8") };
+  }
+
+  test("accepts checkpoints with combining suffixes up to 64 bytes and long hyperlinks", async () => {
+    const tpl = await createExitedTtyTemplate();
+    for (const revision of CHECKPOINT_REVISIONS) {
+      const exactUnref = await runResumeCase(tpl, {
+        revision,
+        suffixLen: MAX_CELL_TEXT_BYTES,
+        referenced: false,
+        tailBytes: 2,
+        rawReplayExact: false,
+        hyperlinkUri: "https://example.com/" + "p".repeat(200),
+      });
+      expect(exactUnref.result.code, `rev=${revision} stderr=${exactUnref.result.stderr}`).toBe(0);
+      expect(exactUnref.after.screen_recovery).toHaveProperty("available");
+      expect(exactUnref.toolText).toContain("a\u0301");
+    }
+    const referencedFits = await runResumeCase(tpl, {
+      revision: 3,
+      suffixLen: 60,
+      referenced: true,
+      tailBytes: 2,
+      rawReplayExact: false,
+    });
+    expect(referencedFits.result.code, referencedFits.result.stderr).toBe(0);
+    expect(referencedFits.after.screen_recovery).toHaveProperty("available");
+    expect(referencedFits.toolText).toContain(`a${"\u0301".repeat(31)}`);
+  }, TIMEOUT * 2);
+
+  test("refuses oversized combining suffix entries across boundaries without crashing", async () => {
+    const tpl = await createExitedTtyTemplate();
+    const corruptCases = [
+      { label: "len=200 referenced", suffixLen: 200, referenced: true, codepoint: "a".charCodeAt(0), tailBytes: 2 },
+      { label: "len=65 4-byte cp + 16-byte tail", suffixLen: MAX_CELL_TEXT_BYTES + 1, referenced: true, codepoint: 0x1f600, tailBytes: 16 },
+      { label: "len=65 unreferenced", suffixLen: MAX_CELL_TEXT_BYTES + 1, referenced: false, codepoint: "a".charCodeAt(0), tailBytes: 0 },
+      { label: "len=4096 referenced", suffixLen: 4096, referenced: true, codepoint: "a".charCodeAt(0), tailBytes: 2 },
+    ] as const;
+    for (const c of corruptCases) {
+      const run = await runResumeCase(tpl, {
+        revision: 3,
+        codepoint: c.codepoint,
+        suffixLen: c.suffixLen,
+        referenced: c.referenced,
+        tailBytes: c.tailBytes,
+        rawReplayExact: false,
+      });
+      expect(run.result.code, `${c.label} stderr=${run.result.stderr}`).toBe(0);
+      expect(run.result.signal, c.label).toBeNull();
+      expect(run.result.stderr, c.label).not.toContain("panic:");
+      expect(run.after.screen_recovery, c.label).toEqual({ unavailable: "corrupt" });
+    }
+
+    const fallback = await runResumeCase(tpl, {
+      revision: 3,
+      suffixLen: 200,
+      referenced: true,
+      tailBytes: 2,
+      rawReplayExact: true,
+    });
+    expect(fallback.result.code, fallback.result.stderr).toBe(0);
+    expect(fallback.result.signal).toBeNull();
+    expect(fallback.toolText).toContain(`a${"\u0301".repeat(8)}`);
+  }, TIMEOUT * 2);
+
+  test("deterministic fixed-seed outside fuzz rejects only oversized combining suffixes", async () => {
+    const tpl = await createExitedTtyTemplate();
+    const next = mulberry32(0x46343301);
+    const lengths = [1, 16, 62, 64, 65, 66, 82, 128, 512, 4096] as const;
+    let sawValid = false;
+    let sawOversized = false;
+    for (let i = 0; i < 16; i += 1) {
+      const revision = CHECKPOINT_REVISIONS[Math.floor(next() * CHECKPOINT_REVISIONS.length)]!;
+      const suffixLen = lengths[i < lengths.length ? i : Math.floor(next() * lengths.length)]!;
+      const oversized = suffixLen > MAX_CELL_TEXT_BYTES;
+      const referenced = oversized ? next() < 0.75 : false;
+      const rawReplayExact = oversized && next() < 0.35;
+      const splitUtf8 = next() < 0.25;
+      const tailBytes = splitUtf8 ? 1 : [0, 2, 16][Math.floor(next() * 3)]!;
+      const run = await runResumeCase(tpl, {
+        revision,
+        codepoint: next() < 0.3 ? 0x1f600 : "a".charCodeAt(0),
+        suffixLen,
+        referenced,
+        tailBytes,
+        rawReplayExact,
+        hyperlinkUri: next() < 0.5 ? "https://example.com/" + "h".repeat(120) : undefined,
+        pendingUtf8: splitUtf8 ? new Uint8Array([0xcc]) : undefined,
+        pendingUtf8Expected: splitUtf8 ? 2 : 0,
+      });
+      const tag = `i=${i} rev=${revision} len=${suffixLen} ref=${referenced} exact=${rawReplayExact} split=${splitUtf8}`;
+      expect(run.result.code, `${tag} stderr=${run.result.stderr}`).toBe(0);
+      expect(run.result.signal, tag).toBeNull();
+      expect(run.result.stderr, tag).not.toContain("panic:");
+      if (oversized) {
+        sawOversized = true;
+        expect(run.after.screen_recovery, tag).toEqual({ unavailable: "corrupt" });
+        if (rawReplayExact) expect(run.toolText, tag).toContain(`a${"\u0301".repeat(8)}`);
+      } else {
+        sawValid = true;
+        expect(run.after.screen_recovery, tag).toHaveProperty("available");
+      }
+    }
+    expect(sawValid).toBe(true);
+    expect(sawOversized).toBe(true);
   }, TIMEOUT * 3);
 });
