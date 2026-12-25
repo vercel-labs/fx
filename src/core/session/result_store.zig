@@ -270,6 +270,17 @@ pub fn isImageHandle(handle: []const u8) bool {
     return std.mem.startsWith(u8, handle, "image-result-");
 }
 
+pub const saved_images_prefix = "Saved images: ";
+/// Byte allowance reserved before truncating tool output that will receive a
+/// request-time `Saved images:` line. Covers v2 blob handles (155 B) and legacy
+/// `makeHandle` names with 48-byte tool slugs (173 B).
+pub const saved_image_notice_reserve_bytes: usize = 256;
+
+/// Allocates the request-time `Saved images:` line for `handle` in `alloc`.
+pub fn formatSavedImagesNotice(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
+    return fmt_rt.allocPrint(alloc, saved_images_prefix ++ "{s}. Use read_tool_result with this handle to load them again.\n", .{handle});
+}
+
 const load_scratch_allocator: Allocator = if (@import("builtin").is_test)
     std.testing.allocator
 else

@@ -745,6 +745,26 @@ class LinuxPlatformTests(unittest.TestCase):
         ):
             linux.link_instrumented(self.toolchain(), self.paths, {})
         self.assertFalse(any(item.startswith("--script=") for item in inst_argv))
+        self.assertNotIn("__llvm_prf_nm", inst_argv)
+
+        shard0 = self.paths.instrumented / "split" / "fx.0.o"
+        shard1 = self.paths.instrumented / "split" / "fx.1.o"
+        with mock.patch.object(linux, "run_checked", side_effect=run_inst), mock.patch.object(
+            linux,
+            "_readelf",
+            return_value="  [ 1] __llvm_prf_cnts PROGBITS\n  [ 2] __llvm_prf_data PROGBITS\n  [ 3] __llvm_prf_names PROGBITS\n",
+        ):
+            linux.link_instrumented(self.toolchain(), self.paths, {}, objects=(shard0, shard1))
+        self.assertIn(str(shard0), inst_argv)
+        self.assertIn(str(shard1), inst_argv)
+        self.assertIn("__llvm_prf_nm", inst_argv)
+        self.assertNotIn(str(self.paths.instrumented_object), inst_argv)
+        self.assertEqual(inst_argv.index(str(shard0)) + 1, inst_argv.index(str(shard1)))
+
+        with mock.patch.object(linux, "run_checked", side_effect=run_inst), mock.patch.object(
+            linux, "_readelf", return_value="  [ 1] __llvm_prf_cnts PROGBITS\n  [ 2] __llvm_prf_data PROGBITS\n"
+        ), self.assertRaisesRegex(PgsoError, "__llvm_prf_names"):
+            linux.link_instrumented(self.toolchain(), self.paths, {}, objects=(shard0, shard1))
 
     @unittest.skipUnless(
         _LLVM_MC is not None and _LD_LLD is not None and _LLVM_READELF is not None,

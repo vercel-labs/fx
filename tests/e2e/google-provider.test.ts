@@ -12,6 +12,7 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { waitForNewTraceReport } from "./trace-report";
 
@@ -485,6 +486,50 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
 
+  test("sends 21 oversized and 101 small attached images directly to Gemini without the 20-image cliff or 100-image cap", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("ALL_SEEN"));
+    const wideBase = solidPng(3420, 2224);
+    const widePaths = Array.from({ length: 21 }, (_, index) => {
+      const path = join(f.workspace, `wide-${index + 1}.png`);
+      writeFileSync(path, paddedPng(wideBase, index + 1));
+      return path;
+    });
+    const tinyBase = solidPng(64, 64);
+    const tinyPaths = Array.from({ length: 101 }, (_, index) => {
+      const path = join(f.workspace, `tiny-${index + 1}.png`);
+      writeFileSync(path, paddedPng(tinyBase, index + 1));
+      return path;
+    });
+
+    const imageCount = (body: { input: Array<{ content?: unknown }> }) =>
+      body.input
+        .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []) as Array<{ type?: string }>)
+        .filter((part) => part.type === "image").length;
+
+    const wide = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", ...widePaths.flatMap((p) => ["--image", p]), "Count these wide images."],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(wide.code, wide.stdout + wide.stderr).toBe(0);
+    const tiny = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", ...tinyPaths.flatMap((p) => ["--image", p]), "Count these small images."],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(tiny.code, tiny.stdout + tiny.stderr).toBe(0);
+    expect(f.requests).toHaveLength(2);
+    expect({
+      wide: imageCount(f.requests[0]!.body),
+      wideCliffNotice: /(?:2000|3000) per side/.test(f.requests[0]!.rawBody),
+      tiny: imageCount(f.requests[1]!.body),
+      tinyNotSent: f.requests[1]!.rawBody.includes("not sent"),
+    }).toEqual({
+      wide: 21,
+      wideCliffNotice: false,
+      tiny: 101,
+      tinyNotSent: false,
+    });
+  }, TIMEOUT * 2);
+
   test("with no model named, asks gemini-helium at the named effort with the attached image", async () => {
     const f = createGeminiFixture(() => textTurnResponse("A small logo."), { modelList: HELIUM_LIST });
     const image = join(f.workspace, "logo.png");
@@ -641,6 +686,181 @@ describe("Google provider (Gemini API key)", () => {
       await session.kill();
     }
   }, TIMEOUT);
+  describe("a refused request with a new image", () => {
+    const refused = (code: string, message: string, status = 400) => () => Response.json({ error: { code, message } }, { status });
+    const streamed = (event: Record<string, unknown>) => () => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_refused", status: "in_progress", object: "interaction", model: MODEL } }],
+      [String(event.event_type), event],
+    ]);
+    const BLOCKED = "Request blocked due to safety violations (harmful content). Please modify your input and retry.";
+    const NAMED = "The provider refused a request with 1 new image, so fx sent it again without the image.";
+    const UNCLEAR = "The request failed, so fx tried again without the new image.";
+    const cases: { name: string; refuse: () => Response; always?: boolean; sent: boolean[]; notice?: string }[] = [
+      { name: "names the image", refuse: refused("invalid_request", "Image input modality is not enabled for this model."), sent: [true, false], notice: NAMED },
+      { name: "names the image's type", refuse: refused("invalid_request", "Unsupported MIME type: image/png"), sent: [true, false], notice: NAMED },
+      { name: "names no cause", refuse: refused("invalid_request", "Request contains an invalid argument."), sent: [true, false], notice: UNCLEAR },
+      { name: "names no cause each time", refuse: refused("invalid_request", "Request contains an invalid argument."), always: true, sent: [true, false], notice: UNCLEAR },
+      { name: "has no JSON", refuse: () => new Response("bad request", { status: 400 }), sent: [true, false], notice: UNCLEAR },
+      { name: "names the thinking level", refuse: refused("invalid_request", "Invalid value for thinking_level: high"), sent: [true] },
+      { name: "names an unknown parameter", refuse: refused("parameter_unknown", "Unknown parameter: generation_config.mystery"), sent: [true] },
+      { name: "names a missing model", refuse: refused("model_not_found", "The specified model was not found.", 404), sent: [true] },
+      { name: "is a safety block", refuse: refused("safety", BLOCKED), sent: [true] },
+      { name: "is a safety block of image output", refuse: refused("image_safety", "Safety violations blocked image generation."), sent: [true] },
+      { name: "blocks the input", refuse: refused("prohibited_content", "Input blocked: prohibited content in the image."), sent: [true] },
+      { name: "is a safety block in the stream", refuse: streamed({ event_type: "error", error: { code: "safety", message: BLOCKED } }), sent: [true] },
+      {
+        name: "is a safety block in a failed interaction",
+        refuse: streamed({ event_type: "interaction.completed", interaction: { id: "int_refused", status: "failed", errors: [{ code: "image_other", message: BLOCKED }] } }),
+        sent: [true],
+      },
+    ];
+    for (const { name, refuse, always, sent, notice } of cases) {
+      test(`that ${name} ${sent.length > 1 ? "goes again once without the image" : "keeps the image and is not resent for it"}`, async () => {
+        const f = createGeminiFixture((_request, index) => (index === 0 || always ? refuse() : textTurnResponse("RESENT_OK")));
+        const image = join(f.workspace, "logo.png");
+        writeFileSync(image, readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")));
+        const result = await runFx(
+          ["ask", "--provider", "google", "--model", MODEL, "--no-save", "--image", image, "whats this ?"],
+          { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+        );
+        expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual(sent);
+        for (const text of [NAMED, UNCLEAR]) {
+          if (text === notice) expect(result.stderr).toContain(text);
+          else expect(result.stderr).not.toContain(text);
+        }
+        expect(result.code).toBe(sent.length > 1 && !always ? 0 : 1);
+        if (result.code === 0) expect(result.stdout).toContain("RESENT_OK");
+        const resent = f.requests[1]?.rawBody ?? "";
+        if (notice === NAMED) expect(resent).toContain("[Image #1 not sent: the provider refused a request that carried it.]");
+        if (notice === UNCLEAR) {
+          expect(resent).toContain("[Image #1 not sent: a request with it failed, so fx sent this one without it.]");
+          expect(resent).not.toContain("refused");
+        }
+      }, TIMEOUT);
+    }
+
+    for (const { how, refuse } of [
+      { how: "as HTTP 400", refuse: refused("invalid_request", "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).") },
+      { how: "in the stream", refuse: streamed({ event_type: "error", error: { code: "invalid_request", message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)." } }) },
+    ]) {
+      test(`because the chat is too long, ${how}, makes the chat shorter and keeps the image`, async () => {
+        let last = false;
+        let refusals = 0;
+        const f = createGeminiFixture((request) => {
+          if (!last && request.body.input.at(-1).type === "user_input") {
+            const turn = f.requests.length;
+            return functionCallReply({ model: MODEL, id: `int_read_${turn}`, callId: `read_${turn}`, name: "read_file", signature: `sig-${turn}`, args: { path: "big.txt" } });
+          }
+          if (!last) return textTurnResponse("Read.");
+          if (!request.rawBody.includes('"type":"image"')) return textTurnResponse("Earlier turns, in short.");
+          refusals += 1;
+          return refusals === 1 ? refuse() : textTurnResponse("SHORT_OK");
+        });
+        writeFileSync(join(f.workspace, "big.txt"), "A line of an early file.\n".repeat(2000));
+        const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+        const base = ["ask", "--provider", "google", "--model", MODEL, "--json"];
+        const first = await runFx([...base, "Turn 1"], opts);
+        const session = JSON.parse(first.stdout).session_id;
+        for (let turn = 2; turn <= 4; turn += 1) await runFx([...base, "--resume", session, `Turn ${turn}`], opts);
+        last = true;
+        const before = f.requests.length;
+        const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+        const result = await runFx([...base, "--resume", session, "--image", image, "LAST_QUESTION"], opts);
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        expect(JSON.parse(result.stdout).final_output).toBe("SHORT_OK");
+        const turns = f.requests.slice(before).filter((request) => request.rawBody.includes('"type":"image"'));
+        expect(turns).toHaveLength(2);
+        expect(turns[1]!.rawBody.length).toBeLessThan(turns[0]!.rawBody.length);
+        expect(turns[0]!.rawBody).not.toContain("Earlier turns, in short.");
+        expect(turns[1]!.rawBody).toContain("Earlier turns, in short.");
+        expect(turns[1]!.rawBody).toContain("LAST_QUESTION");
+        for (const text of [NAMED, UNCLEAR]) expect(result.stderr).not.toContain(text);
+        expect(turns[1]!.rawBody).not.toContain("not sent");
+      }, TIMEOUT * 2);
+    }
+
+    test("in a random, cut, or split reply never crashes fx, leaks the key, or blames an image Google did not name", async () => {
+      const seed = 7496;
+      const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+      const messages = [
+        "Image input modality is not enabled for this model.", "Request contains an invalid argument.", "Invalid value for thinking_level: high",
+        "Input blocked: jailbreak.", "Das ging schief: \u4e16\u754c \u{1f680} \u0000\u001b[31m", "",
+      ];
+      const codes = ["invalid_request", "safety", "image_safety", "parameter_unknown", "something_new", 400, null];
+      const one = async (run: number) => {
+        // mulberry32, so a failing run repeats from its number.
+        let state = seed + run * 7919;
+        const random = (below: number) => {
+          state = (state + 0x6d2b79f5) | 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) % below;
+        };
+        const pick = <T,>(values: readonly T[]): T => values[random(values.length)]!;
+        let named = false;
+        const f = createGeminiFixture(() => {
+          const message = pick(messages);
+          named ||= message.startsWith("Image input");
+          const error = { code: pick(codes), message: `${message} ${TEST_API_KEY}` };
+          const http = random(2) === 0;
+          let bytes = Buffer.from(http ? JSON.stringify({ error }) : formatSse([
+            ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_random", status: "in_progress", object: "interaction", model: MODEL } }],
+            ...(random(2) ? [["error", { event_type: "error", error }] as SseEvent] : []),
+            ["step.start", { event_type: "step.start", index: 0, step: { type: pick(["model_output", "thought", "something_new"]) } }],
+            ["step.delta", { event_type: "step.delta", index: 0, delta: { type: pick(["text", "something_new"]), text: "\u4e16\u754c \u{1f680}" } }],
+            ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_random", status: pick(["completed", "failed", "something_new"]), errors: [error] } }],
+          ]));
+          if (random(2)) bytes = bytes.subarray(0, random(bytes.length + 1));
+          if (random(4) === 0) bytes[random(Math.max(1, bytes.length))] = random(256);
+          const sizes = [1, 2, 3, 7, 64, 1024];
+          const body = new ReadableStream({
+            start(controller) {
+              for (let at = 0; at < bytes.length;) {
+                const size = pick(sizes);
+                controller.enqueue(bytes.subarray(at, at + size));
+                at += size;
+              }
+              controller.close();
+            },
+          });
+          return new Response(body, { status: http ? pick([400, 404, 409, 413, 422]) : 200, headers: { "content-type": http ? "application/json" : "text/event-stream" } });
+        });
+        const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--image", image, "whats this ?"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+        const shown = result.stdout + result.stderr;
+        const saved = collectFilesRecursively(f.fxHome).map((path) => readFileSync(path, "latin1")).join("");
+        return {
+          run,
+          ended: result.code === 0 || result.code === 1,
+          crashed: /panic|Segmentation/.test(shown),
+          leaked: (shown + saved).includes(TEST_API_KEY),
+          blamed: !named && shown.includes(NAMED),
+          tooMany: f.requests.length > 4,
+        };
+      };
+      const good = { ended: true, crashed: false, leaked: false, blamed: false, tooMany: false };
+      for (let run = 0; run < 90; run += 3) {
+        for (const { run: number, ...outcome } of await Promise.all([one(run), one(run + 1), one(run + 2)])) {
+          expect({ number, ...outcome }).toEqual({ number, ...good });
+        }
+      }
+    }, TIMEOUT * 2);
+
+    test("that Google calls too large goes again with fewer images", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0
+        ? refused("invalid_request", "Request payload size exceeds the limit: 20971520 bytes.")()
+        : textTurnResponse("SMALLER_OK"));
+      const image = join(f.workspace, "logo.png");
+      writeFileSync(image, readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")));
+      const result = await runFx(
+        ["ask", "--provider", "google", "--model", MODEL, "--no-save", "--image", image, "whats this ?"],
+        { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("SMALLER_OK");
+      expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual([true, false]);
+      expect(result.stderr).not.toContain("refused");
+    }, TIMEOUT);
+  });
 
   test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {
     // Google sends a function call only once it is whole, so a reply cut while

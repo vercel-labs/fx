@@ -45,6 +45,7 @@ pub const TurnFinalizationGuard = runtime_finalization.TurnFinalizationGuard;
 pub const Config = runtime_config.Config;
 pub const processAgentPrompt = runtime_orchestrator.processAgentPrompt;
 pub const compactContext = runtime_orchestrator.compactContext;
+pub const appendCompactionHistoryMessages = runtime_execution_memory.appendCompactionHistoryMessages;
 pub const manualCompactionNote = @import("runtime/compaction_note.zig").manualCompactionNote;
 pub const local_compaction_question = @import("runtime/compaction_note.zig").local_compaction_question;
 pub const local_compaction_yes = @import("runtime/compaction_note.zig").local_compaction_yes;
