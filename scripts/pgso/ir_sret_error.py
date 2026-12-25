@@ -51,7 +51,10 @@ LINK_PRIVATE = 9
 
 FAST_CALL_CONV = 8
 
+TCK_NONE = 0
+TCK_TAIL = 1
 TCK_MUSTTAIL = 2
+TCK_NOTAIL = 3
 
 ATTR_RETURN_INDEX = 0
 ATTR_FIRST_ARG_INDEX = 1
@@ -255,6 +258,8 @@ class LlvmApi:
         self.SetFunctionCallConv = f("LLVMSetFunctionCallConv", None, P, C.c_uint)
         self.CountParams = f("LLVMCountParams", C.c_uint, P)
         self.GetParam = f("LLVMGetParam", P, P, C.c_uint)
+        self.GetParamParent = f("LLVMGetParamParent", P, P)
+        self.GetAllocatedType = f("LLVMGetAllocatedType", P, P)
         # Attributes
         self.EnumAttrKindForName = f("LLVMGetEnumAttributeKindForName", C.c_uint, C.c_char_p, C.c_size_t)
         self.CreateEnumAttr = f("LLVMCreateEnumAttribute", P, P, C.c_uint, C.c_ulonglong)
@@ -673,6 +678,76 @@ def _is_speed_optimized(llvm: LlvmApi, fn: Any, size_kinds: tuple[int, int]) -> 
     return not any(llvm.GetEnumAttrAt(fn, ATTR_FUNCTION_INDEX, k) for k in size_kinds)
 
 
+def _param_index(llvm: LlvmApi, arg: Any) -> tuple[Any, int] | None:
+    parent = llvm.GetParamParent(arg)
+    if not parent:
+        return None
+    n_params = int(llvm.CountParams(parent))
+    for i in range(n_params):
+        if llvm.GetParam(parent, i) == arg:
+            return parent, i
+    return None
+
+
+def _can_preserve_tail_marker(
+    llvm: LlvmApi,
+    td: Any,
+    call: Any,
+    *,
+    stack_arg_kinds: frozenset[int],
+) -> bool:
+    """True only when arg 0 is provably not a caller stack slot (`alloca` or
+    `byval`/`inalloca` parameter), so preserving LLVM's `tail` call marker
+    cannot cause tail-call elimination to access a popped caller frame."""
+    s_base, _ = _resolve_ptr(llvm, td, llvm.GetOperand(call, 0))
+    if s_base is None:
+        return False
+    if llvm.IsAGlobalValue(s_base):
+        return True
+    if llvm.IsAArgument(s_base):
+        located = _param_index(llvm, s_base)
+        if located is None:
+            return False
+        parent_fn, idx = located
+        return not _fn_has_attr_kind(llvm, parent_fn, ATTR_FIRST_ARG_INDEX + idx, stack_arg_kinds)
+    return False
+
+
+def _sret_tag_provably_dereferenceable(
+    llvm: LlvmApi,
+    td: Any,
+    fn: Any,
+    call: Any,
+    loads: Sequence[Any],
+    s_base: Any,
+    s_off: int | None,
+    *,
+    tag_offset: int,
+    deref_kind: int,
+) -> bool:
+    """True when `[param0 + tag_offset, +2)` is guaranteed dereferenceable at
+    `call`, so inserting a fallback `load i16` before `ret` cannot introduce a
+    new faulting dereference."""
+    if loads:
+        return True
+    needed = tag_offset + TAG_BYTES
+    fn_deref = llvm.GetEnumAttrAt(fn, ATTR_FIRST_ARG_INDEX, deref_kind)
+    if fn_deref and int(llvm.GetEnumAttrValue(fn_deref)) >= needed:
+        return True
+    call_deref = llvm.GetCallSiteEnumAttr(call, ATTR_FIRST_ARG_INDEX, deref_kind)
+    if call_deref and int(llvm.GetEnumAttrValue(call_deref)) >= needed:
+        return True
+    if s_base is not None and s_off is not None and s_off >= 0 and llvm.IsAAllocaInst(s_base):
+        arr_size = llvm.GetOperand(s_base, 0)
+        if arr_size and llvm.IsAConstantInt(arr_size) and int(llvm.IntWidth(llvm.TypeOf(arr_size))) <= 64:
+            alloc_ty = llvm.GetAllocatedType(s_base)
+            if alloc_ty and int(llvm.TypeKind(alloc_ty)) != TK_SCALABLE_VECTOR:
+                total_bytes = int(llvm.ABISize(td, alloc_ty)) * int(llvm.ConstZExt(arr_size))
+                if s_off + needed <= total_bytes:
+                    return True
+    return False
+
+
 def _analyze_candidate(
     llvm: LlvmApi,
     td: Any,
@@ -681,6 +756,7 @@ def _analyze_candidate(
     i16_ty: Any,
     sret_kind: int,
     naked_kind: int,
+    deref_kind: int,
     size_kinds: tuple[int, int],
     min_callers: int,
     min_replaced: int,
@@ -782,6 +858,7 @@ def _analyze_candidate(
 
     # Gather replaceable caller tag loads and check profitability.
     call_plans: list[tuple[Any, list[Any]]] = []
+    call_bases: list[tuple[Any, list[Any], Any, int | None]] = []
     total_loads = 0
     for call in calls:
         sret_arg = llvm.GetOperand(call, 0)
@@ -792,6 +869,7 @@ def _analyze_candidate(
             loads = _find_caller_tag_loads(llvm, td, i16_ty, call, s_base, s_off, tag_offset)
         total_loads += len(loads)
         call_plans.append((call, loads))
+        call_bases.append((call, loads, s_base, s_off))
 
     if total_loads < min_replaced:
         return None
@@ -803,11 +881,27 @@ def _analyze_candidate(
         store_inst = _find_callee_tag_store(llvm, td, i16_ty, ret_inst, param0, tag_offset)
         ret_plans.append((ret_inst, store_inst))
 
+    if any(store_inst is None for _, store_inst in ret_plans):
+        for call, loads, s_base, s_off in call_bases:
+            if not _sret_tag_provably_dereferenceable(
+                llvm,
+                td,
+                fn,
+                call,
+                loads,
+                s_base,
+                s_off,
+                tag_offset=tag_offset,
+                deref_kind=deref_kind,
+            ):
+                return None
+
     return tag_offset, call_plans, ret_plans
 
 
 def _rewrite_function(
     llvm: LlvmApi,
+    td: Any,
     ctx: Any,
     mod: Any,
     builder: Any,
@@ -824,6 +918,7 @@ def _rewrite_function(
     zext_attr: Any,
     mem_drop_fn_kinds: frozenset[int],
     mem_drop_p0_kinds: frozenset[int],
+    stack_arg_kinds: frozenset[int],
 ) -> tuple[Any, bool, int, int]:
     fn_ty = llvm.GlobalValueType(fn)
     n_params = int(llvm.CountParamTypes(fn_ty))
@@ -913,7 +1008,16 @@ def _rewrite_function(
             b"sret.tag" if loads else b"",
         )
         llvm.SetInstructionCallConv(new_call, FAST_CALL_CONV)
-        llvm.SetTailCallKind(new_call, llvm.TailCallKind(call))
+        orig_tck = int(llvm.TailCallKind(call))
+        if orig_tck == TCK_NOTAIL:
+            new_tck = TCK_NOTAIL
+        elif orig_tck == TCK_TAIL and _can_preserve_tail_marker(
+            llvm, td, call, stack_arg_kinds=stack_arg_kinds
+        ):
+            new_tck = TCK_TAIL
+        else:
+            new_tck = TCK_NONE
+        llvm.SetTailCallKind(new_call, new_tck)
         _copy_call_attrs(llvm, call, new_call, ATTR_FUNCTION_INDEX, fn_drop)
         llvm.AddCallSiteAttr(new_call, ATTR_RETURN_INDEX, zext_attr)
         _copy_call_attrs(llvm, call, new_call, ATTR_FIRST_ARG_INDEX, p0_drop)
@@ -977,13 +1081,16 @@ def _verify_rewritten_abi(
     i16_ty: Any,
     sret_kind: int,
     zeroext_kind: int,
+    mem_drop_fn_kinds: frozenset[int] = frozenset(),
     mem_drop_p0_kinds: frozenset[int] = frozenset(),
+    td: Any = None,
+    stack_arg_kinds: frozenset[int] = frozenset(),
     old_fns: Sequence[Any] = (),
 ) -> None:
     """Verify every rewritten callee and all of its live call sites agree on
     `fastcc`, `zeroext i16` return, no `sret` parameter attribute, no forbidden
-    param-0 memory attribute when a fallback load was inserted, and zero uses
-    left on any superseded function."""
+    function/param-0 memory attribute when a fallback load was inserted, safe
+    tail call markers, and zero uses left on any superseded function."""
     sret_kinds = frozenset({sret_kind})
     for old_fn in old_fns:
         if llvm.FirstUse(old_fn):
@@ -1004,6 +1111,8 @@ def _verify_rewritten_abi(
         for i in range(n_params):
             if _fn_has_attr_kind(llvm, new_fn, ATTR_FIRST_ARG_INDEX + i, sret_kinds):
                 raise PassError(f"ABI check failed: rewritten callee {name!r} still has sret on param {i}")
+        if needs_load and mem_drop_fn_kinds and _fn_has_attr_kind(llvm, new_fn, ATTR_FUNCTION_INDEX, mem_drop_fn_kinds):
+            raise PassError(f"ABI check failed: rewritten callee {name!r} still has writeonly/readnone/memory on function")
         if needs_load and mem_drop_p0_kinds and _fn_has_attr_kind(llvm, new_fn, ATTR_FIRST_ARG_INDEX, mem_drop_p0_kinds):
             raise PassError(f"ABI check failed: rewritten callee {name!r} still has writeonly/readnone on param 0")
 
@@ -1029,11 +1138,20 @@ def _verify_rewritten_abi(
                 raise PassError(
                     f"ABI check failed: call to {name!r} has callconv {caller_cc}, callee has {callee_cc}"
                 )
+            tck = int(llvm.TailCallKind(user))
+            if tck == TCK_MUSTTAIL:
+                raise PassError(f"ABI check failed: call to {name!r} has musttail marker")
+            if tck == TCK_TAIL and td is not None and not _can_preserve_tail_marker(
+                llvm, td, user, stack_arg_kinds=stack_arg_kinds
+            ):
+                raise PassError(f"ABI check failed: tail call to {name!r} passes caller stack/unknown arg 0")
             if not llvm.GetCallSiteEnumAttr(user, ATTR_RETURN_INDEX, zeroext_kind):
                 raise PassError(f"ABI check failed: call to {name!r} is missing zeroext return attribute")
             for i in range(n_args):
                 if _call_has_attr_kind(llvm, user, ATTR_FIRST_ARG_INDEX + i, sret_kinds):
                     raise PassError(f"ABI check failed: call to {name!r} still has sret on param {i}")
+            if needs_load and mem_drop_fn_kinds and _call_has_attr_kind(llvm, user, ATTR_FUNCTION_INDEX, mem_drop_fn_kinds):
+                raise PassError(f"ABI check failed: call to {name!r} still has writeonly/readnone/memory on call site")
             if needs_load and mem_drop_p0_kinds and _call_has_attr_kind(llvm, user, ATTR_FIRST_ARG_INDEX, mem_drop_p0_kinds):
                 raise PassError(f"ABI check failed: call to {name!r} still has writeonly/readnone on param 0")
         if use_count == 0:
@@ -1099,16 +1217,20 @@ def sret_error_tag(
         minsize_kind = llvm.attr_kind(b"minsize")
         optsize_kind = llvm.attr_kind(b"optsize")
         align_kind = llvm.attr_kind(b"align")
+        deref_kind = llvm.attr_kind(b"dereferenceable")
+        byval_kind = llvm.attr_kind(b"byval")
+        inalloca_kind = llvm.attr_kind(b"inalloca")
         writeonly_kind = llvm.attr_kind(b"writeonly")
         memory_kind = llvm.attr_kind(b"memory")
         readnone_kind = llvm.attr_kind(b"readnone")
-        if not all((sret_kind, zeroext_kind, naked_kind, minsize_kind, optsize_kind, align_kind, writeonly_kind, readnone_kind, memory_kind)):
+        if not all((sret_kind, zeroext_kind, naked_kind, minsize_kind, optsize_kind, align_kind, deref_kind, byval_kind, inalloca_kind, writeonly_kind, readnone_kind, memory_kind)):
             raise PassError("libLLVM does not recognize required LLVM attribute kinds")
 
         zext_attr = llvm.CreateEnumAttr(ctx, zeroext_kind, 0)
         size_kinds = (minsize_kind, optsize_kind)
         mem_drop_p0_kinds = frozenset((writeonly_kind, readnone_kind))
         mem_drop_fn_kinds = frozenset((writeonly_kind, memory_kind, readnone_kind))
+        stack_arg_kinds = frozenset((byval_kind, inalloca_kind))
 
         # Snapshot initial functions so rewriting never revisits newly created ones.
         initial_fns: list[Any] = []
@@ -1130,6 +1252,7 @@ def sret_error_tag(
                 i16_ty=i16_ty,
                 sret_kind=sret_kind,
                 naked_kind=naked_kind,
+                deref_kind=deref_kind,
                 size_kinds=size_kinds,
                 min_callers=min_callers,
                 min_replaced=min_replaced,
@@ -1140,6 +1263,7 @@ def sret_error_tag(
             tag_offset, call_plans, ret_plans = plan
             new_fn, needs_load, c_rew, l_rep = _rewrite_function(
                 llvm,
+                td,
                 ctx,
                 mod,
                 builder,
@@ -1155,6 +1279,7 @@ def sret_error_tag(
                 zext_attr=zext_attr,
                 mem_drop_fn_kinds=mem_drop_fn_kinds,
                 mem_drop_p0_kinds=mem_drop_p0_kinds,
+                stack_arg_kinds=stack_arg_kinds,
             )
             rewritten.append((new_fn, needs_load))
             functions_rewritten += 1
@@ -1168,7 +1293,10 @@ def sret_error_tag(
                 i16_ty=i16_ty,
                 sret_kind=sret_kind,
                 zeroext_kind=zeroext_kind,
+                mem_drop_fn_kinds=mem_drop_fn_kinds,
                 mem_drop_p0_kinds=mem_drop_p0_kinds,
+                td=td,
+                stack_arg_kinds=stack_arg_kinds,
             )
         _verify_module(llvm, mod)
 

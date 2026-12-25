@@ -85,6 +85,45 @@ class SretErrorTagTests(unittest.TestCase):
         dis = subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(out_bc), "-o", "-"], text=True)
         return summary, dis
 
+    def run_pass_and_execute(
+        self,
+        ir: str,
+        *,
+        extra_args: tuple[str, ...] = (),
+    ) -> tuple[dict, str, int]:
+        """Run `ir_sret_error`, verify with `opt -passes=verify`, lower with `llc`
+        at `-O2`, link with host `clang`/`cc`, and execute the resulting binary."""
+        import platform as _plat
+        import shutil as _shutil
+
+        if sys.platform == "darwin" and _plat.machine() == "arm64":
+            host_header = TARGET_ARM64
+        elif sys.platform.startswith("linux") and _plat.machine() in ("x86_64", "amd64"):
+            host_header = (
+                'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+                'target triple = "x86_64-unknown-linux-gnu"\n'
+            )
+        elif sys.platform.startswith("linux") and _plat.machine() in ("aarch64", "arm64"):
+            host_header = (
+                'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"\n'
+                'target triple = "aarch64-unknown-linux-gnu"\n'
+            )
+        else:
+            self.skipTest(f"unsupported host for native execution: {sys.platform}/{_plat.machine()}")
+
+        summary, dis = self.run_pass(ir, target=host_header, extra_args=extra_args)
+        out_bc = self.root / "out.bc"
+        obj = self.root / "out.o"
+        exe = self.root / "out.exe"
+        llc = LLVM_BIN / "llc"
+        self.assertTrue(llc.is_file(), f"missing llc in {LLVM_BIN}")
+        subprocess.run([str(llc), "-filetype=obj", "-O=2", str(out_bc), "-o", str(obj)], check=True)
+        cc = str(LLVM_BIN / "clang") if (LLVM_BIN / "clang").is_file() else (_shutil.which("clang") or _shutil.which("cc"))
+        self.assertIsNotNone(cc, "missing C linker (clang/cc) for executable check")
+        subprocess.run([cc, str(obj), "-o", str(exe)], check=True)
+        proc = subprocess.run([str(exe)], capture_output=True, text=True)
+        return summary, dis, proc.returncode
+
     # --- Positive cases ---
 
     def test_basic_unpacked_struct_forwards_stores_and_replaces_loads(self) -> None:
@@ -1351,6 +1390,277 @@ class SretErrorTagTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(2, bad_rep.returncode)
+
+    def test_readnone_with_and_without_fallback_load_and_planted_bug_exec(self) -> None:
+        from unittest import mock
+        from scripts.pgso import ir_sret_error
+
+        # (a) With fallback load: readnone on param 0 and memory/readnone on callee & call sites must be stripped,
+        #     and the linked executable must return the exact tag sum (11 + 29 = 40).
+        with_load_ir = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @rn_load(ptr sret(%EU) align 8 readnone %out, i16 %tag) minsize readnone {
+            entry:
+              br label %done
+            done:
+              call void @fill_eu(ptr %out, i16 %tag)
+              ret void
+            }
+
+            define void @fill_eu(ptr %p, i16 %tag) noinline {
+              store i64 123, ptr %p, align 8
+              %tp = getelementptr inbounds %EU, ptr %p, i32 0, i32 1
+              store i16 %tag, ptr %tp, align 2
+              ret void
+            }
+
+            define i16 @c1() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @rn_load(ptr sret(%EU) align 8 readnone %s, i16 11) readnone
+              %tp = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define i16 @c2() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @rn_load(ptr sret(%EU) align 8 readnone %s, i16 29) memory(none)
+              %tp = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define i32 @main() {
+              %a = call i16 @c1()
+              %b = call i16 @c2()
+              %sum = add i16 %a, %b
+              %r = zext i16 %sum to i32
+              ret i32 %r
+            }
+        """
+        summary, dis, rc = self.run_pass_and_execute(with_load_ir)
+        self.assertEqual(1, summary["functions_rewritten"])
+        self.assertEqual(2, summary["loads_replaced"])
+        self.assertEqual(40, rc)
+        self.assertIn("load i16, ptr %sret.tag.ptr", _body(dis, "rn_load"))
+        self.assertNotIn("readnone", _body(dis, "rn_load"))
+        self.assertNotIn("readnone", _body(dis, "c1"))
+        self.assertNotIn("readnone", _body(dis, "c2"))
+        self.assertNotIn("memory(none)", _body(dis, "c2"))
+
+        # (b) Without fallback load (same-block store forwarding): no load is inserted,
+        #     and the linked executable returns the exact tag sum (7 + 13 = 20).
+        no_load_ir = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @rn_fwd(ptr sret(%EU) align 8 %out, i16 %tag) minsize {
+              store i64 55, ptr %out, align 8
+              %tp = getelementptr inbounds %EU, ptr %out, i32 0, i32 1
+              store i16 %tag, ptr %tp, align 2
+              ret void
+            }
+
+            define i16 @c1() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @rn_fwd(ptr sret(%EU) align 8 %s, i16 7)
+              %tp = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define i16 @c2() minsize {
+              %s = alloca %EU, align 8
+              call fastcc void @rn_fwd(ptr sret(%EU) align 8 %s, i16 13)
+              %tp = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define i32 @main() {
+              %a = call i16 @c1()
+              %b = call i16 @c2()
+              %sum = add i16 %a, %b
+              %r = zext i16 %sum to i32
+              ret i32 %r
+            }
+        """
+        summary_nl, dis_nl, rc_nl = self.run_pass_and_execute(no_load_ir)
+        self.assertEqual(1, summary_nl["functions_rewritten"])
+        self.assertEqual(20, rc_nl)
+        self.assertNotIn("load i16", _body(dis_nl, "rn_fwd"))
+
+        # (c) Planted bug: if function/call-site memory/readnone drop is broken under needs_load=True,
+        #     internal ABI verification must fail closed and write no output file.
+        src_ll = self.root / "planted-rn.ll"
+        src_bc = self.root / "planted-rn.bc"
+        out_bc = self.root / "planted-rn-out.bc"
+        src_ll.write_text(TARGET_X86_64 + with_load_ir, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(src_ll), "-o", str(src_bc)], check=True)
+        real_rewrite = ir_sret_error._rewrite_function
+
+        def buggy_keep_fn_readnone(*args, **kwargs):
+            kwargs["mem_drop_fn_kinds"] = frozenset()
+            return real_rewrite(*args, **kwargs)
+
+        with mock.patch.object(ir_sret_error, "_rewrite_function", side_effect=buggy_keep_fn_readnone):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "writeonly/readnone/memory"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src_bc, out_bc)
+        self.assertFalse(out_bc.exists())
+
+    def test_tail_markers_drop_on_alloca_and_byval_keep_on_non_alloca_and_planted_bug_exec(self) -> None:
+        from unittest import mock
+        from scripts.pgso import ir_sret_error
+
+        ir_src = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @callee(ptr sret(%EU) align 8 %out, i16 %tag) minsize noinline {
+              store i64 99, ptr %out, align 8
+              %tp = getelementptr inbounds %EU, ptr %out, i32 0, i32 1
+              store i16 %tag, ptr %tp, align 2
+              ret void
+            }
+
+            ; Caller passing local alloca with `tail`: pass MUST drop `tail` so sibling-call TCO
+            ; cannot pop this frame before @callee writes %slot.
+            define i16 @caller_alloca() minsize noinline {
+              %slot = alloca %EU, align 8
+              tail call fastcc void @callee(ptr sret(%EU) align 8 %slot, i16 17)
+              %tp = getelementptr inbounds %EU, ptr %slot, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            ; Caller passing byval stack argument with `tail`: pass MUST drop `tail`.
+            define i16 @caller_byval(ptr byval(%EU) align 8 %bv) minsize noinline {
+              tail call fastcc void @callee(ptr sret(%EU) align 8 %bv, i16 5)
+              %tp = getelementptr inbounds %EU, ptr %bv, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            ; Caller passing non-byval pointer argument with `tail`: pass preserves `tail`.
+            define i16 @caller_ptr_tail(ptr %p) minsize noinline {
+              tail call fastcc void @callee(ptr sret(%EU) align 8 %p, i16 19)
+              %tp = getelementptr inbounds %EU, ptr %p, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            ; Caller with `notail`: pass MUST preserve `notail`.
+            define i16 @caller_notail(ptr %p) minsize noinline {
+              notail call fastcc void @callee(ptr sret(%EU) align 8 %p, i16 3)
+              %tp = getelementptr inbounds %EU, ptr %p, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define i32 @main() {
+              %a = call i16 @caller_alloca()
+              %buf = alloca %EU, align 8
+              store %EU zeroinitializer, ptr %buf, align 8
+              %b = call i16 @caller_byval(ptr byval(%EU) align 8 %buf)
+              %c = call i16 @caller_ptr_tail(ptr %buf)
+              %d = call i16 @caller_notail(ptr %buf)
+              %s1 = add i16 %a, %b
+              %s2 = add i16 %s1, %c
+              %s3 = add i16 %s2, %d
+              %r = zext i16 %s3 to i32
+              ret i32 %r
+            }
+        """
+        summary, dis, rc = self.run_pass_and_execute(ir_src)
+        self.assertEqual(1, summary["functions_rewritten"])
+        self.assertEqual(4, summary["calls_rewritten"])
+        self.assertEqual(4, summary["loads_replaced"])
+        self.assertEqual(17 + 5 + 19 + 3, rc)
+
+        alloca_body = _body(dis, "caller_alloca")
+        self.assertIn("  %sret.tag = call fastcc zeroext i16 @callee(", alloca_body)
+        self.assertNotIn("tail call", alloca_body)
+
+        byval_body = _body(dis, "caller_byval")
+        self.assertIn("  %sret.tag = call fastcc zeroext i16 @callee(", byval_body)
+        self.assertNotIn("tail call", byval_body)
+
+        ptr_body = _body(dis, "caller_ptr_tail")
+        self.assertIn("tail call fastcc zeroext i16 @callee(", ptr_body)
+
+        notail_body = _body(dis, "caller_notail")
+        self.assertIn("notail call fastcc zeroext i16 @callee(", notail_body)
+
+        # Planted bug: forcing `tail` to remain on an alloca-backed call must be rejected by _verify_rewritten_abi.
+        src_ll = self.root / "planted-tail.ll"
+        src_bc = self.root / "planted-tail.bc"
+        out_bc = self.root / "planted-tail-out.bc"
+        src_ll.write_text(TARGET_X86_64 + ir_src, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(src_ll), "-o", str(src_bc)], check=True)
+        real_can_preserve = ir_sret_error._can_preserve_tail_marker
+
+        def buggy_preserve_on_rewrite(llvm, td, call, *, stack_arg_kinds):
+            import inspect
+            if any(frame.function == "_rewrite_function" for frame in inspect.stack()):
+                return True
+            return real_can_preserve(llvm, td, call, stack_arg_kinds=stack_arg_kinds)
+
+        with mock.patch.object(ir_sret_error, "_can_preserve_tail_marker", side_effect=buggy_preserve_on_rewrite):
+            with self.assertRaisesRegex(ir_sret_error.PassError, "tail call.*caller stack/unknown"):
+                ir_sret_error.sret_error_tag(LIBLLVM, src_bc, out_bc)
+        self.assertFalse(out_bc.exists())
+
+    def test_fallback_load_skips_unproven_null_caller_and_executes_without_fault(self) -> None:
+        # Callee takes a fallback-load branch (cross-block store) AND has one early-exit path that
+        # never dereferences %out when %skip is true. Caller @c_null passes `null` with %skip=true
+        # and ignores the sret slot: inserting an unconditional fallback load would SIGSEGV!
+        ir_src = """
+            %EU = type { i64, i16 }
+
+            define private fastcc void @maybe_write(ptr sret(%EU) align 8 %out, i1 %skip, i16 %tag) minsize noinline {
+            entry:
+              br i1 %skip, label %early, label %write
+            write:
+              %tp = getelementptr inbounds %EU, ptr %out, i32 0, i32 1
+              store i16 %tag, ptr %tp, align 2
+              br label %early
+            early:
+              ret void
+            }
+
+            define i16 @c_load1() minsize noinline {
+              %s = alloca %EU, align 8
+              call fastcc void @maybe_write(ptr sret(%EU) align 8 %s, i1 false, i16 12)
+              %tp = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define i16 @c_load2() minsize noinline {
+              %s = alloca %EU, align 8
+              call fastcc void @maybe_write(ptr sret(%EU) align 8 %s, i1 false, i16 30)
+              %tp = getelementptr inbounds %EU, ptr %s, i32 0, i32 1
+              %v = load i16, ptr %tp, align 2
+              ret i16 %v
+            }
+
+            define void @c_null() minsize noinline {
+              call fastcc void @maybe_write(ptr sret(%EU) align 8 null, i1 true, i16 0)
+              ret void
+            }
+
+            define i32 @main() {
+              call void @c_null()
+              %a = call i16 @c_load1()
+              %b = call i16 @c_load2()
+              %sum = add i16 %a, %b
+              %r = zext i16 %sum to i32
+              ret i32 %r
+            }
+        """
+        summary, dis, rc = self.run_pass_and_execute(ir_src)
+        self.assertEqual(0, summary["functions_rewritten"])
+        self.assertEqual(42, rc)
+        self.assertIn("define private fastcc void @maybe_write(", dis)
 
 
 if __name__ == "__main__":

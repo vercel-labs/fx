@@ -3036,7 +3036,7 @@ print('{{"pass": "insert-lifetime"}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(25, len(lines))
+        self.assertEqual(26, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertTrue(lines[1].startswith("opt "))
         self.assertEqual("nm", lines[2])
@@ -3067,7 +3067,7 @@ print('{{"pass": "insert-lifetime"}}')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(24, len(lines))
+        self.assertEqual(25, len(lines))
         self.assertIn(f"-passes={PROFILE_PREPARATION_PASSES}", lines[0])
         self.assertIn("-passes=default<O2>,mergefunc", lines[1])
         self.assertNotIn("iroutliner", lines[1])
