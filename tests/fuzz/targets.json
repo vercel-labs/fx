@@ -1,291 +1,1732 @@
 {
   "targets": [
-    {"name": "talker_reply", "module": "fx", "test": "a Talker reply decodes or is refused on fuzzed bytes", "iterations": 200000},
-    {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 100000},
-    {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 480000},
-    {"name": "monitor_every", "module": "fx", "test": "a monitor every duration parses or is refused on fuzzed bytes", "iterations": 400000},
-    {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
-    {"name": "dropped_logins", "module": "fx", "test": "a dropped logins file parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
-    {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 160000},
-    {"name": "gemini_errors_classify", "module": "fx", "test": "gemini errors classify returns for fuzzed status, body, and header bytes", "iterations": 400000},
-    {"name": "google_model_list", "module": "fx", "test": "google model list parses or refuses fuzzed list bytes cleanly", "iterations": 400000},
-    {"name": "google_session_parse", "module": "fx", "test": "a Google session record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
-    {"name": "slack_installation", "module": "fx", "test": "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same", "iterations": 400000},
-    {"name": "usage_cache", "module": "fx", "test": "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same", "iterations": 400000},
-    {"name": "token_pass_usage", "module": "fx", "test": "a Token Pass credits reply parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 200000},
-    {"name": "google_usage", "module": "fx", "test": "google usage response parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 400000},
-    {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 100000},
-    {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 100000},
-    {"name": "acp_mcp_servers", "module": "fx", "test": "ACP MCP parser handles fuzzed request bytes", "iterations": 670000},
-    {"name": "session_list_cursor", "module": "fx", "test": "a session list cursor parses or is refused on fuzzed bytes, a parsed one writes back the same, and every written one reads back", "iterations": 1750000},
-    {"name": "acp_history_request", "module": "fx", "test": "a history request parses or is refused on fuzzed bytes, and its cursor writes back the same", "iterations": 100000},
-    {"name": "oauth_reply_secrets", "module": "fx", "test": "an OAuth reply gives back no block that still holds its secrets on fuzzed replies", "iterations": 60000},
-    {"name": "vision_json", "module": "fx", "test": "Vision JSON parsers tolerate arbitrary bounded bytes", "iterations": 1200000},
-    {"name": "doctor_child_status", "module": "fx", "test": "doctor child status parser tolerates arbitrary bytes", "iterations": 1500000},
-    {"name": "rex_rename_answers", "module": "fx", "test": "Rex answer readers tolerate arbitrary bytes", "iterations": 100000},
-    {"name": "dev_manifest", "module": "fx", "test": "a dev manifest parses into a safe target or is refused on fuzzed bytes", "iterations": 1500000},
-    {"name": "stable_target", "module": "fx", "test": "a stable latest.txt parses into a safe target or is refused on fuzzed bytes", "iterations": 3000000},
-    {"name": "checksum_hex", "module": "fx", "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes", "iterations": 3000000},
-    {"name": "gateway_endpoint_settings", "module": "fx", "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes", "iterations": 1500000},
-    {"name": "token_pass_memory", "module": "fx", "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes", "iterations": 380000},
-    {"name": "host_record_decode", "module": "fx", "test": "a host record file decodes or is refused on fuzzed bytes", "iterations": 1500000},
-    {"name": "intercom_contact", "module": "fx", "test": "an Intercom contact record decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
-    {"name": "control_dir_command", "module": "fx", "test": "control dir command decoder parses or rejects fuzzed bytes", "iterations": 100000},
-    {"name": "mcp_add_reader_agree", "module": "fx", "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files", "iterations": 60000},
-    {"name": "mcp_server_name_and_menu_dispatch", "module": "fx", "test": "MCP server names and menu dispatch reject empty or leading-dash names and never re-parse menu targets on fuzzed bytes", "iterations": 200000},
-    {"name": "fx_login_replace_rejected", "module": "fx", "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
-    {"name": "subscription_replace_rejected", "module": "fx", "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
-    {"name": "mcp_store_lock_wait", "module": "fx", "test": "the store and refresh locks' wait rules hold for fuzzed stamps and times", "iterations": 100000},
-    {"name": "mcp_credential_store", "module": "fx", "test": "a store document that parses always saves back readable", "iterations": 400000},
-    {"name": "host_restore", "module": "fx", "test": "restoring holds for fuzzed sets of records", "iterations": 2000000},
-    {"name": "switch_order", "module": "fx", "test": "the switch order holds for fuzzed hosts", "iterations": 1200000},
-    {"name": "agents_menu_selection", "module": "fx", "test": "the agent list's highlight and the agent on screen hold for fuzzed steps", "iterations": 20000},
-    {"name": "queue_placement", "module": "fx", "test": "queue placement delivers each message once and in order on fuzzed sequences", "iterations": 200000},
-    {"name": "pending_reports", "module": "fx", "test": "pending reports keep their laws on fuzzed report lines", "iterations": 500000},
-    {"name": "subagent_report_row", "module": "fx", "test": "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes", "iterations": 500000},
-    {"name": "subagent_report_sender", "module": "fx", "test": "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes", "iterations": 500000},
-    {"name": "subagent_purpose", "module": "fx", "test": "a purpose stays one short line of whole characters for fuzzed text", "iterations": 2000000},
-    {"name": "subagent_child_data", "module": "fx", "test": "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same", "iterations": 40000},
-    {"name": "subagent_folded_child", "module": "fx", "test": "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it", "iterations": 140000},
-    {"name": "profile_parse", "module": "fx", "test": "profile parsing stays bounded on fuzzed settings and prompts", "iterations": 820000},
-    {"name": "subagent_started_with", "module": "fx", "test": "a saved profile block stays canonical for fuzzed spawn data", "iterations": 100000},
-    {"name": "image_dimensions", "module": "fx", "test": "image dimension parsing stays bounded on arbitrary bytes", "iterations": 5000000},
-    {"name": "image_fit_png", "module": "fx", "test": "a PNG fit stays bounded on arbitrary bytes and its copy decodes within the limits", "iterations": 300000},
-    {"name": "still_image_first_frame", "module": "fx", "test": "a first-frame cut stays bounded on arbitrary bytes and its copy is still", "iterations": 2000000},
-    {"name": "image_route", "module": "fx", "test": "the core keeps the model's laws on arbitrary event sequences", "iterations": 5000000},
-    {"name": "clipboard_read", "module": "fx", "test": "clipboard reads keep one read at a time on fuzzed step sequences", "iterations": 50000},
-    {"name": "earlier_image_notes", "module": "fx", "test": "earlier images withheld from a request always leave a note", "iterations": 100000},
-    {"name": "subagent_image_names", "module": "fx", "test": "image placeholders in a message to a subagent keep their laws on fuzzed text", "iterations": 200000},
-    {"name": "attached_selection", "module": "fx", "test": "attached files and carried-in omissions keep the selection bounded and inside the workspace", "iterations": 300000},
-    {"name": "git_head_branch", "module": "fx", "test": "git HEAD branch parser accepts only valid refs or full commit ids on fuzzed bytes", "iterations": 400000},
-    {"name": "mcp_elicitation", "module": "fx", "test": "elicitation request and response parsers stay bounded under fuzzed bytes", "iterations": 480000},
-    {"name": "mcp_argument_repair", "module": "fx", "test": "MCP argument repair keeps its laws on fuzzed schemas and arguments", "iterations": 200000},
-    {"name": "mcp_invalid_params_cause", "module": "fx", "test": "an invalid-params cause keeps its laws on fuzzed messages", "iterations": 20000},
-    {"name": "mcp_model_view", "module": "fx", "test": "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text", "iterations": 20000},
-    {"name": "mcp_command_data", "module": "fx", "test": "a command's data is the whole envelope's data, the text items beside structured content, or too large, never cut, on fuzzed answers", "iterations": 20000},
-    {"name": "mcp_search_page", "module": "fx", "test": "MCP search pages agree with the schemas they load under fuzzed tools and limits", "iterations": 13000},
-    {"name": "session_optional_fields", "module": "fx", "test": "durable session optional fields handle fuzzed ownership paths", "iterations": 1500000},
-    {"name": "session_work_provenance", "module": "fx", "test": "per-turn work provenance parser handles fuzzed ownership paths", "iterations": 770000},
-    {"name": "diff_rows", "module": "fx", "test": "diff rows stay terminal-safe and saveable on fuzzed file text", "iterations": 50000},
-    {"name": "search_words", "module": "fx", "test": "search words on fuzzed bytes hold no separator and are found whole in the text they came from", "iterations": 100000},
-    {"name": "terminal_preview", "module": "fx", "test": "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid", "iterations": 2000000},
-    {"name": "session_conversation_frame", "module": "fx", "test": "conversation frame decoder stays bounded under fuzzed bytes", "iterations": 780000},
-    {"name": "session_conversation_piece", "module": "fx", "test": "v2 conversation pieces stay bounded under fuzzed bytes", "iterations": 300000},
-    {"name": "session_usage_value", "module": "fx", "test": "a saved usage value's providers record reads or is kept on fuzzed bytes, and a ledger it reads writes back the same", "iterations": 400000},
-    {"name": "session_settings", "module": "fx", "test": "v2 session settings and compaction lines stay bounded under fuzzed bytes", "iterations": 300000},
-    {"name": "continued_crashes", "module": "fx", "test": "a turn_continued marker's crash count reads as fx wrote it or as none on fuzzed bytes", "iterations": 100000},
-    {"name": "journal_crash_count", "module": "fx", "test": "a journal crash count reads or is refused on fuzzed bytes, and what reads writes back the same", "iterations": 100000},
-    {"name": "stable_tool_result_stamps", "module": "fx", "test": "rebuilt tool results keep the times their messages carry", "iterations": 50000},
-    {"name": "session_log_scan", "module": "session_manager", "test": "scanning never panics on arbitrary bytes", "iterations": 5000000},
-    {"name": "session_schema_header", "module": "session_manager", "test": "header parsing never panics on arbitrary bytes", "iterations": 5000000},
-    {"name": "session_fields_agree", "module": "session_manager", "test": "the Fields fast path gives the strict parse's fields for every object that parse accepts", "iterations": 100000},
-    {"name": "session_child_copy", "module": "session_manager", "test": "a child copy of a child log with arbitrary bytes after its lines never panics and copies whole lines (D97)", "iterations": 9200},
-    {"name": "session_lock_pid", "module": "session_manager", "test": "lock pid parsing never panics on arbitrary bytes", "iterations": 5000000},
-    {"name": "index_record", "module": "session_manager", "test": "an index record decodes or is refused on fuzzed bytes", "iterations": 100000},
-    {"name": "recent_file", "module": "session_manager", "test": "a recent file decodes or is refused on fuzzed bytes", "iterations": 200000},
-    {"name": "subagent_call_label", "module": "fx", "test": "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes", "iterations": 20000},
-    {"name": "display_width", "module": "fx", "test": "fuzz display unit boundaries", "iterations": 23000},
-    {"name": "effort_update_refusal", "module": "fx", "test": "an effort update refusal is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
-    {"name": "schema_diagnostic", "module": "fx", "test": "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodies", "iterations": 400000},
-    {"name": "http_error_notice", "module": "fx", "test": "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies", "iterations": 6000},
-    {"name": "out_of_credits", "module": "fx", "test": "an out-of-credits code is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
-    {"name": "no_cause", "module": "fx", "test": "a refusal that gives no reason is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
-    {"name": "http_diagnostic", "module": "fx", "test": "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies", "iterations": 4000},
-    {"name": "network_call_text", "module": "fx", "test": "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole", "iterations": 2000000},
-    {"name": "fuzzy_match", "module": "fx", "test": "fuzzy match keeps the model's laws on arbitrary bytes", "iterations": 300000},
-    {"name": "toolbox_menu", "module": "fx", "test": "toolbox menu stays bounded and well formed on fuzzed entries", "iterations": 60000},
-    {"name": "toolbox_run_shape", "module": "fx", "test": "a toolbox call is carried as a run exactly when its decode reads a run", "iterations": 30000},
-    {"name": "tool_placement_parse", "module": "fx", "test": "tool placement parsing reads a placement or an error from any text", "iterations": 60000},
-    {"name": "provider_finish_raw", "module": "fx", "test": "fuzz provider finish raw", "iterations": 5000000},
-    {"name": "provider_compaction_block", "module": "fx", "test": "a provider compaction block fx accepts goes back whole on fuzzed parts", "iterations": 1500000},
-    {"name": "checkpoint_provider_block", "module": "fx", "test": "a checkpoint's provider block survives a round trip on fuzzed bytes", "iterations": 1500000},
-    {"name": "tool_argument_diagnostic", "module": "fx", "test": "fuzz tool argument diagnostic", "iterations": 100000},
-    {"name": "skill_file", "module": "fx", "test": "parseSkillFile keeps fuzzed borrowed slices inside the input", "iterations": 5000000},
-    {"name": "command_output_content", "module": "fx", "test": "fuzz command output content", "iterations": 76000},
-    {"name": "edit_failure_hints", "module": "fx", "test": "edit failure hints stay within their bounds for any file and old_string", "iterations": 440000},
-    {"name": "edit_failure_hint_matching", "module": "fx", "test": "edit failure hint matching keeps bounds and word invariants for any content and old_string", "iterations": 50000},
-    {"name": "file_index", "module": "fx", "test": "file index raw-list and Unicode query bytes remain bounded", "iterations": 620000},
-    {"name": "grok_access_token", "module": "fx", "test": "a Grok access token gives its Team, none, or a refusal on fuzzed bytes", "iterations": 70000},
-    {"name": "subscription_expiry", "module": "fx", "test": "a stored subscription expiry reads as expired or live on fuzzed values", "iterations": 30000},
-    {"name": "grok_refresh_reply", "module": "fx", "test": "a Grok refresh frees each token once on fuzzed replies", "iterations": 30000},
-    {"name": "codex_refresh_reply", "module": "fx", "test": "a Codex refresh frees each token once on fuzzed replies", "iterations": 30000},
-    {"name": "responses_text", "module": "fx", "test": "Responses text finalization fuzzes chunking and capture boundaries", "iterations": 40000},
-    {"name": "sse_framing", "module": "fx", "test": "provider framing fuzzes chunk-invariant event data", "iterations": 1300000},
-    {"name": "sse_repetition", "module": "fx", "test": "streaming repetition breaker: fuzzes chunk-invariant repetition detection", "iterations": 20000},
-    {"name": "responses_stream", "module": "fx", "test": "Responses streams give the same result however they are cut into events and reads", "iterations": 48000},
-    {"name": "vercel_stream", "module": "fx", "test": "Gateway streams give the same result however they are cut into events and reads", "iterations": 130000},
-    {"name": "gateway_charge", "module": "fx", "test": "a finish frame's debit reads or is refused on fuzzed bytes", "iterations": 2000000},
-    {"name": "gateway_initial_prompt_tokens", "module": "fx", "test": "a finish frame's initialPromptTokenCount validates or fails closed on fuzzed bytes", "iterations": 1000000},
-    {"name": "gateway_error_key", "module": "fx", "test": "a Gateway error event shows no piece of the held key, wherever the key falls and however the stream is read", "iterations": 93000},
-    {"name": "responses_error_key", "module": "fx", "test": "a Responses error event shows no piece of a held secret, wherever it falls and whatever secret sits inside it", "iterations": 200000},
-    {"name": "gemini_refusal_key", "module": "fx", "test": "a Gemini API key refusal shows no piece of the key, wherever the key falls in its body", "iterations": 100000},
-    {"name": "reply_call_ids", "module": "fx", "test": "reply call ids stay usable, new, and the provider's own when they can", "iterations": 500000},
-    {"name": "gateway_event_class", "module": "fx", "test": "a Gateway event that is not JSON is resent, a too-deep or duplicate-key one ends the turn, however its bytes arrive", "iterations": 400000},
-    {"name": "chat_completions_stream", "module": "fx", "test": "chat completions streams give the same result however they are cut into events and reads", "iterations": 10000},
-    {"name": "configured_provider_definition", "module": "fx", "test": "configured provider settings parse or are refused on fuzzed bytes", "iterations": 400000},
-    {"name": "configured_request_fragments", "module": "fx", "test": "a model's request fields and effort levels reach the body as valid JSON on fuzzed settings", "iterations": 400000},
-    {"name": "model_reasoning_binding", "module": "fx", "test": "a model id binds its reasoning the same way in every form on fuzzed bytes", "iterations": 100000},
-    {"name": "terminal_grid", "module": "fx", "test": "terminal grid state survives fragmented feeds, checkpoints, and repaints", "iterations": 28000},
-    {"name": "replay_tape", "module": "fx", "test": "a replayed tape parses or is refused on fuzzed bytes, what parses writes back the same, and its grid keeps each size that fits", "iterations": 5000},
-    {"name": "transcript_paint", "module": "fx", "test": "transcript painting keeps the shadow terminal in step with the screen", "iterations": 440},
-    {"name": "resumed_history_fill", "module": "fx", "test": "a resumed history fill keeps its laws for fuzzed histories and steps", "iterations": 6},
-    {"name": "markdown_lists", "module": "fx", "test": "Markdown lists render the same however assistant text is split", "iterations": 370000},
-    {"name": "copy_targets", "module": "fx", "test": "copy targets keep safe unique names and bounded text for fuzzed replies", "iterations": 200000},
-    {"name": "file_link_location", "module": "fx", "test": "file link location fragments contain only numeric coordinates on fuzzed bytes", "iterations": 100000},
-    {"name": "inline_open_end", "module": "fx", "test": "inline open end matches committed text when no open-end rule applies", "iterations": 200000},
-    {"name": "decided_open_length", "module": "fx", "test": "the decided part of an open line shows as the line does when it ends there", "iterations": 100000},
-    {"name": "provisional_previews", "module": "fx", "test": "provisional previews keep committed output for fuzzed splits", "iterations": 30000},
-    {"name": "url_policy", "module": "fx", "test": "url policy admits only URLs it reads back the same way", "iterations": 770000},
-    {"name": "url_reader", "module": "fx", "test": "url_reader shows no marked secret and only the host fx fetches, on fuzzed URLs", "iterations": 200000},
-    {"name": "http_response", "module": "fx", "test": "web_fetch response parser reads a response the same however it is split", "iterations": 520000},
-    {"name": "acp_jsonrpc", "module": "fx", "test": "ACP frames stay one parseable line and read the same however they are split", "iterations": 90000},
-    {"name": "acp_decode", "module": "fx", "test": "every ACP v1 message type decodes or refuses fuzzed JSON, and what decodes encodes and decodes again to the same bytes", "iterations": 60000},
-    {"name": "trace_record_text", "module": "fx", "test": "trace records stay one valid JSON line for fuzzed text", "iterations": 12000},
-    {"name": "mcp_object_fields", "module": "fx", "test": "the engine reads an object's field names as std.json decodes them", "iterations": 490000},
-    {"name": "theme_parse", "module": "fx", "test": "a theme file loads the same with and without a report on fuzzed bytes", "iterations": 100000},
-    {"name": "acp_command_output_utf8", "module": "fx", "test": "command output text is valid UTF-8 and matches the whole output however it is split", "iterations": 20000},
-    {"name": "mcp_wire", "module": "fx", "test": "MCP wire decoding returns only whole JSON values from valid input", "iterations": 400000},
-    {"name": "mcp_input_round", "module": "fx", "test": "a round the engine read gets the answer the text form gets, with its keys and state as written", "iterations": 85000},
-    {"name": "mcp_elicitation_url", "module": "fx", "test": "a URL the elicitation rule shows is one the old engine rule showed", "iterations": 1500000},
-    {"name": "mcp_elicitation_escapes", "module": "fx", "test": "the engine's equality and length limits of a form's strings and an answer's match std.json's decoded strings", "iterations": 150000},
-    {"name": "mcp_challenge", "module": "fx", "test": "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes", "iterations": 340000},
-    {"name": "shell_parity", "module": "fx", "test": "shell parity holds for generated commands", "iterations": 600},
-    {"name": "command_lex", "module": "fx", "test": "lexing generated commands is consistent and round-trips through quoting", "iterations": 790000},
-    {"name": "command_classification", "module": "fx", "test": "classifying generated commands stays inside the command and agrees with the lexer", "iterations": 100000},
-    {"name": "command_policy", "module": "fx", "test": "policy notes on generated commands agree and never come from quoted or comment text", "iterations": 350000},
-    {"name": "cli_flags", "module": "fx", "test": "the flag parser keeps its laws on fuzzed command lines", "iterations": 1200000},
-    {"name": "ask_questions_text", "module": "fx", "test": "ask_user_question questions sent as JSON text decode or refuse arbitrary bytes", "iterations": 250000},
-    {"name": "question_answers_saved", "module": "fx", "test": "a question's saved result lists answers that are text, or none, on fuzzed bytes", "iterations": 400000},
-    {"name": "question_form_reply", "module": "fx", "test": "a form's reply reads as answers, a dismissal, or an error, on fuzzed bytes", "iterations": 300000},
-    {"name": "read_tool_result_request_text", "module": "fx", "test": "read_tool_result requests sent as JSON text decode and label alike", "iterations": 250000},
-    {"name": "mcp_tool_words", "module": "fx", "test": "an MCP tool reads in terminal-safe words that never hold its alias, on fuzzed bytes", "iterations": 200000},
-    {"name": "stored_answer_reads", "module": "fx", "test": "stored answer reads stay inside their limits and their text on fuzzed reviewer calls", "iterations": 250000},
-    {"name": "request_wrapper_text", "module": "fx", "test": "request wrappers sent as JSON text unwrap as tool_args reads them", "iterations": 250000},
-    {"name": "transcript_window", "module": "fx", "test": "the transcript window keeps the model's laws on arbitrary event sequences", "iterations": 2000000},
-    {"name": "live_tool_rows", "module": "fx", "test": "a live tool group never shows fewer lines than a frame painted, for fuzzed calls and orders", "iterations": 3000},
-    {"name": "tool_story_rows", "module": "fx", "test": "story rows fit the width and stay plain text for fuzzed arguments and output", "iterations": 12000},
-    {"name": "tool_streamed_arguments", "module": "fx", "test": "a streaming call's row shows only a value the whole call will have, for fuzzed arguments", "iterations": 5000},
-    {"name": "frozen_prefix", "module": "fx", "test": "a runtime resuming after its frozen prefix matches a full render on arbitrary edits", "iterations": 1500},
-    {"name": "trace_review_records", "module": "fx", "test": "trace review and setup records stay valid JSON lines for fuzzed text", "iterations": 3100},
-    {"name": "session_title", "module": "fx", "test": "session titles keep their rules on fuzzed input", "iterations": 5000000},
-    {"name": "subagent_task_line", "module": "fx", "test": "trace subagent records stay valid JSON lines and never show part of a planted secret for fuzzed text", "iterations": 1200},
-    {"name": "session_records_listing", "module": "fx", "test": "fuzzed puts and writes list each compactor record once (D50)", "iterations": 2000},
-    {"name": "subagent_parallel_groups", "module": "fx", "test": "fuzzed subagent calls never run two calls to one subagent at once", "iterations": 2000},
-    {"name": "capture_retention_parse", "module": "fx", "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes", "iterations": 3000000},
-    {"name": "safe_git_output", "module": "fx", "test": "safe git parses fuzzed index listings and version lines without inventing entries", "iterations": 1500000},
-    {"name": "git_config_parse", "module": "fx", "test": "git config parser rejects null bytes and never panics on fuzzed bytes", "iterations": 400000},
-    {"name": "collect_git_target_dirs", "module": "fx", "test": "collectGitTargetDirs stays bounded and fails closed on fuzzed commands", "iterations": 400000},
-    {"name": "mcp_call_error_text", "module": "fx", "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends", "iterations": 150000},
-    {"name": "unsupported_tool_name", "module": "fx", "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends", "iterations": 300000},
-    {"name": "mcp_tool_alias", "module": "fx", "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes", "iterations": 400000},
-    {"name": "network_error_message", "module": "fx", "test": "fuzzed gateway error messages stay one bounded line of UTF-8", "iterations": 2000000},
-    {"name": "session_address", "module": "fx", "test": "an agent address parses or is refused on fuzzed bytes", "iterations": 5000000},
-    {"name": "gateway_team_display", "module": "fx", "test": "fuzzed team slugs and ids show only a valid team name", "iterations": 2000000},
-    {"name": "kept_team_file", "module": "fx", "test": "a kept team file reads as valid team names or is refused on fuzzed bytes", "iterations": 990000},
-    {"name": "login_index", "module": "fx", "test": "a login index parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
-    {"name": "login_entry", "module": "fx", "test": "a login store entry parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
-    {"name": "login_credential", "module": "fx", "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
-    {"name": "old_login_swap_digest", "module": "fx", "test": "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes", "iterations": 200000},
-    {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
-    {"name": "login_picker_keys", "module": "fx", "test": "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes", "iterations": 1000000},
-    {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 120000},
-    {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
-    {"name": "snapshot_name_words", "module": "fx", "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands", "iterations": 300000},
-    {"name": "mcp_error_data", "module": "fx", "test": "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes", "iterations": 8000},
-    {"name": "tool_input_repair", "module": "fx", "test": "fuzzed arguments are repaired only into a call that passes its check", "iterations": 300000},
-    {"name": "mcp_json_depth", "module": "fx", "test": "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes", "iterations": 100000},
-    {"name": "mcp_call_wire_lines", "module": "fx", "test": "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws", "iterations": 100000},
-    {"name": "mcp_owner_wire", "module": "fx", "test": "an owner wire frame decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 300000},
-    {"name": "mcp_request_grace", "module": "fx", "test": "a fuzzed run of requests, lines that name no request, replies, progress and timers ends each request once and ends only a silent request that has a grace as malformed", "iterations": 100000},
-    {"name": "mcp_oauth_answers", "module": "fx", "test": "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses", "iterations": 100000},
-    {"name": "mcp_auth_restore", "module": "fx", "test": "a saved credential of any shape is taken whole or not at all", "iterations": 400000},
-    {"name": "mcp_waiting_address", "module": "fx", "test": "a waiting address of any bytes stays in its rows and inside its link", "iterations": 5000},
-    {"name": "turn_clock", "module": "fx", "test": "the turn clock keeps its laws on fuzzed event sequences", "iterations": 2000000},
-    {"name": "compaction_progress", "module": "fx", "test": "the notes count keeps its laws on fuzzed replies", "iterations": 2000000},
-    {"name": "secret_pieces", "module": "fx", "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows", "iterations": 400000},
-    {"name": "mask_secrets", "module": "fx", "test": "maskSecrets masks a token of every known shape planted in fuzzed text", "iterations": 12000},
-    {"name": "mask_after_escape", "module": "fx", "test": "maskSecretsCutShort masks a whole or cut token right after a fuzzed terminal escape sequence", "iterations": 200000},
-    {"name": "secret_cover", "module": "fx", "test": "a secret's cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values", "iterations": 30000},
-    {"name": "tool_arguments_redaction", "module": "fx", "test": "redactToolArgumentsJson keeps fuzzed arguments valid JSON", "iterations": 200000},
-    {"name": "ask_tool_call_json", "module": "fx", "test": "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes", "iterations": 3000},
-    {"name": "flight_recorder_segment", "module": "fx", "test": "a flight recorder segment reads or is refused on fuzzed bytes, and a written segment reads back the same", "iterations": 75000},
-    {"name": "flight_recorder_gaps", "module": "fx", "test": "a flight recorder summary parses or is refused on fuzzed bytes, and a rendered summary reads back the same", "iterations": 75000},
-    {"name": "vercel_auth_json", "module": "fx", "test": "auth.json parses to one of three results, and a token equals its JSON string, on fuzzed bytes", "iterations": 300000},
-    {"name": "vercel_cli_config", "module": "fx", "test": "config.json gives a team id or none, and a team id is non-empty, bounded, and free of control bytes, on fuzzed bytes", "iterations": 300000},
-    {"name": "vercel_setup_reply", "module": "fx", "test": "a setup API reply parses or is refused, and a parsed id is non-empty and bounded, on fuzzed bytes", "iterations": 130000},
-    {"name": "vercel_sandbox_answer", "module": "fx", "test": "a sandbox answer parses or is refused, and a parsed size and session id are bounded, on fuzzed bytes", "iterations": 200000},
-    {"name": "vercel_state_files", "module": "fx", "test": "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes", "iterations": 200000},
-    {"name": "vercel_list_page", "module": "fx", "test": "a sandbox list page parses or is refused, and a parsed page has bounded names and a non-empty cursor, on fuzzed bytes", "iterations": 200000},
-    {"name": "vercel_exec_line", "module": "fx", "test": "a command stream line parses or is refused, and a parsed line has a known stream or a non-empty id, on fuzzed bytes", "iterations": 200000},
-    {"name": "vercel_back_archive", "module": "fx", "test": "the bring-back archive decodes and writes only files whose names pass the path rules, on fuzzed bytes", "iterations": 100000},
-    {"name": "vercel_back_text", "module": "fx", "test": "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes", "iterations": 200000},
-    {"name": "vercel_config_remote", "module": "fx", "test": "a remote section parses or is refused on fuzzed bytes, and a parsed remote keeps the strings its JSON gave", "iterations": 200000},
-    {"name": "vercel_consent_record", "module": "fx", "test": "a consent record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 300000},
-    {"name": "vercel_wait_answer", "module": "fx", "test": "a wait answer parses or is refused, and a parsed exit code holds when it is written back, on fuzzed bytes", "iterations": 200000},
-    {"name": "gateway_json_decode", "module": "fx", "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes", "iterations": 20000},
-    {"name": "gateway_replay_metadata", "module": "fx", "test": "gateway replay metadata filters or refuses fuzzed JSON", "iterations": 400000},
-    {"name": "next_word_piece_end", "module": "fx", "test": "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries", "iterations": 620000},
-    {"name": "hook_file_parse", "module": "fx", "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes", "iterations": 500000},
-    {"name": "hook_matcher_compile", "module": "fx", "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes", "iterations": 140000},
-    {"name": "hook_output_read", "module": "fx", "test": "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes", "iterations": 100000},
-    {"name": "hook_trust_load", "module": "fx", "test": "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes", "iterations": 60000},
-    {"name": "hook_log_line", "module": "fx", "test": "a run-log line is read as one run, or skipped, for fuzzed bytes", "iterations": 900000},
-    {"name": "file_index_snapshot", "module": "fx", "test": "a saved file-index snapshot loads or is refused on fuzzed bytes", "iterations": 3000},
-    {"name": "shortcut_map", "module": "fx", "test": "shortcut map parses or is refused on fuzzed bytes", "iterations": 400000},
-    {"name": "fast_talker", "module": "fx", "test": "the fast_talker map keeps its laws on fuzzed bytes", "iterations": 400000},
-    {"name": "rex_rule_line", "module": "fx", "test": "rex_rule line edits round-trip", "iterations": 300000},
-    {"name": "rex_rule_records", "module": "fx", "test": "rex_rule records decoder never fails", "iterations": 25000},
-    {"name": "command_environment_evidence", "module": "fx", "test": "command environment evidence keeps its lines on fuzzed shells", "iterations": 30000},
-    {"name": "linux_proc_parse", "module": "fx", "test": "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzzed bytes", "iterations": 1500000},
-    {"name": "paste_framing", "module": "fx", "test": "paste_framing keeps its laws on fuzzed bytes", "iterations": 2000},
-    {"name": "acp_notice_title", "module": "fx", "test": "a notice title is trimmed text or none on fuzzed text", "iterations": 160000},
-    {"name": "acp_strip_ansi", "module": "fx", "test": "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal reads them", "iterations": 600000},
-    {"name": "command_auth_output", "module": "fx", "test": "command helper output decodes or is refused on fuzzed bytes", "iterations": 100000},
-    {"name": "terminal_clipboard_reply", "module": "fx", "test": "the clipboard reader stays bounded and gives one outcome per request on fuzzed terminal input", "iterations": 190000},
-    {"name": "whole_png", "module": "fx", "test": "a PNG check reads fuzzed bytes and calls whole only a PNG that starts with IHDR and has an IDAT and an IEND", "iterations": 300000},
-    {"name": "terminal_image_reply", "module": "fx", "test": "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input", "iterations": 300000},
-    {"name": "launch_terminal_input", "module": "fx", "test": "the launch reads keep every byte that is not a reply, in order, and end the last delivery, on fuzzed terminal input", "iterations": 100000},
-    {"name": "cooked_typeahead", "module": "fx", "test": "cooked type-ahead reads as one paste of its text, joins only the text that waited, and keeps every other byte in order, on fuzzed bytes", "iterations": 100000},
-    {"name": "paste_marks", "module": "fx", "test": "the paste tracker counts only whole markers, knows an open paste, and keeps every other byte in order, on fuzzed bytes", "iterations": 500000},
-    {"name": "decision_exits", "module": "fx", "test": "every byte a decision read is finished to a line end or a paste end before the terminal goes back, on fuzzed input", "iterations": 20000},
-    {"name": "owed_replies", "module": "fx", "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes", "iterations": 200000},
-    {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
-    {"name": "cert_der_check", "module": "fx", "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes", "iterations": 100000},
-    {"name": "termux_dns", "module": "fx", "test": "Termux DNS accepts only bounded complete address lists on fuzzed bytes", "iterations": 100000},
-    {"name": "proxy_url", "module": "fx", "test": "a proxy URL parses into a route or is refused on fuzzed bytes", "iterations": 100000},
-    {"name": "gateway_base_url", "module": "fx", "test": "decide and warningText keep their rules on fuzzed bytes", "iterations": 500000},
-    {"name": "mcp_saved_tool_names", "module": "fx", "test": "saved MCP tool names decode or are refused on fuzzed bytes, and what decodes writes back the same", "iterations": 200000},
-    {"name": "model_catalog_copy", "module": "fx", "test": "a model catalog copy decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 200000},
-    {"name": "provider_order_text", "module": "fx", "test": "provider_order parse decides what its rule decides on fuzzed text, and a list it takes reads back the same", "iterations": 500000},
-    {"name": "proxy_no_proxy", "module": "fx", "test": "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes", "iterations": 100000},
-    {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 100000},
-    {"name": "base64_decode", "module": "fx", "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes", "iterations": 2000000},
-    {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000},
-    {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000},
-    {"name": "sgr_state", "module": "fx", "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip", "iterations": 30000},
-    {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads its parameters by the rule it states", "iterations": 100000},
-    {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000},
-    {"name": "tool_result_view_cap", "module": "fx", "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes", "iterations": 500000},
-    {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000},
-    {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
-    {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
-    {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
-    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
-    {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
-    {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000},
-    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000},
-    {"name": "imitated_turn", "module": "fx", "test": "a reply's own text is the same streamed and whole for fuzzed text parts", "iterations": 200000},
-    {"name": "recovery_retry_budget", "module": "fx", "test": "recovery_retry_budget: retryBudgetFromValue and budgeted step keep their invariants on fuzzed input", "iterations": 500000},
-    {"name": "read_file_clip_format", "module": "fx", "test": "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes", "iterations": 200000},
-    {"name": "encode_terminal_safe_whitespace", "module": "fx", "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes", "iterations": 200000},
-    {"name": "clip_line_around_match", "module": "fx", "test": "clipLineAroundMatch stays bounded and preserves valid UTF-8 boundaries on fuzzed bytes", "iterations": 200000},
-    {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
-    {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
-    {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
-    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
-    {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
-    {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
-    {"name": "shell_validate_cwd", "module": "fx", "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently", "iterations": 20000},
-    {"name": "shell_action_repair", "module": "fx", "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes", "iterations": 200000}
+    {
+      "name": "talker_reply",
+      "module": "fx",
+      "test": "a Talker reply decodes or is refused on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "snapshot_state",
+      "module": "session_manager",
+      "test": "a snapshot state decodes or is refused on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "monitor_record",
+      "module": "fx",
+      "test": "a monitor record reads on fuzzed bytes and what it saves reads back",
+      "iterations": 480000
+    },
+    {
+      "name": "monitor_every",
+      "module": "fx",
+      "test": "a monitor every duration parses or is refused on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "kept_sign_outs",
+      "module": "fx",
+      "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "dropped_logins",
+      "module": "fx",
+      "test": "a dropped logins file parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "gemini_interactions_stream",
+      "module": "fx",
+      "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly",
+      "iterations": 160000
+    },
+    {
+      "name": "gemini_errors_classify",
+      "module": "fx",
+      "test": "gemini errors classify returns for fuzzed status, body, and header bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "google_model_list",
+      "module": "fx",
+      "test": "google model list parses or refuses fuzzed list bytes cleanly",
+      "iterations": 400000
+    },
+    {
+      "name": "google_session_parse",
+      "module": "fx",
+      "test": "a Google session record parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "slack_installation",
+      "module": "fx",
+      "test": "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "usage_cache",
+      "module": "fx",
+      "test": "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "token_pass_usage",
+      "module": "fx",
+      "test": "a Token Pass credits reply parses or is refused on fuzzed bytes, and what parses round-trips",
+      "iterations": 200000
+    },
+    {
+      "name": "google_usage",
+      "module": "fx",
+      "test": "google usage response parses or is refused on fuzzed bytes, and what parses round-trips",
+      "iterations": 400000
+    },
+    {
+      "name": "google_http_date",
+      "module": "fx",
+      "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates",
+      "iterations": 100000
+    },
+    {
+      "name": "google_oauth_callback",
+      "module": "fx",
+      "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly",
+      "iterations": 100000
+    },
+    {
+      "name": "acp_mcp_servers",
+      "module": "fx",
+      "test": "ACP MCP parser handles fuzzed request bytes",
+      "iterations": 670000
+    },
+    {
+      "name": "session_list_cursor",
+      "module": "fx",
+      "test": "a session list cursor parses or is refused on fuzzed bytes, a parsed one writes back the same, and every written one reads back",
+      "iterations": 1750000
+    },
+    {
+      "name": "acp_history_request",
+      "module": "fx",
+      "test": "a history request parses or is refused on fuzzed bytes, and its cursor writes back the same",
+      "iterations": 100000
+    },
+    {
+      "name": "oauth_reply_secrets",
+      "module": "fx",
+      "test": "an OAuth reply gives back no block that still holds its secrets on fuzzed replies",
+      "iterations": 60000
+    },
+    {
+      "name": "vision_json",
+      "module": "fx",
+      "test": "Vision JSON parsers tolerate arbitrary bounded bytes",
+      "iterations": 1200000
+    },
+    {
+      "name": "doctor_child_status",
+      "module": "fx",
+      "test": "doctor child status parser tolerates arbitrary bytes",
+      "iterations": 1500000
+    },
+    {
+      "name": "rex_rename_answers",
+      "module": "fx",
+      "test": "Rex answer readers tolerate arbitrary bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "dev_manifest",
+      "module": "fx",
+      "test": "a dev manifest parses into a safe target or is refused on fuzzed bytes",
+      "iterations": 1500000
+    },
+    {
+      "name": "stable_target",
+      "module": "fx",
+      "test": "a stable latest.txt parses into a safe target or is refused on fuzzed bytes",
+      "iterations": 3000000
+    },
+    {
+      "name": "checksum_hex",
+      "module": "fx",
+      "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes",
+      "iterations": 3000000
+    },
+    {
+      "name": "gateway_endpoint_settings",
+      "module": "fx",
+      "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes",
+      "iterations": 1500000
+    },
+    {
+      "name": "startup_settings",
+      "module": "fx",
+      "test": "fuzz startup settings preservation",
+      "iterations": 100000
+    },
+    {
+      "name": "token_pass_memory",
+      "module": "fx",
+      "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes",
+      "iterations": 380000
+    },
+    {
+      "name": "host_record_decode",
+      "module": "fx",
+      "test": "a host record file decodes or is refused on fuzzed bytes",
+      "iterations": 1500000
+    },
+    {
+      "name": "intercom_contact",
+      "module": "fx",
+      "test": "an Intercom contact record decodes or is refused on fuzzed bytes, and what decodes writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "control_dir_command",
+      "module": "fx",
+      "test": "control dir command decoder parses or rejects fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "mcp_add_reader_agree",
+      "module": "fx",
+      "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files",
+      "iterations": 60000
+    },
+    {
+      "name": "mcp_server_name_and_menu_dispatch",
+      "module": "fx",
+      "test": "MCP server names and menu dispatch reject empty or leading-dash names and never re-parse menu targets on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "fx_login_replace_rejected",
+      "module": "fx",
+      "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines",
+      "iterations": 20000
+    },
+    {
+      "name": "subscription_replace_rejected",
+      "module": "fx",
+      "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines",
+      "iterations": 20000
+    },
+    {
+      "name": "mcp_store_lock_wait",
+      "module": "fx",
+      "test": "the store and refresh locks' wait rules hold for fuzzed stamps and times",
+      "iterations": 100000
+    },
+    {
+      "name": "mcp_credential_store",
+      "module": "fx",
+      "test": "a store document that parses always saves back readable",
+      "iterations": 400000
+    },
+    {
+      "name": "host_restore",
+      "module": "fx",
+      "test": "restoring holds for fuzzed sets of records",
+      "iterations": 2000000
+    },
+    {
+      "name": "switch_order",
+      "module": "fx",
+      "test": "the switch order holds for fuzzed hosts",
+      "iterations": 1200000
+    },
+    {
+      "name": "agents_menu_selection",
+      "module": "fx",
+      "test": "the agent list's highlight and the agent on screen hold for fuzzed steps",
+      "iterations": 20000
+    },
+    {
+      "name": "queue_placement",
+      "module": "fx",
+      "test": "queue placement delivers each message once and in order on fuzzed sequences",
+      "iterations": 200000
+    },
+    {
+      "name": "pending_reports",
+      "module": "fx",
+      "test": "pending reports keep their laws on fuzzed report lines",
+      "iterations": 500000
+    },
+    {
+      "name": "subagent_report_row",
+      "module": "fx",
+      "test": "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "subagent_report_sender",
+      "module": "fx",
+      "test": "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "subagent_purpose",
+      "module": "fx",
+      "test": "a purpose stays one short line of whole characters for fuzzed text",
+      "iterations": 2000000
+    },
+    {
+      "name": "subagent_child_data",
+      "module": "fx",
+      "test": "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same",
+      "iterations": 40000
+    },
+    {
+      "name": "subagent_folded_child",
+      "module": "fx",
+      "test": "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it",
+      "iterations": 140000
+    },
+    {
+      "name": "profile_parse",
+      "module": "fx",
+      "test": "profile parsing stays bounded on fuzzed settings and prompts",
+      "iterations": 820000
+    },
+    {
+      "name": "subagent_started_with",
+      "module": "fx",
+      "test": "a saved profile block stays canonical for fuzzed spawn data",
+      "iterations": 100000
+    },
+    {
+      "name": "image_dimensions",
+      "module": "fx",
+      "test": "image dimension parsing stays bounded on arbitrary bytes",
+      "iterations": 5000000
+    },
+    {
+      "name": "image_fit_png",
+      "module": "fx",
+      "test": "a PNG fit stays bounded on arbitrary bytes and its copy decodes within the limits",
+      "iterations": 300000
+    },
+    {
+      "name": "still_image_first_frame",
+      "module": "fx",
+      "test": "a first-frame cut stays bounded on arbitrary bytes and its copy is still",
+      "iterations": 2000000
+    },
+    {
+      "name": "image_route",
+      "module": "fx",
+      "test": "the core keeps the model's laws on arbitrary event sequences",
+      "iterations": 5000000
+    },
+    {
+      "name": "clipboard_read",
+      "module": "fx",
+      "test": "clipboard reads keep one read at a time on fuzzed step sequences",
+      "iterations": 50000
+    },
+    {
+      "name": "earlier_image_notes",
+      "module": "fx",
+      "test": "earlier images withheld from a request always leave a note",
+      "iterations": 100000
+    },
+    {
+      "name": "subagent_image_names",
+      "module": "fx",
+      "test": "image placeholders in a message to a subagent keep their laws on fuzzed text",
+      "iterations": 200000
+    },
+    {
+      "name": "attached_selection",
+      "module": "fx",
+      "test": "attached files and carried-in omissions keep the selection bounded and inside the workspace",
+      "iterations": 300000
+    },
+    {
+      "name": "git_head_branch",
+      "module": "fx",
+      "test": "git HEAD branch parser accepts only valid refs or full commit ids on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "mcp_elicitation",
+      "module": "fx",
+      "test": "elicitation request and response parsers stay bounded under fuzzed bytes",
+      "iterations": 480000
+    },
+    {
+      "name": "mcp_argument_repair",
+      "module": "fx",
+      "test": "MCP argument repair keeps its laws on fuzzed schemas and arguments",
+      "iterations": 200000
+    },
+    {
+      "name": "mcp_invalid_params_cause",
+      "module": "fx",
+      "test": "an invalid-params cause keeps its laws on fuzzed messages",
+      "iterations": 20000
+    },
+    {
+      "name": "mcp_model_view",
+      "module": "fx",
+      "test": "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text",
+      "iterations": 20000
+    },
+    {
+      "name": "mcp_command_data",
+      "module": "fx",
+      "test": "a command's data is the whole envelope's data, the text items beside structured content, or too large, never cut, on fuzzed answers",
+      "iterations": 20000
+    },
+    {
+      "name": "mcp_search_page",
+      "module": "fx",
+      "test": "MCP search pages agree with the schemas they load under fuzzed tools and limits",
+      "iterations": 13000
+    },
+    {
+      "name": "session_optional_fields",
+      "module": "fx",
+      "test": "durable session optional fields handle fuzzed ownership paths",
+      "iterations": 1500000
+    },
+    {
+      "name": "session_work_provenance",
+      "module": "fx",
+      "test": "per-turn work provenance parser handles fuzzed ownership paths",
+      "iterations": 770000
+    },
+    {
+      "name": "diff_rows",
+      "module": "fx",
+      "test": "diff rows stay terminal-safe and saveable on fuzzed file text",
+      "iterations": 50000
+    },
+    {
+      "name": "search_words",
+      "module": "fx",
+      "test": "search words on fuzzed bytes hold no separator and are found whole in the text they came from",
+      "iterations": 100000
+    },
+    {
+      "name": "terminal_preview",
+      "module": "fx",
+      "test": "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid",
+      "iterations": 2000000
+    },
+    {
+      "name": "session_conversation_frame",
+      "module": "fx",
+      "test": "conversation frame decoder stays bounded under fuzzed bytes",
+      "iterations": 780000
+    },
+    {
+      "name": "session_conversation_piece",
+      "module": "fx",
+      "test": "v2 conversation pieces stay bounded under fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "session_usage_value",
+      "module": "fx",
+      "test": "a saved usage value's providers record reads or is kept on fuzzed bytes, and a ledger it reads writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "session_settings",
+      "module": "fx",
+      "test": "v2 session settings and compaction lines stay bounded under fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "continued_crashes",
+      "module": "fx",
+      "test": "a turn_continued marker's crash count reads as fx wrote it or as none on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "journal_crash_count",
+      "module": "fx",
+      "test": "a journal crash count reads or is refused on fuzzed bytes, and what reads writes back the same",
+      "iterations": 100000
+    },
+    {
+      "name": "stable_tool_result_stamps",
+      "module": "fx",
+      "test": "rebuilt tool results keep the times their messages carry",
+      "iterations": 50000
+    },
+    {
+      "name": "session_log_scan",
+      "module": "session_manager",
+      "test": "scanning never panics on arbitrary bytes",
+      "iterations": 5000000
+    },
+    {
+      "name": "session_schema_header",
+      "module": "session_manager",
+      "test": "header parsing never panics on arbitrary bytes",
+      "iterations": 5000000
+    },
+    {
+      "name": "session_fields_agree",
+      "module": "session_manager",
+      "test": "the Fields fast path gives the strict parse's fields for every object that parse accepts",
+      "iterations": 100000
+    },
+    {
+      "name": "session_child_copy",
+      "module": "session_manager",
+      "test": "a child copy of a child log with arbitrary bytes after its lines never panics and copies whole lines (D97)",
+      "iterations": 9200
+    },
+    {
+      "name": "session_lock_pid",
+      "module": "session_manager",
+      "test": "lock pid parsing never panics on arbitrary bytes",
+      "iterations": 5000000
+    },
+    {
+      "name": "index_record",
+      "module": "session_manager",
+      "test": "an index record decodes or is refused on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "recent_file",
+      "module": "session_manager",
+      "test": "a recent file decodes or is refused on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "subagent_call_label",
+      "module": "fx",
+      "test": "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes",
+      "iterations": 20000
+    },
+    {
+      "name": "display_width",
+      "module": "fx",
+      "test": "fuzz display unit boundaries",
+      "iterations": 23000
+    },
+    {
+      "name": "effort_update_refusal",
+      "module": "fx",
+      "test": "an effort update refusal is read or refused on fuzzed Gateway error bodies",
+      "iterations": 400000
+    },
+    {
+      "name": "schema_diagnostic",
+      "module": "fx",
+      "test": "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodies",
+      "iterations": 400000
+    },
+    {
+      "name": "http_error_notice",
+      "module": "fx",
+      "test": "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies",
+      "iterations": 6000
+    },
+    {
+      "name": "out_of_credits",
+      "module": "fx",
+      "test": "an out-of-credits code is read or refused on fuzzed Gateway error bodies",
+      "iterations": 400000
+    },
+    {
+      "name": "no_cause",
+      "module": "fx",
+      "test": "a refusal that gives no reason is read or refused on fuzzed Gateway error bodies",
+      "iterations": 400000
+    },
+    {
+      "name": "http_diagnostic",
+      "module": "fx",
+      "test": "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies",
+      "iterations": 4000
+    },
+    {
+      "name": "network_call_text",
+      "module": "fx",
+      "test": "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole",
+      "iterations": 2000000
+    },
+    {
+      "name": "fuzzy_match",
+      "module": "fx",
+      "test": "fuzzy match keeps the model's laws on arbitrary bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "toolbox_menu",
+      "module": "fx",
+      "test": "toolbox menu stays bounded and well formed on fuzzed entries",
+      "iterations": 60000
+    },
+    {
+      "name": "toolbox_run_shape",
+      "module": "fx",
+      "test": "a toolbox call is carried as a run exactly when its decode reads a run",
+      "iterations": 30000
+    },
+    {
+      "name": "tool_placement_parse",
+      "module": "fx",
+      "test": "tool placement parsing reads a placement or an error from any text",
+      "iterations": 60000
+    },
+    {
+      "name": "provider_finish_raw",
+      "module": "fx",
+      "test": "fuzz provider finish raw",
+      "iterations": 5000000
+    },
+    {
+      "name": "provider_compaction_block",
+      "module": "fx",
+      "test": "a provider compaction block fx accepts goes back whole on fuzzed parts",
+      "iterations": 1500000
+    },
+    {
+      "name": "checkpoint_provider_block",
+      "module": "fx",
+      "test": "a checkpoint's provider block survives a round trip on fuzzed bytes",
+      "iterations": 1500000
+    },
+    {
+      "name": "tool_argument_diagnostic",
+      "module": "fx",
+      "test": "fuzz tool argument diagnostic",
+      "iterations": 100000
+    },
+    {
+      "name": "skill_file",
+      "module": "fx",
+      "test": "parseSkillFile keeps fuzzed borrowed slices inside the input",
+      "iterations": 5000000
+    },
+    {
+      "name": "command_output_content",
+      "module": "fx",
+      "test": "fuzz command output content",
+      "iterations": 76000
+    },
+    {
+      "name": "edit_failure_hints",
+      "module": "fx",
+      "test": "edit failure hints stay within their bounds for any file and old_string",
+      "iterations": 440000
+    },
+    {
+      "name": "edit_failure_hint_matching",
+      "module": "fx",
+      "test": "edit failure hint matching keeps bounds and word invariants for any content and old_string",
+      "iterations": 50000
+    },
+    {
+      "name": "file_index",
+      "module": "fx",
+      "test": "file index raw-list and Unicode query bytes remain bounded",
+      "iterations": 620000
+    },
+    {
+      "name": "grok_access_token",
+      "module": "fx",
+      "test": "a Grok access token gives its Team, none, or a refusal on fuzzed bytes",
+      "iterations": 70000
+    },
+    {
+      "name": "subscription_expiry",
+      "module": "fx",
+      "test": "a stored subscription expiry reads as expired or live on fuzzed values",
+      "iterations": 30000
+    },
+    {
+      "name": "grok_refresh_reply",
+      "module": "fx",
+      "test": "a Grok refresh frees each token once on fuzzed replies",
+      "iterations": 30000
+    },
+    {
+      "name": "codex_refresh_reply",
+      "module": "fx",
+      "test": "a Codex refresh frees each token once on fuzzed replies",
+      "iterations": 30000
+    },
+    {
+      "name": "responses_text",
+      "module": "fx",
+      "test": "Responses text finalization fuzzes chunking and capture boundaries",
+      "iterations": 40000
+    },
+    {
+      "name": "sse_framing",
+      "module": "fx",
+      "test": "provider framing fuzzes chunk-invariant event data",
+      "iterations": 1300000
+    },
+    {
+      "name": "sse_repetition",
+      "module": "fx",
+      "test": "streaming repetition breaker: fuzzes chunk-invariant repetition detection",
+      "iterations": 20000
+    },
+    {
+      "name": "responses_stream",
+      "module": "fx",
+      "test": "Responses streams give the same result however they are cut into events and reads",
+      "iterations": 48000
+    },
+    {
+      "name": "vercel_stream",
+      "module": "fx",
+      "test": "Gateway streams give the same result however they are cut into events and reads",
+      "iterations": 130000
+    },
+    {
+      "name": "gateway_charge",
+      "module": "fx",
+      "test": "a finish frame's debit reads or is refused on fuzzed bytes",
+      "iterations": 2000000
+    },
+    {
+      "name": "gateway_initial_prompt_tokens",
+      "module": "fx",
+      "test": "a finish frame's initialPromptTokenCount validates or fails closed on fuzzed bytes",
+      "iterations": 1000000
+    },
+    {
+      "name": "gateway_error_key",
+      "module": "fx",
+      "test": "a Gateway error event shows no piece of the held key, wherever the key falls and however the stream is read",
+      "iterations": 93000
+    },
+    {
+      "name": "responses_error_key",
+      "module": "fx",
+      "test": "a Responses error event shows no piece of a held secret, wherever it falls and whatever secret sits inside it",
+      "iterations": 200000
+    },
+    {
+      "name": "gemini_refusal_key",
+      "module": "fx",
+      "test": "a Gemini API key refusal shows no piece of the key, wherever the key falls in its body",
+      "iterations": 100000
+    },
+    {
+      "name": "reply_call_ids",
+      "module": "fx",
+      "test": "reply call ids stay usable, new, and the provider's own when they can",
+      "iterations": 500000
+    },
+    {
+      "name": "gateway_event_class",
+      "module": "fx",
+      "test": "a Gateway event that is not JSON is resent, a too-deep or duplicate-key one ends the turn, however its bytes arrive",
+      "iterations": 400000
+    },
+    {
+      "name": "chat_completions_stream",
+      "module": "fx",
+      "test": "chat completions streams give the same result however they are cut into events and reads",
+      "iterations": 10000
+    },
+    {
+      "name": "configured_provider_definition",
+      "module": "fx",
+      "test": "configured provider settings parse or are refused on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "configured_request_fragments",
+      "module": "fx",
+      "test": "a model's request fields and effort levels reach the body as valid JSON on fuzzed settings",
+      "iterations": 400000
+    },
+    {
+      "name": "model_reasoning_binding",
+      "module": "fx",
+      "test": "a model id binds its reasoning the same way in every form on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "terminal_grid",
+      "module": "fx",
+      "test": "terminal grid state survives fragmented feeds, checkpoints, and repaints",
+      "iterations": 28000
+    },
+    {
+      "name": "replay_tape",
+      "module": "fx",
+      "test": "a replayed tape parses or is refused on fuzzed bytes, what parses writes back the same, and its grid keeps each size that fits",
+      "iterations": 5000
+    },
+    {
+      "name": "transcript_paint",
+      "module": "fx",
+      "test": "transcript painting keeps the shadow terminal in step with the screen",
+      "iterations": 440
+    },
+    {
+      "name": "resumed_history_fill",
+      "module": "fx",
+      "test": "a resumed history fill keeps its laws for fuzzed histories and steps",
+      "iterations": 6
+    },
+    {
+      "name": "markdown_lists",
+      "module": "fx",
+      "test": "Markdown lists render the same however assistant text is split",
+      "iterations": 370000
+    },
+    {
+      "name": "copy_targets",
+      "module": "fx",
+      "test": "copy targets keep safe unique names and bounded text for fuzzed replies",
+      "iterations": 200000
+    },
+    {
+      "name": "file_link_location",
+      "module": "fx",
+      "test": "file link location fragments contain only numeric coordinates on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "inline_open_end",
+      "module": "fx",
+      "test": "inline open end matches committed text when no open-end rule applies",
+      "iterations": 200000
+    },
+    {
+      "name": "decided_open_length",
+      "module": "fx",
+      "test": "the decided part of an open line shows as the line does when it ends there",
+      "iterations": 100000
+    },
+    {
+      "name": "provisional_previews",
+      "module": "fx",
+      "test": "provisional previews keep committed output for fuzzed splits",
+      "iterations": 30000
+    },
+    {
+      "name": "url_policy",
+      "module": "fx",
+      "test": "url policy admits only URLs it reads back the same way",
+      "iterations": 770000
+    },
+    {
+      "name": "url_reader",
+      "module": "fx",
+      "test": "url_reader shows no marked secret and only the host fx fetches, on fuzzed URLs",
+      "iterations": 200000
+    },
+    {
+      "name": "http_response",
+      "module": "fx",
+      "test": "web_fetch response parser reads a response the same however it is split",
+      "iterations": 520000
+    },
+    {
+      "name": "acp_jsonrpc",
+      "module": "fx",
+      "test": "ACP frames stay one parseable line and read the same however they are split",
+      "iterations": 90000
+    },
+    {
+      "name": "acp_decode",
+      "module": "fx",
+      "test": "every ACP v1 message type decodes or refuses fuzzed JSON, and what decodes encodes and decodes again to the same bytes",
+      "iterations": 60000
+    },
+    {
+      "name": "trace_record_text",
+      "module": "fx",
+      "test": "trace records stay one valid JSON line for fuzzed text",
+      "iterations": 12000
+    },
+    {
+      "name": "mcp_object_fields",
+      "module": "fx",
+      "test": "the engine reads an object's field names as std.json decodes them",
+      "iterations": 490000
+    },
+    {
+      "name": "theme_parse",
+      "module": "fx",
+      "test": "a theme file loads the same with and without a report on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "acp_command_output_utf8",
+      "module": "fx",
+      "test": "command output text is valid UTF-8 and matches the whole output however it is split",
+      "iterations": 20000
+    },
+    {
+      "name": "mcp_wire",
+      "module": "fx",
+      "test": "MCP wire decoding returns only whole JSON values from valid input",
+      "iterations": 400000
+    },
+    {
+      "name": "mcp_input_round",
+      "module": "fx",
+      "test": "a round the engine read gets the answer the text form gets, with its keys and state as written",
+      "iterations": 85000
+    },
+    {
+      "name": "mcp_elicitation_url",
+      "module": "fx",
+      "test": "a URL the elicitation rule shows is one the old engine rule showed",
+      "iterations": 1500000
+    },
+    {
+      "name": "mcp_elicitation_escapes",
+      "module": "fx",
+      "test": "the engine's equality and length limits of a form's strings and an answer's match std.json's decoded strings",
+      "iterations": 150000
+    },
+    {
+      "name": "mcp_challenge",
+      "module": "fx",
+      "test": "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes",
+      "iterations": 340000
+    },
+    {
+      "name": "shell_parity",
+      "module": "fx",
+      "test": "shell parity holds for generated commands",
+      "iterations": 600
+    },
+    {
+      "name": "command_lex",
+      "module": "fx",
+      "test": "lexing generated commands is consistent and round-trips through quoting",
+      "iterations": 790000
+    },
+    {
+      "name": "command_classification",
+      "module": "fx",
+      "test": "classifying generated commands stays inside the command and agrees with the lexer",
+      "iterations": 100000
+    },
+    {
+      "name": "command_policy",
+      "module": "fx",
+      "test": "policy notes on generated commands agree and never come from quoted or comment text",
+      "iterations": 350000
+    },
+    {
+      "name": "cli_flags",
+      "module": "fx",
+      "test": "the flag parser keeps its laws on fuzzed command lines",
+      "iterations": 1200000
+    },
+    {
+      "name": "ask_questions_text",
+      "module": "fx",
+      "test": "ask_user_question questions sent as JSON text decode or refuse arbitrary bytes",
+      "iterations": 250000
+    },
+    {
+      "name": "question_answers_saved",
+      "module": "fx",
+      "test": "a question's saved result lists answers that are text, or none, on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "question_form_reply",
+      "module": "fx",
+      "test": "a form's reply reads as answers, a dismissal, or an error, on fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "read_tool_result_request_text",
+      "module": "fx",
+      "test": "read_tool_result requests sent as JSON text decode and label alike",
+      "iterations": 250000
+    },
+    {
+      "name": "mcp_tool_words",
+      "module": "fx",
+      "test": "an MCP tool reads in terminal-safe words that never hold its alias, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "stored_answer_reads",
+      "module": "fx",
+      "test": "stored answer reads stay inside their limits and their text on fuzzed reviewer calls",
+      "iterations": 250000
+    },
+    {
+      "name": "request_wrapper_text",
+      "module": "fx",
+      "test": "request wrappers sent as JSON text unwrap as tool_args reads them",
+      "iterations": 250000
+    },
+    {
+      "name": "transcript_window",
+      "module": "fx",
+      "test": "the transcript window keeps the model's laws on arbitrary event sequences",
+      "iterations": 2000000
+    },
+    {
+      "name": "live_tool_rows",
+      "module": "fx",
+      "test": "a live tool group never shows fewer lines than a frame painted, for fuzzed calls and orders",
+      "iterations": 3000
+    },
+    {
+      "name": "tool_story_rows",
+      "module": "fx",
+      "test": "story rows fit the width and stay plain text for fuzzed arguments and output",
+      "iterations": 12000
+    },
+    {
+      "name": "tool_streamed_arguments",
+      "module": "fx",
+      "test": "a streaming call's row shows only a value the whole call will have, for fuzzed arguments",
+      "iterations": 5000
+    },
+    {
+      "name": "frozen_prefix",
+      "module": "fx",
+      "test": "a runtime resuming after its frozen prefix matches a full render on arbitrary edits",
+      "iterations": 1500
+    },
+    {
+      "name": "trace_review_records",
+      "module": "fx",
+      "test": "trace review and setup records stay valid JSON lines for fuzzed text",
+      "iterations": 3100
+    },
+    {
+      "name": "session_title",
+      "module": "fx",
+      "test": "session titles keep their rules on fuzzed input",
+      "iterations": 5000000
+    },
+    {
+      "name": "subagent_task_line",
+      "module": "fx",
+      "test": "trace subagent records stay valid JSON lines and never show part of a planted secret for fuzzed text",
+      "iterations": 1200
+    },
+    {
+      "name": "session_records_listing",
+      "module": "fx",
+      "test": "fuzzed puts and writes list each compactor record once (D50)",
+      "iterations": 2000
+    },
+    {
+      "name": "subagent_parallel_groups",
+      "module": "fx",
+      "test": "fuzzed subagent calls never run two calls to one subagent at once",
+      "iterations": 2000
+    },
+    {
+      "name": "capture_retention_parse",
+      "module": "fx",
+      "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes",
+      "iterations": 3000000
+    },
+    {
+      "name": "safe_git_output",
+      "module": "fx",
+      "test": "safe git parses fuzzed index listings and version lines without inventing entries",
+      "iterations": 1500000
+    },
+    {
+      "name": "git_config_parse",
+      "module": "fx",
+      "test": "git config parser rejects null bytes and never panics on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "collect_git_target_dirs",
+      "module": "fx",
+      "test": "collectGitTargetDirs stays bounded and fails closed on fuzzed commands",
+      "iterations": 400000
+    },
+    {
+      "name": "mcp_call_error_text",
+      "module": "fx",
+      "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends",
+      "iterations": 150000
+    },
+    {
+      "name": "unsupported_tool_name",
+      "module": "fx",
+      "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends",
+      "iterations": 300000
+    },
+    {
+      "name": "mcp_tool_alias",
+      "module": "fx",
+      "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "network_error_message",
+      "module": "fx",
+      "test": "fuzzed gateway error messages stay one bounded line of UTF-8",
+      "iterations": 2000000
+    },
+    {
+      "name": "session_address",
+      "module": "fx",
+      "test": "an agent address parses or is refused on fuzzed bytes",
+      "iterations": 5000000
+    },
+    {
+      "name": "gateway_team_display",
+      "module": "fx",
+      "test": "fuzzed team slugs and ids show only a valid team name",
+      "iterations": 2000000
+    },
+    {
+      "name": "kept_team_file",
+      "module": "fx",
+      "test": "a kept team file reads as valid team names or is refused on fuzzed bytes",
+      "iterations": 990000
+    },
+    {
+      "name": "login_index",
+      "module": "fx",
+      "test": "a login index parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 1000000
+    },
+    {
+      "name": "login_entry",
+      "module": "fx",
+      "test": "a login store entry parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 1000000
+    },
+    {
+      "name": "login_credential",
+      "module": "fx",
+      "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "old_login_swap_digest",
+      "module": "fx",
+      "test": "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "teams_page",
+      "module": "fx",
+      "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "login_picker_keys",
+      "module": "fx",
+      "test": "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes",
+      "iterations": 1000000
+    },
+    {
+      "name": "trace_cuts",
+      "module": "fx",
+      "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes",
+      "iterations": 120000
+    },
+    {
+      "name": "snapshot_alias_lines",
+      "module": "fx",
+      "test": "alias line reading stays bounded on fuzzed bytes",
+      "iterations": 3000000
+    },
+    {
+      "name": "snapshot_name_words",
+      "module": "fx",
+      "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands",
+      "iterations": 300000
+    },
+    {
+      "name": "mcp_error_data",
+      "module": "fx",
+      "test": "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes",
+      "iterations": 8000
+    },
+    {
+      "name": "tool_input_repair",
+      "module": "fx",
+      "test": "fuzzed arguments are repaired only into a call that passes its check",
+      "iterations": 300000
+    },
+    {
+      "name": "mcp_json_depth",
+      "module": "fx",
+      "test": "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "mcp_call_wire_lines",
+      "module": "fx",
+      "test": "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws",
+      "iterations": 100000
+    },
+    {
+      "name": "mcp_owner_wire",
+      "module": "fx",
+      "test": "an owner wire frame decodes or is refused on fuzzed bytes, and what decodes writes back the same",
+      "iterations": 300000
+    },
+    {
+      "name": "mcp_request_grace",
+      "module": "fx",
+      "test": "a fuzzed run of requests, lines that name no request, replies, progress and timers ends each request once and ends only a silent request that has a grace as malformed",
+      "iterations": 100000
+    },
+    {
+      "name": "mcp_oauth_answers",
+      "module": "fx",
+      "test": "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses",
+      "iterations": 100000
+    },
+    {
+      "name": "mcp_auth_restore",
+      "module": "fx",
+      "test": "a saved credential of any shape is taken whole or not at all",
+      "iterations": 400000
+    },
+    {
+      "name": "mcp_waiting_address",
+      "module": "fx",
+      "test": "a waiting address of any bytes stays in its rows and inside its link",
+      "iterations": 5000
+    },
+    {
+      "name": "turn_clock",
+      "module": "fx",
+      "test": "the turn clock keeps its laws on fuzzed event sequences",
+      "iterations": 2000000
+    },
+    {
+      "name": "compaction_progress",
+      "module": "fx",
+      "test": "the notes count keeps its laws on fuzzed replies",
+      "iterations": 2000000
+    },
+    {
+      "name": "secret_pieces",
+      "module": "fx",
+      "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows",
+      "iterations": 400000
+    },
+    {
+      "name": "mask_secrets",
+      "module": "fx",
+      "test": "maskSecrets masks a token of every known shape planted in fuzzed text",
+      "iterations": 12000
+    },
+    {
+      "name": "mask_after_escape",
+      "module": "fx",
+      "test": "maskSecretsCutShort masks a whole or cut token right after a fuzzed terminal escape sequence",
+      "iterations": 200000
+    },
+    {
+      "name": "secret_cover",
+      "module": "fx",
+      "test": "a secret's cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values",
+      "iterations": 30000
+    },
+    {
+      "name": "tool_arguments_redaction",
+      "module": "fx",
+      "test": "redactToolArgumentsJson keeps fuzzed arguments valid JSON",
+      "iterations": 200000
+    },
+    {
+      "name": "ask_tool_call_json",
+      "module": "fx",
+      "test": "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes",
+      "iterations": 3000
+    },
+    {
+      "name": "flight_recorder_segment",
+      "module": "fx",
+      "test": "a flight recorder segment reads or is refused on fuzzed bytes, and a written segment reads back the same",
+      "iterations": 75000
+    },
+    {
+      "name": "flight_recorder_gaps",
+      "module": "fx",
+      "test": "a flight recorder summary parses or is refused on fuzzed bytes, and a rendered summary reads back the same",
+      "iterations": 75000
+    },
+    {
+      "name": "vercel_auth_json",
+      "module": "fx",
+      "test": "auth.json parses to one of three results, and a token equals its JSON string, on fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "vercel_cli_config",
+      "module": "fx",
+      "test": "config.json gives a team id or none, and a team id is non-empty, bounded, and free of control bytes, on fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "vercel_setup_reply",
+      "module": "fx",
+      "test": "a setup API reply parses or is refused, and a parsed id is non-empty and bounded, on fuzzed bytes",
+      "iterations": 130000
+    },
+    {
+      "name": "vercel_sandbox_answer",
+      "module": "fx",
+      "test": "a sandbox answer parses or is refused, and a parsed size and session id are bounded, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "vercel_state_files",
+      "module": "fx",
+      "test": "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "vercel_list_page",
+      "module": "fx",
+      "test": "a sandbox list page parses or is refused, and a parsed page has bounded names and a non-empty cursor, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "vercel_exec_line",
+      "module": "fx",
+      "test": "a command stream line parses or is refused, and a parsed line has a known stream or a non-empty id, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "vercel_back_archive",
+      "module": "fx",
+      "test": "the bring-back archive decodes and writes only files whose names pass the path rules, on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "vercel_back_text",
+      "module": "fx",
+      "test": "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "vercel_config_remote",
+      "module": "fx",
+      "test": "a remote section parses or is refused on fuzzed bytes, and a parsed remote keeps the strings its JSON gave",
+      "iterations": 200000
+    },
+    {
+      "name": "vercel_consent_record",
+      "module": "fx",
+      "test": "a consent record parses or is refused on fuzzed bytes, and what parses writes back the same",
+      "iterations": 300000
+    },
+    {
+      "name": "vercel_wait_answer",
+      "module": "fx",
+      "test": "a wait answer parses or is refused, and a parsed exit code holds when it is written back, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "gateway_json_decode",
+      "module": "fx",
+      "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes",
+      "iterations": 20000
+    },
+    {
+      "name": "gateway_replay_metadata",
+      "module": "fx",
+      "test": "gateway replay metadata filters or refuses fuzzed JSON",
+      "iterations": 400000
+    },
+    {
+      "name": "next_word_piece_end",
+      "module": "fx",
+      "test": "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries",
+      "iterations": 620000
+    },
+    {
+      "name": "hook_file_parse",
+      "module": "fx",
+      "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "hook_matcher_compile",
+      "module": "fx",
+      "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes",
+      "iterations": 140000
+    },
+    {
+      "name": "hook_output_read",
+      "module": "fx",
+      "test": "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "hook_trust_load",
+      "module": "fx",
+      "test": "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes",
+      "iterations": 60000
+    },
+    {
+      "name": "hook_log_line",
+      "module": "fx",
+      "test": "a run-log line is read as one run, or skipped, for fuzzed bytes",
+      "iterations": 900000
+    },
+    {
+      "name": "file_index_snapshot",
+      "module": "fx",
+      "test": "a saved file-index snapshot loads or is refused on fuzzed bytes",
+      "iterations": 3000
+    },
+    {
+      "name": "shortcut_map",
+      "module": "fx",
+      "test": "shortcut map parses or is refused on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "fast_talker",
+      "module": "fx",
+      "test": "the fast_talker map keeps its laws on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "rex_rule_line",
+      "module": "fx",
+      "test": "rex_rule line edits round-trip",
+      "iterations": 300000
+    },
+    {
+      "name": "rex_rule_records",
+      "module": "fx",
+      "test": "rex_rule records decoder never fails",
+      "iterations": 25000
+    },
+    {
+      "name": "command_environment_evidence",
+      "module": "fx",
+      "test": "command environment evidence keeps its lines on fuzzed shells",
+      "iterations": 30000
+    },
+    {
+      "name": "linux_proc_parse",
+      "module": "fx",
+      "test": "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzzed bytes",
+      "iterations": 1500000
+    },
+    {
+      "name": "paste_framing",
+      "module": "fx",
+      "test": "paste_framing keeps its laws on fuzzed bytes",
+      "iterations": 2000
+    },
+    {
+      "name": "acp_notice_title",
+      "module": "fx",
+      "test": "a notice title is trimmed text or none on fuzzed text",
+      "iterations": 160000
+    },
+    {
+      "name": "acp_strip_ansi",
+      "module": "fx",
+      "test": "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal reads them",
+      "iterations": 600000
+    },
+    {
+      "name": "command_auth_output",
+      "module": "fx",
+      "test": "command helper output decodes or is refused on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "terminal_clipboard_reply",
+      "module": "fx",
+      "test": "the clipboard reader stays bounded and gives one outcome per request on fuzzed terminal input",
+      "iterations": 190000
+    },
+    {
+      "name": "whole_png",
+      "module": "fx",
+      "test": "a PNG check reads fuzzed bytes and calls whole only a PNG that starts with IHDR and has an IDAT and an IEND",
+      "iterations": 300000
+    },
+    {
+      "name": "terminal_image_reply",
+      "module": "fx",
+      "test": "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input",
+      "iterations": 300000
+    },
+    {
+      "name": "launch_terminal_input",
+      "module": "fx",
+      "test": "the launch reads keep every byte that is not a reply, in order, and end the last delivery, on fuzzed terminal input",
+      "iterations": 100000
+    },
+    {
+      "name": "cooked_typeahead",
+      "module": "fx",
+      "test": "cooked type-ahead reads as one paste of its text, joins only the text that waited, and keeps every other byte in order, on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "paste_marks",
+      "module": "fx",
+      "test": "the paste tracker counts only whole markers, knows an open paste, and keeps every other byte in order, on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "decision_exits",
+      "module": "fx",
+      "test": "every byte a decision read is finished to a line end or a paste end before the terminal goes back, on fuzzed input",
+      "iterations": 20000
+    },
+    {
+      "name": "owed_replies",
+      "module": "fx",
+      "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "response_language_expectation",
+      "module": "fx",
+      "test": "response language expectation stays conservative on fuzzed prompts",
+      "iterations": 100000
+    },
+    {
+      "name": "cert_der_check",
+      "module": "fx",
+      "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "termux_dns",
+      "module": "fx",
+      "test": "Termux DNS accepts only bounded complete address lists on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "proxy_url",
+      "module": "fx",
+      "test": "a proxy URL parses into a route or is refused on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "gateway_base_url",
+      "module": "fx",
+      "test": "decide and warningText keep their rules on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "mcp_saved_tool_names",
+      "module": "fx",
+      "test": "saved MCP tool names decode or are refused on fuzzed bytes, and what decodes writes back the same",
+      "iterations": 200000
+    },
+    {
+      "name": "model_catalog_copy",
+      "module": "fx",
+      "test": "a model catalog copy decodes or is refused on fuzzed bytes, and what decodes writes back the same",
+      "iterations": 200000
+    },
+    {
+      "name": "provider_order_text",
+      "module": "fx",
+      "test": "provider_order parse decides what its rule decides on fuzzed text, and a list it takes reads back the same",
+      "iterations": 500000
+    },
+    {
+      "name": "proxy_no_proxy",
+      "module": "fx",
+      "test": "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "proxy_connect_reply",
+      "module": "fx",
+      "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
+      "name": "base64_decode",
+      "module": "fx",
+      "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes",
+      "iterations": 2000000
+    },
+    {
+      "name": "zstd_decompress",
+      "module": "fx",
+      "test": "fuzz compact zstd decoder against std.compress.zstd without crashing",
+      "iterations": 100000
+    },
+    {
+      "name": "regex_compile",
+      "module": "fx",
+      "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "sgr_state",
+      "module": "fx",
+      "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip",
+      "iterations": 30000
+    },
+    {
+      "name": "sgr_ends_styles",
+      "module": "fx",
+      "test": "sgrEndsStyles reads any bytes, and reads its parameters by the rule it states",
+      "iterations": 100000
+    },
+    {
+      "name": "theme_retint_rewrite",
+      "module": "fx",
+      "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans",
+      "iterations": 200000
+    },
+    {
+      "name": "tool_result_view_cap",
+      "module": "fx",
+      "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes",
+      "iterations": 500000
+    },
+    {
+      "name": "prose_wrap",
+      "module": "fx",
+      "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links",
+      "iterations": 50000
+    },
+    {
+      "name": "jev_decision",
+      "module": "fx",
+      "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
+      "name": "draft_file",
+      "module": "fx",
+      "test": "a draft file reads on fuzzed bytes without trusting them",
+      "iterations": 200000
+    },
+    {
+      "name": "control_file_settings",
+      "module": "fx",
+      "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person",
+      "iterations": 120000
+    },
+    {
+      "name": "edit_range",
+      "module": "fx",
+      "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
+      "iterations": 400000
+    },
+    {
+      "name": "input_escape_parser",
+      "module": "fx",
+      "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes",
+      "iterations": 300000
+    },
+    {
+      "name": "glob_pattern_compile",
+      "module": "fx",
+      "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "grep_context_stream",
+      "module": "fx",
+      "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "imitated_turn",
+      "module": "fx",
+      "test": "a reply's own text is the same streamed and whole for fuzzed text parts",
+      "iterations": 200000
+    },
+    {
+      "name": "recovery_retry_budget",
+      "module": "fx",
+      "test": "recovery_retry_budget: retryBudgetFromValue and budgeted step keep their invariants on fuzzed input",
+      "iterations": 500000
+    },
+    {
+      "name": "read_file_clip_format",
+      "module": "fx",
+      "test": "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "encode_terminal_safe_whitespace",
+      "module": "fx",
+      "test": "encodeTerminalSafePreservingWhitespace stays bounded, valid UTF-8, and terminal-safe except for CR LF TAB on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "clip_line_around_match",
+      "module": "fx",
+      "test": "clipLineAroundMatch stays bounded and preserves valid UTF-8 boundaries on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "denied_read_file_mutation",
+      "module": "fx",
+      "test": "denied-read file mutation halts identically before reading on fuzzed arguments",
+      "iterations": 20000
+    },
+    {
+      "name": "bounded_rejected_arguments",
+      "module": "fx",
+      "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "session_codec_append_answered_running",
+      "module": "fx",
+      "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs",
+      "iterations": 500000
+    },
+    {
+      "name": "identical_failure_escalation_observe",
+      "module": "fx",
+      "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input",
+      "iterations": 200000
+    },
+    {
+      "name": "allowlist_view",
+      "module": "fx",
+      "test": "fuzz allowlist view settings",
+      "iterations": 100000
+    },
+    {
+      "name": "scoped_rules_has_unseen",
+      "module": "fx",
+      "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets",
+      "iterations": 100000
+    },
+    {
+      "name": "shell_validate_cwd",
+      "module": "fx",
+      "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently",
+      "iterations": 20000
+    },
+    {
+      "name": "shell_action_repair",
+      "module": "fx",
+      "test": "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes",
+      "iterations": 200000
+    }
   ]
 }
