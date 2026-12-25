@@ -55,9 +55,11 @@ fn takesBedrockCachePoints(model: []const u8) bool {
 
 /// Whether `model` takes only one system message, at the start. Qwen's chat
 /// template rejects a second one once a tool call is in the history ("System
-/// message must be at the beginning").
+/// message must be at the beginning"). Gemini has one system instruction, and
+/// AI Gateway joins several messages into it with nothing between them, so the
+/// last word of one runs into the first word of the next.
 pub fn singleSystemMessage(model: []const u8) bool {
-    return std.mem.startsWith(u8, model, "alibaba/");
+    return std.mem.startsWith(u8, model, "alibaba/") or std.mem.startsWith(u8, model, "google/");
 }
 
 pub fn namesAlias(model: []const u8) bool {
@@ -724,10 +726,12 @@ test "only GPT-5.6 and later take OpenAI prompt cache options" {
     }
 }
 
-test "only Qwen models take their instructions as one system message" {
+test "only Qwen and Google models take their instructions as one system message" {
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.8-max"));
+    try std.testing.expect(singleSystemMessage("google/gemini-4-neon"));
+    try std.testing.expect(singleSystemMessage("google/gemma-4-31b-it"));
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.7-plus"));
-    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "gemini-4-neon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!singleSystemMessage(model));
     }

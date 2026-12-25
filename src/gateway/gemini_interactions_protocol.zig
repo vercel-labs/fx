@@ -2238,6 +2238,7 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
         .completed => |completed| {
             const completion = completed.completion;
             if (completion.content) |text| try std.testing.expect(text.len <= limits.content_bytes);
+            if (completion.only_media) try std.testing.expect(completion.content == null and completion.tool_calls.len == 0);
             if (completion.usage.reasoning_tokens) |reasoning| try std.testing.expect(completion.usage.output_tokens.? >= reasoning);
             if (completion.provider_state_json) |state| {
                 var parsed = try parse_replay(alloc, state);

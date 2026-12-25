@@ -449,6 +449,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// provider web search), never when fx executes the tool locally.
         /// Only the transcript's compact rows read it.
         provider_executed: bool = false,
+        /// Whether this provisional start keeps steering waiting until a tool boundary.
+        blocks_steering: bool = true,
         /// Reserved step ordinal so later known provisional rows keep exact
         /// model order beside earlier non-provisional calls.
         step_order: ?ToolStepOrder = null,
@@ -550,6 +552,8 @@ pub const TurnPhaseUpdate = struct {
     turn_id: u64,
     step_id: u64,
     phase: TurnPhase,
+    /// Whether a `.running` phase holds steering until the step's tool boundary.
+    blocks_steering: bool = true,
 };
 
 pub const HeldBlockProgress = struct {
@@ -908,6 +912,8 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ResponsesEventTooLarge", "reply too large to read" },
         .{ "InvalidProviderFinishReason", "unreadable reply" },
         .{ "GatewaySseEventTooLarge", "reply too large to read" },
+        .{ "GatewayStreamTooLarge", "reply too large to read" },
+        .{ "GatewayStreamRepetition", "repeated output" },
         .{ "OpenAICodexSseEventTooLarge", "reply too large to read" },
         .{ "XaiGrokSseEventTooLarge", "reply too large to read" },
         // Storage faults read as fx says them on startup and in ACP.

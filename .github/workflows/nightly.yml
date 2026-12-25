@@ -1584,6 +1584,8 @@ jobs:
           path: |
             ${{ runner.temp }}/fx-pgso-refresh/manifest.json
             ${{ runner.temp }}/fx-pgso-refresh/profiles/merged.profdata
+            ${{ runner.temp }}/fx-pgso-refresh/logs/startup-exempt.txt
+            ${{ runner.temp }}/fx-pgso-refresh/logs/startup-order.txt
             ${{ runner.temp }}/fx-pgso-refresh/logs/no-merge-functions.txt
             ${{ runner.temp }}/fx-pgso-refresh/logs/cold-rodata-exclude.txt
           if-no-files-found: error
