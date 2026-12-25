@@ -149,6 +149,7 @@ class PgsoCliTests(unittest.TestCase):
                         "corpus": {},
                         "startup": [],
                         "heavy_workloads": [],
+                        "interactive_workloads": [],
                     },
                 }
             )
@@ -396,6 +397,7 @@ class PgsoCliTests(unittest.TestCase):
             ),
             measure_startup=mock.Mock(return_value=()),
             measure_heavy_workloads=mock.Mock(side_effect=capture_heavy),
+            measure_interactive_workloads=mock.Mock(return_value=((), {})),
         ) as mocks, mock.patch.object(
             macos,
             "read_control_identity",
