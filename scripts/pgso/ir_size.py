@@ -4125,7 +4125,7 @@ def _is_constant_tbaa(llvm: Llvm, md) -> bool:
     return bool(flag and llvm.IsAConstantInt(flag) and llvm.ConstZExt(flag) != 0)
 
 
-_INFLATE_STRIP_CALLSITE_ATTRS = ("memory", "readonly", "readnone", "writeonly", "nosync", "willreturn", "mustprogress")
+_INFLATE_STRIP_CALLSITE_ATTRS = ("memory", "readonly", "readnone", "writeonly", "nosync", "willreturn", "mustprogress", "speculatable")
 _INFLATE_STRIP_LOAD_MD = ("invariant.load", "tbaa.struct", "invariant.group", "noalias", "alias.scope")
 _INFLATE_STRIP_MEMOP_MD = ("tbaa.struct", "noalias", "alias.scope")
 _INFLATE_PTR_CASTS = frozenset(CASTS) - {TRUNC}
@@ -4199,17 +4199,19 @@ def _strip_inst_md(llvm: Llvm, inst, md_kinds: tuple[int, ...], tbaa_kind: int |
             llvm.SetMetadata(inst, tbaa_kind, None)
 
 
-def _strip_inflate_side_effects(llvm: Llvm, ctx, mod, seeded_fns, inflated_globals, *, skip_fns=(), ignore_values=()) -> None:
+def _strip_inflate_side_effects(
+    llvm: Llvm, ctx, mod, seeded_fns, inflated_globals, *, skip_fns=(), ignore_values=(), ptr_globals=()
+) -> None:
     """Strips stale side-effect attributes, `noalias`, and immutability/aliasing
     metadata after inserting lazy-inflation guards into `seeded_fns`."""
     skip_set = {p for fn in skip_fns if (p := _peel_callable(llvm, fn) or fn)}
     ignore_set = {v for v in ignore_values if v} | {p for v in ignore_values if (p := _peel_callable(llvm, v))}
     seeded_set = {p for fn in seeded_fns if (p := _peel_callable(llvm, fn)) and p not in skip_set}
+    ptr_global_set = {g for g in ptr_globals if g}
     if not seeded_set and not inflated_globals:
         return
     cs_kinds = tuple(k for name in _INFLATE_STRIP_CALLSITE_ATTRS if (k := llvm.kind(name)))
-    spec_kind, noalias_kind = llvm.kind("speculatable"), llvm.kind("noalias")
-    fn_kinds = cs_kinds + ((spec_kind,) if spec_kind else ())
+    noalias_kind = llvm.kind("noalias")
     def md_id(name: str) -> int:
         return llvm.GetMDKindIDInContext(ctx, name.encode(), len(name))
 
@@ -4240,7 +4242,8 @@ def _strip_inflate_side_effects(llvm: Llvm, ctx, mod, seeded_fns, inflated_globa
                 mutated_fns.add(caller)
                 queue.append(caller)
 
-    tainted, tainted_params, store_seen = set(), set(), set()
+    # Depth: 0 = plain tainted bytes, 1 = holds depth-0 ptrs, 2 = holds depth-1+ ptrs.
+    tainted, tainted_params, store_seen = {}, set(), {}
     tainted_loads, tainted_memops, inv_starts, inv_ends = set(), set(), set(), set()
     work, heap_escaped = collections.deque(), False
     def is_local(b) -> bool:
@@ -4249,43 +4252,52 @@ def _strip_inflate_side_effects(llvm: Llvm, ctx, mod, seeded_fns, inflated_globa
     def is_ptr_or_agg(v) -> bool:
         return llvm.TypeKind(llvm.TypeOf(v)) in _INFLATE_PTR_OR_AGG
 
-    def enqueue(val) -> None:
-        if val and val not in ignore_set and val not in tainted:
-            tainted.add(val)
+    def enqueue(val, depth: int = 0) -> None:
+        if val and val not in ignore_set and depth > tainted.get(val, -1):
+            tainted[val] = depth
             work.append(val)
 
-    def _taint_store_dest(dest, encl_fn, seen: set) -> None:
+    def _taint_store_dest(dest, encl_fn, seen: dict, depth: int) -> None:
         nonlocal heap_escaped
-        base = _peel_ptr_base(llvm, dest)
-        if not base or base in seen:
-            return
-        seen.add(base)
-        if is_local(base):
-            enqueue(base)
-            return
-        if llvm.IsAArgument(base) and encl_fn:
-            for pi in range(llvm.CountParams(encl_fn)):
-                if llvm.GetParam(encl_fn, pi) == base:
-                    for cs in direct_call_sites[encl_fn]:
-                        if pi < llvm.NumArgOperands(cs):
-                            _taint_store_dest(llvm.GetOperand(cs, pi), llvm.BlockParent(llvm.InstParent(cs)), seen)
-                    if encl_fn in addr_taken_set or llvm.GetLinkage(encl_fn) not in _LOCAL_LINKAGES:
-                        heap_escaped = True
-                    return
-        heap_escaped = True
+        stack = [(dest, encl_fn)]
+        while stack:
+            cur_dest, cur_fn = stack.pop()
+            base = _peel_ptr_base(llvm, cur_dest)
+            if not base or seen.get(base, 0) >= depth:
+                continue
+            seen[base] = depth
+            if is_local(base):
+                enqueue(base, depth)
+                continue
+            if llvm.IsAArgument(base) and cur_fn:
+                for pi in range(llvm.CountParams(cur_fn)):
+                    if llvm.GetParam(cur_fn, pi) == base:
+                        for cs in direct_call_sites[cur_fn]:
+                            if pi < llvm.NumArgOperands(cs):
+                                stack.append((llvm.GetOperand(cs, pi), llvm.BlockParent(llvm.InstParent(cs))))
+                        if cur_fn in addr_taken_set or llvm.GetLinkage(cur_fn) not in _LOCAL_LINKAGES:
+                            heap_escaped = True
+                        break
+                else:
+                    heap_escaped = True
+                continue
+            heap_escaped = True
 
     for glob in inflated_globals:
-        enqueue(glob)
+        enqueue(glob, 2 if glob in ptr_global_set else 0)
     while work:
         val = work.popleft()
+        depth = tainted[val]
         for user in _users(llvm, val):
             if user in ignore_set:
                 continue
             if not llvm.IsAInstruction(user):
-                if llvm.IsAGlobalVariable(user) or llvm.IsAGlobalAlias(user) or (
+                if llvm.IsAGlobalVariable(user):
+                    enqueue(user, min(depth + 1, 2))
+                elif llvm.IsAGlobalAlias(user) or (
                     llvm.IsConstant(user) and not (llvm.IsAConstantExpr(user) and llvm.ConstOpcode(user) == TRUNC)
                 ):
-                    enqueue(user)
+                    enqueue(user, depth)
                 continue
             enclosing = llvm.BlockParent(llvm.InstParent(user))
             if enclosing in ignore_set:
@@ -4293,17 +4305,17 @@ def _strip_inflate_side_effects(llvm: Llvm, ctx, mod, seeded_fns, inflated_globa
             if llvm.IsALoadInst(user) and llvm.GetOperand(user, 0) == val:
                 tainted_loads.add(user)
                 if is_ptr_or_agg(user):
-                    enqueue(user)
+                    enqueue(user, 2 if depth >= 2 else 0)
             elif llvm.IsAStoreInst(user) and llvm.GetOperand(user, 0) == val:
-                _taint_store_dest(llvm.GetOperand(user, 1), enclosing, store_seen)
+                _taint_store_dest(llvm.GetOperand(user, 1), enclosing, store_seen, min(depth + 1, 2))
             elif llvm.IsAGEPInst(user) or llvm.IsAPHINode(user) or (
                 llvm.IsASelectInst(user) and val in (llvm.GetOperand(user, 1), llvm.GetOperand(user, 2))
             ):
-                enqueue(user)
+                enqueue(user, depth)
             elif llvm.IsAReturn(user) and llvm.NumOperands(user) > 0 and llvm.GetOperand(user, 0) == val:
                 for cs in direct_call_sites[enclosing]:
-                    enqueue(cs)
-                heap_escaped = heap_escaped or enclosing in addr_taken_set
+                    enqueue(cs, depth)
+                heap_escaped = heap_escaped or enclosing in addr_taken_set or llvm.GetLinkage(enclosing) not in _LOCAL_LINKAGES
             elif _is_call_or_invoke(llvm, user):
                 raw_callee = llvm.CalledValue(user)
                 callee = _peel_callable(llvm, raw_callee)
@@ -4318,38 +4330,43 @@ def _strip_inflate_side_effects(llvm: Llvm, ctx, mod, seeded_fns, inflated_globa
                     inv_ends.add(user)
                 elif cname.startswith(_INFLATE_MEMCPY):
                     tainted_memops.add(user)
-                    if n_args >= 2 and llvm.GetOperand(user, 1) == val and is_local(dst := _peel_ptr_base(llvm, llvm.GetOperand(user, 0))):
-                        enqueue(dst)
+                    if n_args >= 2 and llvm.GetOperand(user, 1) == val:
+                        dst = llvm.GetOperand(user, 0)
+                        if depth > 0:
+                            _taint_store_dest(dst, enclosing, store_seen, depth)
+                        elif is_local(base := _peel_ptr_base(llvm, dst)):
+                            enqueue(base, 0)
                 elif cname.startswith(_INFLATE_NOESCAPE):
                     continue
                 elif callee and not llvm.IsDeclaration(callee):
                     for i in range(min(n_args, llvm.CountParams(callee))):
                         if llvm.GetOperand(user, i) == val:
-                            enqueue(llvm.GetParam(callee, i))
+                            enqueue(llvm.GetParam(callee, i), depth)
                             tainted_params.add((callee, i))
                 elif callee or not llvm.IsAInlineAsm(raw_callee):
                     tainted_memops.add(user)
                     if is_ptr_or_agg(user):
-                        enqueue(user)
+                        enqueue(user, depth)
                     if not callee:
                         for i in range(n_args):
                             if llvm.GetOperand(user, i) == val:
                                 for af in addr_taken_fns:
                                     if af not in ignore_set and i < llvm.CountParams(af) and is_ptr_or_agg(p := llvm.GetParam(af, i)):
-                                        enqueue(p)
+                                        enqueue(p, depth)
                                         tainted_params.add((af, i))
             else:
                 op = llvm.InstOpcode(user)
                 if op in _INFLATE_PTR_CASTS or (op in HANDLER_PASSTHROUGH_OPCODES and (op not in _INFLATE_EXTRACT_OPCODES or is_ptr_or_agg(user))):
-                    enqueue(user)
+                    enqueue(user, depth)
 
     for mfn in mutated_fns:
-        for kind in fn_kinds:
+        for kind in cs_kinds:
             llvm.RemoveEnumAttrAt(mfn, FUNCTION_INDEX, kind)
         call_sites = [cs for cs in direct_call_sites[mfn] if llvm.BlockParent(llvm.InstParent(cs)) not in skip_set]
         for cs in call_sites:
             for kind in cs_kinds:
                 llvm.RemoveCallSiteEnumAttr(cs, FUNCTION_INDEX, kind)
+            _strip_inst_md(llvm, cs, memop_md_kinds, tbaa_kind)
         if noalias_kind:
             is_seed = mfn in seeded_set
             for i in range(llvm.CountParams(mfn)):
@@ -4377,7 +4394,7 @@ def _strip_inflate_side_effects(llvm: Llvm, ctx, mod, seeded_fns, inflated_globa
     for ld in tainted_loads:
         _strip_inst_md(llvm, ld, load_md_kinds, tbaa_kind)
     for mc in tainted_memops:
-        _strip_inst_md(llvm, mc, memop_md_kinds, None)
+        _strip_inst_md(llvm, mc, memop_md_kinds, tbaa_kind)
     for start in inv_starts:
         for user in _users(llvm, start):
             if _is_call_or_invoke(llvm, user) and (callee := _peel_callable(llvm, llvm.CalledValue(user))) and llvm.name(callee).startswith("llvm.invariant.end"):
@@ -5757,7 +5774,10 @@ def compress_cold_rodata(
     seeded = [fn_map[fname] for fname in sorted(guarded_fns)] + split_seeded
     if seeded:
         ignore = [inflate_ro[0], *ensure_fns, *base_table_globs, *([patch_ptrs_fn] if patch_ptrs_fn is not None else ())]
-        _strip_inflate_side_effects(llvm, ctx, mod, seeded, buf_globs, skip_fns=split_raw, ignore_values=ignore)
+        ptr_globs = [bg for bg, plan in zip(buf_globs, chunk_plans) if plan["reloc_count"]]
+        _strip_inflate_side_effects(
+            llvm, ctx, mod, seeded, buf_globs, skip_fns=split_raw, ignore_values=ignore, ptr_globals=ptr_globs
+        )
 
     llvm.save(mod, output)
     return {

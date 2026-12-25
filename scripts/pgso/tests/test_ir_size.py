@@ -7408,6 +7408,161 @@ class LazyInflateSideEffectStrippingTests(LlvmCase):
         self.assertRegex(fns["skipped_raw"][0][0], r"\bnoalias\b")
         self.assertIn("!invariant.load", fns["ignored_helper"][2])
 
+    def test_compress_cold_rodata_strips_callsite_speculatable(self) -> None:
+        ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI._cold_cstr("s_spec", "callsite_spec_payload")
+            + "declare i32 @__gxx_personality_v0(...)\n"
+            + "define internal i8 @read_spec() cold minsize noinline speculatable "
+            + "memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = load i8, ptr @s_spec, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @call_spec() noinline speculatable memory(read) nosync willreturn mustprogress {\n"
+            + "  %v = call i8 @read_spec() speculatable memory(read) nosync willreturn mustprogress\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @invoke_spec() noinline speculatable memory(read) nosync willreturn mustprogress "
+            + "personality ptr @__gxx_personality_v0 {\n"
+            + "entry:\n"
+            + "  %v = invoke i8 @read_spec() speculatable memory(read) nosync willreturn mustprogress\n"
+            + "    to label %ok unwind label %lpad\n"
+            + "ok:\n  ret i8 %v\n"
+            + "lpad:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret i8 0\n}\n"
+        )
+        _, summary, dis = self._run_checked("inside_cs_spec", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self.CLI._parse_functions(dis)
+        for name in ("read_spec", "call_spec", "invoke_spec"):
+            self.assertEqual([], self.CLI._forbidden_attrs_in(fns[name][1]), (name, fns[name][1]))
+        for caller in ("call_spec", "invoke_spec"):
+            sites = self.CLI._callsite_attrs(dis, fns[caller][2], "read_spec")
+            self.assertTrue(sites, caller)
+            for attrs in sites:
+                self.assertEqual([], self.CLI._forbidden_attrs_in(attrs), (caller, attrs))
+
+    def test_compress_cold_rodata_strips_callsite_alias_metadata(self) -> None:
+        ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI._cold_cstr("s_alias", "callsite_alias_payload")
+            + "define internal i8 @touch_cold() cold minsize noinline {\n"
+            + "  %v = load i8, ptr @s_alias, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define internal i8 @helper(ptr %p) noinline memory(read) willreturn nounwind {\n"
+            + "  %v = load i8, ptr %p, align 1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @caller(ptr %p) noinline {\n"
+            + "  %a = call i8 @helper(ptr %p), !alias.scope !5, !noalias !6\n"
+            + "  %t = call i8 @touch_cold(), !noalias !5, !alias.scope !6, !tbaa !1, !tbaa.struct !7\n"
+            + "  %b = call i8 @helper(ptr %p), !alias.scope !5, !noalias !6\n"
+            + "  %r = add i8 %a, %b\n"
+            + "  ret i8 %r\n}\n"
+            + self.CLI.META_DEFS
+        )
+        output, summary, dis = self._run_checked("inside_cs_alias", "compress-cold-rodata", ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        caller_body = self.CLI._parse_functions(dis)["caller"][2]
+        touch_lines = [line for line in caller_body.splitlines() if "@touch_cold(" in line]
+        self.assertEqual(1, len(touch_lines), caller_body)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, touch_lines[0]), touch_lines[0])
+        opt_dis = self._opt_dis(output, "default<O2>", "o2")
+        opt_caller = self.CLI._parse_functions(opt_dis)["caller"][2]
+        self.assertEqual(2, len(re.findall(r"\bcall\b[^\n]*@helper\(", opt_caller)), opt_caller)
+
+    def test_compress_cold_rodata_memcpy_ptr_bearing_and_tbaa(self) -> None:
+        sret_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_mc", "memcpy_sret_payload")
+            + "define internal void @make_slice(ptr sret({ ptr, i64 }) align 8 %out) cold minsize noinline {\n"
+            + "  %tmp = alloca { ptr, i64 }, align 8\n"
+            + "  store ptr @s_mc, ptr %tmp, align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 16, i1 false), !tbaa !1\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 16, i1 false), !tbaa !2\n"
+            + "  ret void\n}\n"
+            + "define i8 @read_sret() noinline {\n"
+            + "  %slot = alloca { ptr, i64 }, align 8\n"
+            + "  call void @make_slice(ptr sret({ ptr, i64 }) align 8 %slot)\n"
+            + "  %p = load ptr, ptr %slot, align 8\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + "define i8 @unrelated_load(ptr %u) noinline {\n"
+            + "  %v = load i8, ptr %u, align 1, !invariant.load !0\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, summary, dis = self._run_checked("inside_mc_sret", "compress-cold-rodata", sret_ir)
+        self.assertEqual(1, summary["chunks"], summary)
+        fns = self.CLI._parse_functions(dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, fns["make_slice"][2]))
+        self.assertIn("!tbaa !", fns["make_slice"][2])
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, fns["read_sret"][2]))
+        self.assertIn("!invariant.load", fns["unrelated_load"][2])
+
+        heap_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_mc", "memcpy_heap_payload")
+            + "define void @copy_to_heap(ptr %heap) cold minsize noinline {\n"
+            + "  %tmp = alloca ptr, align 8\n"
+            + "  store ptr @s_mc, ptr %tmp, align 8\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %heap, ptr align 8 %tmp, i64 8, i1 false), !tbaa !1\n"
+            + "  ret void\n}\n"
+            + "define i8 @other_reader(ptr %p) noinline {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, heap_sum, heap_dis = self._run_checked("inside_mc_heap", "compress-cold-rodata", heap_ir)
+        self.assertEqual(1, heap_sum["chunks"], heap_sum)
+        heap_fns = self.CLI._parse_functions(heap_dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(heap_dis, heap_fns["copy_to_heap"][2]))
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(heap_dis, heap_fns["other_reader"][2]))
+
+        tbl_ir = (
+            self.CLI.INFLATE_RO_STUB
+            + self.CLI.META_DECLS
+            + self.CLI._cold_cstr("s_mc", "memcpy_tbl_payload")
+            + "@tbl = internal constant { ptr, i64 } { ptr @s_mc, i64 16 }, align 8\n"
+            + "define void @copy_tbl(ptr %heap) cold minsize noinline {\n"
+            + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %heap, ptr align 8 @tbl, i64 16, i1 false), !tbaa !1\n"
+            + "  ret void\n}\n"
+            + "define i8 @other_reader(ptr %p) noinline {\n"
+            + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+            + "  ret i8 %v\n}\n"
+            + self.CLI.META_DEFS
+        )
+        _, tbl_sum, tbl_dis = self._run_checked("inside_mc_tbl", "compress-cold-rodata", tbl_ir)
+        self.assertEqual(1, tbl_sum["chunks"], tbl_sum)
+        tbl_fns = self.CLI._parse_functions(tbl_dis)
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(tbl_dis, tbl_fns["copy_tbl"][2]))
+        self.assertEqual([], self.CLI._forbidden_metadata_in_body(tbl_dis, tbl_fns["other_reader"][2]))
+
+    def test_compress_cold_rodata_external_return_escapes(self) -> None:
+        for linkage, expect_escape in (("", True), ("internal ", False)):
+            with self.subTest(linkage=linkage or "external"):
+                ir = (
+                    self.CLI.INFLATE_RO_STUB
+                    + self.CLI._cold_cstr("s_ret", f"ret_{linkage.strip() or 'ext'}_payload")
+                    + f"define {linkage}ptr @get_ptr() cold minsize noinline {{\n"
+                    + "  ret ptr @s_ret\n}\n"
+                    + "define i8 @keep_live() noinline {\n"
+                    + "  %p = call ptr @get_ptr()\n"
+                    + "  %v = load i8, ptr %p, align 1\n"
+                    + "  ret i8 %v\n}\n"
+                    + "define i8 @other_reader(ptr %p) noinline {\n"
+                    + "  %v = load i8, ptr %p, align 1, !invariant.load !0, !tbaa !1\n"
+                    + "  ret i8 %v\n}\n"
+                    + self.CLI.META_DEFS
+                )
+                _, summary, dis = self._run_checked(
+                    f"inside_ret_{linkage.strip() or 'ext'}", "compress-cold-rodata", ir
+                )
+                self.assertEqual(1, summary["chunks"], summary)
+                body = self.CLI._parse_functions(dis)["other_reader"][2]
+                if expect_escape:
+                    self.assertEqual([], self.CLI._forbidden_metadata_in_body(dis, body))
+                else:
+                    self.assertIn("!invariant.load", body)
+
 
 class _FakeStripLlvm:
     """Minimal in-memory LLVM-C double using integer handles for unconditional fuzzing."""
@@ -7735,7 +7890,8 @@ class _FakeStripLlvm:
         return pid
 
     def ReplaceAllUses(self, old: int, new: int) -> None:
-        assert old not in self.erased_set, f"RAUW on erased {old}"
+        if old in self.erased_set:
+            raise AssertionError(f"RAUW on erased {old}")
         self.rauw_log.append((old, new))
         for u in self._active_users(old):
             self.operands[u] = [new if o == old else o for o in self.operands.get(u, ())]
@@ -7743,19 +7899,23 @@ class _FakeStripLlvm:
         self.users[old] = []
 
     def Erase(self, inst: int) -> None:
-        assert inst not in self.erased_set, f"double erase {inst}"
-        assert not self._active_users(inst), f"erase {inst} with live users {self._active_users(inst)}"
+        if inst in self.erased_set:
+            raise AssertionError(f"double erase {inst}")
+        if self._active_users(inst):
+            raise AssertionError(f"erase {inst} with live users {self._active_users(inst)}")
         self.erased.append(inst)
         self.erased_set.add(inst)
         self.insts[self.inst_parent[inst]].remove(inst)
 
     def RemoveEnumAttrAt(self, fn: int, index: int, kind: int) -> None:
-        assert kind != 0, "RemoveEnumAttrAt called with kind 0"
+        if kind == 0:
+            raise AssertionError("RemoveEnumAttrAt called with kind 0")
         self.removed_fn.append((fn, index, kind))
         self.fn_attrs[fn].discard((index, kind))
 
     def RemoveCallSiteEnumAttr(self, cs: int, index: int, kind: int) -> None:
-        assert kind != 0, "RemoveCallSiteEnumAttr called with kind 0"
+        if kind == 0:
+            raise AssertionError("RemoveCallSiteEnumAttr called with kind 0")
         self.removed_cs.append((cs, index, kind))
         self.cs_attrs[cs].discard((index, kind))
 
@@ -7849,7 +8009,7 @@ class StripInflateSideEffectsFuzzTests(unittest.TestCase):
                         n_args=len(args),
                     )
                     for k in kinds.values():
-                        if k and k not in (23, 70):
+                        if k and k != 23:
                             ll.cs_attrs[cs].add((ir_size.FUNCTION_INDEX, k))
                     for pi in range(len(args)):
                         ll.cs_attrs[cs].add((1 + pi, 23))
@@ -7888,7 +8048,7 @@ class StripInflateSideEffectsFuzzTests(unittest.TestCase):
 
             # Optional recursive out-param cycle + escape via reloaded ptr or addr-taken ret.
             expect_escape = False
-            mode = rng.choice(("none", "cycle", "load_escape", "addr_ret", "ext_out"))
+            mode = rng.choice(("none", "cycle", "load_escape", "addr_ret", "ext_ret", "ext_out"))
             if mode == "cycle":
                 ll.mk_inst(b_mid, "call", ty_void, [ll.params[f_mid][0]], callee=f_mid, n_args=1)
             elif mode == "ext_out":
@@ -7901,10 +8061,17 @@ class StripInflateSideEffectsFuzzTests(unittest.TestCase):
                 expect_escape = True
             elif mode == "addr_ret":
                 f_ret = ll.mk_fn("ret_buf", [], ty_ptr)
+                ll.linkage[f_ret] = ir_size.INTERNAL_LINKAGE
                 b_ret = ll.mk_block(f_ret)
                 ll.mk_inst(b_ret, "ret", ty_ptr, [buf])
                 holder = ll.mk_global("fp.holder", ty_ptr, ir_size.EXTERNAL_LINKAGE)
                 ll.add_use(f_ret, holder)
+                expect_escape = True
+            elif mode == "ext_ret":
+                f_ret = ll.mk_fn("ret_buf_ext", [], ty_ptr)
+                ll.linkage[f_ret] = ir_size.EXTERNAL_LINKAGE
+                b_ret = ll.mk_block(f_ret)
+                ll.mk_inst(b_ret, "ret", ty_ptr, [buf])
                 expect_escape = True
 
             # Unrelated non-alloca load (stripped only on escape).
@@ -7940,8 +8107,16 @@ class StripInflateSideEffectsFuzzTests(unittest.TestCase):
                         expected_mut.add(caller)
                         changed = True
 
-            self.assertEqual([], [e for e in ll.removed_cs if e[2] == 70], f"trial {trial}: speculatable on callsite")
             expected_fn_strip = {k for k in kinds.values() if k and k != 23}
+            for caller, callee, cs in call_edges:
+                if caller in skip_fns:
+                    continue
+                cs_rem = {k for idx, k in ll.cs_attrs[cs] if idx == ir_size.FUNCTION_INDEX}
+                self.assertEqual(
+                    set() if callee in expected_mut else expected_fn_strip,
+                    cs_rem,
+                    (trial, caller, callee, cs),
+                )
             for fn in fns:
                 fn_rem = {k for idx, k in ll.fn_attrs[fn] if idx == ir_size.FUNCTION_INDEX}
                 if fn in expected_mut:
@@ -7969,3 +8144,43 @@ class StripInflateSideEffectsFuzzTests(unittest.TestCase):
             self.assertIn(s_orphan, ll.erased)
             self.assertLess(ll.erased.index(e_pair), ll.erased.index(s_pair), trial)
             self.assertTrue(any(old == s_orphan for old, _ in ll.rauw_log), trial)
+
+    def test_deep_out_param_chain_without_recursion_error(self) -> None:
+        from scripts.pgso import ir_size
+
+        ll = _FakeStripLlvm({})
+        ty_ptr = ll.mk_type(ir_size.POINTER)
+        ty_i64 = ll.mk_type(ir_size.INTEGER)
+        ty_void = ll.mk_type(ir_size.VOID)
+        md_empty = ll.mk_mdnode([])
+        md_inv = ll.GetMDKindIDInContext(0, b"invariant.load", 14)
+        buf = ll.mk_global("pgso.buf", ty_ptr, ir_size.INTERNAL_LINKAGE)
+
+        hops = 1100
+        chain: list[int] = []
+        blocks: list[int] = []
+        for idx in range(hops):
+            fn = ll.mk_fn(f"h{idx}", [ty_ptr], ty_void)
+            ll.linkage[fn] = ir_size.INTERNAL_LINKAGE
+            chain.append(fn)
+            blocks.append(ll.mk_block(fn))
+        for idx in range(hops - 1):
+            ll.mk_inst(blocks[idx], "call", ty_void, [ll.params[chain[idx]][0]], callee=chain[idx + 1], n_args=1)
+        ll.mk_inst(blocks[-1], "store", ty_void, [buf, ll.params[chain[-1]][0]])
+
+        f_top = ll.mk_fn("top", [], ty_void)
+        b_top = ll.mk_block(f_top)
+        slot = ll.mk_inst(b_top, "alloca", ty_ptr, [])
+        ll.mk_inst(b_top, "call", ty_void, [slot], callee=chain[0], n_args=1)
+        reloaded = ll.mk_inst(b_top, "load", ty_ptr, [slot])
+        top_ld = ll.mk_inst(b_top, "load", ty_i64, [reloaded])
+        ll.md[top_ld] = {md_inv: md_empty}
+
+        f_unrel = ll.mk_fn("unrel", [ty_ptr], ty_void)
+        b_unrel = ll.mk_block(f_unrel)
+        unrel_ld = ll.mk_inst(b_unrel, "load", ty_i64, [ll.params[f_unrel][0]])
+        ll.md[unrel_ld] = {md_inv: md_empty}
+
+        ir_size._strip_inflate_side_effects(ll, 0, 0, [], [buf])
+        self.assertEqual({}, ll.md[top_ld])
+        self.assertIn(md_inv, ll.md[unrel_ld])
