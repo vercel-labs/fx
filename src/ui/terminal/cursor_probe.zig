@@ -38,7 +38,7 @@ const late_csi_discard_timeout_ms: i64 = 2_500;
 /// Normal escape idle timeout used to flush a lone held `0x1b` during
 /// `.discarding_late` without closing the late-reply window (matches
 /// `input_action.escape_timeout_ms`, `RULES.md` R2.1, R2.4).
-pub const lone_escape_idle_timeout_ms: i64 = 30;
+const lone_escape_idle_timeout_ms: i64 = 30;
 
 pub const ForwardBytes = struct {
     storage: [max_forward_bytes]u8 = undefined,
