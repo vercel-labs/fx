@@ -2859,6 +2859,513 @@ attributes #0 = { minsize nounwind }
         self.assertIn("define internal i32 @excl_k0(", out_ir)
         self.assertIn("call i32 @excl_k0(i32 1)", out_ir)
 
+    def test_cal_copies_matching_callee_decl_abi_attrs_to_indirect_call(self) -> None:
+        ir = """
+%S = type { i64, i64 }
+
+declare zeroext i8 @cal_a(i8 zeroext, i8 signext, i32 inreg)
+declare zeroext i8 @cal_b(i8 zeroext, i8 signext, i32 inreg)
+declare void @agg_a(ptr sret(%S) align 8, ptr byval(%S) align 8)
+declare void @agg_b(ptr sret(%S) align 8, ptr byval(%S) align 8)
+declare void @keep_align_a(ptr byval(%S) align 8)
+declare void @keep_align_b(ptr byval(%S) align 8)
+
+define internal i8 @f1(i8 %v, i8 %s, i32 %r) #0 {
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  %g = call i8 @cal_a(i8 %f, i8 %s, i32 %r)
+  ret i8 %g
+}
+
+define internal i8 @f2(i8 %v, i8 %s, i32 %r) #0 {
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  %g = call i8 @cal_b(i8 %f, i8 %s, i32 %r)
+  ret i8 %g
+}
+
+define internal void @g1(ptr %dst, ptr %src) #0 {
+  %p1 = getelementptr i8, ptr %dst, i64 0
+  %p2 = getelementptr i8, ptr %src, i64 0
+  %v0 = load i64, ptr %p2, align 8
+  %v1 = add i64 %v0, 1
+  %v2 = xor i64 %v1, 2
+  %v3 = add i64 %v2, 3
+  store i64 %v3, ptr %p1, align 8
+  call void @agg_a(ptr align 16 %p1, ptr %p2)
+  ret void
+}
+
+define internal void @g2(ptr %dst, ptr %src) #0 {
+  %p1 = getelementptr i8, ptr %dst, i64 0
+  %p2 = getelementptr i8, ptr %src, i64 0
+  %v0 = load i64, ptr %p2, align 8
+  %v1 = add i64 %v0, 1
+  %v2 = xor i64 %v1, 2
+  %v3 = add i64 %v2, 3
+  store i64 %v3, ptr %p1, align 8
+  call void @agg_b(ptr %p1, ptr %p2)
+  ret void
+}
+
+define internal void @h1(ptr %src) #0 {
+  %p = getelementptr i8, ptr %src, i64 0
+  %v0 = load i64, ptr %p, align 8
+  %v1 = add i64 %v0, 1
+  %v2 = xor i64 %v1, 2
+  %v3 = add i64 %v2, 3
+  store i64 %v3, ptr %p, align 8
+  call void @keep_align_a(ptr byval(%S) align 16 %p)
+  ret void
+}
+
+define internal void @h2(ptr %src) #0 {
+  %p = getelementptr i8, ptr %src, i64 0
+  %v0 = load i64, ptr %p, align 8
+  %v1 = add i64 %v0, 1
+  %v2 = xor i64 %v1, 2
+  %v3 = add i64 %v2, 3
+  store i64 %v3, ptr %p, align 8
+  call void @keep_align_b(ptr byval(%S) align 16 %p)
+  ret void
+}
+
+define i8 @entry(i8 %v, i8 %s, i32 %r, ptr %dst, ptr %src) {
+  %r1 = call i8 @f1(i8 %v, i8 %s, i32 %r)
+  %r2 = call i8 @f2(i8 %v, i8 %s, i32 %r)
+  call void @g1(ptr %dst, ptr %src)
+  call void @g2(ptr %dst, ptr %src)
+  call void @h1(ptr %src)
+  call void @h2(ptr %src)
+  %sum = add i8 %r1, %r2
+  ret i8 %sum
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(3, summary["merged_groups"], summary)
+
+        def merged_body(fn_ret: str, idx: int) -> str:
+            marker = f"define internal {fn_ret} @_pgso.merged.{idx}("
+            start = out_ir.index(marker)
+            end = out_ir.index("\n}\n", start)
+            return out_ir[start:end]
+
+        f_body = merged_body("i8", 0)
+        self.assertRegex(
+            f_body,
+            r"call zeroext i8 %[0-9A-Za-z_.]+\(i8 zeroext %[0-9A-Za-z_.]+, i8 signext %[0-9A-Za-z_.]+, i32 inreg %[0-9A-Za-z_.]+\)",
+            f_body,
+        )
+
+        g_body = merged_body("void", 1)
+        self.assertRegex(
+            g_body,
+            r"call void %[0-9A-Za-z_.]+\(ptr sret\(%S\) align 8 %[0-9A-Za-z_.]+, ptr byval\(%S\) align 8 %[0-9A-Za-z_.]+\)",
+            g_body,
+        )
+        self.assertNotIn("align 16", g_body)
+
+        h_body = merged_body("void", 2)
+        self.assertRegex(
+            h_body,
+            r"call void %[0-9A-Za-z_.]+\(ptr byval\(%S\) align 16 %[0-9A-Za-z_.]+\)",
+            h_body,
+        )
+
+    def test_cal_copies_matching_callee_decl_semantic_fn_attrs(self) -> None:
+        ir = """
+declare void @nr_a(i32) #1
+declare void @nr_b(i32) #1
+declare i32 @rt_a(ptr) #2
+declare i32 @rt_b(ptr) #2
+declare void @conv_a(i32) #3
+declare void @conv_b(i32) #3
+declare void @sfp_a(i32) #4
+declare void @sfp_b(i32) #4
+
+define internal void @nr1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 2
+  %c = or i32 %b, 4
+  %d = add i32 %c, 8
+  %e = xor i32 %d, 16
+  %f = add i32 %e, 32
+  call void @nr_a(i32 %f)
+  unreachable
+}
+
+define internal void @nr2(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 2
+  %c = or i32 %b, 4
+  %d = add i32 %c, 8
+  %e = xor i32 %d, 16
+  %f = add i32 %e, 32
+  call void @nr_b(i32 %f)
+  unreachable
+}
+
+define internal i32 @rt1(ptr %p) #0 {
+  %a = ptrtoint ptr %p to i64
+  %b = add i64 %a, 1
+  %c = xor i64 %b, 2
+  %d = add i64 %c, 3
+  %e = inttoptr i64 %d to ptr
+  %r = call i32 @rt_a(ptr %e)
+  ret i32 %r
+}
+
+define internal i32 @rt2(ptr %p) #0 {
+  %a = ptrtoint ptr %p to i64
+  %b = add i64 %a, 1
+  %c = xor i64 %b, 2
+  %d = add i64 %c, 3
+  %e = inttoptr i64 %d to ptr
+  %r = call i32 @rt_b(ptr %e)
+  ret i32 %r
+}
+
+define internal void @conv1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 2
+  %c = or i32 %b, 4
+  %d = add i32 %c, 8
+  %e = xor i32 %d, 16
+  %f = add i32 %e, 32
+  call void @conv_a(i32 %f)
+  ret void
+}
+
+define internal void @conv2(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 2
+  %c = or i32 %b, 4
+  %d = add i32 %c, 8
+  %e = xor i32 %d, 16
+  %f = add i32 %e, 32
+  call void @conv_b(i32 %f)
+  ret void
+}
+
+define internal void @sfp1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 2
+  %c = or i32 %b, 4
+  %d = add i32 %c, 8
+  %e = xor i32 %d, 16
+  %f = add i32 %e, 32
+  call void @sfp_a(i32 %f)
+  ret void
+}
+
+define internal void @sfp2(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = xor i32 %a, 2
+  %c = or i32 %b, 4
+  %d = add i32 %c, 8
+  %e = xor i32 %d, 16
+  %f = add i32 %e, 32
+  call void @sfp_b(i32 %f)
+  ret void
+}
+
+define i32 @entry(i32 %x, ptr %p) {
+  call void @conv1(i32 %x)
+  call void @conv2(i32 %x)
+  call void @sfp1(i32 %x)
+  call void @sfp2(i32 %x)
+  %r1 = call i32 @rt1(ptr %p)
+  %r2 = call i32 @rt2(ptr %p)
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %trap, label %done
+trap:
+  call void @nr1(i32 %x)
+  call void @nr2(i32 %x)
+  unreachable
+done:
+  %sum = add i32 %r1, %r2
+  ret i32 %sum
+}
+
+attributes #0 = { minsize nounwind }
+attributes #1 = { noreturn }
+attributes #2 = { returns_twice }
+attributes #3 = { convergent "no-builtin-memcpy" }
+attributes #4 = { strictfp }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        # conv, nr, and rt merge with their semantic attrs copied; strictfp stays direct
+        # because LLVM strips strictfp from indirect calls inside non-strictfp functions.
+        self.assertEqual(3, summary["merged_groups"], summary)
+
+        attr_groups = dict(re.findall(r"attributes (#\d+) = \{([^}]*)\}", out_ir))
+        # Ordered alphabetically by first member name: conv1, nr1, rt1.
+        expected = [
+            ("void", 0, ("convergent", '"no-builtin-memcpy"')),
+            ("void", 1, ("noreturn",)),
+            ("i32", 2, ("returns_twice",)),
+        ]
+        for ret_ty, idx, attrs in expected:
+            marker = f"define internal {ret_ty} @_pgso.merged.{idx}("
+            start = out_ir.index(marker)
+            end = out_ir.index("\n}\n", start)
+            body = out_ir[start:end]
+            m = re.search(r"call\s+\S+\s+%[0-9A-Za-z_.]+\([^)]*\)\s*(#\d+)", body)
+            self.assertIsNotNone(m, f"missing attr group on indirect call in merged.{idx}:\n{body}")
+            grp = attr_groups[m.group(1)]
+            for attr in attrs:
+                self.assertIn(attr, grp, f"missing {attr} in {grp!r} for merged.{idx}")
+        self.assertIn("call void @sfp_a(i32 %f)", out_ir)
+        self.assertIn("call void @sfp_b(i32 %f)", out_ir)
+
+    def test_cal_rejects_mismatched_callee_decl_abi_and_semantic_attrs(self) -> None:
+        cases = [
+            (
+                "param_zeroext_vs_plain",
+                "declare void @ca(i8 zeroext)\ndeclare void @cb(i8)",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f)",
+            ),
+            (
+                "param_zeroext_vs_signext",
+                "declare void @ca(i8 zeroext)\ndeclare void @cb(i8 signext)",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f)",
+            ),
+            (
+                "param_inreg_vs_plain",
+                "declare void @ca(i8 inreg)\ndeclare void @cb(i8)",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f)",
+            ),
+            (
+                "ret_zeroext_vs_plain",
+                "declare zeroext i8 @ca(i8)\ndeclare i8 @cb(i8)",
+                "i8 %v",
+                "%r = call i8 @ca(i8 %f)",
+                "%r = call i8 @cb(i8 %f)",
+            ),
+            (
+                "fn_noreturn_vs_plain",
+                "declare void @ca(i8) #1\ndeclare void @cb(i8)\nattributes #1 = { noreturn }",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f)",
+            ),
+            (
+                "fn_returns_twice_vs_plain",
+                "declare void @ca(i8) #1\ndeclare void @cb(i8)\nattributes #1 = { returns_twice }",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f)",
+            ),
+            (
+                "fn_convergent_vs_plain",
+                "declare void @ca(i8) #1\ndeclare void @cb(i8)\nattributes #1 = { convergent }",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f)",
+            ),
+            (
+                "fn_strictfp_vs_plain",
+                "declare void @ca(i8) #1\ndeclare void @cb(i8)\nattributes #1 = { strictfp }\nattributes #2 = { nobuiltin }",
+                "i8 %v",
+                "call void @ca(i8 %f)",
+                "call void @cb(i8 %f) #2",
+            ),
+        ]
+        for label, decls, param, call_a, call_b in cases:
+            with self.subTest(label=label):
+                ir = f"""
+{decls}
+
+define internal void @m1({param}) #0 {{
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  {call_a}
+  ret void
+}}
+
+define internal void @m2({param}) #0 {{
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  {call_b}
+  ret void
+}}
+
+define void @entry(i8 %v) {{
+  call void @m1(i8 %v)
+  call void @m2(i8 %v)
+  ret void
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+                summary, _, _ = self._run_pass(ir, min_insts=4)
+                self.assertEqual(0, summary["merged_groups"], f"{label}: {summary}")
+
+    def test_cal_rejects_mismatched_sret_byval_and_type_mismatched_direct_call(self) -> None:
+        ir = """
+%S = type { i64, i64 }
+
+declare void @byval_8(ptr byval(%S) align 8)
+declare void @byval_16(ptr byval(%S) align 16)
+declare void @sret_a(ptr sret(%S) align 8)
+declare void @sret_plain(ptr)
+declare void @tm_a(i8 zeroext)
+declare void @tm_b(i8 zeroext)
+
+define internal void @b1(ptr %p) #0 {
+  %q = getelementptr i8, ptr %p, i64 0
+  %v0 = load i64, ptr %q, align 8
+  %v1 = add i64 %v0, 1
+  %v2 = xor i64 %v1, 2
+  %v3 = add i64 %v2, 3
+  store i64 %v3, ptr %q, align 8
+  call void @byval_8(ptr %q)
+  ret void
+}
+
+define internal void @b2(ptr %p) #0 {
+  %q = getelementptr i8, ptr %p, i64 0
+  %v0 = load i64, ptr %q, align 8
+  %v1 = add i64 %v0, 1
+  %v2 = xor i64 %v1, 2
+  %v3 = add i64 %v2, 3
+  store i64 %v3, ptr %q, align 8
+  call void @byval_16(ptr %q)
+  ret void
+}
+
+define internal void @s1(ptr %p) #0 {
+  %q = getelementptr i8, ptr %p, i64 0
+  %v0 = load i64, ptr %q, align 8
+  %v1 = add i64 %v0, 2
+  %v2 = xor i64 %v1, 3
+  %v3 = add i64 %v2, 4
+  store i64 %v3, ptr %q, align 8
+  call void @sret_a(ptr %q)
+  ret void
+}
+
+define internal void @s2(ptr %p) #0 {
+  %q = getelementptr i8, ptr %p, i64 0
+  %v0 = load i64, ptr %q, align 8
+  %v1 = add i64 %v0, 2
+  %v2 = xor i64 %v1, 3
+  %v3 = add i64 %v2, 4
+  store i64 %v3, ptr %q, align 8
+  call void @sret_plain(ptr %q)
+  ret void
+}
+
+define internal void @t1(ptr %p) #0 {
+  %q = getelementptr i8, ptr %p, i64 0
+  %v0 = load i64, ptr %q, align 8
+  %v1 = add i64 %v0, 5
+  %v2 = xor i64 %v1, 6
+  %v3 = add i64 %v2, 7
+  store i64 %v3, ptr %q, align 8
+  call void @tm_a(ptr %q)
+  ret void
+}
+
+define internal void @t2(ptr %p) #0 {
+  %q = getelementptr i8, ptr %p, i64 0
+  %v0 = load i64, ptr %q, align 8
+  %v1 = add i64 %v0, 5
+  %v2 = xor i64 %v1, 6
+  %v3 = add i64 %v2, 7
+  store i64 %v3, ptr %q, align 8
+  call void @tm_b(ptr %q)
+  ret void
+}
+
+define void @entry(ptr %p) {
+  call void @b1(ptr %p)
+  call void @b2(ptr %p)
+  call void @s1(ptr %p)
+  call void @s2(ptr %p)
+  call void @t1(ptr %p)
+  call void @t2(ptr %p)
+  ret void
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"], summary)
+
+    def test_cal_rejects_mismatched_calling_convention(self) -> None:
+        cases = [
+            (
+                "fastcc_vs_ccc_callees",
+                "declare fastcc void @cc_a(i8)\ndeclare void @cc_b(i8)",
+            ),
+            (
+                "both_fastcc_called_as_ccc",
+                "declare fastcc void @cc_a(i8)\ndeclare fastcc void @cc_b(i8)",
+            ),
+        ]
+        for label, decls in cases:
+            with self.subTest(label=label):
+                ir = f"""
+{decls}
+
+define internal void @m1(i8 %v) #0 {{
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  call void @cc_a(i8 %f)
+  ret void
+}}
+
+define internal void @m2(i8 %v) #0 {{
+  %a = add i8 %v, 1
+  %b = xor i8 %a, 2
+  %c = or i8 %b, 4
+  %d = add i8 %c, 8
+  %e = xor i8 %d, 16
+  %f = add i8 %e, 32
+  call void @cc_b(i8 %f)
+  ret void
+}}
+
+define void @entry(i8 %v) {{
+  call void @m1(i8 %v)
+  call void @m2(i8 %v)
+  ret void
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+                summary, _, _ = self._run_pass(ir, min_insts=4)
+                self.assertEqual(0, summary["merged_groups"], f"{label}: {summary}")
+
     def _run_merge_then_compress_cold_rodata(
         self,
         ir_text: str,
