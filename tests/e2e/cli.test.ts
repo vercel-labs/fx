@@ -5358,8 +5358,6 @@ describe("cli: status", () => {
           "context",
           "max_agent_steps",
           "max_tool_result_bytes",
-          "provider_order",
-          "provider_strict",
         ]);
 
         const misplaced = await runFx(["config", "list", "--project"], { env });

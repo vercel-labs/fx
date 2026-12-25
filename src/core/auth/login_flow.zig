@@ -2062,6 +2062,16 @@ pub const LoginCheck = struct {
     kept_text: ?*?[]u8 = null,
 };
 
+/// Formats the CLI device-authorization prompt with terminal-safe escaping on
+/// issuer-supplied URLs and user codes (`RULES.md` R4.6). Caller owns the
+/// returned bytes and frees them with `alloc`.
+fn formatDevicePrompt(alloc: Allocator, display_url: []const u8, user_code: []const u8) Allocator.Error![]u8 {
+    return alloc.print("Open {f}\nCode: {f}\n\n", .{
+        text_utils.terminalSafe(display_url),
+        text_utils.terminalSafe(user_code),
+    });
+}
+
 pub fn runLogin(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -2074,11 +2084,9 @@ pub fn runLogin(
     defer prepared.deinit(alloc);
 
     const display_url = prepared.device.verification_uri_complete orelse prepared.device.verification_uri;
-    try writeStdout("Open ");
-    try writeStdout(display_url);
-    try writeStdout("\nCode: ");
-    try writeStdout(prepared.device.user_code);
-    try writeStdout("\n\n");
+    const prompt = try formatDevicePrompt(alloc, display_url, prepared.device.user_code);
+    defer alloc.free(prompt);
+    try writeStdout(prompt);
 
     var browser_prompt = try BrowserOpenPrompt.init(display_url);
     try browser_prompt.writeWaitingMessage();
@@ -4336,6 +4344,24 @@ test "login flow parses teams" {
     try std.testing.expectEqualStrings("team_1", teams.items[0].id);
     try std.testing.expectEqualStrings("Vercel Labs", teams.items[0].name);
     try std.testing.expectEqualStrings("personal", teams.items[1].name);
+}
+
+test "formatDevicePrompt escapes terminal control sequences in verification URLs and user codes" {
+    const alloc = std.testing.allocator;
+    const clean = try formatDevicePrompt(alloc, "https://vercel.test/verify", "ABCD-EFGH");
+    defer alloc.free(clean);
+    try std.testing.expectEqualStrings("Open https://vercel.test/verify\nCode: ABCD-EFGH\n\n", clean);
+
+    const escaped = try formatDevicePrompt(
+        alloc,
+        "https://vercel.test/verify?c=\x1b]52;c;dGVzdA==\x07\xc2\x9b",
+        "AB\x1b[31mCD",
+    );
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.findScalar(u8, escaped, '\x1b') == null);
+    try std.testing.expect(std.mem.findScalar(u8, escaped, '\x07') == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "\xc2\x9b") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "https://vercel.test/verify") != null);
 }
 
 const ScriptedPollResult = enum {

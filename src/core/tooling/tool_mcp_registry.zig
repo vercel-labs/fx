@@ -4,8 +4,6 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const result_store = @import("../session/result_store.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const mcp_tool_words = @import("../mcp/tool_words.zig");
-const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -125,22 +123,7 @@ pub fn unsupportedOutputTexts(
     mcp_tool: ?core_types.McpToolName,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, .{}, name);
-    const texts = try model_context_encoding.formatModelAndDisplay(
-        alloc,
-        "{f} is no longer available. Use toolbox search to find current tools.",
-        .{model_context_encoding.scalar(name)},
-    );
-    errdefer texts.deinit(alloc);
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    const shown = if (core_types.isMcpToolName(name) or mcp_tool != null)
-        try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
-    else
-        try scratch.allocator().print("{f}", .{text_utils.terminalSafe(name)});
-    const display = try alloc.print("{s} is no longer available.", .{shown});
-    display[0] = std.ascii.toUpper(display[0]);
-    if (texts.display) |old| alloc.free(old);
-    return .{ .model = texts.model, .display = display };
+    return tool_mcp_runtime.unavailableOutputTexts(alloc, name, mcp_tool);
 }
 
 fn unsupported(

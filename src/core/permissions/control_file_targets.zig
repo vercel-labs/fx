@@ -44,6 +44,16 @@ const authority_keys = [_][]const u8{
     "update_channel",
 };
 
+/// Whether a dotted `settings.json` key, such as `update_channel` or `experimental.hooks`, falls under a key in
+/// `authority_keys`.
+pub fn isAuthorityKey(key: []const u8) bool {
+    const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
+    for (authority_keys) |name| {
+        if (std.mem.eql(u8, name, head)) return true;
+    }
+    return false;
+}
+
 /// The files in fx's folder (`~/.fx`, or `$FX_HOME`) that every change to needs the person.
 const person_only_files = [_][]const []const u8{
     &.{"mcp.json"},
@@ -615,6 +625,22 @@ test "a settings change needs the person only when it changes an authority key" 
     ,
         \\{"experimental":{"hooks":true}}
     ));
+}
+
+test "isAuthorityKey matches every key in authority_keys, dotted children, and settingsChangeNeedsPerson" {
+    const alloc = std.testing.allocator;
+    for (authority_keys) |key| {
+        try std.testing.expect(isAuthorityKey(key));
+        const child = try alloc.print("{s}.nested.leaf", .{key});
+        defer alloc.free(child);
+        try std.testing.expect(isAuthorityKey(child));
+        const after = try alloc.print("{{\"{s}\":true}}", .{key});
+        defer alloc.free(after);
+        try std.testing.expect(try settingsChangeNeedsPerson(alloc, "{}", after));
+    }
+    for ([_][]const u8{ "", ".", ".auto_upgrade", "theme", "fast_mode", "provider_strict", "Auto_Upgrade", "experimental_other", "hooks_extra", "permission_other" }) |key| {
+        try std.testing.expect(!isAuthorityKey(key));
+    }
 }
 
 test "a settings change to where fx copies the repository, which credential it sends, or which build it installs needs the person" {

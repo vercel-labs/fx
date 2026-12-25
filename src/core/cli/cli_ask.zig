@@ -1943,7 +1943,8 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     defer interrupt_scope.restoreAndRedeliver();
 
     var problem: AskUsageProblem = .none;
-    var options = parseAskOptions(alloc, args, deps.stdin_source, &problem) catch |err| {
+    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    var options = parseAskOptions(alloc, args, deps.stdin_source, agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
     defer options.deinit(alloc);
@@ -6423,13 +6424,13 @@ const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
 fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
     var problem: AskUsageProblem = .none;
-    return parseAskOptions(alloc, args, stdin, &problem);
+    return parseAskOptions(alloc, args, stdin, false, &problem);
 }
 
 /// Parses `fx ask` arguments. On `error.InvalidAskArgs`, `problem` says why;
 /// its slices borrow from `args`. When a flag repeats or conflicts with
 /// another, the last one wins.
-fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, problem: *AskUsageProblem) !AskOptions {
+fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
     var opts: AskOptions = .{ .prompt = &.{} };
     errdefer opts.deinit(alloc);
 
@@ -6490,7 +6491,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .resume_id => unreachable,
             .config => {
                 var override_problem: cli_config.OverrideProblem = .none;
-                const override = cli_config.parseOverride(value, &override_problem) catch {
+                const override = cli_config.parseOverride(value, agent_is_fx, &override_problem) catch {
                     problem.* = .{ .config = override_problem };
                     return error.InvalidAskArgs;
                 };
@@ -9110,9 +9111,9 @@ test "preflightAskImages draws a refused image path terminal-safe" {
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
     var problem: AskUsageProblem = .none;
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, false, &problem));
     try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, false, &problem));
     try std.testing.expect(problem.invalid_value.rule == null);
 }
 
@@ -9120,13 +9121,13 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("--not-a-flag", problem.flag.unknown.flag);
 
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("--timeout", problem.invalid_value.flag);
 
@@ -9140,7 +9141,7 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
 test "parse options names a missing flag value and reports empty tty input as missing prompt" {
     for ([_][:0]const u8{ "--image", "--system", "--timeout" }) |flag| {
         var problem: AskUsageProblem = .none;
-        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, &problem));
+        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, false, &problem));
         try std.testing.expectEqualStrings(flag, problem.flag.missing_value);
     }
     try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
@@ -11702,7 +11703,7 @@ test "fx ask --resume refuses a folder that is not a session folder in the profi
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
 }
@@ -11711,9 +11712,29 @@ test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, false, &problem),
     );
     try std.testing.expectEqualStrings("use --resume <id>", problem.flag.removed.replacement);
+}
+
+test "fx ask --config refuses authority keys for fx's own agent and allows them for a person" {
+    const alloc = std.testing.allocator;
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, true, &problem),
+    );
+    const message = try cli_config.formatOverrideProblem(alloc, problem.config);
+    defer alloc.free(message);
+    try std.testing.expect(std.mem.find(u8, message, "only a person can change this setting, not fx's own agent") != null);
+
+    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, false, &problem);
+    defer person.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), person.settings_overrides.items.len);
+
+    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, .tty, true, &problem);
+    defer harmless.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), harmless.settings_overrides.items.len);
 }
 
 test "parse options keeps the last resume target and rejects no-save resume" {

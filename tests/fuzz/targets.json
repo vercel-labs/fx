@@ -97,6 +97,12 @@
       "iterations": 100000
     },
     {
+      "name": "oauth_signin_url_validation",
+      "module": "fx",
+      "test": "OAuth sign-in URL validation enforces scheme, authority, and control-byte invariants on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "acp_mcp_servers",
       "module": "fx",
       "test": "ACP MCP parser handles fuzzed request bytes",
@@ -112,6 +118,12 @@
       "name": "acp_history_request",
       "module": "fx",
       "test": "a history request parses or is refused on fuzzed bytes, and its cursor writes back the same",
+      "iterations": 100000
+    },
+    {
+      "name": "acp_destroy_session_forgets_remote_marks",
+      "module": "fx",
+      "test": "destroyActiveSession forgets fuzzed active session remote marks while keeping survivors",
       "iterations": 100000
     },
     {
@@ -208,6 +220,12 @@
       "name": "fx_login_replace_rejected",
       "module": "fx",
       "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines",
+      "iterations": 20000
+    },
+    {
+      "name": "fx_login_failure_no_fallback",
+      "module": "fx",
+      "test": "fx_login_failure_no_fallback: failed fx login never falls back to stored_key across fuzzed errors, modes, and preferences",
       "iterations": 20000
     },
     {
@@ -955,6 +973,12 @@
       "iterations": 1200000
     },
     {
+      "name": "cli_config_authority",
+      "module": "fx",
+      "test": "cli_config_authority: change and parseOverride never accept an authority key for fx's own agent on fuzzed bytes",
+      "iterations": 400000
+    },
+    {
       "name": "ask_questions_text",
       "module": "fx",
       "test": "ask_user_question questions sent as JSON text decode or refuse arbitrary bytes",
@@ -1097,6 +1121,12 @@
       "module": "fx",
       "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes",
       "iterations": 400000
+    },
+    {
+      "name": "mcp_admission_availability",
+      "module": "fx",
+      "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs",
+      "iterations": 50000
     },
     {
       "name": "network_error_message",
@@ -1651,6 +1681,12 @@
       "iterations": 120000
     },
     {
+      "name": "project_settings_profile_only",
+      "module": "fx",
+      "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",
+      "iterations": 200000
+    },
+    {
       "name": "edit_range",
       "module": "fx",
       "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
@@ -1661,6 +1697,12 @@
       "module": "fx",
       "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes",
       "iterations": 300000
+    },
+    {
+      "name": "collapsed_paste_slash_command",
+      "module": "fx",
+      "test": "collapsed paste submit never routes expanded text as a slash command on fuzzed inputs",
+      "iterations": 400000
     },
     {
       "name": "glob_pattern_compile",
@@ -1723,6 +1765,12 @@
       "iterations": 500000
     },
     {
+      "name": "session_codec_execution_schema_versions",
+      "module": "fx",
+      "test": "session_codec_execution_schema_versions round-trips durable tool results across schema versions 10 through current on fuzzed inputs",
+      "iterations": 200000
+    },
+    {
       "name": "identical_failure_escalation_observe",
       "module": "fx",
       "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input",
@@ -1757,6 +1805,12 @@
       "module": "fx",
       "test": "pty_partial_write_outcome: writeNonblocking stops on WouldBlock with exact prefix and bounds calls on fuzzed input",
       "iterations": 200000
+    },
+    {
+      "name": "terminal_checkpoint_restore",
+      "module": "fx",
+      "test": "terminal checkpoint restore and replay stay bounded on fuzzed bytes",
+      "iterations": 100000
     }
   ]
 }

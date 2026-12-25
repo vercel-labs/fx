@@ -3393,25 +3393,31 @@ pub fn Runtime(comptime App: type) type {
                     if (try submitAuthPickerSelection(app, agent)) return;
                     // A `$` skill list.
                     if (try submitSkillsMenuSelection(app, max_input_len)) return;
-                    if (try submitSlashPickerSelection(app, agent)) return;
+                    const has_collapsed_paste = paste_blocks.hasRegisteredBlock(
+                        app.input_runtime.edit_state.input.items,
+                        app.input_runtime.entities.pasted_blocks.items,
+                    );
+                    if (!has_collapsed_paste and try submitSlashPickerSelection(app, agent)) return;
                     if (comptime runtime_profile.allows(App, .durable_sessions)) {
                         if (try submitForkMenuSelection(app, agent, null, max_input_len)) return;
                     }
-                    if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
-                        const picker = &app.input_runtime.picker;
-                        const picker_open = completion_rt.hasCopyQuery(app);
-                        // A typed name, or a row moved to in the open picker, names a target of
-                        // the picker's replies. A bare /copy after a dismissed picker names none,
-                        // and neither do spaces after it, as the router trims them.
-                        const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.draft.copy_completion_moved);
-                        if (names_target and completion_rt.copyPickerStale(app, agent)) {
-                            debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
-                            picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
-                            app.shell.render_requests.request(.footer);
-                            return;
-                        }
-                        if (picker_open and names_target) {
-                            _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
+                    if (!has_collapsed_paste) {
+                        if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
+                            const picker = &app.input_runtime.picker;
+                            const picker_open = completion_rt.hasCopyQuery(app);
+                            // A typed name, or a row moved to in the open picker, names a target of
+                            // the picker's replies. A bare /copy after a dismissed picker names none,
+                            // and neither do spaces after it, as the router trims them.
+                            const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.draft.copy_completion_moved);
+                            if (names_target and completion_rt.copyPickerStale(app, agent)) {
+                                debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
+                                picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
+                                app.shell.render_requests.request(.footer);
+                                return;
+                            }
+                            if (picker_open and names_target) {
+                                _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
+                            }
                         }
                     }
                     if (try completion_rt.submitFilePickerOnEnter(app, agent, max_input_len)) |result| {
@@ -3425,15 +3431,17 @@ pub fn Runtime(comptime App: type) type {
                         try openModelBrowseCatalog(app);
                         return;
                     }
-                    if (try provider_picker_rt.submit(app)) return;
-                    if (completion_rt.hasModelQuery(app)) {
-                        if (try completion_rt.submitModelPicker(app, agent)) return;
+                    if (!has_collapsed_paste) {
+                        if (try provider_picker_rt.submit(app)) return;
+                        if (completion_rt.hasModelQuery(app)) {
+                            if (try completion_rt.submitModelPicker(app, agent)) return;
+                        }
+                        if (try submitExplicitModelSelection(
+                            app,
+                            agent,
+                            parseExplicitModelSelection(app.input_runtime.edit_state.input.items),
+                        )) return;
                     }
-                    if (try submitExplicitModelSelection(
-                        app,
-                        agent,
-                        parseExplicitModelSelection(app.input_runtime.edit_state.input.items),
-                    )) return;
                     // A Ctrl+P flow's or a card's borrowed composer holds only
                     // a picker query. Submitting it as a prompt or command
                     // would act on the stashed draft's pending images.
@@ -26387,7 +26395,7 @@ test "app_input_runtime a second Enter holds the newer prompt behind the first a
     try std.testing.expect(app.agent().worker.held);
 }
 
-test "app_input_runtime a credential command after images or in a paste keeps waiting while a prompt waits to start" {
+test "app_input_runtime a credential command after images keeps waiting while a collapsed paste holds as a prompt" {
     const alloc = std.testing.allocator;
     const after_image = "[Image #1] /model claude";
     const paste = "[Pasted text #7, 1 line]";
@@ -26414,12 +26422,20 @@ test "app_input_runtime a credential command after images or in a paste keeps wa
         }
         try Runtime(FakeSubmitApp).submit(&app, 100);
 
-        // As `/model claude` typed alone: it stays in the composer and nothing checks a credential yet.
-        try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
         try std.testing.expect(app.last_command == null);
-        try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
         try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
+        if (input.ptr == after_image.ptr) {
+            // As `/model claude` typed alone: it stays in the composer and nothing checks a credential yet.
+            try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+        } else {
+            // A collapsed paste never supplies a slash command name, so it holds behind as a normal prompt.
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+            try std.testing.expectEqualStrings("/model claude", app.agent().submission.held.items[0].prompt);
+        }
     }
 }
 
@@ -26532,7 +26548,7 @@ test "app_input_runtime a session command between images is refused on a subagen
     try std.testing.expect(!snapshotExists(dropped));
 }
 
-test "app_input_runtime a pasted session command refused on a subagent's screen leaves no pasted block behind" {
+test "app_input_runtime a collapsed paste starting with a session command submits as a prompt on a subagent's screen" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
     defer app.deinit();
@@ -26540,19 +26556,223 @@ test "app_input_runtime a pasted session command refused on a subagent's screen 
     try app.input_runtime.edit_state.input.appendSlice(alloc, placeholder);
     app.input_runtime.edit_state.cursor = placeholder.len;
     const filler: [1200]u8 = @splat('x');
+    const expected = try std.mem.concat(alloc, u8, &.{ "/clear ", &filler });
+    defer alloc.free(expected);
     try app.input_runtime.entities.pasted_blocks.append(alloc, .{
         .id = 7,
-        .text = try std.mem.concat(alloc, u8, &.{ "/clear ", &filler }),
+        .text = try alloc.dupe(u8, expected),
         .line_count = 1,
         .span = .{ .raw_start = 0, .raw_end = placeholder.len },
     });
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expect(app.last_command == null);
-    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
-    try std.testing.expectEqualStrings("/clear works on main's screen. Press \u{2193} and pick main to go back.", app.notice_body.items);
+    try std.testing.expectEqual(@as(usize, 1), app.queue_accept_count);
+    try std.testing.expectEqual(@as(usize, 1), app.opened_turn_works);
+    try std.testing.expectEqualStrings(expected, app.last_prompt.?);
+}
+
+test "app_input_runtime collapsed paste slash command refusal keeps composer intact and never routes" {
+    const alloc = std.testing.allocator;
+    const placeholder = "[Pasted text #1, 1 line]";
+    const expected_notice = "Slash commands can't include a collapsed paste.";
+
+    // Typed known command + collapsed paste (including during compaction_pending, streaming, and subagent screen).
+    const refuse_cases = [_]struct {
+        prefix: []const u8,
+        with_image: bool = false,
+        compaction_pending: bool = false,
+        stream_active: bool = false,
+        subagent: bool = false,
+    }{
+        .{ .prefix = "/help " },
+        .{ .prefix = "/workspace add " },
+        .{ .prefix = "\n/help " },
+        .{ .prefix = "[Image #1] /help ", .with_image = true },
+        .{ .prefix = "/help ", .compaction_pending = true },
+        .{ .prefix = "/clear ", .stream_active = true },
+        .{ .prefix = "/clear ", .subagent = true },
+    };
+    for (refuse_cases) |case| {
+        var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = case.subagent };
+        defer app.deinit();
+        app.agent().submission.compaction_pending = case.compaction_pending;
+        app.agent().stream.active = case.stream_active;
+        const raw = try std.mem.concat(alloc, u8, &.{ case.prefix, placeholder });
+        defer alloc.free(raw);
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        if (case.with_image) {
+            try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+            try appendImageTokenForPlaceholderAt(&app, 1, 0);
+        }
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "hidden-argument"),
+            .line_count = 1,
+            .span = .{ .raw_start = case.prefix.len, .raw_end = raw.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expect(app.last_prompt == null);
+        try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+        try std.testing.expectEqualStrings("input", app.notice_topic.items);
+        try std.testing.expectEqual(types.NoticeTone.@"error", app.notice_tone);
+        try std.testing.expectEqualStrings(expected_notice, app.notice_body.items);
+        try std.testing.expectEqualStrings(raw, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+        if (case.with_image) {
+            try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        }
+    }
+
+    // Typed known command + collapsed paste while a prompt is pending also refuses without holding.
+    {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().worker.hold_available = true;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+        app.input_runtime.edit_state.cursor = "pending first".len;
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        const raw = "/help " ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "hidden-argument"),
+            .line_count = 1,
+            .span = .{ .raw_start = "/help ".len, .raw_end = raw.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+        try std.testing.expectEqualStrings(expected_notice, app.notice_body.items);
+        try std.testing.expectEqualStrings(raw, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    }
+
+    // Collapsed paste supplying a slash command, adjacent suffix, or unknown path submits as a prompt.
+    const prompt_cases = [_]struct {
+        prefix: []const u8,
+        payload: []const u8,
+        expected: []const u8,
+    }{
+        .{ .prefix = "", .payload = "/help", .expected = "/help" },
+        .{ .prefix = "   ", .payload = "/clear", .expected = "   /clear" },
+        .{ .prefix = "/he", .payload = "lp", .expected = "/help" },
+        .{ .prefix = "/help", .payload = " extra", .expected = "/help extra" },
+        .{ .prefix = "/path/to/file ", .payload = "body", .expected = "/path/to/file body" },
+    };
+    for (prompt_cases) |case| {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        const raw = try std.mem.concat(alloc, u8, &.{ case.prefix, placeholder });
+        defer alloc.free(raw);
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, case.payload),
+            .line_count = 1,
+            .span = .{ .raw_start = case.prefix.len, .raw_end = raw.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+        try std.testing.expectEqualStrings(case.expected, app.last_prompt.?);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+    }
+
+    // Whitespace-only collapsed paste alone clears cleanly without sending a prompt or command.
+    {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        const two_line = "[Pasted text #1, 2 lines]";
+        try app.input_runtime.edit_state.input.appendSlice(alloc, two_line);
+        app.input_runtime.edit_state.cursor = two_line.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "   \n\t  "),
+            .line_count = 2,
+            .span = .{ .raw_start = 0, .raw_end = two_line.len },
+        });
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expect(app.last_prompt == null);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    }
+
+    // Literal lookalike without a registered block still executes as a normal slash command.
+    {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        const raw = "/help " ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try std.testing.expectEqualStrings(raw, app.last_command.?);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+    }
+}
+
+test "app_input_runtime Enter on /model or partial slash with collapsed paste bypasses inline slash shortcuts" {
+    const alloc = std.testing.allocator;
+    const placeholder = "[Pasted text #1, 1 line]";
+
+    // `/model ` + collapsed paste must not hit submitExplicitModelSelection's usage error.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const raw = "/model " ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "acme/thinker high"),
+            .line_count = 1,
+            .span = .{ .raw_start = "/model ".len, .raw_end = raw.len },
+        });
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expectEqualStrings("Slash commands can't include a collapsed paste.", app.notice_body.items);
+        try std.testing.expectEqualStrings(raw, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    }
+
+    // Partial slash prefix glued to a collapsed paste submits as a prompt rather than completing.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const raw = "/he" ++ placeholder;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, raw);
+        app.input_runtime.edit_state.cursor = raw.len;
+        try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+            .id = 1,
+            .text = try alloc.dupe(u8, "lp"),
+            .line_count = 1,
+            .span = .{ .raw_start = "/he".len, .raw_end = raw.len },
+        });
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+        try std.testing.expectEqualStrings("/help", app.submitted_prompt[0..app.submitted_prompt_len]);
+    }
 }
 
 test "app_input_runtime a command between images keeps only the image before it" {

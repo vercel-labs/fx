@@ -91,23 +91,29 @@ ABI_ENUM_ATTRS = (b"inreg", b"swiftself", b"swifterror", b"swiftasync", b"zeroex
 ABI_TYPE_ATTRS = (b"sret", b"byval", b"byref", b"inalloca", b"preallocated", b"elementtype")
 STACK_PASS_ATTRS = (b"byval", b"inalloca", b"preallocated")
 
+# Function-level attributes that control target codegen, frame layout, or unwind tables
+# and must match exactly across all merged members (never dropped on intersection).
+EXACT_FN_ENUM_ATTRS = (b"uwtable",)
+EXACT_FN_STR_ATTRS = (
+    b"target-cpu",
+    b"target-features",
+    b"frame-pointer",
+)
 SAFE_FN_ENUM_ATTRS = (
     b"minsize",
     b"nounwind",
     b"optsize",
-    b"uwtable",
+    *EXACT_FN_ENUM_ATTRS,
     b"noinline",
     b"cold",
 )
 SAFE_FN_STR_ATTRS = (
-    b"target-cpu",
-    b"target-features",
-    b"frame-pointer",
+    *EXACT_FN_STR_ATTRS,
     b"tune-cpu",
     b"stack-protector-buffer-size",
 )
-# Function-level attributes that represent pure optimization hints/analyses and are safely
-# dropped when constructing the merged helper (only SAFE_FN_* intersection is kept).
+# Function-level attributes allowed on merge candidates; EXACT_FN_* must match identically
+# across merged members, while the remaining SAFE_FN_* are intersected and other hints dropped.
 IGNORABLE_FN_ENUM_ATTRS = frozenset(
     {
         *SAFE_FN_ENUM_ATTRS,
@@ -259,6 +265,7 @@ class _LlvmApi:
         self.ParseBitcodeInContext2 = bind("LLVMParseBitcodeInContext2", B, P, P, C.POINTER(P))
         self.WriteBitcodeToFile = bind("LLVMWriteBitcodeToFile", B, P, STR)
         self.DisposeModule = bind("LLVMDisposeModule", None, P)
+        self.DisposeTargetData = bind("LLVMDisposeTargetData", None, P)
         self.GetTarget = bind("LLVMGetTarget", STR, P)
 
         self.GetFirstFunction = bind("LLVMGetFirstFunction", P, P)
@@ -996,6 +1003,64 @@ def _normalize_inst_text(
     return lhs_prefix + "".join(out)
 
 
+def _ir_size_module() -> Any:
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso import ir_size
+
+    return ir_size
+
+
+def _is_handler_installer_or_fork_callee(ir_size: Any, name: str) -> bool:
+    return bool(
+        ir_size._is_sigaction_installer_callee(name)
+        or ir_size._is_pthread_atfork_callee(name)
+        or ir_size._is_fork_callee(name)
+    )
+
+
+def _detect_auto_excluded_functions(
+    api: _LlvmApi, libllvm_path: pathlib.Path, mod: Any
+) -> tuple[Any, frozenset[str]]:
+    # Reuse ir_size's detector so merge-similar-cold never erases or hides
+    # crash/signal/fork/inflate roots, their reachable callees, or their
+    # installer callers before compress-cold-rodata runs.
+    ir_size = _ir_size_module()
+    try:
+        size_llvm = ir_size.Llvm(libllvm_path)
+    except ir_size.PassError as error:
+        raise RuntimeError(str(error)) from error
+    td = size_llvm.CreateTD(size_llvm.GetDL(mod))
+    try:
+        fn_map: dict[str, object] = {}
+        cur = size_llvm.FirstFunction(mod)
+        while cur:
+            if not size_llvm.IsDeclaration(cur):
+                fn_map[size_llvm.name(cur)] = cur
+            cur = size_llvm.NextFunction(cur)
+        auto_roots, auto_reachable = ir_size._detect_cold_rodata_auto_exclusions(
+            size_llvm, mod, td, fn_map
+        )
+        excluded_names: set[str] = set(auto_reachable)
+        for root_set in auto_roots.values():
+            excluded_names.update(root_set)
+        for fname, fn_obj in fn_map.items():
+            for inst in ir_size._instructions(size_llvm, fn_obj):
+                if not (size_llvm.IsACallInst(inst) or size_llvm.IsAInvoke(inst)):
+                    continue
+                callee = size_llvm.CalledValue(inst)
+                if callee and size_llvm.IsAFunction(callee) and _is_handler_installer_or_fork_callee(
+                    ir_size, size_llvm.name(callee)
+                ):
+                    excluded_names.add(fname)
+                    break
+        return ir_size, frozenset(excluded_names)
+    finally:
+        if td:
+            api.DisposeTargetData(td)
+
+
 def merge_similar_cold(
     libllvm_path: pathlib.Path,
     input_bc: pathlib.Path,
@@ -1038,6 +1103,7 @@ def merge_similar_cold(
         abi_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in ABI_ENUM_ATTRS}
         abi_type_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in ABI_TYPE_ATTRS}
         stack_pass_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in STACK_PASS_ATTRS}
+        exact_fn_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in EXACT_FN_ENUM_ATTRS}
         safe_fn_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in SAFE_FN_ENUM_ATTRS}
         ignorable_fn_enum_kinds = {api.GetEnumAttributeKindForName(a, len(a)) for a in IGNORABLE_FN_ENUM_ATTRS}
         ignorable_cs_fn_enum_kinds = {
@@ -1214,6 +1280,16 @@ def merge_similar_cold(
                         out.add(("s", ks, vs))
             return out
 
+        def exact_fn_attrs(fn: Any) -> tuple[tuple[Any, ...], ...]:
+            return tuple(
+                sorted(
+                    item
+                    for item in safe_fn_attrs(fn)
+                    if (item[0] == "e" and item[1] in exact_fn_enum_kinds)
+                    or (item[0] == "s" and item[1] in EXACT_FN_STR_ATTRS)
+                )
+            )
+
         def is_immarg(callee_fn: Any, arg_idx: int) -> bool:
             key = int(callee_fn)
             cached = intr_immarg_cache.get(key)
@@ -1312,7 +1388,8 @@ def merge_similar_cold(
             return False
 
         # Collect cold (minsize), local (internal/private, non-comdat) functions.
-        excluded = frozenset(exclude_functions)
+        ir_size, auto_excluded = _detect_auto_excluded_functions(api, libllvm_path, mod)
+        excluded = frozenset(exclude_functions) | auto_excluded
         candidates: list[tuple[str, Any, bool]] = []
         fn_addr_info: dict[int, tuple[bool, bool]] = {}
         skipped_addr_taken = 0
@@ -1396,6 +1473,7 @@ def merge_similar_cold(
             sig = [
                 f"cc={cc}",
                 f"al={api.GetAlignment(target_fn)}",
+                f"fn={exact_fn_attrs(target_fn)}",
                 f"ret={type_str(ret_ty)}{abi_attrs_at(target_fn, 0)}",
             ]
             val_ids: dict[int, str] = {}
@@ -1575,8 +1653,14 @@ def merge_similar_cold(
                             if oi == callee_oi:
                                 vk = int(api.GetValueKind(ov))
                                 if vk == VK_FUNCTION:
-                                    slots.append(("callee", api.TypeOf(ov), ov, inst, oi))
-                                    oks.append("$CAL")
+                                    callee_name = value_name(ov)
+                                    if callee_name in auto_excluded or _is_handler_installer_or_fork_callee(
+                                        ir_size, callee_name
+                                    ):
+                                        oks.append(f"C({int(ov)})")
+                                    else:
+                                        slots.append(("callee", api.TypeOf(ov), ov, inst, oi))
+                                        oks.append("$CAL")
                                 elif int(ov) in val_ids:
                                     oks.append(val_ids[int(ov)])
                                 else:

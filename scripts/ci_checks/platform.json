@@ -322,6 +322,7 @@
         "src/core/cli/decision_exit_fuzz.zig",
         "src/core/cli/doctor_child_status.zig",
         "src/core/compactor/compactor.zig",
+        "src/core/config/config_runtime.zig",
         "src/core/config/configured_provider.zig",
         "src/core/config/fast_talker.zig",
         "src/core/config/tool_placement.zig",
@@ -736,6 +737,20 @@
         "zig-test": "checksum_hex"
       },
       "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
+    },
+    "fuzz:cli_config_authority": {
+      "covers": [
+        "src/core/cli/cli_config.zig",
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cli_config_authority/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cli_config_authority"
+      },
+      "why": "Fuzz target cli_config_authority covering src/core/cli/cli_config.zig."
     },
     "fuzz:cli_flags": {
       "covers": [
@@ -1230,6 +1245,19 @@
         "zig-test": "fuzzy_match"
       },
       "why": "Fuzz target fuzzy_match covering src/core/shared/fuzzy_match.zig."
+    },
+    "fuzz:fx_login_failure_no_fallback": {
+      "covers": [
+        "src/core/auth/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fx_login_failure_no_fallback/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fx_login_failure_no_fallback"
+      },
+      "why": "Fuzz target fx_login_failure_no_fallback covering src/core/auth/credentials.zig."
     },
     "fuzz:fx_login_replace_rejected": {
       "covers": [
@@ -2336,6 +2364,19 @@
       },
       "why": "Fuzz target oauth_reply_secrets covering src/core/auth/oauth.zig."
     },
+    "fuzz:oauth_signin_url_validation": {
+      "covers": [
+        "src/core/auth/oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_signin_url_validation/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_signin_url_validation"
+      },
+      "why": "Fuzz target oauth_signin_url_validation covering src/core/auth/oauth.zig."
+    },
     "fuzz:old_login_swap_digest": {
       "covers": [
         "src/core/auth/oauth_session.zig"
@@ -2426,6 +2467,19 @@
         "zig-test": "profile_parse"
       },
       "why": "Fuzz target profile_parse covering src/core/profiles/profiles.zig."
+    },
+    "fuzz:project_settings_profile_only": {
+      "covers": [
+        "src/core/config/config_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/project_settings_profile_only/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "project_settings_profile_only"
+      },
+      "why": "Fuzz target project_settings_profile_only covering src/core/config/config_runtime.zig."
     },
     "fuzz:prose_wrap": {
       "covers": [

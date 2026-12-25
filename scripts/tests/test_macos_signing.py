@@ -1311,6 +1311,33 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
         self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]\n", self.release)
 
+    def test_the_notarized_arm64_candidate_is_verified_on_every_release(self) -> None:
+        sign_arm64 = workflow_job(self.release, "sign-macos-arm64")
+        verify_cand = workflow_step(sign_arm64, "      - name: Verify notarized arm64 candidate\n")
+        # Candidate notarization verification runs on every release, not only validate_only.
+        self.assertNotIn("if:", verify_cand)
+        self.assertNotIn("continue-on-error", verify_cand)
+        self.assertTrue(has_line(verify_cand, 'binary="$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'))
+        self.assertTrue(has_line(verify_cand, 'codesign --verify --strict --check-notarization -R=notarized "$binary"'))
+        self.assertTrue(has_line(verify_cand, '"$binary" --version'))
+        self.assertTrue(has_line(verify_cand, '"$binary" help'))
+        self.assertTrue(
+            in_code_order(
+                sign_arm64,
+                (
+                    "      - name: Sign and notarize stable release candidate\n",
+                    "      - name: Verify notarized arm64 candidate\n",
+                    "      - name: Package stable release candidate\n",
+                ),
+            )
+        )
+        verify_ctrl = workflow_step(sign_arm64, "      - name: Verify notarized arm64 signing control\n")
+        self.assertTrue(
+            has_line(verify_ctrl, "if: github.event_name == 'workflow_dispatch' && inputs.validate_only", "        ")
+        )
+        self.assertTrue(has_line(verify_ctrl, 'binary="$RUNNER_TEMP/fx-signing-control/fx"'))
+        self.assertTrue(has_line(verify_ctrl, 'codesign --verify --strict --check-notarization -R=notarized "$binary"'))
+
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
         unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
         self.assertTrue(has_line(unpack, "shasum -a 256 -c fx-macos-x86_64.tar.gz.sha256"))

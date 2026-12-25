@@ -107,7 +107,13 @@ export function writeCliLoginAndTeam(
 
 /** Starts a fake Vercel API. Stop it with `stop` when the test ends. */
 export function startRemoteSetupFixture(
-  options: { teams?: SetupTeam[]; user?: FakeVercelUser; macRoots?: string[]; padding?: { team: number; project: number } } = {},
+  options: {
+    teams?: SetupTeam[];
+    user?: FakeVercelUser;
+    macRoots?: string[];
+    padding?: { team: number; project: number };
+    requireSandboxTools?: boolean;
+  } = {},
 ): RemoteSetupFixture {
   const teams = options.teams ?? [fakeTeam];
   const user = options.user ?? fakeUser;
@@ -122,6 +128,7 @@ export function startRemoteSetupFixture(
       macRoots: options.macRoots,
       padding: options.padding,
       testToken: fakeApiToken,
+      requireSandboxTools: options.requireSandboxTools,
     });
     api = activeApi;
     const remoteFor = (team: SetupTeam, project: SetupProject, userId = user.id) => ({

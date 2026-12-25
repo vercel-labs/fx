@@ -2859,6 +2859,825 @@ attributes #0 = { minsize nounwind }
         self.assertIn("define internal i32 @excl_k0(", out_ir)
         self.assertIn("call i32 @excl_k0(i32 1)", out_ir)
 
+    def _run_merge_then_compress_cold_rodata(
+        self,
+        ir_text: str,
+        *,
+        max_k: int = 8,
+        min_insts: int = 4,
+    ) -> tuple[dict[str, object], dict[str, object], str, str]:
+        from scripts.pgso import ir_merge_similar, ir_size
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir_text, root / "in.bc")
+            merged_bc = root / "merged.bc"
+            rodata_bc = root / "rodata.bc"
+            merge_summary = ir_merge_similar.merge_similar_cold(
+                LIBLLVM,
+                in_bc,
+                merged_bc,
+                max_k=max_k,
+                min_insts=min_insts,
+            )
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(merged_bc), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            merged_ir = _disassemble(merged_bc)
+            llvm = ir_size.Llvm(LIBLLVM)
+            rodata_summary = ir_size.compress_cold_rodata(llvm, merged_bc, rodata_bc)
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(rodata_bc), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rodata_ir = _disassemble(rodata_bc)
+            return merge_summary, rodata_summary, merged_ir, rodata_ir
+
+    def test_preserves_crash_root_and_auto_exclusion_across_compress_cold_rodata(self) -> None:
+        crash_bytes = "CRASH_PANIC_MESSAGE_" * 32
+        normal_bytes = "NORMAL_COLD_MESSAGE_" * 32
+        ir = f"""
+@crash_msg = internal constant [{len(crash_bytes)} x i8] c"{crash_bytes}", align 1
+@normal_msg = internal constant [{len(normal_bytes)} x i8] c"{normal_bytes}", align 1
+@sink = global i8 0, align 1
+
+define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {{
+  ret void
+}}
+
+define internal void @debug.defaultPanic(i64 %i) #0 {{
+  %p = getelementptr inbounds [{len(crash_bytes)} x i8], ptr @crash_msg, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  %w = add i8 %v, 1
+  %z = xor i8 %w, 3
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @cold_panic_twin(i64 %i) #0 {{
+  %p = getelementptr inbounds [{len(crash_bytes)} x i8], ptr @crash_msg, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  %w = add i8 %v, 1
+  %z = xor i8 %w, 3
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @normal_cold_a(i64 %i) #0 {{
+  %p = getelementptr inbounds [{len(normal_bytes)} x i8], ptr @normal_msg, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  %w = sub i8 %v, 5
+  %x = add i8 %w, 2
+  %z = xor i8 %x, 7
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @normal_cold_b(i64 %i) #0 {{
+  %p = getelementptr inbounds [{len(normal_bytes)} x i8], ptr @normal_msg, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  %w = sub i8 %v, 5
+  %x = add i8 %w, 2
+  %z = xor i8 %x, 7
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @cold_driver(i64 %i) #0 {{
+  call void @debug.defaultPanic(i64 %i)
+  call void @cold_panic_twin(i64 %i)
+  call void @normal_cold_a(i64 %i)
+  call void @normal_cold_b(i64 %i)
+  ret void
+}}
+
+define i32 @main() #0 {{
+  call void @cold_driver(i64 0)
+  ret i32 0
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+        merge_summary, rodata_summary, merged_ir, rodata_ir = self._run_merge_then_compress_cold_rodata(ir)
+        self.assertIn("define internal void @debug.defaultPanic(", merged_ir)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_crash"], 1, rodata_summary)
+        self.assertGreaterEqual(merge_summary["merged_groups"], 1, merge_summary)
+        self.assertGreaterEqual(rodata_summary["chunks"], 1, rodata_summary)
+        panic_body = rodata_ir.split("define internal void @debug.defaultPanic(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("pgso.ensure_cold_rodata.", panic_body)
+        self.assertNotIn("pgso.cold_rodata.", panic_body)
+
+    def test_preserves_signal_atexit_fork_inflate_roots_and_installer_callers(self) -> None:
+        msg = "HANDLER_RODATA_BYTES" * 32
+        n = len(msg)
+        ir = f"""
+%struct.sigaction = type {{ ptr, i64, i32 }}
+
+@sig_msg = internal constant [{n} x i8] c"{msg}", align 1
+@atexit_msg = internal constant [{n} x i8] c"{msg}", align 1
+@fork_msg = internal constant [{n} x i8] c"{msg}", align 1
+@atfork_msg = internal constant [{n} x i8] c"{msg}", align 1
+@inflate_msg = internal constant [{n} x i8] c"{msg}", align 1
+@sink = global i8 0, align 1
+
+declare i32 @sigaction(i32, ptr, ptr)
+declare i32 @atexit(ptr)
+declare i32 @fork()
+declare i32 @pthread_atfork(ptr, ptr, ptr)
+
+define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {{
+  ret void
+}}
+
+define internal void @my_sig_handler(i32 %sig) #0 {{
+  %idx = zext i32 %sig to i64
+  %p = getelementptr inbounds [{n} x i8], ptr @sig_msg, i64 0, i64 %idx
+  %v = load i8, ptr %p, align 1
+  %w = add i8 %v, 1
+  store volatile i8 %w, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @twin_sig_handler(i32 %sig) #0 {{
+  %idx = zext i32 %sig to i64
+  %p = getelementptr inbounds [{n} x i8], ptr @sig_msg, i64 0, i64 %idx
+  %v = load i8, ptr %p, align 1
+  %w = add i8 %v, 1
+  store volatile i8 %w, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @my_atexit_handler() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @atexit_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  %w = add i8 %v, 2
+  %z = xor i8 %w, 1
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @twin_atexit_handler() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @atexit_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  %w = add i8 %v, 2
+  %z = xor i8 %w, 1
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @my_atfork_cb() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @atfork_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  %w = sub i8 %v, 4
+  %z = xor i8 %w, 2
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @twin_atfork_cb() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @atfork_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  %w = sub i8 %v, 4
+  %z = xor i8 %w, 2
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal i32 @my_fork_path(i32 %x) #0 {{
+  %pid = call i32 @fork()
+  %p = getelementptr inbounds [{n} x i8], ptr @fork_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  %r = add i32 %pid, %x
+  ret i32 %r
+}}
+
+define internal i32 @twin_fork_path(i32 %x) #0 {{
+  %pid = call i32 @fork()
+  %p = getelementptr inbounds [{n} x i8], ptr @fork_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  %r = add i32 %pid, %x
+  ret i32 %r
+}}
+
+define internal void @pgso_inflate.helper() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @inflate_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  %w = or i8 %v, 9
+  %z = xor i8 %w, 5
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @twin_inflate_helper() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @inflate_msg, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  %w = or i8 %v, 9
+  %z = xor i8 %w, 5
+  store volatile i8 %z, ptr @sink, align 1
+  ret void
+}}
+
+define internal i32 @install_sig_a(i32 %x) #0 {{
+  %sa = alloca %struct.sigaction, align 8
+  store ptr @my_sig_handler, ptr %sa, align 8
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %r = call i32 @sigaction(i32 2, ptr %sa, ptr null)
+  %s = add i32 %r, %d
+  ret i32 %s
+}}
+
+define internal i32 @install_sig_b(i32 %x) #0 {{
+  %sa = alloca %struct.sigaction, align 8
+  store ptr @my_sig_handler, ptr %sa, align 8
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %r = call i32 @sigaction(i32 15, ptr %sa, ptr null)
+  %s = add i32 %r, %d
+  ret i32 %s
+}}
+
+define internal i32 @install_atexit_a() #0 {{
+  %r = call i32 @atexit(ptr @my_atexit_handler)
+  %a = add i32 %r, 1
+  %b = xor i32 %a, 2
+  ret i32 %b
+}}
+
+define internal i32 @install_atexit_b() #0 {{
+  %r = call i32 @atexit(ptr @my_atexit_handler)
+  %a = add i32 %r, 1
+  %b = xor i32 %a, 2
+  ret i32 %b
+}}
+
+define internal i32 @install_atfork_a() #0 {{
+  %r = call i32 @pthread_atfork(ptr @my_atfork_cb, ptr null, ptr null)
+  %a = add i32 %r, 1
+  %b = xor i32 %a, 3
+  ret i32 %b
+}}
+
+define internal i32 @install_atfork_b() #0 {{
+  %r = call i32 @pthread_atfork(ptr @my_atfork_cb, ptr null, ptr null)
+  %a = add i32 %r, 1
+  %b = xor i32 %a, 3
+  ret i32 %b
+}}
+
+define i32 @main() #0 {{
+  %a = call i32 @install_sig_a(i32 1)
+  %b = call i32 @install_sig_b(i32 2)
+  %c = call i32 @install_atexit_a()
+  %d = call i32 @install_atexit_b()
+  %e = call i32 @install_atfork_a()
+  %f = call i32 @install_atfork_b()
+  %g = call i32 @my_fork_path(i32 1)
+  %h = call i32 @twin_fork_path(i32 2)
+  call void @twin_sig_handler(i32 0)
+  call void @twin_atexit_handler()
+  call void @twin_atfork_cb()
+  call void @pgso_inflate.helper()
+  call void @twin_inflate_helper()
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %c, %d
+  %s3 = add i32 %e, %f
+  %s4 = add i32 %g, %h
+  %t1 = add i32 %s1, %s2
+  %t2 = add i32 %s3, %s4
+  %res = add i32 %t1, %t2
+  ret i32 %res
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+        merge_summary, rodata_summary, merged_ir, rodata_ir = self._run_merge_then_compress_cold_rodata(ir)
+        self.assertEqual(0, merge_summary["merged_groups"], merge_summary)
+        for fn_name in (
+            "my_sig_handler",
+            "my_atexit_handler",
+            "my_atfork_cb",
+            "my_fork_path",
+            "pgso_inflate.helper",
+            "install_sig_a",
+            "install_sig_b",
+            "install_atexit_a",
+            "install_atexit_b",
+            "install_atfork_a",
+            "install_atfork_b",
+        ):
+            self.assertIn(f"@{fn_name}(", merged_ir)
+            self.assertNotIn("@_pgso.merged.", merged_ir)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_signal"], 2, rodata_summary)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_fork"], 3, rodata_summary)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_inflate"], 2, rodata_summary)
+        for fn_name in ("my_sig_handler", "my_atexit_handler", "my_atfork_cb", "my_fork_path", "pgso_inflate.helper"):
+            body = rodata_ir.split(f"@{fn_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata.", body, fn_name)
+            self.assertNotIn("pgso.cold_rodata.", body, fn_name)
+
+    def test_forbids_cal_parameterization_on_sigaction_fork_atexit_and_atfork(self) -> None:
+        msg = "CAL_PROTECTED_BYTES_" * 32
+        n = len(msg)
+        ir = f"""
+%struct.sigaction = type {{ ptr, i64, i32 }}
+
+@msg_fork = internal constant [{n} x i8] c"{msg}", align 1
+@msg_sig = internal constant [{n} x i8] c"{msg}", align 1
+@msg_atexit = internal constant [{n} x i8] c"{msg}", align 1
+@msg_atfork = internal constant [{n} x i8] c"{msg}", align 1
+@msg_wrap = internal constant [{n} x i8] c"{msg}", align 1
+@sink = global i8 0, align 1
+
+declare i32 @fork()
+declare i32 @getpid()
+declare i32 @sigaction(i32, ptr, ptr)
+declare i32 @other_sa(i32, ptr, ptr)
+declare i32 @atexit(ptr)
+declare i32 @other_reg(ptr)
+declare i32 @pthread_atfork(ptr, ptr, ptr)
+declare i32 @other_af(ptr, ptr, ptr)
+
+define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {{
+  ret void
+}}
+
+define internal void @h_sig(i32 %sig) #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @msg_sig, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @h_atexit() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @msg_atexit, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @h_atfork() #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @msg_atfork, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @h_wrap(i32 %sig) #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @msg_wrap, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  ret void
+}}
+
+define internal i32 @wrap_fork(i32 %x) #0 {{
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %f = add i32 %e, 11
+  %pid = call i32 @fork()
+  %p = getelementptr inbounds [{n} x i8], ptr @msg_fork, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  %r = add i32 %pid, %f
+  ret i32 %r
+}}
+
+define internal i32 @wrap_getpid(i32 %x) #0 {{
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %f = add i32 %e, 11
+  %pid = call i32 @getpid()
+  %p = getelementptr inbounds [{n} x i8], ptr @msg_fork, i64 0, i64 0
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  %r = add i32 %pid, %f
+  ret i32 %r
+}}
+
+define internal i32 @wrap_sigaction(i32 %x) #0 {{
+  %sa = alloca %struct.sigaction, align 8
+  store ptr @h_sig, ptr %sa, align 8
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %r = call i32 @sigaction(i32 2, ptr %sa, ptr null)
+  %s = add i32 %r, %e
+  ret i32 %s
+}}
+
+define internal i32 @wrap_other_sa(i32 %x) #0 {{
+  %sa = alloca %struct.sigaction, align 8
+  store ptr @h_sig, ptr %sa, align 8
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %r = call i32 @other_sa(i32 2, ptr %sa, ptr null)
+  %s = add i32 %r, %e
+  ret i32 %s
+}}
+
+define internal i32 @wrap_atexit(i32 %x) #0 {{
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %f = add i32 %e, 11
+  %r = call i32 @atexit(ptr @h_atexit)
+  %s = add i32 %r, %f
+  ret i32 %s
+}}
+
+define internal i32 @wrap_other_atexit(i32 %x) #0 {{
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %f = add i32 %e, 11
+  %r = call i32 @other_reg(ptr @h_atexit)
+  %s = add i32 %r, %f
+  ret i32 %s
+}}
+
+define internal i32 @wrap_atfork(i32 %x) #0 {{
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %f = add i32 %e, 11
+  %r = call i32 @pthread_atfork(ptr @h_atfork, ptr null, ptr null)
+  %s = add i32 %r, %f
+  ret i32 %s
+}}
+
+define internal i32 @wrap_other_atfork(i32 %x) #0 {{
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = xor i32 %d, 9
+  %f = add i32 %e, 11
+  %r = call i32 @other_af(ptr @h_atfork, ptr null, ptr null)
+  %s = add i32 %r, %f
+  ret i32 %s
+}}
+
+define internal i32 @helper_install(ptr %handler) #0 {{
+  %sa = alloca %struct.sigaction, align 8
+  store ptr %handler, ptr %sa, align 8
+  %r = call i32 @sigaction(i32 10, ptr %sa, ptr null)
+  ret i32 %r
+}}
+
+define internal i32 @other_helper_install(ptr %handler) #0 {{
+  %sa = alloca %struct.sigaction, align 8
+  store ptr %handler, ptr %sa, align 8
+  %r = call i32 @other_sa(i32 10, ptr %sa, ptr null)
+  ret i32 %r
+}}
+
+define internal i32 @reg_via_helper(i32 %x) #0 {{
+  %a = sub i32 %x, 2
+  %b = mul i32 %a, 5
+  %c = xor i32 %b, 7
+  %d = add i32 %c, 9
+  %e = xor i32 %d, 11
+  %f = add i32 %e, 13
+  %r = call i32 @helper_install(ptr @h_wrap)
+  %s = add i32 %r, %f
+  ret i32 %s
+}}
+
+define internal i32 @reg_via_other(i32 %x) #0 {{
+  %a = sub i32 %x, 2
+  %b = mul i32 %a, 5
+  %c = xor i32 %b, 7
+  %d = add i32 %c, 9
+  %e = xor i32 %d, 11
+  %f = add i32 %e, 13
+  %r = call i32 @other_helper_install(ptr @h_wrap)
+  %s = add i32 %r, %f
+  ret i32 %s
+}}
+
+define i32 @main() #0 {{
+  %r1 = call i32 @wrap_fork(i32 1)
+  %r2 = call i32 @wrap_getpid(i32 1)
+  %r3 = call i32 @wrap_sigaction(i32 1)
+  %r4 = call i32 @wrap_other_sa(i32 1)
+  %r5 = call i32 @wrap_atexit(i32 1)
+  %r6 = call i32 @wrap_other_atexit(i32 1)
+  %r7 = call i32 @wrap_atfork(i32 1)
+  %r8 = call i32 @wrap_other_atfork(i32 1)
+  %r9 = call i32 @reg_via_helper(i32 1)
+  %r10 = call i32 @reg_via_other(i32 1)
+  %s1 = add i32 %r1, %r2
+  %s2 = add i32 %r3, %r4
+  %s3 = add i32 %r5, %r6
+  %s4 = add i32 %r7, %r8
+  %s5 = add i32 %r9, %r10
+  %t1 = add i32 %s1, %s2
+  %t2 = add i32 %s3, %s4
+  %t3 = add i32 %t1, %t2
+  %res = add i32 %t3, %s5
+  ret i32 %res
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+        merge_summary, rodata_summary, merged_ir, _ = self._run_merge_then_compress_cold_rodata(ir)
+        self.assertEqual(0, merge_summary["merged_groups"], merge_summary)
+        self.assertIn("call i32 @fork()", merged_ir)
+        self.assertIn("call i32 @sigaction(", merged_ir)
+        self.assertIn("call i32 @atexit(", merged_ir)
+        self.assertIn("call i32 @pthread_atfork(", merged_ir)
+        self.assertIn("call i32 @helper_install(", merged_ir)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_signal"], 3, rodata_summary)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_fork"], 2, rodata_summary)
+
+    def test_auto_reachable_transitive_callee_not_hidden_by_cal(self) -> None:
+        msg = "TRANSITIVE_CRASH_MSG" * 32
+        n = len(msg)
+        ir = f"""
+@leaf_crash_msg = internal constant [{n} x i8] c"{msg}", align 1
+@leaf_normal_msg = internal constant [{n} x i8] c"{msg}", align 1
+@sink = global i8 0, align 1
+
+define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {{
+  ret void
+}}
+
+define internal void @crash_leaf(i64 %i) #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @leaf_crash_msg, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @normal_leaf(i64 %i) #0 {{
+  %p = getelementptr inbounds [{n} x i8], ptr @leaf_normal_msg, i64 0, i64 %i
+  %v = load i8, ptr %p, align 1
+  store volatile i8 %v, ptr @sink, align 1
+  ret void
+}}
+
+define internal void @crash_mid(i64 %i) #0 {{
+  %a = add i64 %i, 1
+  %b = mul i64 %a, 3
+  %c = xor i64 %b, 5
+  %d = add i64 %c, 7
+  %e = xor i64 %d, 9
+  %f = and i64 %e, 7
+  call void @crash_leaf(i64 %f)
+  ret void
+}}
+
+define internal void @normal_mid(i64 %i) #0 {{
+  %a = add i64 %i, 1
+  %b = mul i64 %a, 3
+  %c = xor i64 %b, 5
+  %d = add i64 %c, 7
+  %e = xor i64 %d, 9
+  %f = and i64 %e, 7
+  call void @normal_leaf(i64 %f)
+  ret void
+}}
+
+define internal void @debug.defaultPanic(i64 %i) #0 {{
+  call void @crash_mid(i64 %i)
+  ret void
+}}
+
+define i32 @main() #0 {{
+  call void @debug.defaultPanic(i64 0)
+  call void @normal_mid(i64 0)
+  ret i32 0
+}}
+
+attributes #0 = {{ minsize nounwind }}
+"""
+        _, rodata_summary, _, rodata_ir = self._run_merge_then_compress_cold_rodata(ir)
+        self.assertGreaterEqual(rodata_summary["excluded_auto_crash"], 1, rodata_summary)
+        self.assertGreaterEqual(rodata_summary["chunks"], 1, rodata_summary)
+        leaf_body = rodata_ir.split("define internal void @crash_leaf(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("pgso.ensure_cold_rodata.", leaf_body)
+        self.assertNotIn("pgso.cold_rodata.", leaf_body)
+
+    def test_target_and_unwind_fn_attrs_require_exact_match(self) -> None:
+        def _pair_ir(attr_a: str, attr_b: str) -> str:
+            return f"""
+define internal i32 @fn_a(i32 %x) #0 {{
+  %a = add i32 %x, 11
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}}
+
+define internal i32 @fn_b(i32 %x) #1 {{
+  %a = add i32 %x, 22
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}}
+
+define i32 @main() #2 {{
+  %r0 = call i32 @fn_a(i32 1)
+  %r1 = call i32 @fn_b(i32 1)
+  %s = add i32 %r0, %r1
+  ret i32 %s
+}}
+
+attributes #0 = {{ {attr_a} }}
+attributes #1 = {{ {attr_b} }}
+attributes #2 = {{ minsize nounwind }}
+"""
+
+        mismatch_cases = [
+            (
+                "target-features-subset",
+                'minsize nounwind "target-features"="+aes,+neon"',
+                'minsize nounwind "target-features"="+neon"',
+            ),
+            (
+                "target-features-present-vs-absent",
+                'minsize nounwind "target-features"="+neon"',
+                "minsize nounwind",
+            ),
+            (
+                "target-cpu-mismatch",
+                'minsize nounwind "target-cpu"="apple-m1"',
+                'minsize nounwind "target-cpu"="generic"',
+            ),
+            (
+                "target-cpu-present-vs-absent",
+                'minsize nounwind "target-cpu"="generic"',
+                "minsize nounwind",
+            ),
+            (
+                "frame-pointer-mismatch",
+                'minsize nounwind "frame-pointer"="all"',
+                'minsize nounwind "frame-pointer"="non-leaf"',
+            ),
+            (
+                "frame-pointer-present-vs-absent",
+                'minsize nounwind "frame-pointer"="non-leaf"',
+                "minsize nounwind",
+            ),
+            (
+                "uwtable-async-vs-sync",
+                "minsize nounwind uwtable(async)",
+                "minsize nounwind uwtable(sync)",
+            ),
+            (
+                "uwtable-present-vs-absent",
+                "minsize nounwind uwtable(async)",
+                "minsize nounwind",
+            ),
+        ]
+
+        for label, attr_a, attr_b in mismatch_cases:
+            with self.subTest(case=label):
+                summary, out_ir, _ = self._run_pass(_pair_ir(attr_a, attr_b), min_insts=4)
+                self.assertEqual(0, summary["merged_groups"], f"{label}: {summary}\n{out_ir}")
+                self.assertNotIn("@_pgso.merged.", out_ir, label)
+
+        matching_cases = [
+            (
+                "exact-match-uwtable-sync",
+                'minsize nounwind uwtable(sync) "target-cpu"="generic" "target-features"="+aes,+neon" "frame-pointer"="non-leaf"',
+                (
+                    "uwtable(sync)",
+                    '"target-cpu"="generic"',
+                    '"target-features"="+aes,+neon"',
+                    '"frame-pointer"="non-leaf"',
+                ),
+            ),
+            (
+                "exact-match-uwtable-async",
+                'minsize nounwind uwtable(async) "target-cpu"="generic" "target-features"="+neon" "frame-pointer"="all"',
+                (
+                    "uwtable",
+                    '"target-cpu"="generic"',
+                    '"target-features"="+neon"',
+                    '"frame-pointer"="all"',
+                ),
+            ),
+        ]
+
+        for label, attrs, expected_tokens in matching_cases:
+            with self.subTest(case=label):
+                summary, out_ir, _ = self._run_pass(_pair_ir(attrs, attrs), min_insts=4)
+                self.assertEqual(1, summary["merged_groups"], f"{label}: {summary}")
+                self.assertEqual(2, summary["merged_fns"], f"{label}: {summary}")
+                merged_line = next(
+                    ln for ln in out_ir.splitlines() if "define internal i32 @_pgso.merged.0(" in ln
+                )
+                attr_ref = merged_line.rsplit("#", 1)[-1].split()[0]
+                attr_line = next(
+                    ln for ln in out_ir.splitlines() if ln.startswith(f"attributes #{attr_ref} =")
+                )
+                for token in expected_tokens:
+                    self.assertIn(token, attr_line, f"{label}: missing {token} in {attr_line}")
+
+        partition_ir = """
+define internal i32 @tf_a1(i32 %x) #0 {
+  %a = add i32 %x, 11
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}
+
+define internal i32 @tf_a2(i32 %x) #0 {
+  %a = add i32 %x, 22
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}
+
+define internal i32 @tf_b(i32 %x) #1 {
+  %a = add i32 %x, 33
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = sub i32 %d, 2
+  %f = xor i32 %e, 9
+  %g = add i32 %f, 13
+  %h = mul i32 %g, 17
+  ret i32 %h
+}
+
+define i32 @main() #2 {
+  %r0 = call i32 @tf_a1(i32 1)
+  %r1 = call i32 @tf_a2(i32 1)
+  %r2 = call i32 @tf_b(i32 1)
+  %s0 = add i32 %r0, %r1
+  %s1 = add i32 %s0, %r2
+  %rc = and i32 %s1, 127
+  ret i32 %rc
+}
+
+attributes #0 = { minsize nounwind "target-features"="+aes,+neon" }
+attributes #1 = { minsize nounwind "target-features"="+neon" }
+attributes #2 = { minsize nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(partition_ir, min_insts=4)
+        self.assertEqual(1, summary["merged_groups"], summary)
+        self.assertEqual(2, summary["merged_fns"], summary)
+        self.assertEqual(0, summary["skipped_text_mismatch"], summary)
+        merged_line = next(
+            ln for ln in out_ir.splitlines() if "define internal i32 @_pgso.merged.0(" in ln
+        )
+        attr_ref = merged_line.rsplit("#", 1)[-1].split()[0]
+        attr_line = next(
+            ln for ln in out_ir.splitlines() if ln.startswith(f"attributes #{attr_ref} =")
+        )
+        self.assertIn('"target-features"="+aes,+neon"', attr_line)
+        m_tf_b = re.search(r"define internal i32 @tf_b\(.*?^\}", out_ir, re.M | re.S)
+        assert m_tf_b is not None
+        self.assertNotIn("_pgso.merged.", m_tf_b.group(0))
 
 
 class IrMergeSimilarErrorTests(unittest.TestCase):
