@@ -45,9 +45,7 @@ LEADING_COMMENT = re.compile(r"^[ \t]*(?:(?:///?|#|/\*|\*)[ \t]*)?$")
 # decision in `(R2.4, D108)`. The list then gets a semicolon, `(RULES D6; D108)`,
 # so D108 does not read as a rule.
 OTHER_NAME_AFTER = re.compile(r",\s*(?!R\d+\.\d+(?!\d))[A-Z]{1,3}\d+(?![\w.])")
-REPEAT = re.compile(
-    rf"((?:RULES\.md`?|RULES)[ \t]+({NEW_NAME}))[ \t]*(?:,[ \t]*and|,|and)[ \t]*(?:RULES\.md`?|RULES)[ \t]+\2\b"
-)
+REPEAT_GAP = re.compile(r"^[ \t]*(?:,[ \t]*and|,|and)[ \t]*(?:(?:RULES\.md`?|RULES)[ \t]+)?$")
 
 
 class TableError(Exception):
@@ -76,9 +74,23 @@ def read_table(text: str) -> dict[str, str]:
 def drop(text: str, old: str) -> str:
     """`text` without the old name `old`, and without the comma or the
     parentheses that only held it."""
+    if old not in text:
+        return text
     name = re.escape(old)
     cite = rf"(?:RULES\.md[ \t]+|`RULES\.md`[ \t]+)?{name}(?!\d)"
-    for pattern in (rf"[ \t]*\([ \t]*{cite}[ \t]*\)", rf",[ \t]*{cite}", rf"{cite}[ \t]*,[ \t]*", cite):
+    paren = re.compile(rf"\([ \t]*{cite}[ \t]*\)")
+    parts: list[str] = []
+    pos = 0
+    for match in paren.finditer(text):
+        start = match.start()
+        while start > pos and text[start - 1] in " \t":
+            start -= 1
+        parts.append(text[pos:start])
+        pos = match.end()
+    if pos:
+        parts.append(text[pos:])
+        text = "".join(parts)
+    for pattern in (rf",[ \t]*{cite}", rf"{cite}[ \t]*,[ \t]*", cite):
         text = re.sub(pattern, "", text)
     return text
 
@@ -99,31 +111,43 @@ def rewrite_line(line: str, table: dict[str, str], *, prev_ended_with_rules_md: 
         if new == DROPPED:
             line = drop(line, old)
 
+    parts: list[str] = []
+    pos = 0
+    prev_new: str | None = None
     first = True
 
-    def replace(match: re.Match[str]) -> str:
-        nonlocal first
+    for match in OLD_NAME.finditer(line):
         is_first = first
         first = False
         new = table.get(match.group(0))
+        gap = line[pos : match.start()]
         if new is None:
-            return match.group(0)
+            parts.append(gap)
+            parts.append(match.group(0))
+            pos = match.end()
+            prev_new = None
+            continue
+
+        has_other_after = OTHER_NAME_AFTER.match(line, match.end()) is not None
+        if prev_new == new and REPEAT_GAP.match(gap) is not None:
+            if has_other_after and parts and not parts[-1].endswith(";"):
+                parts.append(";")
+            pos = match.end() + (1 if has_other_after else 0)
+            continue
+
         already_cited = cited_before(line, match.start()) or (
             is_first and prev_ended_with_rules_md and LEADING_COMMENT.match(line, 0, match.start()) is not None
         )
-        if not already_cited:
-            new = f"RULES {new}"
-        if OTHER_NAME_AFTER.match(line, match.end()):
-            new += ";"
-        return new
+        replacement = new if already_cited else f"RULES {new}"
+        if has_other_after:
+            replacement += ";"
+        parts.append(gap)
+        parts.append(replacement)
+        pos = match.end() + (1 if has_other_after else 0)
+        prev_new = new
 
-    line = OLD_NAME.sub(replace, line)
-    line = line.replace(";,", ";")
-    while True:
-        collapsed = REPEAT.sub(r"\1", line)
-        if collapsed == line:
-            return line
-        line = collapsed
+    parts.append(line[pos:])
+    return "".join(parts)
 
 
 def rewrite_text(text: str, table: dict[str, str]) -> str:
@@ -171,7 +195,7 @@ def tracked_text_files(root: pathlib.Path) -> list[pathlib.Path]:
 
 
 def check(root: pathlib.Path, table: dict[str, str]) -> list[str]:
-    """One problem for each old name that a tracked text file still has."""
+    """One problem for each old name that a tracked UTF-8 text file still has."""
     problems = []
     for path in tracked_text_files(root):
         text = read_utf8(path)

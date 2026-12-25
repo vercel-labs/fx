@@ -62,6 +62,13 @@ class RewriteTests(unittest.TestCase):
             self.rewrite("seeds A3, A3 and (R2.1)\n"),
             "seeds A3, A3 and (RULES H3)\n",
         )
+        self.assertEqual(
+            self.rewrite("Old R1.1 here; see RULES A3 and RULES A3\n"),
+            "Old RULES A3 here; see RULES A3 and RULES A3\n",
+        )
+
+    def test_two_old_names_with_one_new_name_before_other_name(self) -> None:
+        self.assertEqual(self.rewrite("(R1.1, R1.7, D108)\n"), "(RULES A3; D108)\n")
 
     def test_split_line_after_rules_md_does_not_repeat_rules(self) -> None:
         self.assertEqual(

@@ -6650,7 +6650,7 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     defer state.clearStartupNotes();
     if (!state.client_notices) {
         for (notes) |note| if (note.warning) {
-            // Best-effort stderr fallback when the client lacks session.notices, keeping stdout JSON-RPC framed (R3.1).
+            // Best-effort stderr fallback when the client lacks session.notices, keeping stdout JSON-RPC framed (RULES S6).
             std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), note.text) catch {};
             std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), "\n") catch {};
         };
