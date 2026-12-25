@@ -41,6 +41,10 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
             .project_replay_fn = replay_projection(definition.protocol),
             .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
             .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+            .image_limits_fn = switch (definition.protocol) {
+                .@"anthropic-messages" => vercel_model_policy.configuredAnthropicImageLimits,
+                .@"openai-chat-completions", .@"openai-responses" => vercel_model_policy.configuredOpenAIImageLimits,
+            },
             .fixed_efforts_fn = declared_efforts,
         },
         .model_catalog = model_catalog_provider(definition),

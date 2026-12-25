@@ -20,6 +20,7 @@
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] [--fixed-helpers] [--max-helper-bytes N] [--min-helper-uses N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> compress-cold-rodata [--exclude-functions <names.txt>] [--max-chunk-bytes N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling [--exclude-functions <names.txt>] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-frame-pointer [--mode {non-leaf,all}] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
@@ -239,6 +240,7 @@ COLD_MEMOP_MIN_HELPER_USES = 24
 COLD_MEMOP_HELPER_CHUNK_BYTES = 64
 COLD_MEMOP_HELPER_PREFIX = "__pgso_cold_"
 PRESERVE_ALL_CALL_CONV = 15
+COLD_FRAME_POINTER_MODES = ("non-leaf", "all")
 COLD_MEMOP_INTRINSICS = {
     "llvm.memcpy.p0.p0.i64": ("memcpy", False),
     "llvm.memmove.p0.p0.i64": ("memmove", False),
@@ -3019,6 +3021,45 @@ def cold_arm64_scheduling(
     }
 
 
+def cold_frame_pointer(
+    llvm: Llvm,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    mode: str = "non-leaf",
+) -> dict:
+    """Set the `frame-pointer` string attribute on every defined `minsize`
+    function, replacing any existing value while leaving non-`minsize`
+    functions untouched."""
+    if mode not in COLD_FRAME_POINTER_MODES:
+        raise PassError(f"unsupported frame-pointer mode: {mode}")
+    ctx, mod = llvm.load(source)
+    minsize_kind = llvm.kind("minsize")
+    key = b"frame-pointer"
+    val = mode.encode("ascii")
+    fp_attr = llvm.CreateStringAttr(ctx, key, len(key), val, len(val))
+    updated = 0
+    skipped = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn):
+            if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind):
+                skipped += 1
+            else:
+                if llvm.GetStringAttrAt(fn, FUNCTION_INDEX, key, len(key)):
+                    llvm.RemoveStringAttrAt(fn, FUNCTION_INDEX, key, len(key))
+                llvm.AddAttr(fn, FUNCTION_INDEX, fp_attr)
+                updated += 1
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return {
+        "pass": "cold-frame-pointer",
+        "mode": mode,
+        "updated_functions": updated,
+        "skipped_non_minsize": skipped,
+    }
+
+
 FAST_CALL_CONV = 8
 RETURN_INDEX = 0
 
@@ -5568,6 +5609,7 @@ def main(argv: list[str] | None = None) -> int:
             "cold-memops",
             "compress-cold-rodata",
             "cold-arm64-scheduling",
+            "cold-frame-pointer",
             "zeroext-i16",
         ),
     )
@@ -5580,6 +5622,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-helper-bytes", type=int)
     parser.add_argument("--min-helper-uses", type=int)
     parser.add_argument("--max-chunk-bytes", type=int)
+    parser.add_argument("--mode", choices=COLD_FRAME_POINTER_MODES, metavar="MODE")
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
@@ -5600,6 +5643,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-helper-bytes and --min-helper-uses require cold-memops --fixed-helpers")
     if args.max_chunk_bytes is not None and args.command != "compress-cold-rodata":
         parser.error("--max-chunk-bytes goes only with compress-cold-rodata")
+    if args.mode is not None and args.command != "cold-frame-pointer":
+        parser.error("--mode goes only with cold-frame-pointer")
     try:
         llvm = Llvm(args.libllvm)
         if args.command == "check-outlined":
@@ -5643,6 +5688,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 exclude_functions=args.exclude_functions,
             )
+        elif args.command == "cold-frame-pointer":
+            mode = "non-leaf" if args.mode is None else args.mode
+            summary = cold_frame_pointer(llvm, args.source, args.output, mode=mode)
         else:
             run = {
                 "outline-helpers": outline_helpers,

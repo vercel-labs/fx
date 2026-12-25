@@ -3185,6 +3185,14 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
+            if (comptime @hasDecl(App, "writeDomainNotice") and @hasField(App, "main_agent") and agents.hasAgentField(App, "session_persistence")) {
+                var lines = std.mem.splitScalar(u8, app.main_agent.session_persistence.startup_config_warnings, '\n');
+                while (lines.next()) |line| {
+                    if (line.len == 0) continue;
+                    // Best-effort re-display after the picked session replaces the transcript; startup already showed it.
+                    app.writeDomainNotice(.{ .topic = "config", .tone = .warning, .body = line }, true) catch {};
+                }
+            }
             // The launch's first prompt goes in the launch's own session; any
             // other session the person opened gets it in its composer, unsent
             // (D112), as a picker that opens none does. A plain launch's
@@ -6431,7 +6439,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2 == null) return error.SessionPersistenceUnavailable;
         }
 
-        pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
+        pub fn suspendToJobControl(app: *App, footer_rows: u16, keep_input: bool) !void {
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
@@ -6441,13 +6449,14 @@ pub fn Runtime(comptime App: type) type {
                 &app.terminal_input_runtime.terminal_launch_cursor
             else
                 null;
-            return app_lifecycle.suspendToJobControl(
+            return app_lifecycle.suspendToJobControlWithInput(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
                 resume_cursor,
+                keep_input,
             );
         }
 
@@ -8575,6 +8584,8 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             if (result.status != .success or
+                result.provider_native or
+                call.executionProvenance() != .fx_local or
                 !std.mem.eql(u8, call.name, "ask_user_question") or
                 !@hasDecl(App, "writeHistoricalQuestionResolution")) return false;
 
@@ -13940,6 +13951,35 @@ test "execution replay keeps invalid question results on the generic path" {
     try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.historical_tool_detail_entry_ids.items.len);
+}
+
+test "execution replay keeps provider-executed question results on the generic path" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+
+    const answered = "[{\"question\":\"Q\",\"answer\":\"A\"}]";
+    var calls = [_]types.ToolCall{
+        .{ .id = "prov-direct", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "prov-toolbox", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}", .provenance = .provider_executed, .provider_result = answered },
+        .{ .id = "v1-payload", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .provider_result = answered },
+        .{ .id = "native-flag", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("prov-direct"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("prov-toolbox"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("v1-payload"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len },
+        .{ .tool_call_id = @constCast("native-flag"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answered), .output_bytes = answered.len, .stored_output_bytes = answered.len, .provider_native = true },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+
+    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
+
+    try std.testing.expectEqual(@as(usize, 0), app.historical_question_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 4), app.completed_tool_statuses.items.len);
 }
 
 test "execution replay preserves paired deferred tools without command output" {
