@@ -33,7 +33,7 @@
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'EOF'
@@ -42,6 +42,8 @@ GitAdmission git-admission-mutation HoldSafety -deadlock
 GitAdmission git-admission-nul-mutation DirectNeverFires -deadlock
 GitAdmission git-admission-capture-mutation CaptureNeverFires -deadlock
 GitAdmission git-admission-capture-index-mutation CaptureLeavesUserIndex -deadlock
+GitAdmission git-admission-reversible-mutation NoUnreviewedPlainGit -deadlock
+GitAdmission git-admission-wrapped-hold-mutation HoldSafety -deadlock
 ShellContract proposed -
 ShellContract current-holds -
 ShellContract current-completeness Completeness
