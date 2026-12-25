@@ -845,3 +845,240 @@ tmuxTest("key immediately followed by Ctrl+Z drains the in-flight cursor probe b
     session = null;
   }
 }, 60_000);
+
+type PtyShellContext = {
+  term: NonNullable<ReturnType<typeof Bun.spawn>["terminal"]>;
+  getRow: () => number;
+  clearOut: () => void;
+  waitOut: (pred: (s: string) => boolean, ms?: number) => Promise<string>;
+  onCsi6n: (cb: () => void) => void;
+};
+
+async function runPtyShellScenario(
+  name: string,
+  fn: (ctx: PtyShellContext) => Promise<void>,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "fx-pty-cpr-"));
+  temp_dirs.push(dir);
+  mkdirSync(join(dir, ".fx"), { recursive: true });
+  writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  const gw = startFakeGateway([fakeGatewayFinalText("READY_PTY_PROBE")], {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language" }],
+  });
+  let out = "";
+  let cursorRow = 10;
+  let waiters: Array<() => void> = [];
+  const wake = () => {
+    const ready = waiters;
+    waiters = [];
+    for (const w of ready) w();
+  };
+  let csiHandler: (() => void) | null = null;
+  let answeredLaunch = false;
+  const proc = Bun.spawn(["/bin/bash", "--norc", "--noprofile", "-i"], {
+    cwd: dir,
+    env: {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      TERM: "xterm-256color",
+      HOME: dir,
+      PS1: "SH> ",
+      AI_GATEWAY_API_KEY: "fake-pty-cpr-key",
+      FX_GATEWAY_BASE_URL: gw.baseUrl,
+      FX_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+    },
+    terminal: {
+      cols: 100,
+      rows: 30,
+      data(term, data) {
+        const chunk = Buffer.from(data).toString("latin1");
+        out += chunk;
+        for (const match of chunk.matchAll(/\x1b\[(\d+);\d+H/g)) {
+          cursorRow = Number(match[1]);
+        }
+        if (!answeredLaunch && chunk.includes("\x1b[6n")) {
+          answeredLaunch = true;
+          term.write(chunk.includes("\x1b[2G\x1b[6n") ? "\x1b[10;1R\x1b[10;2R" : "\x1b[10;1R");
+          wake();
+          return;
+        }
+        if (chunk.includes("\x1b[6n") && csiHandler) csiHandler();
+        wake();
+      },
+    },
+  });
+  const term = proc.terminal!;
+  const waitOut = async (pred: (s: string) => boolean, ms = 10_000): Promise<string> => {
+    const deadline = Date.now() + ms;
+    while (true) {
+      if (pred(out)) return out;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`[${name}] timed out waiting; tail=${JSON.stringify(out.slice(-400))}`);
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          waiters = waiters.filter((w) => w !== onWake);
+          resolve();
+        }, Math.min(remaining, 50));
+        const onWake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        waiters.push(onWake);
+      });
+    }
+  };
+  try {
+    await waitOut((s) => s.includes("SH> "));
+    out = "";
+    term.write(`${shellQuote(FX_BIN)}\r`);
+    await waitOut((s) => s.includes("Run /help for commands") && s.includes("\x1b[?25h"));
+    csiHandler = () => {
+      term.write(`\x1b[${cursorRow};1R\x1b[${cursorRow};2R`);
+    };
+    term.write("prime\r");
+    await waitOut((s) => s.includes("READY_PTY_PROBE"));
+    // Wait until the post-turn idle composer frame settles before starting the scenario.
+    await waitOut((s) => s.includes("READY_PTY_PROBE") && s.lastIndexOf("\x1b[?25h") > s.indexOf("READY_PTY_PROBE"));
+    out = "";
+    await fn({
+      term,
+      getRow: () => cursorRow,
+      clearOut: () => {
+        out = "";
+      },
+      waitOut,
+      onCsi6n: (cb) => {
+        csiHandler = cb;
+      },
+    });
+  } finally {
+    csiHandler = null;
+    proc.kill("SIGKILL");
+    await proc.exited;
+    gw.stop();
+  }
+}
+
+test("PTY: type-ahead behind an in-flight CPR reply reaches the shell on Ctrl+Z without leaking ;1R;2R", async () => {
+  await runPtyShellScenario("same-burst-typeahead", async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+    let probes = 0;
+    onCsi6n(() => {
+      probes++;
+      if (probes > 1) return;
+      const row = getRow();
+      term.write(`\x1b[${row};1R\x1b[${row};2Recho SAME_BURST_OK\r`);
+    });
+    clearOut();
+    term.write("a\x1a");
+    const s = await waitOut((o) => o.includes("SAME_BURST_OK") && o.lastIndexOf("SH> ") > o.indexOf("SAME_BURST_OK"));
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(s).not.toContain(";1R");
+    expect(s).not.toContain(";2R");
+  });
+}, 30_000);
+
+test("PTY: silent terminal keeps backoff across fg and preserves shell type-ahead without 250 ms Ctrl+Z stalls", async () => {
+  await runPtyShellScenario("silent-terminal-backoff", async ({ term, waitOut, onCsi6n, clearOut }) => {
+    let probes = 0;
+    onCsi6n(() => {
+      probes++;
+    });
+    const latencies: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      clearOut();
+      const t0 = performance.now();
+      term.write("a\x1a");
+      if (i === 0) {
+        setTimeout(() => term.write("echo NO_CPR_TA_OK\r"), 35);
+      }
+      await waitOut((o) => o.includes("SH> "));
+      latencies.push(Math.round(performance.now() - t0));
+      if (i === 0) {
+        await waitOut((o) => o.includes("NO_CPR_TA_OK") && o.lastIndexOf("SH> ") > o.indexOf("NO_CPR_TA_OK"));
+      }
+      clearOut();
+      term.write("fg\r");
+      await waitOut((o) => o.includes("\x1b[?25h"));
+    }
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(latencies[0]).toBeLessThan(120);
+    for (const dt of latencies.slice(1)) {
+      expect(dt).toBeLessThan(80);
+    }
+  });
+}, 30_000);
+
+test("PTY: split CPR interrupted by Ctrl+Z drains col-2 immediately and runs trailing shell type-ahead", async () => {
+  await runPtyShellScenario("split-cpr-ctrlz", async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+    let probes = 0;
+    onCsi6n(() => {
+      probes++;
+      if (probes > 1) return;
+      const row = getRow();
+      term.write(`\x1b[${row};1R`);
+      setTimeout(() => {
+        term.write("\x1a");
+        setTimeout(() => term.write(`\x1b[${row};2Recho COL1_SPLIT_OK\r`), 3);
+      }, 5);
+    });
+    clearOut();
+    const t0 = performance.now();
+    term.write("x");
+    const s = await waitOut((o) => o.includes("COL1_SPLIT_OK") && o.lastIndexOf("SH> ") > o.indexOf("COL1_SPLIT_OK"));
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(s).not.toContain(";1R");
+    expect(s).not.toContain(";2R");
+  });
+}, 30_000);
+
+test("PTY: high-RTT terminal skips blocking drain so early shell type-ahead is preserved", async () => {
+  await runPtyShellScenario("high-rtt-early-typeahead", async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+    let count = 0;
+    onCsi6n(() => {
+      count++;
+      const n = count;
+      const row = getRow();
+      setTimeout(() => term.write(`\x1b[${row};1R\x1b[${row};2R`), n === 1 ? 60 : 75);
+    });
+    term.write("z");
+    await waitOut(() => count >= 1);
+    // Let the 60 ms calibration reply arrive and record last_rtt_ms >= 25.
+    await new Promise<void>((r) => setTimeout(r, 100));
+    clearOut();
+    term.write("a\x1a");
+    setTimeout(() => term.write("echo EARLY_TA_OK\r"), 15);
+    await waitOut((o) => o.includes("EARLY_TA_OK") && o.lastIndexOf("SH> ") > o.indexOf("EARLY_TA_OK"));
+    expect(count).toBeGreaterThanOrEqual(2);
+  });
+}, 30_000);
+
+test("PTY: /exit, Ctrl+C, and Ctrl+D drain in-flight cursor probes before handing the terminal back", async () => {
+  for (const kind of ["slash_exit", "ctrl_c", "ctrl_d"] as const) {
+    await runPtyShellScenario(`exit-${kind}`, async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+      let probes = 0;
+      onCsi6n(() => {
+        probes++;
+        if (probes > 1) return;
+        const row = getRow();
+        setTimeout(() => term.write(`\x1b[${row};1R\x1b[${row};2R`), 4);
+      });
+      clearOut();
+      if (kind === "slash_exit") {
+        term.write("/exit\r");
+      } else if (kind === "ctrl_c") {
+        term.write("a\x03\x03");
+      } else {
+        term.write("a\x15\x04");
+      }
+      const s = await waitOut((o) => o.includes("SH> "));
+      expect(probes).toBeGreaterThanOrEqual(1);
+      expect(s).not.toContain(";1R");
+      expect(s).not.toContain(";2R");
+    });
+  }
+}, 45_000);

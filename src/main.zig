@@ -1970,6 +1970,7 @@ const App = struct {
 
     pub fn releaseTerminal(self: *App) void {
         if (!self.holdsTerminal()) return;
+        self.drainCursorProbeBeforeTerminalRelease();
         app_lifecycle.shutdownInteractiveShell(
             &self.terminal,
             &self.shell,
@@ -2005,6 +2006,7 @@ const App = struct {
 
     fn releaseTerminalLeaving(self: *App, records: app_lifecycle.ExitRecords) void {
         if (!self.holdsTerminal()) return;
+        self.drainCursorProbeBeforeTerminalRelease();
         app_lifecycle.shutdownInteractiveShellForProcessExit(
             &self.terminal,
             &self.shell,
@@ -2048,36 +2050,73 @@ const App = struct {
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
-        try SessionAppRuntime.suspendToJobControl(self, footer_rows);
+        try SessionAppRuntime.suspendToJobControl(self, footer_rows, !InputAppRuntime.terminalPasteActive(self));
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
     }
 
-    const suspend_probe_drain_timeout_ms: i64 = 250;
+    const leave_probe_drain_min_ms: i64 = 20;
+    const leave_probe_drain_max_ms: i64 = 50;
+    const leave_probe_local_rtt_cap_ms: i64 = 25;
+
+    fn leaveProbeDrainTimeoutMs(self: *const App) i64 {
+        const rtt_ms = self.terminal_input_runtime.native_clear_probe.lastRttMs() orelse return leave_probe_drain_min_ms;
+        // Remote/high-RTT links only drain bytes already queued so Ctrl+Z/exit
+        // never stalls waiting on a slow link while user type-ahead arrives.
+        if (rtt_ms >= leave_probe_local_rtt_cap_ms) return 0;
+        return @min(leave_probe_drain_max_ms, @max(leave_probe_drain_min_ms, rtt_ms *| 3));
+    }
+
+    fn hasPartialCursorProbeInput(probe: *const cursor_probe.Parser) bool {
+        return probe.candidate_len > 0 or probe.abandoned_tail_len > 0 or probe.abandoned_col1_row != null;
+    }
+
+    fn drainCursorProbeBeforeTerminalRelease(self: *App) void {
+        const now_ms = io_mod.milliTimestamp();
+        const had_native_probe = self.terminal_input_runtime.native_clear_probe.suspendForJobControl();
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        const had_waiting_probe = had_native_probe or probe.mode == .waiting;
+        if (had_waiting_probe) {
+            _ = probe.expire(now_ms);
+        }
+        if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
+            _ = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
+        }
+    }
 
     fn suspendNativeClearProbeForJobControl(self: *App) void {
         const now_ms = io_mod.milliTimestamp();
-        if (self.terminal_input_runtime.native_clear_probe.suspendForJobControl()) {
-            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
-        } else if (self.terminal_input_runtime.terminal_cursor_probe.mode == .waiting) {
-            _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
+        const had_native_probe = self.terminal_input_runtime.native_clear_probe.suspendForJobControl();
+        const probe = &self.terminal_input_runtime.terminal_cursor_probe;
+        const had_waiting_probe = had_native_probe or probe.mode == .waiting;
+        if (had_waiting_probe) {
+            _ = probe.expire(now_ms);
         }
-        self.drainInFlightCursorProbeBeforeSuspend();
+        // Only drain when a fresh probe or partial CPR sequence is in flight;
+        // an already-expired `.discarding_late` window with no CSI bytes skips
+        // draining so Ctrl+Z never blocks on an already-silent terminal.
+        if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
+            const drained = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
+            if (!drained and had_native_probe) {
+                self.terminal_input_runtime.native_clear_probe.noteSuspendDrainTimeout(io_mod.milliTimestamp());
+            }
+        }
     }
 
     /// Consumes any in-flight cursor-probe reply while raw mode is still active
     /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
-    /// after `SIGTSTP` (`RULES.md` R1.6, R2.1, R3.8). Reads one byte at a time
-    /// so draining stops on the reply's final byte without eating shell
-    /// type-ahead behind it.
-    fn drainInFlightCursorProbeBeforeSuspend(self: *App) void {
-        if (comptime host_target.is_wasm) return;
-        if (!self.terminal.raw_enabled) return;
+    /// after `SIGTSTP` or process exit (`RULES.md` R1.6, R2.1, R3.8). Reads one
+    /// byte at a time so draining stops on the reply's final byte without eating
+    /// trailing shell type-ahead, and stops immediately on the first non-probe
+    /// byte so user type-ahead arriving ahead of a delayed reply is not eaten.
+    fn drainInFlightCursorProbeBeforeLeave(self: *App, timeout_ms: i64) bool {
+        if (comptime host_target.is_wasm) return true;
+        if (!self.terminal.raw_enabled) return true;
         const probe = &self.terminal_input_runtime.terminal_cursor_probe;
-        if (!probe.interceptsInput()) return;
+        if (!probe.interceptsInput()) return true;
 
-        const deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), suspend_probe_drain_timeout_ms);
+        const deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), timeout_ms);
         var dropped_non_probe: usize = 0;
         while (probe.interceptsInput()) {
             const now_ms = io_mod.milliTimestamp();
@@ -2102,19 +2141,22 @@ const App = struct {
                 .pending, .position, .late_response => {},
                 .forward => |forwarded| {
                     dropped_non_probe += forwarded.slice().len;
+                    break;
                 },
             }
         }
         if (dropped_non_probe > 0) {
             debug_trace.logf(
                 "native_clear",
-                "event=suspend_probe_drain_non_probe_bytes dropped={d} reason=job_control_suspend",
+                "event=suspend_probe_drain_non_probe_bytes dropped={d} reason=terminal_leave",
                 .{dropped_non_probe},
             );
         }
         if (!probe.interceptsInput()) {
             self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+            return true;
         }
+        return false;
     }
 
     fn resumeNativeClearProbeAfterJobControl(self: *App) void {
@@ -9574,6 +9616,118 @@ test "job-control suspend drains in-flight CPR replies without blocking new prob
     app.resumeNativeClearProbeAfterJobControl();
     app.maybeProbeNativeClearBeforeFrame(false, false, false);
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+}
+
+test "split CPR interrupted by Ctrl+Z drains col-2 immediately and preserves trailing type-ahead" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-split-ctrlz", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = stdin_pipe[0];
+    app.terminal.raw_enabled = true;
+    defer app.terminal.raw_enabled = false;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // Col-1 CPR arrives before Ctrl+Z (`0x1a`).
+    for ("\x1b[19;1R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.pending_position != null);
+    // Feeding `0x1a` must forward Ctrl+Z without clearing `pending_position`.
+    const ctrlz = app.feedCursorProbeByte(0x1a);
+    try std.testing.expect(ctrlz == .forward);
+    try std.testing.expectEqualStrings("\x1a", ctrlz.forward.slice());
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.pending_position != null);
+
+    // Col-2 CPR and trailing shell command arrive after Ctrl+Z.
+    const tail = "\x1b[19;2Recho OK\n";
+    try std.testing.expectEqual(@as(isize, tail.len), std.c.write(stdin_pipe[1], tail.ptr, tail.len));
+
+    app.suspendNativeClearProbeForJobControl();
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
+
+    var rest: [32]u8 = undefined;
+    const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("echo OK\n", rest[0..@intCast(rest_n)]);
+}
+
+test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT skips wait, and releaseTerminal drains exit probes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-silent-backoff", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = stdin_pipe[0];
+    app.terminal.raw_enabled = true;
+    defer app.terminal.raw_enabled = false;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+
+    // High-RTT remote terminal uses non-blocking 0 ms drain budget.
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 60;
+    try std.testing.expectEqual(@as(i64, 0), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 3;
+    try std.testing.expectEqual(@as(i64, 20), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = null;
+
+    // Silent terminal: drain times out in <= 20 ms and backoff persists across fg.
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    app.suspendNativeClearProbeForJobControl();
+    app.resumeNativeClearProbeAfterJobControl();
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.backoff_until_ms != null);
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.shouldProbe(.input, false, io_mod.milliTimestamp()));
+
+    // Exit release path (`drainCursorProbeBeforeTerminalRelease`) drains an active probe cleanly.
+    app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
+    app.terminal_input_runtime.native_clear_probe.consecutive_timeouts = 0;
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    const exit_wire = "\x1b[19;1R\x1b[19;2Rls\n";
+    try std.testing.expectEqual(@as(isize, exit_wire.len), std.c.write(stdin_pipe[1], exit_wire.ptr, exit_wire.len));
+    app.drainCursorProbeBeforeTerminalRelease();
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+    var rest: [16]u8 = undefined;
+    const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("ls\n", rest[0..@intCast(rest_n)]);
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
