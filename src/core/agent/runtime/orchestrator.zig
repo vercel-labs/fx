@@ -20966,8 +20966,21 @@ fn processQueuedPromptLoop(
             }
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
+            const expected_mcp_binding = for (advertised_dynamic_tools) |tool| {
+                if (std.mem.eql(u8, tool.name, execution_call.name)) break tool.mcp_binding;
+            } else null;
             var execution_error: ?anyerror = null;
-            var execution = deps.executeToolCall(.{
+            var execution = if (expected_mcp_binding != null and
+                expected_mcp_runtime_generation == null and
+                deps.tool_registry.lookup(execution_call.name) == null)
+            blk: {
+                const texts = try tool_mcp_runtime.unavailableOutputTexts(arena, execution_call.name, execution_call.mcp_tool);
+                break :blk ToolExecutionResult{
+                    .status = .failure,
+                    .model_output = texts.model,
+                    .display_output = texts.display,
+                };
+            } else deps.executeToolCall(.{
                 .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                 .call_allocator = call_allocator,
                 .result_allocator = arena,
@@ -20988,9 +21001,7 @@ fn processQueuedPromptLoop(
                 .toolbox_behind = config.toolbox_behind,
                 .toolbox_mcp_servers = config.toolbox_mcp_servers,
                 .expected_mcp_runtime_generation = expected_mcp_runtime_generation,
-                .expected_mcp_binding = for (advertised_dynamic_tools) |tool| {
-                    if (std.mem.eql(u8, tool.name, execution_call.name)) break tool.mcp_binding;
-                } else null,
+                .expected_mcp_binding = expected_mcp_binding,
                 .classification_complete = if (preparation_batch.preparations[tool_call_index]) |preparation|
                     switch (preparation) {
                         .candidate => |candidate| preparedCandidateClassificationComplete(candidate),

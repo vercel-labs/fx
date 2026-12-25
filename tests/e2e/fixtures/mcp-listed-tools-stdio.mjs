@@ -6,7 +6,9 @@
 // 1, it says its list changed each time the file's bytes change, so fx reads the
 // list again. With FX_MCP_LIST_RELEASE_PATH set, each tools/list waits until that
 // file exists, so a test can hold the list. With FX_MCP_LIST_FAIL_FLAG_PATH set,
-// tools/list returns JSON-RPC error -32000 while that file exists, unless a line
+// tools/list returns JSON-RPC error -32000 (or a negative integer code written
+// in that file, or an empty tool list when the file contains `empty`) while
+// that file exists, unless a line
 // in FX_MCP_LIST_RECOVER_TRACE_PATH contains every comma-separated token in
 // FX_MCP_LIST_RECOVER_TRACE_TOKENS. With FX_MCP_LIST_LOG set, each tools/list
 // response is logged as one JSON line with pid, ok, and optional error code.
@@ -96,8 +98,16 @@ function handle(message) {
       return;
     }
     if (listFailFlagPath && existsSync(listFailFlagPath) && !listRecovered()) {
-      logList({ ok: false, code: -32000 });
-      send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "tool catalog unavailable" } });
+      const spec = readFileSync(listFailFlagPath, "utf8").trim();
+      if (spec === "empty") {
+        logList({ ok: true, empty: true });
+        send({ jsonrpc: "2.0", id: message.id, result: { tools: [] } });
+        return;
+      }
+      const parsedCode = /^-\d+$/.test(spec) ? Number(spec) : -32000;
+      const code = Number.isSafeInteger(parsedCode) ? parsedCode : -32000;
+      logList({ ok: false, code });
+      send({ jsonrpc: "2.0", id: message.id, error: { code, message: "tool catalog unavailable" } });
       return;
     }
     const entries = JSON.parse(readFileSync(toolsFile, "utf8"));

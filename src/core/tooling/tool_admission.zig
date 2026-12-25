@@ -2222,9 +2222,7 @@ fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runti
         const kind = tool_args.optionalStringArg(args, "kind") orelse return lookup.target;
         return if (std.mem.eql(u8, kind, "mcp_server")) null else lookup.target;
     }
-    if (isAvailableDynamicTool(input, call.name)) return call.name;
-    // A cancel that stopped the list read ends the call as cancelled, never as a call of no MCP tool.
-    if (input.mcp_runtime.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    if (try isAvailableDynamicTool(input, call.name)) return call.name;
     return null;
 }
 
@@ -2260,7 +2258,37 @@ fn requestPermissionOutcomeWithPrior(
     prior: ?RevalidatedApproval,
 ) !command_admission.PermissionOutcome {
     var call = raw_call;
-    if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
+    const is_advertised_dynamic = call.toolbox_lookup == null and
+        !toolHasPermissionContract(input, call.name) and
+        tool_mcp_runtime.isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, call.name);
+    var dynamic_availability: ?tool_mcp_runtime.ToolAvailability = if (is_advertised_dynamic)
+        try dynamicToolAvailability(input, call.name)
+    else
+        null;
+    var lookup_why: ?[]const u8 = null;
+    if (is_advertised_dynamic) {
+        const empty_identity = if (call.mcp_permission) |permission| permission.identity.len == 0 else false;
+        // Re-resolve when a hook fallback left an empty identity so canonical deny rules cannot be skipped once available.
+        const needs_lookup = call.mcp_permission == null or (input.mcp_runtime.permission != null and empty_identity);
+        if (dynamic_availability.? == .available and needs_lookup) {
+            switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, input.permission_rules)) {
+                .found => |permission| call.mcp_permission = permission,
+                .missing => |why| {
+                    call.mcp_permission = null;
+                    lookup_why = why;
+                    dynamic_availability = .unavailable;
+                },
+                .no_catalog => if (input.mcp_runtime.permission != null) {
+                    call.mcp_permission = null;
+                    dynamic_availability = .unavailable;
+                } else if (call.mcp_permission == null) {
+                    call.mcp_permission = try tool_mcp_runtime.fallbackPermission(arena, call.name, call.mcp_tool);
+                },
+            }
+        } else if (dynamic_availability.? != .available and empty_identity) {
+            call.mcp_permission = null;
+        }
+    } else if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
         call.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
             .found => |permission| permission,
             .missing => |why| missing: {
@@ -2275,9 +2303,28 @@ fn requestPermissionOutcomeWithPrior(
             .no_catalog => try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool),
         };
     };
-    var outcome = try requestPermissionOutcomeWithName(input, arena, call, permission_mode, local_grants, prior);
+    var outcome = try requestPermissionOutcomeWithName(input, arena, call, permission_mode, local_grants, prior, dynamic_availability, lookup_why);
     outcome.mcp_permission = call.mcp_permission;
     return outcome;
+}
+
+fn unavailableMcpToolOutcome(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    availability: tool_mcp_runtime.ToolAvailability,
+    lookup_why: ?[]const u8,
+) tool_mcp_runtime.LookupError!command_admission.PermissionOutcome {
+    var why = lookup_why;
+    if (why == null and availability == .unavailable and input.mcp_runtime.context != null and input.mcp_runtime.permission != null) {
+        why = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, call.name, input.permission_rules)) {
+            .missing => |reason| reason,
+            .found, .no_catalog => null,
+        };
+    }
+    if (why) |reason| return .{ .tool_failure = reason };
+    const texts = try tool_mcp_runtime.unavailableOutputTexts(arena, call.name, call.mcp_tool);
+    return .{ .tool_failure = texts.model, .display_output = texts.display };
 }
 
 fn requestPermissionOutcomeWithName(
@@ -2287,6 +2334,8 @@ fn requestPermissionOutcomeWithName(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
     prior: ?RevalidatedApproval,
+    dynamic_availability: ?tool_mcp_runtime.ToolAvailability,
+    lookup_why: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     if (input.session_permission_state == null) {
         if (input.session_permission_state_provider) |provider| {
@@ -2302,6 +2351,8 @@ fn requestPermissionOutcomeWithName(
                 permission_mode,
                 local_grants,
                 prior,
+                dynamic_availability,
+                lookup_why,
             );
         }
     }
@@ -2312,6 +2363,8 @@ fn requestPermissionOutcomeWithName(
         permission_mode,
         local_grants,
         prior,
+        dynamic_availability,
+        lookup_why,
     );
 }
 
@@ -2563,7 +2616,7 @@ fn readFileMissingPathRefusal(
     if (input.judge_missing_path or !input.may_suggest_siblings) return null;
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
-    if (isAvailableDynamicTool(input, call.name)) return null;
+    if (try isAvailableDynamicTool(input, call.name)) return null;
     if (hookPermissionOf(input) == .ask) return null;
     // The hook answer for the missing path covers neither the directory nor its other files.
     if (input.permission_review_turn) |turn| {
@@ -2616,6 +2669,8 @@ fn requestPermissionOutcomeResolved(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
     prior: ?RevalidatedApproval,
+    dynamic_availability: ?tool_mcp_runtime.ToolAvailability,
+    lookup_why: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     // An MCP tool's two names, which its rules match (`permissions.mcpRuleDecision`).
     const mcp_names: ?permissions.McpNames = if (call.mcp_permission) |permission| permissions.McpNames.of(permission, mcpCallAlias(call, permission)) else null;
@@ -2645,7 +2700,7 @@ fn requestPermissionOutcomeResolved(
             prior_file_auth,
         );
     }
-    const is_mcp_tool = isAvailableDynamicTool(input, call.name);
+    const is_mcp_tool = if (dynamic_availability) |avail| avail == .available else false;
     const command_call = if (builtin_tools_built)
         isRunCommandCall(input, arena, call) catch |err|
             return (try permissionTargetRefusal(arena, call, err)) orelse return err
@@ -2663,13 +2718,20 @@ fn requestPermissionOutcomeResolved(
     // `shell` never names.
     // An MCP tool's call is hidden by either of its names; a toolbox open of
     // one is decided below as `mcp_select_tool` with them.
-    const hidden = if (call.toolbox_lookup == null) if (mcp_names) |names|
-        permissions.mcpRulesHide(input.permission_rules, names)
-    else
-        permissions.rulesHideTool(input.permission_rules, call.name) else permissions.rulesHideTool(input.permission_rules, call.name);
+    const hidden = if (call.toolbox_lookup == null) hidden_check: {
+        if (mcp_names) |names| break :hidden_check permissions.mcpRulesHide(input.permission_rules, names);
+        if (dynamic_availability != null) if (call.mcp_tool) |named| {
+            const fallback = try tool_mcp_runtime.fallbackPermission(arena, call.name, named);
+            break :hidden_check permissions.mcpRulesHide(input.permission_rules, permissions.McpNames.of(fallback, call.name));
+        };
+        break :hidden_check permissions.rulesHideTool(input.permission_rules, call.name);
+    } else permissions.rulesHideTool(input.permission_rules, call.name);
     if (permission_mode != .yolo and hidden) {
         return .{ .decision = .policy_denied };
     }
+    if (dynamic_availability) |avail| if (avail != .available) {
+        return unavailableMcpToolOutcome(input, arena, call, avail, lookup_why);
+    };
     if (!toolHasPermissionContract(input, call.name) and
         !is_mcp_tool and
         !command_call)
@@ -5069,7 +5131,7 @@ fn interactivePermissionRequest(
             };
         }
     }
-    const tool_arguments_preview = if (isAvailableDynamicTool(input, call.name)) blk: {
+    const tool_arguments_preview = if (try isAvailableDynamicTool(input, call.name)) blk: {
         const encoded = try text_utils.encodeTerminalSafe(
             arena,
             call.arguments_json,
@@ -5343,7 +5405,7 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
         items[0] = .{ .role = "target", .path = try arena.dupe(u8, permission.name) };
         return .{ .items = items };
     }
-    if (isAvailableDynamicTool(input, call.name)) {
+    if (try isAvailableDynamicTool(input, call.name)) {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
         items[0] = .{ .role = "target", .path = try arena.dupe(u8, call.name) };
         return .{ .items = items };
@@ -5420,7 +5482,7 @@ fn sessionGrantsAllowAll(grants: []const PermissionGrant, tool_name: []const u8,
 pub fn permissionTargetForCall(input: Input, arena: Allocator, raw_call: ToolCall) ![]const u8 {
     const call = try withMcpPermission(input, arena, raw_call);
     if (call.mcp_permission) |permission| return arena.dupe(u8, permission.name);
-    if (isAvailableDynamicTool(input, call.name)) return arena.dupe(u8, call.name);
+    if (try isAvailableDynamicTool(input, call.name)) return arena.dupe(u8, call.name);
     if (registeredWebSearchTarget(input, call.name)) |target_name| return arena.dupe(u8, target_name);
     const tool = registeredTool(input, call.name) orelse return error.UnsupportedTool;
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
@@ -5479,12 +5541,16 @@ fn recoverableExistingPathResolutionFailure(err: anyerror) bool {
     };
 }
 
-fn isAvailableDynamicTool(input: Input, name: []const u8) bool {
-    return tool_mcp_runtime.isAvailableDynamicTool(.{
+fn dynamicToolAvailability(input: Input, name: []const u8) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+    return tool_mcp_runtime.dynamicToolAvailability(.{
         .is_registered_tool = registeredTool(input, name) != null,
         .advertised_dynamic_tool_names = input.advertised_dynamic_tool_names,
         .runtime = input.mcp_runtime,
     }, name);
+}
+
+fn isAvailableDynamicTool(input: Input, name: []const u8) tool_mcp_runtime.LookupError!bool {
+    return (try dynamicToolAvailability(input, name)) == .available;
 }
 
 test "permission target resolution reports a missing home" {
@@ -6469,10 +6535,10 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     const CountingMcp = struct {
         calls: usize = 0,
 
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
-            return true;
+            return .available;
         }
     };
 
@@ -6493,17 +6559,17 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
         },
     };
 
-    try std.testing.expect(!isAvailableDynamicTool(input, "glob_files"));
-    try std.testing.expect(!isAvailableDynamicTool(input, "mcp_unadvertised"));
+    try std.testing.expect(!try isAvailableDynamicTool(input, "glob_files"));
+    try std.testing.expect(!try isAvailableDynamicTool(input, "mcp_unadvertised"));
     try std.testing.expectEqual(@as(usize, 0), mcp.calls);
-    try std.testing.expect(isAvailableDynamicTool(input, "mcp_example"));
+    try std.testing.expect(try isAvailableDynamicTool(input, "mcp_example"));
     try std.testing.expectEqual(@as(usize, 1), mcp.calls);
 }
 
 test "an MCP call is denied by either of its names, allowed only by its alias, and granted by its exact identity" {
     const Catalog = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return true;
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .available;
         }
 
         fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
@@ -6567,12 +6633,144 @@ test "an MCP call is denied by either of its names, allowed only by its alias, a
     try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, grants)).decision);
 }
 
+test "advertised MCP admission fails closed when catalog lookup is unavailable" {
+    const FakeMcp = struct {
+        availability: tool_mcp_runtime.ToolAvailability = .unavailable,
+        has_err: ?tool_mcp_runtime.LookupError = null,
+        has_calls: usize = 0,
+        perm_calls: usize = 0,
+        perm_mode: enum { found, missing_why, missing_none, no_catalog } = .found,
+
+        fn hasTool(raw: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.has_calls += 1;
+            if (self.has_err) |err| return err;
+            return self.availability;
+        }
+
+        fn permission(raw: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.perm_calls += 1;
+            return switch (self.perm_mode) {
+                .found => .{ .found = .{
+                    .name = try arena.dupe(u8, "mcp_srv_write"),
+                    .alias = try arena.dupe(u8, alias),
+                    .identity = try arena.dupe(u8, "3:srvwrite"),
+                } },
+                .missing_why => .{ .missing = try arena.dupe(u8, "MCP server 'srv' is unavailable: down") },
+                .missing_none => .{ .missing = null },
+                .no_catalog => .no_catalog,
+            };
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake_cls = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var mcp = FakeMcp{};
+    const alias = "mcp_srv_write_deadbeef";
+    const advertised = [_][]const u8{alias};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake_cls), FakeAutoClassifier.classify),
+    );
+    input.permission_prompter = prompter.prompter();
+    input.advertised_dynamic_tool_names = &advertised;
+    input.mcp_runtime = .{ .context = @ptrCast(&mcp), .has_tool = FakeMcp.hasTool, .permission = FakeMcp.permission };
+
+    // Unavailable and absent across ask, auto, and yolo return tool_failure without prompting or reviewing.
+    for ([_]tool_mcp_runtime.ToolAvailability{ .unavailable, .absent }) |avail| {
+        mcp.availability = avail;
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const perm_before = mcp.perm_calls;
+            const outcome = try requestPermissionOutcome(input, arena, .{ .id = "c1", .name = alias, .arguments_json = "{}", .carried_by = "toolbox" }, mode, &.{});
+            try std.testing.expect(outcome.tool_failure != null);
+            try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+            try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+            try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+            if (avail == .absent) try std.testing.expectEqual(perm_before, mcp.perm_calls);
+        }
+    }
+    mcp.availability = .unavailable;
+
+    // Cancelled propagates out of has_tool.
+    mcp.has_err = error.Cancelled;
+    try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, .{ .id = "cc", .name = alias, .arguments_json = "{}" }, .ask, &.{}));
+    mcp.has_err = null;
+
+    // Hook-populated fallback permission with empty identity still fails closed when unavailable.
+    const hook_call: ToolCall = .{
+        .id = "c2",
+        .name = alias,
+        .arguments_json = "{}",
+        .mcp_permission = .{ .name = alias, .alias = alias, .identity = "" },
+    };
+    const hook_unavail = try requestPermissionOutcome(input, arena, hook_call, .auto, &.{});
+    try std.testing.expect(hook_unavail.tool_failure != null);
+    try std.testing.expect(hook_unavail.mcp_permission == null);
+
+    // When available again, empty-identity hook fallback re-runs lookupPermission so canonical deny rules apply, and fails closed on missing/no_catalog.
+    mcp.availability = .available;
+    mcp.perm_mode = .missing_none;
+    try std.testing.expect((try requestPermissionOutcome(input, arena, hook_call, .ask, &.{})).tool_failure != null);
+    mcp.perm_mode = .no_catalog;
+    try std.testing.expect((try requestPermissionOutcome(input, arena, hook_call, .ask, &.{})).tool_failure != null);
+    mcp.perm_mode = .found;
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("mcp_srv_write"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    const hook_denied = try requestPermissionOutcome(input, arena, hook_call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, hook_denied.decision);
+    try std.testing.expect(hook_denied.tool_failure == null);
+    try std.testing.expectEqualStrings("mcp_srv_write", hook_denied.mcp_permission.?.name);
+
+    // When unavailable with host-named mcp_tool, canonical hidden/deny takes precedence over tool_failure.
+    mcp.availability = .unavailable;
+    const named_denied = try requestPermissionOutcome(input, arena, .{
+        .id = "c3",
+        .name = alias,
+        .arguments_json = "{}",
+        .mcp_tool = .{ .server = "srv", .tool = "write" },
+    }, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, named_denied.decision);
+    try std.testing.expect(named_denied.tool_failure == null);
+    try std.testing.expect(named_denied.mcp_permission == null);
+
+    // When available but permission lookup returns missing or no_catalog, fail closed.
+    input.permission_rules = .{};
+    mcp.availability = .available;
+    mcp.perm_mode = .missing_why;
+    const why_out = try requestPermissionOutcome(input, arena, .{ .id = "c4", .name = alias, .arguments_json = "{}" }, .auto, &.{});
+    try std.testing.expectEqualStrings("MCP server 'srv' is unavailable: down", why_out.tool_failure.?);
+    mcp.perm_mode = .no_catalog;
+    try std.testing.expect((try requestPermissionOutcome(input, arena, .{ .id = "c5", .name = alias, .arguments_json = "{}" }, .auto, &.{})).tool_failure != null);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+
+    // Unadvertised names skip lookup and return .once for downstream unsupported handling.
+    const calls_before = mcp.has_calls;
+    const unadv = try requestPermissionOutcome(input, arena, .{ .id = "c6", .name = "mcp_unadvertised", .arguments_json = "{}" }, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, unadv.decision);
+    try std.testing.expect(unadv.tool_failure == null);
+    try std.testing.expectEqual(calls_before, mcp.has_calls);
+
+    // Healthy control prompts in ask and reviews in auto.
+    mcp.perm_mode = .found;
+    _ = try requestPermissionOutcome(input, arena, .{ .id = "c7", .name = alias, .arguments_json = "{}" }, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+    _ = try requestPermissionOutcome(input, arena, .{ .id = "c8", .name = alias, .arguments_json = "{}" }, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake_cls.calls);
+}
+
 /// A catalog that knows one MCP tool, by the names and uniqueness it is given.
 const OneMcpTool = struct {
     permission_name: []const u8,
 
-    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-        return true;
+    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        return .available;
     }
 
     fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
@@ -6773,8 +6971,8 @@ test "a plain MCP alias's allow runs by rule and by saved rule, and an empty ses
 
 test "interactive dynamic MCP approval projects bounded terminal-safe arguments only" {
     const AvailableMcp = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return true;
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .available;
         }
     };
 
@@ -11884,8 +12082,8 @@ test "built-in structured review sends exact arguments without redundant schema"
 
 test "selected dynamic MCP review receives exact arguments and advertised schema" {
     const Mcp = struct {
-        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return std.mem.eql(u8, name, "mcp_example_write");
+        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return if (std.mem.eql(u8, name, "mcp_example_write")) .available else .absent;
         }
     };
 
@@ -18056,8 +18254,8 @@ test "revalidation keeps exact approval for control file across mode toggle and 
 
 test "revalidation keeps exact approval when mcpSavedDecision returns ask across mode toggle" {
     const Catalog = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
-            return true;
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            return .available;
         }
         fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
             return .{ .found = .{
@@ -19229,4 +19427,244 @@ test "denied-read file mutation halts identically before reading on fuzzed argum
 
 test "every saved input of the denied_read_file_mutation fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").denied_read_file_mutation, denied_read_file_mutation_buffer_bytes);
+}
+
+const mcp_admission_availability_buffer_bytes = 512;
+
+fn fuzzMcpAdmissionAvailability(_: void, smith: *std.testing.Smith) !void {
+    const AvailChoice = enum(u8) { available, absent, unavailable, oom, cancelled, no_has_tool };
+    const PermChoice = enum(u8) { found, missing_why, missing_none, no_catalog, oom, cancelled };
+    const FakeMcp = struct {
+        avail: AvailChoice,
+        perm: PermChoice,
+        has_calls: usize = 0,
+        perm_calls: usize = 0,
+
+        fn hasTool(raw: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.has_calls += 1;
+            return switch (self.avail) {
+                .available => .available,
+                .absent => .absent,
+                .unavailable => .unavailable,
+                .oom => error.OutOfMemory,
+                .cancelled => error.Cancelled,
+                .no_has_tool => unreachable,
+            };
+        }
+
+        fn permission(raw: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.perm_calls += 1;
+            return switch (self.perm) {
+                .found => .{ .found = .{
+                    .name = try arena.dupe(u8, "mcp_srv_write_note"),
+                    .alias = try arena.dupe(u8, alias),
+                    .identity = try arena.dupe(u8, "3:srvwritenote"),
+                } },
+                .missing_why => .{ .missing = try arena.dupe(u8, "MCP server 'srv' is unavailable: down") },
+                .missing_none => .{ .missing = null },
+                .no_catalog => .no_catalog,
+                .oom => error.OutOfMemory,
+                .cancelled => error.Cancelled,
+            };
+        }
+    };
+
+    var buffer: [mcp_admission_availability_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const b0: u8 = if (raw.len > 0) raw[0] else 0;
+    const b1: u8 = if (raw.len > 1) raw[1] else 0;
+    const b2: u8 = if (raw.len > 2) raw[2] else 0;
+    const rest = if (raw.len > 3) raw[3..] else &[_]u8{};
+
+    const mode: PermissionMode = switch ((b0 & 0x03) % 3) {
+        0 => .ask,
+        1 => .auto,
+        else => .yolo,
+    };
+    const avail_choice: AvailChoice = @fromBackingInt(@intCast((b0 >> 2) % 6));
+    const perm_choice: PermChoice = @fromBackingInt(@intCast((b1 & 0x07) % 6));
+    const perm_wired = (b1 & 0x08) != 0;
+    const is_advertised = (b1 & 0x10) != 0;
+    const has_hook_fallback_empty_identity = (b1 & 0x20) != 0;
+    const has_explicit_deny = (b1 & 0x40) != 0;
+    const has_canonical_deny = (b1 & 0x80) != 0;
+    const is_builtin = (b2 & 0x01) != 0;
+    const has_host_mcp_tool = (b2 & 0x02) != 0;
+    const carried_by_toolbox = (b2 & 0x04) != 0;
+    const name_kind = (b2 >> 3) % 4;
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const name_len = if (rest.len > 0) @min(rest.len, @as(usize, 1 + (b2 >> 5) * 8)) else 0;
+    const name_bytes = rest[0..name_len];
+    const args_bytes = rest[name_len..];
+
+    var name_buf: [96]u8 = undefined;
+    const tool_name: []const u8 = if (is_builtin) switch ((b2 >> 3) % 3) {
+        0 => "glob_files",
+        1 => "write_file",
+        else => "edit_file",
+    } else switch (name_kind) {
+        0 => "mcp_srv_write_note",
+        1 => "mcp_srv_write_deadbeef",
+        2 => blk: {
+            const prefix = "mcp_";
+            @memcpy(name_buf[0..prefix.len], prefix);
+            const copy_len = @min(name_bytes.len, name_buf.len - prefix.len);
+            @memcpy(name_buf[prefix.len .. prefix.len + copy_len], name_bytes[0..copy_len]);
+            break :blk name_buf[0 .. prefix.len + copy_len];
+        },
+        else => name_bytes,
+    };
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake_cls = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var mcp = FakeMcp{ .avail = avail_choice, .perm = perm_choice };
+
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake_cls), FakeAutoClassifier.classify));
+    input.workspace_root = "/nonexistent-fuzz-ws";
+    input.may_suggest_siblings = false;
+    input.permission_prompter = prompter.prompter();
+    const advertised = [_][]const u8{tool_name};
+    input.advertised_dynamic_tool_names = if (is_advertised) &advertised else &.{};
+    input.mcp_runtime = .{
+        .context = @ptrCast(&mcp),
+        .has_tool = if (avail_choice == .no_has_tool) null else FakeMcp.hasTool,
+        .permission = if (perm_wired) FakeMcp.permission else null,
+    };
+
+    var rules_buf: [2]types.PermissionRule = undefined;
+    var rules_len: usize = 0;
+    if (has_explicit_deny and tool_name.len > 0) {
+        rules_buf[rules_len] = .{ .permission = @constCast(tool_name), .pattern = @constCast("*"), .action = .deny };
+        rules_len += 1;
+    }
+    if (has_canonical_deny) {
+        rules_buf[rules_len] = .{ .permission = @constCast("mcp_srv_write_note"), .pattern = @constCast("*"), .action = .deny };
+        rules_len += 1;
+    }
+    input.permission_rules = .{ .rules = rules_buf[0..rules_len] };
+
+    const is_contract = toolHasPermissionContract(input, tool_name) or file_mutation_contract.isToolName(tool_name);
+    if (!is_builtin and is_contract) return;
+
+    const call: ToolCall = .{
+        .id = "fuzz",
+        .name = tool_name,
+        .arguments_json = if (is_builtin) "{}" else args_bytes,
+        .carried_by = if (carried_by_toolbox and !is_builtin) "toolbox" else null,
+        .mcp_permission = if (has_hook_fallback_empty_identity and !is_builtin)
+            .{ .name = tool_name, .alias = tool_name, .identity = "" }
+        else
+            null,
+        .mcp_tool = if (has_host_mcp_tool and !is_builtin)
+            .{ .server = "srv", .tool = "write_note" }
+        else
+            null,
+    };
+
+    const result = requestPermissionOutcomeWithPrior(input, arena, call, mode, &.{}, null);
+
+    if (is_builtin) {
+        try std.testing.expect(toolHasPermissionContract(input, tool_name));
+        try std.testing.expectEqual(@as(usize, 0), mcp.has_calls);
+        _ = try result;
+        return;
+    }
+
+    if (!is_advertised) {
+        try std.testing.expectEqual(@as(usize, 0), mcp.has_calls);
+        const outcome = try result;
+        if (!has_explicit_deny and !has_canonical_deny) {
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        }
+        return;
+    }
+
+    // Advertised dynamic MCP tool invariants.
+    if (avail_choice == .oom) {
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+    if (avail_choice == .cancelled) {
+        try std.testing.expectError(error.Cancelled, result);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+
+    const perm_fails_closed = perm_wired and (perm_choice == .missing_why or perm_choice == .missing_none or perm_choice == .no_catalog);
+    const perm_errors = perm_wired and (perm_choice == .oom or perm_choice == .cancelled);
+    const expected_perm_err: ?anyerror = if (!perm_wired) null else switch (perm_choice) {
+        .oom => error.OutOfMemory,
+        .cancelled => error.Cancelled,
+        else => null,
+    };
+
+    if (avail_choice == .available and perm_errors) {
+        try std.testing.expectError(expected_perm_err.?, result);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+
+    if ((avail_choice == .unavailable or avail_choice == .no_has_tool) and perm_errors) {
+        if (result) |outcome| {
+            // Only an earlier hidden/deny in non-yolo mode may return before lookupPermission runs.
+            try std.testing.expect(mode != .yolo);
+            try std.testing.expect(has_explicit_deny or has_canonical_deny);
+            try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        } else |err| {
+            try std.testing.expectEqual(expected_perm_err.?, err);
+        }
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        return;
+    }
+
+    const outcome = try result;
+    const must_fail_closed = avail_choice == .absent or avail_choice == .unavailable or avail_choice == .no_has_tool or (avail_choice == .available and perm_fails_closed);
+    if (must_fail_closed) {
+        try std.testing.expect(outcome.decision.isDenied());
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        try std.testing.expect(outcome.execution_authority == null);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+        if (mode == .yolo or (!has_explicit_deny and !has_canonical_deny)) {
+            try std.testing.expect(outcome.tool_failure != null);
+        }
+        return;
+    }
+
+    if (avail_choice == .available and perm_wired and perm_choice == .found and has_canonical_deny and mode != .yolo) {
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+        try std.testing.expect(outcome.tool_failure == null);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqual(@as(usize, 0), fake_cls.calls);
+    }
+}
+
+test "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs" {
+    try std.testing.fuzz({}, fuzzMcpAdmissionAvailability, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x08\x18\x00{}",
+            "\x06\x38\x04mcp_srv_write_note{\"text\":\"x\"}",
+            "\x00\xba\x08{\"bad\":",
+            "\x10\x18\x00",
+        }) ++ @import("fuzz_corpus").mcp_admission_availability.*),
+    });
+}
+
+test "every saved input of the mcp_admission_availability fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_admission_availability, mcp_admission_availability_buffer_bytes);
 }

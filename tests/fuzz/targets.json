@@ -277,6 +277,7 @@
     {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
     {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
-    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000}
+    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
+    {"name": "mcp_admission_availability", "module": "fx", "test": "mcp_admission_availability: advertised MCP admission fails closed on unavailable or absent lookup under fuzzed inputs", "iterations": 50000}
   ]
 }

@@ -966,7 +966,7 @@ describe("MCP tool admission fail-closed", () => {
     serverEnv: Record<string, string>;
   };
 
-  type ListLogEntry = { pid: number; ok: boolean; code?: number };
+  type ListLogEntry = { pid: number; ok: boolean; code?: number; empty?: boolean };
   type AskToolCall = { call_id: string; name: string; status: string; result?: { text?: string } };
   type AskJson = { output: string; tool_calls: AskToolCall[] };
 
@@ -1097,16 +1097,33 @@ describe("MCP tool admission fail-closed", () => {
       .some((line) => line.includes("event=execution_start") && line.includes(`call_id=${callId}`));
   }
 
-  function expectRestartedListFailure(lists: ListLogEntry[]): void {
-    const firstOkIndex = lists.findIndex((entry) => entry.ok);
+  function expectNoOutsideConnections(tracePath: string): void {
+    if (!existsSync(tracePath)) return;
+    const isLoopback = (host: string) => host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    const trace = readFileSync(tracePath, "utf8");
+    const nonLoopback: string[] = [];
+    for (const match of trace.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+      const candidate = match[0]!.replace(/[),.;]+$/, "");
+      try {
+        if (!isLoopback(new URL(candidate).hostname)) nonLoopback.push(candidate);
+      } catch {
+        nonLoopback.push(candidate);
+      }
+    }
+    expect(nonLoopback).toEqual([]);
+  }
+
+  function expectRestartedListFailure(lists: ListLogEntry[], expected: number | "empty" = -32000): void {
+    const firstOkIndex = lists.findIndex((entry) => entry.ok && !entry.empty);
     expect(firstOkIndex, `expected initial healthy tools/list before failure, saw ${JSON.stringify(lists)}`).toBeGreaterThanOrEqual(0);
     const initialPid = lists[firstOkIndex]!.pid;
-    const failedAfterRestart = lists
-      .slice(firstOkIndex + 1)
-      .find((entry) => !entry.ok && entry.code === -32000 && entry.pid !== initialPid);
+    const failedAfterRestart = lists.slice(firstOkIndex + 1).find((entry) => {
+      if (entry.pid === initialPid) return false;
+      return expected === "empty" ? entry.ok && entry.empty === true : !entry.ok && entry.code === expected;
+    });
     expect(
       failedAfterRestart,
-      `expected -32000 tools/list from a new server PID after pid=${initialPid} succeeded, saw ${JSON.stringify(lists)}`,
+      `expected ${expected} tools/list from a new server PID after pid=${initialPid} succeeded, saw ${JSON.stringify(lists)}`,
     ).toBeDefined();
   }
 
@@ -1122,10 +1139,10 @@ describe("MCP tool admission fail-closed", () => {
   // Called while fx blocks waiting for the next model reply, avoiding any
   // timing race between the restart and tool admission. Arming the failure flag
   // first ensures even an immediate post-restart tools/list returns -32000.
-  async function restartOwnerAndArmListFailure(root: AdmissionRoot): Promise<void> {
+  async function restartOwnerAndArmListFailure(root: AdmissionRoot, failSpec = "1"): Promise<void> {
     const deadline = Date.now() + RESTART_OWNER_TIMEOUT_MS;
     const remainingMs = () => Math.max(100, deadline - Date.now());
-    writeFileSync(root.failFlagPath, "1");
+    writeFileSync(root.failFlagPath, failSpec);
     await waitFor("initial mcp-owner pid in trace", () => ownerPidsFromTrace(root.tracePath).length > 0, remainingMs());
     const priorOwners = [...new Set(ownerPidsFromTrace(root.tracePath))];
     const priorServers = [...new Set(readJsonl<ListLogEntry>(root.listLogPath).map((entry) => entry.pid))];
@@ -1136,7 +1153,12 @@ describe("MCP tool admission fail-closed", () => {
     for (const pid of ownerPidsFromTrace(root.tracePath)) admissionCleanupPids.add(pid);
   }
 
-  function createRestartFaultGateway(root: AdmissionRoot): Gateway {
+  function createRestartFaultGateway(
+    root: AdmissionRoot,
+    options?: { failSpec?: string; callArgs?: Record<string, unknown> },
+  ): Gateway {
+    const failSpec = options?.failSpec ?? "1";
+    const callArgs = options?.callArgs ?? { text: "sample text" };
     let step = 0;
     const gateway = startDynamicFakeGateway(
       async () => {
@@ -1145,10 +1167,10 @@ describe("MCP tool admission fail-closed", () => {
           return fakeGatewayToolCall("c1", "toolbox", { open: ADMISSION_TOOL });
         }
         if (current === 1) {
-          await restartOwnerAndArmListFailure(root);
+          await restartOwnerAndArmListFailure(root, failSpec);
           return toolCallsReply([
             { id: "c1b", name: "toolbox", input: { search: "write" } },
-            { id: "c2", name: "toolbox", input: { run: ADMISSION_TOOL, arguments: { text: "sample text" } } },
+            { id: "c2", name: "toolbox", input: { run: ADMISSION_TOOL, arguments: callArgs } },
           ]);
         }
         return fakeGatewayFinalText("ADMISSION_DONE");
@@ -1419,4 +1441,121 @@ describe("MCP tool admission fail-closed", () => {
 
     await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
   }, 60_000);
+
+  test(
+    "seeded randomized MCP admission probes fail closed across modes, call shapes, and catalog errors",
+    async () => {
+      let state = 0x5eed4081 >>> 0;
+      const nextU32 = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randStr = (len: number, alphabet: string): string => {
+        let out = "";
+        for (let i = 0; i < len; i += 1) out += alphabet[nextU32() % alphabet.length]!;
+        return out;
+      };
+      const LOWER = "abcdefghijklmnopqrstuvwxyz0123456789_";
+      const PAYLOAD = "abcdefghijklmnopqrstuvwxyz0123456789 _-+=:;/\\\"{}[]\n\tcaféαβγ";
+      const randArgs = (): Record<string, unknown> => ({
+        text: randStr(8 + (nextU32() % 48), PAYLOAD),
+        tag: randStr(6, LOWER),
+        ...(nextU32() % 2 === 0 ? { extra: { n: nextU32() % 1000, ok: nextU32() % 2 === 0 } } : {}),
+      });
+
+      type FaultKind = number | "empty";
+      const faultSpecs: Array<{ label: string; mode: "ask" | "auto"; fault: FaultKind }> = [
+        { label: "restart-ask-32000", mode: "ask", fault: -32000 },
+        { label: "restart-auto-32603", mode: "auto", fault: -32603 },
+        { label: "restart-ask-32001", mode: "ask", fault: -32001 },
+        { label: "restart-auto-empty", mode: "auto", fault: "empty" },
+        {
+          label: "restart-rand",
+          mode: nextU32() % 2 === 0 ? "ask" : "auto",
+          fault: ([-32000, -32603, -32001, "empty"] as const)[nextU32() % 4]!,
+        },
+      ];
+
+      for (const probe of faultSpecs) {
+        const root = createAdmissionRoot();
+        const failSpec = probe.fault === "empty" ? "empty" : String(probe.fault);
+        const gateway = createRestartFaultGateway(root, { failSpec, callArgs: randArgs() });
+        const result = await runFx(["ask", `--${probe.mode}`, "--json", "--no-save", "--", "Write a sample note."], {
+          cwd: root.workspace,
+          env: admissionEnv(root, gateway, probe.mode),
+          timeoutMs: ADMISSION_TIMEOUT_MS,
+        });
+        const calls = readJsonl<Record<string, unknown>>(root.markerPath);
+        const lists = readJsonl<ListLogEntry>(root.listLogPath);
+        const serverIds = collectServerPids(root);
+
+        expect(result.timedOut, `${probe.label}: ${result.stderr || result.stdout}`).toBe(false);
+        expectNoOutsideConnections(root.tracePath);
+        expect(traceHasExecutionStart(root.tracePath, "c1"), probe.label).toBe(true);
+        expectRestartedListFailure(lists, probe.fault);
+        expect(existsSync(root.markerPath), `${probe.label}: executed=${calls.length}`).toBe(false);
+        expect(calls, probe.label).toHaveLength(0);
+        expect(traceHasExecutionStart(root.tracePath, "c2"), `${probe.label}: c2 reached execution_start`).toBe(false);
+        expect(reviewerCallCount(gateway), probe.label).toBe(0);
+        expect(result.stderr, probe.label).not.toContain("needs your approval");
+        expect(result.code, `${probe.label}: ${result.stderr || result.stdout}`).toBe(0);
+
+        const parsed = JSON.parse(result.stdout) as AskJson;
+        expect(parsed.output, probe.label).toContain("ADMISSION_DONE");
+        expect(parsed.tool_calls.find((entry) => entry.call_id === "c2")?.status, probe.label).toBe("error");
+        const part = toolResultPart(gateway.requests.at(-1)?.body ?? "{}", "c2");
+        expect((part?.output as { type?: string } | undefined)?.type, probe.label).toBe("error-text");
+        const text = contentText(part?.output);
+        expect(text, probe.label).not.toContain("RAN_write_note");
+        expect(text, probe.label).toMatch(UNAVAILABLE_TEXT);
+
+        await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
+      }
+
+      const unadvShapes: Array<{ label: string; mode: "ask" | "auto"; viaToolbox: boolean }> = [
+        { label: "unadv-ask-direct", mode: "ask", viaToolbox: false },
+        { label: "unadv-ask-toolbox", mode: "ask", viaToolbox: true },
+        { label: "unadv-auto-direct", mode: "auto", viaToolbox: false },
+        { label: "unadv-auto-toolbox", mode: "auto", viaToolbox: true },
+      ];
+
+      for (const probe of unadvShapes) {
+        const root = createAdmissionRoot();
+        const ghostName = `mcp_srv_${randStr(10 + (nextU32() % 12), LOWER)}`;
+        const args = randArgs();
+        const gateway = startFakeGateway(
+          [
+            probe.viaToolbox
+              ? fakeGatewayToolCall("c1", "toolbox", { run: ghostName, arguments: args })
+              : fakeGatewayToolCall("c1", ghostName, args),
+            fakeGatewayFinalText("UNKNOWN_DONE"),
+          ],
+          { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierDecision: "caution" },
+        );
+        gateways.push(gateway);
+        const result = await runFx(["ask", `--${probe.mode}`, "--json", "--no-save", "--", "Call a missing MCP tool."], {
+          cwd: root.workspace,
+          env: admissionEnv(root, gateway, probe.mode),
+          timeoutMs: ADMISSION_TIMEOUT_MS,
+        });
+        const serverIds = collectServerPids(root);
+
+        expect(result.timedOut, `${probe.label}: ${result.stderr || result.stdout}`).toBe(false);
+        expectNoOutsideConnections(root.tracePath);
+        expect(result.code, `${probe.label}: ${result.stderr || result.stdout}`).toBe(0);
+        expect(existsSync(root.markerPath), probe.label).toBe(false);
+        expect(reviewerCallCount(gateway), probe.label).toBe(0);
+        const part = toolResultPart(gateway.requests.at(-1)?.body ?? "{}", "c1");
+        expect((part?.output as { type?: string } | undefined)?.type, probe.label).toBe("error-text");
+        expect(contentText(part?.output), probe.label).toContain(
+          probe.viaToolbox ? `No tool named ${ghostName} is in the toolbox` : `Unsupported tool: ${ghostName}`,
+        );
+
+        await expectPidsExited([...serverIds, ...ownerPidsFromTrace(root.tracePath)]);
+      }
+    },
+    60_000,
+  );
 });

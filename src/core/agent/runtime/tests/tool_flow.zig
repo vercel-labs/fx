@@ -2749,6 +2749,63 @@ test "selected dynamic MCP execution carries its validation generation" {
     );
 }
 
+test "selected dynamic MCP execution refuses missing validation generation when binding is present" {
+    const alloc = std.testing.allocator;
+    const select_calls = [_]ToolCall{toolCall("select", "read_file", "{\"path\":\"README.md\"}")};
+    const dynamic_calls = [_]ToolCall{toolCall("dynamic", "mcp_fixture_echo", "{}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &select_calls },
+        .{ .tool_calls = &dynamic_calls },
+        .{ .content = "Final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{ .once, .once };
+    hooks.validation_not_registered_names = &.{"mcp_fixture_echo"};
+    hooks.exec_plans = &.{
+        .{ .result = .{
+            .model_output = "selected",
+            .selected_dynamic_tools = &.{.{
+                .name = "mcp_fixture_echo",
+                .schema_json = "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
+                .mcp_binding = .{
+                    .runtime_generation = 1,
+                    .connection_generation = 1,
+                    .catalog_generation = 1,
+                    .auth_generation = 0,
+                },
+            }},
+        } },
+    };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    const Snapshot = struct {
+        fn current(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: types.McpToolBinding) anyerror!@import("../../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot {
+            return .current;
+        }
+    };
+    const config = fixture.config();
+    hooks.workspace_root = config.workspace_root;
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.snapshot_mcp_definition = Snapshot.current;
+    var agent: @import("../agent.zig").Agent = .{};
+    defer agent.deinit(alloc);
+    try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root), config, job);
+
+    // Admission still ran (single owner of hidden/availability/cancel), but execution was blocked.
+    try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
+    const steps = hooks.history_turns.items[0].assistant.execution.tool_steps;
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, steps[1].tool_results[0].status);
+    try std.testing.expect(std.mem.find(u8, steps[1].tool_results[0].output, "no longer available") != null);
+}
+
 test "with toolbox sent, a schema a call loads never joins the tools" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("search", "toolbox", "{\"search\":\"echo\"}")};
