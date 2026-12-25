@@ -7,8 +7,11 @@ import os
 import pathlib
 import shlex
 import statistics
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+
+from scripts import child_process
 
 from scripts.pgso.model import (
     PgsoError,
@@ -53,6 +56,22 @@ MINIMUM_ROUNDS = 10
 MAX_RUNS_PER_ROUND = 10
 STARTUP_WARMUP_RUNS = 10
 MAXIMUM_REGRESSION = 0.10
+INTERACTIVE_WORKLOADS = (
+    "ff-bare",
+    "ff-pop",
+    "ask-streaming-tools",
+    "ask-file-search-edits",
+)
+INTERACTIVE_FIRST_FRAME_RUNS = 20
+INTERACTIVE_FIRST_FRAME_WARMUP = 2
+# 30 rounds ensures percentile(samples, 0.95) interpolates ranks 28-29 instead
+# of degenerating toward max() on a single outlier.
+INTERACTIVE_ASK_ROUNDS = 30
+INTERACTIVE_ASK_WARMUP = 1
+INTERACTIVE_ASK_SCRIPTS: Mapping[str, str] = {
+    "ask-streaming-tools": "./streaming-tools.ts",
+    "ask-file-search-edits": "./file-search-edits.ts",
+}
 REQUIRED_EVIDENCE = (
     "identity",
     "runtime",
@@ -61,6 +80,7 @@ REQUIRED_EVIDENCE = (
     "corpus",
     "startup",
     "heavy_workloads",
+    "interactive_workloads",
 )
 
 STARTUP_COMMANDS = (
@@ -1694,3 +1714,394 @@ def require_measurements_passed(
     failed = tuple(_format_failed_measurement(result) for result in results if not result.passed)
     if failed:
         raise PgsoError(f"{label} qualification failed: {', '.join(failed)}")
+
+
+def interactive_workload_samples(name: str) -> int:
+    """Required sample count for one interactive workload."""
+    if name in ("ff-bare", "ff-pop"):
+        return INTERACTIVE_FIRST_FRAME_RUNS
+    if name in INTERACTIVE_ASK_SCRIPTS:
+        return INTERACTIVE_ASK_ROUNDS
+    raise PgsoError(f"unknown interactive workload: {name}")
+
+
+def select_interactive_workloads(
+    workload_names: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if workload_names is None:
+        return INTERACTIVE_WORKLOADS
+    unknown = sorted(set(workload_names) - set(INTERACTIVE_WORKLOADS))
+    if unknown:
+        raise PgsoError("unknown interactive workload: " + ", ".join(unknown))
+    requested = set(workload_names)
+    return tuple(name for name in INTERACTIVE_WORKLOADS if name in requested)
+
+
+def format_aa_noise_summary(
+    aa_noise: Mapping[str, Mapping[str, Mapping[str, object]]],
+) -> str:
+    """Format A/A noise measurements for CI job logs (printed on both pass and failure)."""
+    lines: list[str] = []
+    for group_name, entries in aa_noise.items():
+        if not isinstance(entries, Mapping):
+            continue
+        for wname, entry in sorted(entries.items()):
+            if not isinstance(entry, Mapping):
+                continue
+            samples = entry.get("samples", "?")
+            p50 = entry.get("p50_change")
+            p95 = entry.get("p95_change")
+            p50_txt = f"{float(p50):+.2%}" if isinstance(p50, (int, float)) else str(p50)
+            p95_txt = f"{float(p95):+.2%}" if isinstance(p95, (int, float)) else str(p95)
+            lines.append(f"[pgso] aa_noise {group_name}/{wname} (n={samples}): p50={p50_txt} p95={p95_txt}")
+    return "\n".join(lines)
+
+
+def _sanitized_interactive_env(home: pathlib.Path) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("FX_", "AI_GATEWAY_", "TMUX"))
+    }
+    env["HOME"] = str(home)
+    env["FX_HOME"] = str(home / ".fx")
+    env["FX_AUTO_UPGRADE"] = "0"
+    env["FX_DISABLE_KEYCHAIN"] = "1"
+    env["FX_SOUND"] = "0"
+    return env
+
+
+def _time_interactive_command(
+    argv: Sequence[str],
+    *,
+    cwd: pathlib.Path,
+    env: Mapping[str, str] | None,
+    timeout_s: float,
+) -> float:
+    start = time.perf_counter()
+    proc = child_process.run(list(argv), cwd=cwd, env=dict(env) if env is not None else None, text=True, timeout_s=timeout_s)
+    elapsed = time.perf_counter() - start
+    if proc.returncode != 0:
+        raise PgsoError(f"timed command failed (exit {proc.returncode}): {argv[0]}: {proc.stderr[:300]}")
+    return elapsed
+
+
+def _measure_first_frame_case(
+    *,
+    repo_root: pathlib.Path,
+    name: str,
+    control_binary: pathlib.Path,
+    aa_control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    work_dir: pathlib.Path,
+    is_bare: bool,
+    runs: int = INTERACTIVE_FIRST_FRAME_RUNS,
+    warmup: int = INTERACTIVE_FIRST_FRAME_WARMUP,
+    retry_speed_failures: bool = True,
+) -> tuple[MeasurementResult, dict[str, object]]:
+    home = work_dir / f"{name}-home"
+    ws = work_dir / f"{name}-ws"
+    make_folder(home, f"{name} measurement home")
+    make_folder(ws, f"{name} measurement workspace")
+    env = _sanitized_interactive_env(home)
+    env["FX_TEST_SKIP_ONBOARDING"] = "1"
+    if is_bare:
+        env.pop("FX_HOME", None)
+    if not is_bare:
+        fixture = child_process.run(
+            [
+                sys.executable,
+                str(repo_root / "benchmarks" / "session_list_fixture.py"),
+                "--home",
+                str(home),
+                "--workspace",
+                str(ws),
+                "--sessions",
+                "40",
+                "--log-size",
+                "4096",
+            ],
+            cwd=repo_root,
+            env=env,
+            text=True,
+            timeout_s=60.0,
+        )
+        if fixture.returncode != 0:
+            raise PgsoError(f"{name}: session fixture failed: {fixture.stderr[:300]}")
+        fx_dir = home / ".fx"
+        make_folder(fx_dir, f"{name} fx config folder")
+        write_text_replacing(
+            fx_dir / "settings.json",
+            json.dumps({
+                "auto_upgrade": False,
+                "effort": "high",
+                "model": "anthropic/claude-opus-4.7",
+                "permission_mode": "auto",
+                "workspaces": {str(ws): {"effort": "medium", "model": "openai/gpt-5.4"}},
+            }) + "\n",
+            f"{name} settings fixture",
+        )
+        write_text_replacing(
+            fx_dir / "mcp.json",
+            json.dumps({
+                "mcpServers": {
+                    "local_tool": {"command": "echo", "args": ["ok"]},
+                    "remote_docs": {"url": "http://127.0.0.1:9/mcp"},
+                }
+            }) + "\n",
+            f"{name} mcp fixture",
+        )
+        write_text_replacing(
+            ws / ".fx.json",
+            json.dumps({"mcpServers": {"workspace_tool": {"command": "echo", "args": ["ws"]}}}) + "\n",
+            f"{name} workspace config fixture",
+        )
+        skill_dir = fx_dir / "skills" / "startup-probe-skill"
+        make_folder(skill_dir, f"{name} skill fixture folder")
+        write_text_replacing(
+            skill_dir / "SKILL.md",
+            "---\nname: startup-probe-skill\ndescription: Synthetic skill.\n---\nBody.\n",
+            f"{name} skill fixture",
+        )
+
+    aa_record: dict[str, object] = {}
+
+    def attempt(attempt_logs: pathlib.Path) -> MeasurementResult:
+        make_folder(attempt_logs, f"{name} attempt logs folder")
+        jout = attempt_logs / f"{name}.json"
+        ff_argv: list[str] = [
+            sys.executable,
+            str(repo_root / "benchmarks" / "first_frame.py"),
+            "--cwd",
+            str(home if is_bare else ws),
+            "--runs",
+            str(runs),
+            "--warmup",
+            str(warmup),
+            "--window",
+            "0.25",
+            "--json",
+            str(jout),
+            "--binary",
+            str(control_binary),
+            "--binary",
+            str(aa_control_binary),
+            "--binary",
+            str(candidate_binary),
+        ]
+        if is_bare:
+            ff_argv.append("--isolated-home")
+            ff_argv.extend(["--env", "FX_TEST_SKIP_ONBOARDING=1"])
+        else:
+            for key in ("HOME", "FX_HOME", "FX_AUTO_UPGRADE", "FX_DISABLE_KEYCHAIN", "FX_SOUND", "FX_TEST_SKIP_ONBOARDING"):
+                if key in env:
+                    ff_argv.extend(["--env", f"{key}={env[key]}"])
+        proc = child_process.run(ff_argv, cwd=repo_root, env=env, text=True, timeout_s=300.0)
+        if proc.returncode != 0 or not checked_is_file(jout):
+            raise PgsoError(f"{name}: first_frame.py failed (exit {proc.returncode}): {proc.stderr[:300]}")
+        try:
+            doc = json.loads(read_text(jout, f"{name} first_frame output"))
+        except ValueError as error:
+            raise PgsoError(f"{name}: invalid first_frame.py JSON output: {error}") from error
+        raw_samples = doc.get("samples") if isinstance(doc, dict) else None
+        if not isinstance(raw_samples, dict):
+            raise PgsoError(f"{name}: first_frame.py missing samples")
+
+        def extract(path: pathlib.Path) -> list[float]:
+            rows = raw_samples.get(os.path.abspath(str(path))) or raw_samples.get(str(path))
+            if not isinstance(rows, list):
+                raise PgsoError(f"{name}: missing first_frame samples for {path}")
+            vals = [float(r["first_frame_ms"]) / 1000.0 for r in rows if isinstance(r, dict) and r.get("first_frame_ms") is not None]
+            if len(vals) < runs:
+                raise PgsoError(f"{name}: incomplete first_frame samples for {path}: {len(vals)}/{runs}")
+            return vals
+
+        ctrl_s = extract(control_binary)
+        aa_s = extract(aa_control_binary)
+        cand_s = extract(candidate_binary)
+        comp = compare_samples(
+            ctrl_s,
+            cand_s,
+            minimum_samples=runs,
+            maximum_regression=MAXIMUM_REGRESSION,
+        )
+        aa_comp = compare_samples(
+            ctrl_s,
+            aa_s,
+            minimum_samples=runs,
+            maximum_regression=MAXIMUM_REGRESSION,
+        )
+        aa_record.clear()
+        aa_record.update(dataclasses.asdict(aa_comp))
+        aa_record["samples"] = len(ctrl_s)
+        return MeasurementResult(
+            name=name,
+            argv=(),
+            requested_samples=runs,
+            control_samples=tuple(ctrl_s),
+            candidate_samples=tuple(cand_s),
+            control_failures=0,
+            candidate_failures=0,
+            errors=(),
+            comparison=comp,
+            passed=comp.passed,
+        )
+
+    if retry_speed_failures:
+        result = _measure_with_one_retry(attempt, work_dir / "logs" / name)
+    else:
+        result = attempt(work_dir / "logs" / name / "attempt-1")
+    return result, aa_record
+
+
+def _measure_ask_case(
+    *,
+    repo_root: pathlib.Path,
+    name: str,
+    script: str,
+    control_binary: pathlib.Path,
+    aa_control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    work_dir: pathlib.Path,
+    bun: pathlib.Path | str,
+    rounds: int = INTERACTIVE_ASK_ROUNDS,
+    warmup: int = INTERACTIVE_ASK_WARMUP,
+    retry_speed_failures: bool = True,
+) -> tuple[MeasurementResult, dict[str, object]]:
+    workloads_dir = repo_root / "scripts" / "pgso" / "workloads"
+    wl_env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "AI_GATEWAY_", "TMUX"))}
+    wl_env["FX_SOUND"] = "0"
+    aa_record: dict[str, object] = {}
+
+    def run_ask(attempt_logs: pathlib.Path) -> MeasurementResult:
+        make_folder(attempt_logs, f"{name} attempt logs folder")
+        arms = (("control", control_binary), ("aa", aa_control_binary), ("candidate", candidate_binary))
+        for _ in range(warmup):
+            for _lbl, b in arms:
+                _time_interactive_command([str(bun), "run", script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
+        bucket: dict[str, list[float]] = {lbl: [] for lbl, _ in arms}
+        for r in range(rounds):
+            shift = r % len(arms)
+            for lbl, b in arms[shift:] + arms[:shift]:
+                bucket[lbl].append(
+                    _time_interactive_command([str(bun), "run", script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
+                )
+        comp = compare_samples(
+            bucket["control"],
+            bucket["candidate"],
+            minimum_samples=rounds,
+            maximum_regression=MAXIMUM_REGRESSION,
+        )
+        aa_comp = compare_samples(
+            bucket["control"],
+            bucket["aa"],
+            minimum_samples=rounds,
+            maximum_regression=MAXIMUM_REGRESSION,
+        )
+        aa_record.clear()
+        aa_record.update(dataclasses.asdict(aa_comp))
+        aa_record["samples"] = len(bucket["control"])
+        return MeasurementResult(
+            name=name,
+            argv=(),
+            requested_samples=rounds,
+            control_samples=tuple(bucket["control"]),
+            candidate_samples=tuple(bucket["candidate"]),
+            control_failures=0,
+            candidate_failures=0,
+            errors=(),
+            comparison=comp,
+            passed=comp.passed,
+        )
+
+    if retry_speed_failures:
+        result = _measure_with_one_retry(run_ask, work_dir / "logs" / name)
+    else:
+        result = run_ask(work_dir / "logs" / name / "attempt-1")
+    return result, aa_record
+
+
+def measure_interactive_workloads(
+    *,
+    repo_root: pathlib.Path,
+    control_binary: pathlib.Path,
+    candidate_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    bun: pathlib.Path | str = "bun",
+    workload_names: Sequence[str] | None = None,
+    first_frame_runs: int = INTERACTIVE_FIRST_FRAME_RUNS,
+    first_frame_warmup: int = INTERACTIVE_FIRST_FRAME_WARMUP,
+    ask_rounds: int = INTERACTIVE_ASK_ROUNDS,
+    ask_warmup: int = INTERACTIVE_ASK_WARMUP,
+    retry_speed_failures: bool = True,
+) -> tuple[tuple[MeasurementResult, ...], dict[str, dict[str, object]]]:
+    """Measure interactive first-frame (ff-bare, ff-pop) and fx ask workloads
+    interleaved across control, byte-identical A/A control, and candidate.
+
+    Always prints each workload's result + A/A noise to the job log and writes
+    `<output_dir>/interactive-evidence.json` before returning, so callers keep
+    full A/A evidence even when a workload fails the speed gate.
+    """
+    selected = select_interactive_workloads(workload_names)
+    make_folder(output_dir, "interactive speed folder")
+    ctrl_copy = _fresh_copy(control_binary, output_dir / "binaries" / "control")
+    aa_copy = _fresh_copy(control_binary, output_dir / "binaries" / "control_aa")
+    cand_copy = _fresh_copy(candidate_binary, output_dir / "binaries" / "candidate")
+
+    results: list[MeasurementResult] = []
+    aa_noise: dict[str, dict[str, object]] = {}
+
+    for name in selected:
+        if name in ("ff-bare", "ff-pop"):
+            res, aa_rec = _measure_first_frame_case(
+                repo_root=repo_root,
+                name=name,
+                control_binary=ctrl_copy,
+                aa_control_binary=aa_copy,
+                candidate_binary=cand_copy,
+                work_dir=output_dir / name,
+                is_bare=(name == "ff-bare"),
+                runs=first_frame_runs,
+                warmup=first_frame_warmup,
+                retry_speed_failures=retry_speed_failures,
+            )
+        else:
+            res, aa_rec = _measure_ask_case(
+                repo_root=repo_root,
+                name=name,
+                script=INTERACTIVE_ASK_SCRIPTS[name],
+                control_binary=ctrl_copy,
+                aa_control_binary=aa_copy,
+                candidate_binary=cand_copy,
+                work_dir=output_dir / name,
+                bun=bun,
+                rounds=ask_rounds,
+                warmup=ask_warmup,
+                retry_speed_failures=retry_speed_failures,
+            )
+        results.append(res)
+        aa_noise[name] = aa_rec
+        comp = res.comparison
+        p50_txt = f"{comp.p50_change:+.2%}" if comp is not None else "n/a"
+        p95_txt = f"{comp.p95_change:+.2%}" if comp is not None else "n/a"
+        aa_p50 = aa_rec.get("p50_change")
+        aa_p95 = aa_rec.get("p95_change")
+        aa_p50_txt = f"{float(aa_p50):+.2%}" if isinstance(aa_p50, (int, float)) else "n/a"
+        aa_p95_txt = f"{float(aa_p95):+.2%}" if isinstance(aa_p95, (int, float)) else "n/a"
+        emit_progress(
+            f"interactive {name}: passed={res.passed} n={res.requested_samples} "
+            f"p50={p50_txt} p95={p95_txt} | "
+            f"aa_noise(n={aa_rec.get('samples', '?')}): p50={aa_p50_txt} p95={aa_p95_txt}"
+        )
+
+    payload = measurement_payload(results)
+    for item in payload:
+        item_name = str(item.get("name"))
+        if item_name in aa_noise:
+            item["aa_noise"] = aa_noise[item_name]
+    write_text_replacing(
+        output_dir / "interactive-evidence.json",
+        json.dumps({"measurements": payload, "aa_noise": aa_noise}, indent=2, sort_keys=True) + "\n",
+        "interactive speed evidence",
+    )
+    return tuple(results), aa_noise
