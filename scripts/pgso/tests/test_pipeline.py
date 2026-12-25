@@ -47,6 +47,7 @@ from scripts.pgso.pipeline import (
     _outline_excluding_dropped_outputs,
     _outline_without_folded_constants,
     apply_profile,
+    build_control_and_bitcode,
     cleanup_outlined_ir_argv,
     candidate_object_argv,
     emit_bitcode,
@@ -639,22 +640,22 @@ print('{{}}')""",
         stdout_before: str = "",
         stderr_before: str = "",
     ) -> pathlib.Path:
-        """`zig build pgso-ir --verbose` installs an optimized, wrapped module
-        and prints `stdout_before` and `stderr_before`, then its compile; that
-        compile run again writes `rerun_output` to its `--verbose-llvm-bc`
-        path."""
+        """`zig build pgso-ir --verbose` checks the no-emit twin, writes its
+        cache manifest, and prints `stdout_before` and `stderr_before`, then
+        its compile; that compile run again writes `rerun_output` to its
+        `--verbose-llvm-bc` path."""
         return self.write_executable(
             "bitcode-zig",
             f"""import pathlib,sys
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'build':
-    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
-    (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
-    (prefix / 'pgso' / 'fx.bc').write_bytes(b'\\xde\\xc0\\x17\\x0boptimized')
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-v1')
     sys.stdout.write({stdout_before!r})
     sys.stderr.write({stderr_before!r})
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Osafe -Mroot=src/main.zig -femit-llvm-bc --name fx --listen=-\\n')
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Osafe -Mroot=src/main.zig -fno-emit-bin --name fx --listen=-\\n')
 else:
     out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
     pathlib.Path(out).write_bytes({rerun_output!r})""",
@@ -688,6 +689,54 @@ else:
         )
         self.assertFalse(self.paths.bitcode.with_name("fx.bc.staged").exists())
         emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+
+    def test_build_control_and_bitcode_emits_both_in_one_compile_pass(self) -> None:
+        actions = self.root / "combined-actions"
+        zig = self.write_executable(
+            "combined-zig",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open('a') as stream:
+    stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'build':
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'hash-v1')
+    sys.stderr.write(
+        'info(verbose): ' + sys.argv[0]
+        + ' build-exe -Osafe -Mroot=src/main.zig -fno-emit-bin'
+        + ' --cache-dir ' + str(cache) + ' --name fx --listen=-\\n'
+    )
+else:
+    bin_out = [a for a in sys.argv if a.startswith('-femit-bin=')][0].split('=', 1)[1]
+    bc_out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
+    pathlib.Path(bin_out).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(bin_out).write_bytes(b'control-bin')
+    pathlib.Path(bc_out).write_bytes(b'BC\\xc0\\xdeunoptimized')""",
+        )
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=zig,
+            ir_size=self.write_ir_size(actions),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+
+        control, digest = build_control_and_bitcode(toolchain, self.spec, self.paths)
+
+        self.assertEqual(self.paths.control_binary, control)
+        self.assertEqual(b"control-bin", control.read_bytes())
+        self.assertEqual(b"BC\xc0\xdestaged", self.paths.bitcode.read_bytes())
+        self.assertEqual(sha256_file(self.paths.bitcode), digest)
+        lines = actions.read_text().splitlines()
+        self.assertEqual(3, len(lines))
+        self.assertTrue(lines[0].startswith("zig build pgso-ir "))
+        self.assertIn(f"-femit-bin={self.paths.control_binary}", lines[1])
+        self.assertIn(f"--verbose-llvm-bc={self.paths.bitcode}", lines[1])
+        self.assertIn(f"--cache-dir {self.paths.control_cache}", lines[1])
+        self.assertNotIn("-fno-emit-bin", lines[1])
+        # Second emit_bitcode reuses the cached unoptimized bitcode without running zig build-exe again.
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+        compiles = [line for line in actions.read_text().splitlines() if line.startswith("zig build-exe ")]
+        self.assertEqual(1, len(compiles))
 
     @staticmethod
     def interrupted_move(moved):
@@ -847,10 +896,13 @@ else:
 with pathlib.Path({str(actions)!r}).open('a') as stream:
     stream.write('zig ' + ' '.join(sys.argv[1:]) + '\\n')
 if sys.argv[1] == 'build':
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-v1')
     prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
     (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
     (prefix / 'pgso' / 'fx.bc').write_bytes(b'BC\\xc0\\xdeoptimized')
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -femit-llvm-bc --listen=-\\n')""",
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -fno-emit-bin --listen=-\\n')""",
             ),
             ir_size=self.write_ir_size(actions),
         )
@@ -889,8 +941,8 @@ if sys.argv[1] == 'build':
 
     def write_unreproducible_zig(self, actions: pathlib.Path, *, new_result_each_build: bool = False) -> pathlib.Path:
         """Like Zig 0.17.1: the printed compile writes different bytes on every
-        run. `pgso-ir` installs the same optimized module each time, as on a
-        cache hit, unless `new_result_each_build` is set."""
+        run. `pgso-ir` keeps the same cache manifest each time, as on a cache
+        hit, unless `new_result_each_build` is set."""
         counter = self.root / "build-counter"
         return self.write_executable(
             "unreproducible-zig",
@@ -901,11 +953,11 @@ if sys.argv[1] == 'build':
     count = pathlib.Path({str(counter)!r})
     n = int(count.read_text()) + 1 if count.exists() else 1
     count.write_text(str(n))
-    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
-    (prefix / 'pgso').mkdir(parents=True, exist_ok=True)
+    cache = pathlib.Path(sys.argv[sys.argv.index('--cache-dir') + 1])
+    (cache / 'h').mkdir(parents=True, exist_ok=True)
     result = str(n) if {new_result_each_build!r} else 'cached'
-    (prefix / 'pgso' / 'fx.bc').write_bytes(b'\\xde\\xc0\\x17\\x0boptimized' + result.encode())
-    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Mroot=src/main.zig -femit-llvm-bc --listen=-\\n')
+    (cache / 'h' / 'manifest').write_bytes(b'manifest-' + result.encode())
+    sys.stderr.write('info(verbose): ' + sys.argv[0] + ' build-exe -Mroot=src/main.zig -fno-emit-bin --listen=-\\n')
 else:
     out = [a for a in sys.argv if a.startswith('--verbose-llvm-bc=')][0].split('=', 1)[1]
     pathlib.Path(out).write_bytes(b'BC\\xc0\\xde' + os.urandom(16))""",
