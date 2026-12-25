@@ -1036,26 +1036,72 @@ test("PTY: split CPR interrupted by Ctrl+Z drains col-2 immediately and runs tra
   });
 }, 30_000);
 
-test("PTY: high-RTT terminal skips blocking drain so early shell type-ahead is preserved", async () => {
-  await runPtyShellScenario("high-rtt-early-typeahead", async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
-    let count = 0;
+test("PTY: bracketed paste arriving during suspend drain is flushed and never executes in the shell", async () => {
+  await runPtyShellScenario("paste-during-drain", async ({ term, waitOut, onCsi6n, clearOut }) => {
+    let probes = 0;
     onCsi6n(() => {
-      count++;
-      const n = count;
-      const row = getRow();
-      setTimeout(() => term.write(`\x1b[${row};1R\x1b[${row};2R`), n === 1 ? 60 : 75);
+      probes++;
+      if (probes > 1) return;
+      // Inject a multiline bracketed paste while the suspend probe drain is active.
+      term.write("\x1b[200~echo PASTE_EXEC_SENTINEL_1\necho PASTE_EXEC_SENTINEL_2\n\x1b[201~");
     });
-    term.write("z");
-    await waitOut(() => count >= 1);
-    // Let the 60 ms calibration reply arrive and record last_rtt_ms >= 25.
-    await new Promise<void>((r) => setTimeout(r, 100));
     clearOut();
     term.write("a\x1a");
-    setTimeout(() => term.write("echo EARLY_TA_OK\r"), 15);
-    await waitOut((o) => o.includes("EARLY_TA_OK") && o.lastIndexOf("SH> ") > o.indexOf("EARLY_TA_OK"));
-    expect(count).toBeGreaterThanOrEqual(2);
+    await waitOut((o) => o.includes("SH> "));
+    // Run a clean sentinel command to verify the shell prompt is idle and no pasted lines ran.
+    term.write("echo SHELL_IDLE_OK\r");
+    const s = await waitOut((o) => o.includes("SHELL_IDLE_OK") && o.lastIndexOf("SH> ") > o.indexOf("SHELL_IDLE_OK"));
+    expect(probes).toBeGreaterThanOrEqual(1);
+    expect(s).not.toContain("PASTE_EXEC_SENTINEL_1");
+    expect(s).not.toContain("PASTE_EXEC_SENTINEL_2");
   });
 }, 30_000);
+
+test("PTY: type-ahead arriving inside the drain window is never truncated into a broken shell command", async () => {
+  await runPtyShellScenario("typeahead-inside-drain", async ({ term, waitOut, onCsi6n, clearOut }) => {
+    let probes = 0;
+    onCsi6n(() => {
+      probes++;
+    });
+    clearOut();
+    term.write("a\x1a");
+    setTimeout(() => term.write("echo MID5_INTACT_OK\r"), 5);
+    await waitOut((o) => o.includes("SH> "));
+    term.write("echo AFTER_DRAIN_OK\r");
+    const s = await waitOut((o) => o.includes("AFTER_DRAIN_OK") && o.lastIndexOf("SH> ") > o.indexOf("AFTER_DRAIN_OK"));
+    expect(probes).toBeGreaterThanOrEqual(1);
+    // Type-ahead either ran intact or was flushed via TCIFLUSH; never truncated (`cho`).
+    expect(s).not.toContain("cho MID5_INTACT_OK");
+    expect(s).not.toContain("command not found");
+  });
+}, 30_000);
+
+test("PTY: 30 ms and 50 ms RTT terminals drain in-flight cursor probes on Ctrl+Z without leaking ;1R;2R", async () => {
+  for (const rttMs of [30, 50] as const) {
+    await runPtyShellScenario(`rtt-${rttMs}ms-no-leak`, async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+      let count = 0;
+      onCsi6n(() => {
+        count++;
+        const row = getRow();
+        setTimeout(() => term.write(`\x1b[${row};1R\x1b[${row};2R`), rttMs);
+      });
+      // Calibrate last_rtt_ms on a healthy probe first.
+      term.write("z");
+      await waitOut(() => count >= 1);
+      await new Promise<void>((r) => setTimeout(r, rttMs + 40));
+      clearOut();
+      term.write("a\x1a");
+      await waitOut((o) => o.includes("SH> "));
+      // Wait past rttMs so any unleaked CPR reply would have reached the shell prompt.
+      await new Promise<void>((r) => setTimeout(r, rttMs + 30));
+      term.write("echo RTT_CLEAN_OK\r");
+      const s = await waitOut((o) => o.includes("RTT_CLEAN_OK") && o.lastIndexOf("SH> ") > o.indexOf("RTT_CLEAN_OK"));
+      expect(count).toBeGreaterThanOrEqual(2);
+      expect(s).not.toContain(";1R");
+      expect(s).not.toContain(";2R");
+    });
+  }
+}, 45_000);
 
 test("PTY: /exit, Ctrl+C, and Ctrl+D drain in-flight cursor probes before handing the terminal back", async () => {
   for (const kind of ["slash_exit", "ctrl_c", "ctrl_d"] as const) {

@@ -2040,7 +2040,7 @@ const App = struct {
     }
 
     pub fn suspendToJobControl(self: *App) !void {
-        self.suspendNativeClearProbeForJobControl();
+        const drain_outcome = self.suspendNativeClearProbeForJobControl();
         defer self.resumeNativeClearProbeAfterJobControl();
         try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
@@ -2050,22 +2050,31 @@ const App = struct {
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
-        try SessionAppRuntime.suspendToJobControl(self, footer_rows, !InputAppRuntime.terminalPasteActive(self));
+        // Preserve unread TTY bytes for the shell ONLY when the pre-suspend
+        // probe drain finished cleanly with zero consumed/forwarded non-probe
+        // bytes and no bracketed paste is active. If any non-probe byte (such
+        // as user type-ahead or a `\x1b[200~` paste opener) was read or the
+        // drain timed out, flush via `disableRawMode()` (`TCIFLUSH`) so the
+        // shell never receives a truncated command or unframed multiline paste.
+        const keep_input = drain_outcome == .clean and !InputAppRuntime.terminalPasteActive(self);
+        try SessionAppRuntime.suspendToJobControl(self, footer_rows, keep_input);
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
     }
 
     const leave_probe_drain_min_ms: i64 = 20;
-    const leave_probe_drain_max_ms: i64 = 50;
-    const leave_probe_local_rtt_cap_ms: i64 = 25;
+    const leave_probe_drain_max_ms: i64 = 120;
+
+    const ProbeDrainOutcome = enum {
+        clean,
+        timed_out,
+        saw_non_probe,
+    };
 
     fn leaveProbeDrainTimeoutMs(self: *const App) i64 {
         const rtt_ms = self.terminal_input_runtime.native_clear_probe.lastRttMs() orelse return leave_probe_drain_min_ms;
-        // Remote/high-RTT links only drain bytes already queued so Ctrl+Z/exit
-        // never stalls waiting on a slow link while user type-ahead arrives.
-        if (rtt_ms >= leave_probe_local_rtt_cap_ms) return 0;
-        return @min(leave_probe_drain_max_ms, @max(leave_probe_drain_min_ms, rtt_ms *| 3));
+        return @min(leave_probe_drain_max_ms, @max(leave_probe_drain_min_ms, rtt_ms *| 2));
     }
 
     fn hasPartialCursorProbeInput(probe: *const cursor_probe.Parser) bool {
@@ -2085,7 +2094,7 @@ const App = struct {
         }
     }
 
-    fn suspendNativeClearProbeForJobControl(self: *App) void {
+    fn suspendNativeClearProbeForJobControl(self: *App) ProbeDrainOutcome {
         const now_ms = io_mod.milliTimestamp();
         const had_native_probe = self.terminal_input_runtime.native_clear_probe.suspendForJobControl();
         const probe = &self.terminal_input_runtime.terminal_cursor_probe;
@@ -2097,24 +2106,28 @@ const App = struct {
         // an already-expired `.discarding_late` window with no CSI bytes skips
         // draining so Ctrl+Z never blocks on an already-silent terminal.
         if (had_waiting_probe or hasPartialCursorProbeInput(probe)) {
-            const drained = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
-            if (!drained and had_native_probe) {
+            const outcome = self.drainInFlightCursorProbeBeforeLeave(self.leaveProbeDrainTimeoutMs());
+            if (outcome != .clean and had_native_probe) {
                 self.terminal_input_runtime.native_clear_probe.noteSuspendDrainTimeout(io_mod.milliTimestamp());
             }
+            return outcome;
         }
+        return .clean;
     }
 
     /// Consumes any in-flight cursor-probe reply while raw mode is still active
     /// so an unanswered `CSI 6 n` response never leaks onto the shell prompt
     /// after `SIGTSTP` or process exit (`RULES.md` R1.6, R2.1, R3.8). Reads one
     /// byte at a time so draining stops on the reply's final byte without eating
-    /// trailing shell type-ahead, and stops immediately on the first non-probe
-    /// byte so user type-ahead arriving ahead of a delayed reply is not eaten.
-    fn drainInFlightCursorProbeBeforeLeave(self: *App, timeout_ms: i64) bool {
-        if (comptime host_target.is_wasm) return true;
-        if (!self.terminal.raw_enabled) return true;
+    /// trailing shell type-ahead. If any non-probe byte arrives (user type-ahead
+    /// or a bracketed-paste opener `\x1b[200~`), stops immediately and reports
+    /// `.saw_non_probe` so the caller flushes unread TTY input rather than
+    /// handing a truncated command or unframed paste body to the parent shell.
+    fn drainInFlightCursorProbeBeforeLeave(self: *App, timeout_ms: i64) ProbeDrainOutcome {
+        if (comptime host_target.is_wasm) return .clean;
+        if (!self.terminal.raw_enabled) return .clean;
         const probe = &self.terminal_input_runtime.terminal_cursor_probe;
-        if (!probe.interceptsInput()) return true;
+        if (!probe.interceptsInput()) return .clean;
 
         const deadline_ms = io_mod.addMillis(io_mod.milliTimestamp(), timeout_ms);
         var dropped_non_probe: usize = 0;
@@ -2151,12 +2164,13 @@ const App = struct {
                 "event=suspend_probe_drain_non_probe_bytes dropped={d} reason=terminal_leave",
                 .{dropped_non_probe},
             );
+            return .saw_non_probe;
         }
         if (!probe.interceptsInput()) {
             self.terminal_input_runtime.native_clear_probe.finishLateResponse();
-            return true;
+            return .clean;
         }
-        return false;
+        return .timed_out;
     }
 
     fn resumeNativeClearProbeAfterJobControl(self: *App) void {
@@ -9481,7 +9495,7 @@ test "native clear probe timeout backs off instead of disabling forever after st
     app.maybeProbeNativeClearBeforeFrame(false, false, true);
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 
-    app.suspendNativeClearProbeForJobControl();
+    _ = app.suspendNativeClearProbeForJobControl();
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
     // Simulate a stop longer than the 400 ms cursor probe deadline before `fg`.
@@ -9537,7 +9551,7 @@ test "native clear probe waits for an open reply after a stop only as long as th
 
         app.terminal_input_runtime.native_clear_probe.last_rtt_ms = case.rtt_ms;
         for (case.read) |byte| try app.handleAfterLaunchCursorByte(byte);
-        app.suspendNativeClearProbeForJobControl();
+        _ = app.suspendNativeClearProbeForJobControl();
         const resumed_ms = io_mod.milliTimestamp();
         app.resumeNativeClearProbeAfterJobControl();
         const probe = &app.terminal_input_runtime.terminal_cursor_probe;
@@ -9598,7 +9612,7 @@ test "job-control suspend drains in-flight CPR replies without blocking new prob
     const wire = "\x1b[19;1R\x1b[19;2Rfg\n";
     try std.testing.expectEqual(@as(isize, wire.len), std.c.write(stdin_pipe[1], wire.ptr, wire.len));
 
-    app.suspendNativeClearProbeForJobControl();
+    try std.testing.expectEqual(App.ProbeDrainOutcome.clean, app.suspendNativeClearProbeForJobControl());
     // In-flight CPR reply was consumed before SIGTSTP; trailing shell type-ahead remains.
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
@@ -9662,7 +9676,7 @@ test "split CPR interrupted by Ctrl+Z drains col-2 immediately and preserves tra
     const tail = "\x1b[19;2Recho OK\n";
     try std.testing.expectEqual(@as(isize, tail.len), std.c.write(stdin_pipe[1], tail.ptr, tail.len));
 
-    app.suspendNativeClearProbeForJobControl();
+    try std.testing.expectEqual(App.ProbeDrainOutcome.clean, app.suspendNativeClearProbeForJobControl());
     try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
 
@@ -9699,20 +9713,39 @@ test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT 
     app.shell.footer_viewport.has_frame = true;
     app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
 
-    // High-RTT remote terminal uses non-blocking 0 ms drain budget.
-    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 60;
-    try std.testing.expectEqual(@as(i64, 0), app.leaveProbeDrainTimeoutMs());
+    // High-RTT terminals scale drain timeout by 2*rtt capped at 120 ms.
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 30;
+    try std.testing.expectEqual(@as(i64, 60), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 50;
+    try std.testing.expectEqual(@as(i64, 100), app.leaveProbeDrainTimeoutMs());
+    app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 80;
+    try std.testing.expectEqual(@as(i64, 120), app.leaveProbeDrainTimeoutMs());
     app.terminal_input_runtime.native_clear_probe.last_rtt_ms = 3;
     try std.testing.expectEqual(@as(i64, 20), app.leaveProbeDrainTimeoutMs());
     app.terminal_input_runtime.native_clear_probe.last_rtt_ms = null;
 
-    // Silent terminal: drain times out in <= 20 ms and backoff persists across fg.
+    // Silent terminal: drain times out in <= 20 ms, reports .timed_out (so caller flushes), and backoff persists across fg.
     app.maybeProbeNativeClearBeforeFrame(false, false, true);
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
-    app.suspendNativeClearProbeForJobControl();
+    try std.testing.expectEqual(App.ProbeDrainOutcome.timed_out, app.suspendNativeClearProbeForJobControl());
     app.resumeNativeClearProbeAfterJobControl();
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.backoff_until_ms != null);
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.shouldProbe(.input, false, io_mod.milliTimestamp()));
+
+    // Bracketed paste arriving during suspend drain returns .saw_non_probe so caller flushes unread paste body.
+    app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
+    app.terminal_input_runtime.native_clear_probe.consecutive_timeouts = 0;
+    app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    app.maybeProbeNativeClearBeforeFrame(false, false, true);
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    const paste_wire = "\x1b[200~echo PWNED\n\x1b[201~";
+    try std.testing.expectEqual(@as(isize, paste_wire.len), std.c.write(stdin_pipe[1], paste_wire.ptr, paste_wire.len));
+    try std.testing.expectEqual(App.ProbeDrainOutcome.saw_non_probe, app.suspendNativeClearProbeForJobControl());
+    app.resumeNativeClearProbeAfterJobControl();
+    // Drain the unread paste body from the test pipe before the exit-probe check.
+    var discard_buf: [64]u8 = undefined;
+    _ = std.c.read(stdin_pipe[0], &discard_buf, discard_buf.len);
 
     // Exit release path (`drainCursorProbeBeforeTerminalRelease`) drains an active probe cleanly.
     app.terminal_input_runtime.native_clear_probe.backoff_until_ms = null;
