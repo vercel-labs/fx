@@ -124,5 +124,7 @@
   { "file": "tui-imitated-turn.test.ts", "weight": 14 },
   { "file": "subagent-retry-budget.test.ts", "weight": 45 },
   { "file": "model-catalog-cache.test.ts", "weight": 25 },
-  { "file": "gateway-replay.test.ts", "weight": 3 }
+  { "file": "gateway-replay.test.ts", "weight": 3 },
+  { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
+  { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 45 }
 ]

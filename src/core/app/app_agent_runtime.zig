@@ -2461,6 +2461,7 @@ pub fn Runtime(comptime App: type) type {
                     null,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
                 .origin = if (parent_run != null) .subagent else .root,
+                .fail_uncertain_tool_review = child_run != null,
                 .root_user_intent_context = if (parent_run) |run| run.root_user_intent_context else "",
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,

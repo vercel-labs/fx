@@ -280,9 +280,10 @@
     {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
     {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
+    {"name": "session_codec_execution_schema_versions", "module": "fx", "test": "session_codec_execution_schema_versions round-trips durable tool results across schema versions 10 through current on fuzzed inputs", "iterations": 200000},
     {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
     {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000},
     {"name": "scoped_rules_has_unseen", "module": "fx", "test": "scoped_rules_has_unseen: reused_only and hasUnseenRules stay consistent across fuzzed host rule sets", "iterations": 100000},
-    {"name": "session_codec_execution_schema_versions", "module": "fx", "test": "session_codec_execution_schema_versions round-trips durable tool results across schema versions 10 through current on fuzzed inputs", "iterations": 200000}
+    {"name": "shell_validate_cwd", "module": "fx", "test": "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently", "iterations": 20000}
   ]
 }
