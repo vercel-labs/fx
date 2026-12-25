@@ -1128,6 +1128,19 @@
       },
       "why": "Fuzz target effort_update_refusal covering src/core/shared/gateway_error_format.zig."
     },
+    "fuzz:error_text_secret_redaction": {
+      "covers": [
+        "src/gateway/chat_completions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/error_text_secret_redaction/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "error_text_secret_redaction"
+      },
+      "why": "Fuzz target error_text_secret_redaction covering src/gateway/chat_completions_protocol.zig."
+    },
     "fuzz:fast_talker": {
       "covers": [
         "src/core/config/fast_talker.zig"

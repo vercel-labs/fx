@@ -55,6 +55,7 @@ const caution_criterion =
 
 const Config = struct {
     api_key: []const u8,
+    prior_api_key: ?[]const u8 = null,
     endpoint: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// True when the request goes to the gateway evaluation-model endpoint
@@ -152,6 +153,7 @@ pub fn review(
     }
     var config = Config{
         .api_key = route.api_key,
+        .prior_api_key = input.prior_credential,
         .endpoint = route.endpoint,
         .cancel_flag = input.cancel_flag,
         .via_gateway = route.via_gateway,
@@ -494,7 +496,7 @@ fn sendReview(
         // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone
         // and authenticates with static TYPESAFE_API_KEY, never the session's refreshable login.
         if (config.via_gateway)
-            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key)
+            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key, config.prior_api_key)
         else
             failure.authentication_rejected = false;
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });

@@ -827,6 +827,7 @@ const OverrideFn = *const fn (
 /// returns.
 pub const ProviderInput = struct {
     credential: []const u8 = "",
+    prior_credential: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]const u8 = null,
     tenant: ?[]const u8 = null,

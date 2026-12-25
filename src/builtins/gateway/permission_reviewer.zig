@@ -39,6 +39,7 @@ var default_stream_ctx: ReviewerStreamContext = .{};
 
 const GatewayConfig = struct {
     api_key: ?[]const u8,
+    prior_api_key: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
     team: ?[]const u8 = null,
     chat_url: []const u8,
@@ -89,6 +90,7 @@ fn reviewGatewayWithStream(
     }
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
+        .prior_api_key = input.prior_credential,
         .credential_source = input.credential_source,
         .team = input.tenant,
         .chat_url = input.endpoint,
@@ -222,7 +224,7 @@ fn sendGatewayReview(
     }
     if (stream.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
-        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key);
+        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key, config.prior_api_key);
         debug_trace.logf(
             "permission",
             "event=auto_review_transport result=failed kind={s} http_status={d}",

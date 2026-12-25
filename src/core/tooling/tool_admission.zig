@@ -1894,6 +1894,7 @@ fn runAutomaticReviewWithAuthRefresh(
     );
     var retry_classifier = input.auto_classifier;
     retry_classifier.provider_input.credential = refreshed.token;
+    retry_classifier.provider_input.prior_credential = rejected_copy;
     retry_classifier.provider_input.account_id = account_id_copy;
     retry_classifier.provider_input.tenant = refreshed.tenant orelse tenant_copy;
     return retry_classifier.review(arena, request);

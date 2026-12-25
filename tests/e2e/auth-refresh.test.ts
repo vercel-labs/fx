@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -31,7 +32,7 @@ import {
   unauthorized,
   writeFxLogin as writeSharedFxLogin,
 } from "./fx-login-fakes";
-import { endedLogLines, savedSessionIds } from "./saved-sessions";
+import { endedLogLines, savedSessionIds, savedText } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForFileState } from "./fixtures/shared-helpers";
 import {
@@ -2891,6 +2892,282 @@ function allGatewayBearers(
   ];
   return [...buckets.map((req) => bearer(req.headers)), ...extra].filter((tok) => tok.length > 0);
 }
+
+describe("error text secret redaction", () => {
+  function writePrivateFile(path: string, content: string): void {
+    mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+    writeFileSync(path, content, { mode: 0o600 });
+    chmodSync(path, 0o600);
+  }
+
+  function atomicReplaceFile(path: string, content: string): void {
+    const staged = `${path}.next`;
+    writePrivateFile(staged, content);
+    renameSync(staged, path);
+  }
+
+  function expectNoCanaries(
+    label: string,
+    result: { stdout: string; stderr: string },
+    home: string | null,
+    canaries: readonly string[],
+  ): void {
+    const saved = home
+      ? savedSessionIds(home).map((id) => savedText(home, id))
+      : [];
+    if (home) {
+      expect(saved.length, `${label}: expected a saved session log`).toBeGreaterThan(0);
+    }
+    for (const needle of canaries) {
+      expect(result.stdout, `${label}: stdout leaked ${needle}`).not.toContain(needle);
+      expect(result.stderr, `${label}: stderr leaked ${needle}`).not.toContain(needle);
+      for (const blob of saved) {
+        expect(blob, `${label}: saved session leaked ${needle}`).not.toContain(needle);
+      }
+    }
+  }
+
+  function escapeSomeAscii(rng: () => number, text: string): string {
+    let out = "";
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (rng() < 0.35) {
+        out += `\\u00${code.toString(16).padStart(2, "0")}`;
+      } else {
+        out += text[i]!;
+      }
+    }
+    return out;
+  }
+
+  function apiKeyEnv(
+    home: string,
+    gateway: { baseUrl: string; chatUrl: string },
+    apiKey: string,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: apiKey,
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_TEST_SKIP_ONBOARDING: "1",
+    };
+  }
+
+  test("redacts both prior and replacement opaque keys after 401 token-file rotation", async () => {
+    const home = tempHome("fx-redact-rotated-key-e2e-");
+    const oldKey = "opaque_prior_key_canary_01";
+    const newKey = "opaque_next_key_canary_02";
+    const tokenFile = join(home, ".fx", "token.key");
+    writePrivateFile(tokenFile, `${oldKey}\n`);
+
+    let posts = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      posts += 1;
+      if (posts === 1) {
+        atomicReplaceFile(tokenFile, `${newKey}\n`);
+        return Response.json({ error: { message: `expired ${oldKey}` } }, { status: 401 });
+      }
+      return Response.json({ error: { message: `rejected ${oldKey} and ${newKey}` } }, { status: 400 });
+    });
+    writePrivateFile(
+      join(home, ".fx", "settings.json"),
+      `${JSON.stringify({
+        gateway_endpoint: { base_url: gateway.baseUrl, auth: { type: "bearer", file: "token.key" } },
+      })}\n`,
+    );
+
+    const result = await runFx(["ask", "--json", "hi"], {
+      cwd: home,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        VERCEL_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: undefined,
+        FX_GATEWAY_CHAT_URL: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+      },
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.timedOut, result.stderr).toBe(false);
+    expect(result.signal).toBeNull();
+    const auths = gateway.requests.map((req) => bearer(req.headers));
+    expect(auths).toContain(oldKey);
+    expect(auths).toContain(newKey);
+    expectNoCanaries("rotated-key", result, home, [oldKey, newKey]);
+  }, TIMEOUT);
+
+  test("redacts unicode-escaped held secrets and escaped-quote password fields in JSON and plain text", async () => {
+    const heldKey = "opaque_held_esc_canary_03";
+    const cases: Array<{ label: string; contentType: string; raw: string; canaries: string[] }> = [
+      {
+        label: "json-escaped-quote-password",
+        contentType: "application/json",
+        raw: '{"error":{"message":"password: \'secretCanaryA1\\u0027suffixCanaryB2\'"}}',
+        canaries: ["secretCanaryA1", "suffixCanaryB2"],
+      },
+      {
+        label: "json-escaped-prefix-and-quote",
+        contentType: "application/json",
+        raw: '{"error":{"message":"\\u0070assword\\u003a\\u0020\'alphaCanary99\\u0027omegaCanary88\'"}}',
+        canaries: ["alphaCanary99", "omegaCanary88"],
+      },
+      {
+        label: "json-escaped-prefix-and-space",
+        contentType: "application/json",
+        raw: '{"error":{"message":"\\u0070assword: alphaCanary77\\u0020omegaCanary66"}}',
+        canaries: ["alphaCanary77", "omegaCanary66"],
+      },
+      {
+        label: "plain-escaped-held-and-token",
+        contentType: "text/plain",
+        raw: "refused opaque\\u005fheld_esc_canary_03 and \\u0076\\u0063\\u0072_PlainEscCanary1234567890",
+        canaries: [heldKey, "held_esc_canary_03", "PlainEscCanary1234567890"],
+      },
+      {
+        label: "json-escaped-held",
+        contentType: "application/json",
+        raw: '{"error":{"message":"refused \\u006fpaque_held_esc_canary_03"}}',
+        canaries: [heldKey, "paque_held_esc_canary_03"],
+      },
+    ];
+
+    for (const item of cases) {
+      const home = tempHome(`fx-redact-${item.label}-`);
+      const gateway = startDynamicFakeGateway(
+        () => new Response(item.raw, { status: 400, headers: { "content-type": item.contentType } }),
+      );
+      const result = await runFx(["ask", "--json", "hi"], {
+        cwd: home,
+        env: apiKeyEnv(home, gateway, heldKey),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.timedOut, `${item.label}: ${result.stderr}`).toBe(false);
+      expect(result.signal, item.label).toBeNull();
+      expect(gateway.requestCount(), `${item.label}: POST not reached (out=${result.stdout} err=${result.stderr})`).toBeGreaterThanOrEqual(1);
+      expectNoCanaries(item.label, result, home, item.canaries);
+    }
+  }, TIMEOUT);
+
+  test("redacts bare JWTs and mid-line quoted password fields in error bodies", async () => {
+    const jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzQ0In0.sigJwtCanary44xyz";
+    const pw = "midLinePassCanary55";
+    const home = tempHome("fx-redact-jwt-password-e2e-");
+    const gateway = startDynamicFakeGateway(
+      () =>
+        Response.json(
+          { error: { message: `denied ${jwt} with password: '${pw}' and password: "${pw}Alt"` } },
+          { status: 400 },
+        ),
+    );
+    const result = await runFx(["ask", "--json", "hi"], {
+      cwd: home,
+      env: apiKeyEnv(home, gateway, "opaque_jwt_test_key_04"),
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.timedOut, result.stderr).toBe(false);
+    expect(result.signal).toBeNull();
+    expect(gateway.requestCount(), `POST not reached (out=${result.stdout} err=${result.stderr})`).toBeGreaterThanOrEqual(1);
+    expectNoCanaries("jwt-and-password", result, home, [jwt, "sigJwtCanary44xyz", pw, `${pw}Alt`]);
+  }, TIMEOUT);
+
+  test("fixed-seed randomized error bodies never leak secret canaries or crash", async () => {
+    const SEED = 20261225;
+    const ITERATIONS = 20;
+    const rng = mulberry32(SEED);
+    const statuses = [400, 403, 500] as const;
+
+    const specs = Array.from({ length: ITERATIONS }, (_, i) => {
+      const status = pick(rng, statuses);
+      const isJson = rng() < 0.55;
+      const rotate = rng() < 0.4;
+      const oldKey = `opaque_rand_old_${i}_z9`;
+      const newKey = `opaque_rand_new_${i}_y8`;
+      const jwtSig = `sigRand${i}Canary99`;
+      const jwt = `eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2Vy${i}In0.${jwtSig}`;
+      const pwLeft = `pwRandLeft${i}x`;
+      const pwRight = `pwRandRight${i}y`;
+      const pwPrefix = pick(rng, [
+        "password: ",
+        "\\u0070assword: ",
+        "\\u0070assword\\u003a\\u0020",
+      ]);
+      const parts: string[] = [
+        escapeSomeAscii(rng, oldKey),
+        ...(rotate ? [escapeSomeAscii(rng, newKey)] : []),
+        rng() < 0.5 ? escapeSomeAscii(rng, jwt) : jwt,
+        rng() < 0.5
+          ? `${pwPrefix}'${pwLeft}\\u0027${pwRight}'`
+          : `password: '${pwLeft}'`,
+      ];
+      const message = `failed ${parts.join(" and ")}`;
+      const raw = isJson ? `{"error":{"message":"${message}"}}` : message;
+      const canaries = [oldKey, jwtSig, pwLeft, ...(message.includes(pwRight) ? [pwRight] : [])];
+      if (rotate) canaries.push(newKey);
+      return { i, status, isJson, rotate, oldKey, newKey, raw, canaries };
+    });
+
+    const batchSize = 5;
+    for (let start = 0; start < specs.length; start += batchSize) {
+      await Promise.all(
+        specs.slice(start, start + batchSize).map(async (spec) => {
+          const home = tempHome(`fx-redact-rand-${spec.i}-`);
+          const tokenFile = join(home, ".fx", "token.key");
+          if (spec.rotate) writePrivateFile(tokenFile, `${spec.oldKey}\n`);
+          let posts = 0;
+          const gateway = startDynamicFakeGateway(() => {
+            posts += 1;
+            if (spec.rotate && posts === 1) {
+              atomicReplaceFile(tokenFile, `${spec.newKey}\n`);
+              return Response.json({ error: { message: `expired ${spec.oldKey}` } }, { status: 401 });
+            }
+            const replyStatus = spec.status === 500 && posts > (spec.rotate ? 2 : 1) ? 400 : spec.status;
+            return new Response(spec.raw, {
+              status: replyStatus,
+              headers: { "content-type": spec.isJson ? "application/json" : "text/plain" },
+            });
+          });
+          if (spec.rotate) {
+            writePrivateFile(
+              join(home, ".fx", "settings.json"),
+              `${JSON.stringify({
+                gateway_endpoint: { base_url: gateway.baseUrl, auth: { type: "bearer", file: "token.key" } },
+              })}\n`,
+            );
+          }
+          const result = await runFx(["ask", "--no-save", "--json", "hi"], {
+            cwd: home,
+            env: spec.rotate
+              ? {
+                  HOME: home,
+                  AI_GATEWAY_API_KEY: undefined,
+                  VERCEL_OIDC_TOKEN: undefined,
+                  VERCEL_TOKEN: undefined,
+                  FX_GATEWAY_BASE_URL: undefined,
+                  FX_GATEWAY_CHAT_URL: undefined,
+                  FX_DISABLE_KEYCHAIN: "1",
+                  FX_AUTO_UPGRADE: "0",
+                }
+              : apiKeyEnv(home, gateway, spec.oldKey),
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.timedOut, `iter=${spec.i}: timed out`).toBe(false);
+          expect(result.signal, `iter=${spec.i}: signal`).toBeNull();
+          expect(gateway.requestCount(), `iter=${spec.i}: POST not reached (out=${result.stdout} err=${result.stderr})`).toBeGreaterThanOrEqual(spec.rotate ? 2 : 1);
+          expectNoCanaries(`iter=${spec.i}`, result, null, spec.canaries);
+        }),
+      );
+    }
+  }, TIMEOUT * 2);
+});
 
 describe("legacy auth.json concurrent second-process swaps", () => {
   type AtomicWriteSpec = { path: string; bytes: Uint8Array; mode?: number };

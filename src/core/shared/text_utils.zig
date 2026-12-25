@@ -4313,10 +4313,11 @@ const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "gh
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
 /// What `matchesInlineKey` tries at a byte, by that byte: the shapes that
-/// start with it, and whether a GitHub token can.
+/// start with it, and whether a GitHub token or JWT can.
 const InlineKeyStarts = struct {
     shapes: []const TokenShape = &.{},
     github: bool = false,
+    jwt: bool = false,
 };
 
 /// The one first-byte table of `matchesInlineKey`. Masking asks it at every
@@ -4327,12 +4328,13 @@ const inline_key_first_bytes: [256]InlineKeyStarts = blk: {
     var table: [256]InlineKeyStarts = @splat(.{});
     for (shapes) |shape| table[shape.prefix[0]].shapes = table[shape.prefix[0]].shapes ++ [_]TokenShape{shape};
     for (github_token_prefixes) |prefix| table[prefix[0]].github = true;
+    table['e'].jwt = true;
     break :blk table;
 };
 
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const starts = inline_key_first_bytes[text[start]];
-    if (starts.shapes.len == 0 and !starts.github) return null;
+    if (starts.shapes.len == 0 and !starts.github and !starts.jwt) return null;
     if (!startsToken(text, start)) return null;
     for (starts.shapes) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
@@ -4340,7 +4342,31 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
         }
     }
     if (starts.github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
+    if (starts.jwt) if (matchesJwt(text, start)) |span| return throughAssignment(text, span);
     return null;
+}
+
+fn isBase64UrlChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// Standalone three-segment JWT (`eyJ<b64>.eyJ<b64>.<sig>`). Rejects a fourth
+/// `.`-joined base64url segment and leaves a trailing sentence period alone.
+fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
+    var pos = start;
+    for (0..2) |_| {
+        if (!std.mem.startsWith(u8, text[pos..], "eyJ")) return null;
+        const seg_start = pos;
+        pos += 3;
+        while (pos < text.len and isBase64UrlChar(text[pos])) : (pos += 1) {}
+        if (pos - seg_start < 4 or pos >= text.len or text[pos] != '.') return null;
+        pos += 1;
+    }
+    const sig_start = pos;
+    while (pos < text.len and isBase64UrlChar(text[pos])) : (pos += 1) {}
+    if (pos - sig_start < 3) return null;
+    if (pos + 1 < text.len and text[pos] == '.' and isBase64UrlChar(text[pos + 1])) return null;
+    return .{ .prefix_end = start, .value_len = pos - start, .kind = "jwt" };
 }
 
 /// `token`, run on to the end of a sensitive assignment's value when the
@@ -5010,15 +5036,20 @@ fn matchesPasswordField(rule: RuleAt) ?SecretSpan {
     }
     if (after_key != ':') return null;
     const at = key_end + seg.unitAt(key_end).len;
+    if (at >= seg.end or !isLineSpace(seg.unitAt(at).byte)) return null;
+    const value_at = seg.skipLineSpace(at);
     const line_start = rule.line_start orelse return null;
     const open = openQuoteAt(seg, line_start, rule.at);
     const indent = seg.indentEnd(if (open) |quote| quote.begin else line_start);
     if (indent > rule.at) return null;
     var before_buf: [max_field_line_bytes]u8 = undefined;
     const before = trimEndSpaceAndEscapes(seg.decode(indent, rule.at, &before_buf));
-    if (before.len != 0 and !std.mem.eql(u8, before, "-")) return null;
-    if (at >= seg.end or !isLineSpace(seg.unitAt(at).byte)) return null;
-    const span = valueSpan(seg, seg.skipLineSpace(at), open, "password_field", false) orelse return null;
+    if (before.len != 0 and !std.mem.eql(u8, before, "-")) {
+        const value_quote = quoteAt(seg, value_at) orelse return null;
+        if (open != null and open.?.char == value_quote.char) return null;
+        return valueSpan(seg, value_at, open, "password_field", false);
+    }
+    const span = valueSpan(seg, value_at, open, "password_field", false) orelse return null;
     if (span.quote != null) return span;
     var value_buf: [16]u8 = undefined;
     const value = decodedValue(seg, span, &value_buf);
@@ -6448,6 +6479,32 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
     }
 }
 
+test "maskSecrets masks strict three-segment JWTs while keeping other dotted strings" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2lnbmF0dXJl",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.sig",
+    }) |token| {
+        const input = try arena.print("rejected {s}. Next", .{token});
+        try std.testing.expectEqualStrings("rejected [redacted]. Next", try maskSecrets(arena, input));
+        try std.testing.expect(hasSecretToken(token));
+    }
+    for ([_][]const u8{
+        "foo.bar.baz",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2ln.extra",
+        "eyJhbGciOiJSUzI1NiJ9.notjson.c2ln",
+        "eyJ.eyJ.c2ln",
+        "eyJa.eyJb.ab",
+        "prefix_eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+    }) |kept| {
+        try std.testing.expectEqualStrings(kept, try maskSecrets(arena, kept));
+        try std.testing.expect(!hasSecretToken(kept));
+    }
+}
+
 /// Room for one `mask_secrets` fuzz input.
 const mask_input_capacity = 1024;
 /// Room for every allocation that one `mask_secrets` input makes.
@@ -7085,6 +7142,8 @@ test "maskSecrets masks a password field written with a colon" {
         .{ .input = "{\"user\": \"app\", \"password\": \"hunter2\"}", .want = "{\"user\": \"app\", \"password\": \"[redacted]\"}" },
         .{ .input = "- DB_PASSWORD: 'p w'", .want = "- DB_PASSWORD: '[redacted]'" },
         .{ .input = "printf 'password: Summer2026!' | app", .want = "printf 'password: [redacted]' | app" },
+        .{ .input = "err vcr_CANARY1234567890abcdef password: 'secret'", .want = "err [redacted] password: '[redacted]'" },
+        .{ .input = "err password: 'secret\\u0027suffix'", .want = "err password: '[redacted]'" },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.want, try maskSecrets(arena, case.input));
 
@@ -7121,6 +7180,7 @@ test "maskSecrets leaves ordinary text with password, -p, and cookie words alone
         "  password: string;",
         "  password: z",
         "print(\"password: \" + pw)",
+        "print(\"err password: \" + pw)",
         "print(f\"password: {pw}\")",
         "log.info('password: %s', pw)",
         "echo 'machine learning, password reset'",

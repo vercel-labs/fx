@@ -121,6 +121,12 @@
       "iterations": 60000
     },
     {
+      "name": "error_text_secret_redaction",
+      "module": "fx",
+      "test": "error text redaction never panics, leaks, or leaves canary secrets on fuzzed bodies",
+      "iterations": 60000
+    },
+    {
       "name": "vision_json",
       "module": "fx",
       "test": "Vision JSON parsers tolerate arbitrary bounded bytes",

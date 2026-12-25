@@ -896,12 +896,14 @@ fn streamAgentCompletion(
         };
         return err;
     };
+    var key_slots: [2][]const u8 = undefined;
+    const redaction_keys = chat_completions_protocol.secretPair(&key_slots, stream_request.api_key, request.credential.secret());
     if (result.status != .ok) {
         // The body can echo the credential it refused. Only the kind is read
         // from the raw body, on `Wiping`; the detail and every diagnostic are
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
-        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, stream_request.api_key) else null;
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBodyKeys(alloc, body, redaction_keys) else null;
         const renewed = if (result.status == .unauthorized and file != null)
             gateway_endpoint.changed(alloc, file.?, fresh.?) catch false
         else
@@ -925,7 +927,7 @@ fn streamAgentCompletion(
         .completion = result.completion,
         .ownership = .owned,
     } };
-    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, stream_request.api_key) catch |err| {
+    chat_completions_protocol.redactCompletionFailureDetailKeys(alloc, &completed.completed.completion, redaction_keys) catch |err| {
         completed.deinit(alloc);
         return err;
     };
