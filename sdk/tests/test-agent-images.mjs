@@ -32,6 +32,7 @@ const catalog = {
   object: "list",
   data: [
     { id: "sdk/vision-model", type: "language", tags: ["tool-use", "vision", "file-input"] },
+    { id: "openai/gpt-5", type: "language", tags: ["tool-use", "vision", "file-input"] },
     { id: "sdk/plain-model", type: "language" },
   ],
 };
@@ -1113,9 +1114,11 @@ for (const resize of [false, true]) {
   await agent.close();
 }
 
-// History, not just the current prompt, determines the pixel limit. Crossing
-// twenty images with three seven-image turns withholds all originals at 2000px
-// without losing source bytes or refs during later turns and checkpoint restore.
+// History, not just the current prompt, determines the pixel limit. On an
+// unknown model (conservative 20/2000px cliff), crossing twenty images with
+// three seven-image turns drops only the oldest oversized image (leaving 20
+// kept) without losing source bytes or refs during later turns and checkpoint
+// restore.
 {
   const data = imageHeader("image/jpeg", 3420, 2224).toString("base64");
   const images = Array.from({ length: 21 }, (_, index) => ({ type: "image", data, mimeType: "image/jpeg", sourceRef: `host:history-${String(index + 1).padStart(2, "0")}` }));
@@ -1125,20 +1128,18 @@ for (const resize of [false, true]) {
   const agent = await createAgent(gateway, { model: "sdk/vision-model" });
   let checkpoint14;
   const assertHistoryRecovery = (body) => {
-    assertRecovery(body, refs);
+    assertRecovery(body, [refs[0]], Array.from({ length: 20 }, () => expectedFile));
     const notices = body.prompt
       .filter((message) => message.role === "user" && Array.isArray(message.content))
       .flatMap((message) => message.content)
       .filter((part) => part.type === "text")
       .flatMap((part) => part.text.split("\n"))
       .filter((line) => line.includes("not sent"));
-    assert.equal(notices.length, 21);
-    for (const sourceRef of refs) {
-      const notice = notices.find((line) => line.includes(sourceRef));
-      assert.ok(notice, `missing history recovery notice for ${sourceRef}`);
-      assert.match(notice, /3420x2224/);
-      assert.match(notice, /at most 2000 per side/);
-    }
+    assert.equal(notices.length, 1);
+    const notice = notices[0];
+    assert.ok(notice.includes(refs[0]), `missing history recovery notice for ${refs[0]}`);
+    assert.match(notice, /3420x2224/);
+    assert.match(notice, /at most 2000 per side/);
   };
   const assertRetainedBytes = (checkpoint) => {
     assert.ok(checkpoint.byteLength < 4 * 1024 * 1024);
@@ -1175,6 +1176,23 @@ for (const resize of [false, true]) {
   assert.deepEqual(fileParts(gateway.state.chatBodies[5]), Array.from({ length: 14 }, () => expectedFile));
   assert.equal(gateway.state.chatBodies.length, 6);
   await restored14.close();
+}
+
+// A known provider model without a 20-image dimension cliff (openai/gpt-5)
+// keeps all 21 large (>2000px) images on both native and WASM libfx backends.
+{
+  const data = imageHeader("image/jpeg", 3420, 2224).toString("base64");
+  const images = Array.from({ length: 21 }, (_, index) => ({ type: "image", data, mimeType: "image/jpeg", sourceRef: `host:openai-${String(index + 1).padStart(2, "0")}` }));
+  const expectedFile = { type: "file", mediaType: "image/jpeg", data: { type: "data", data } };
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "openai/gpt-5" });
+  for (let turn = 0; turn < 3; turn++) {
+    assert.equal((await runPrompt(agent, images.slice(turn * 7, (turn + 1) * 7))).stopReason, "end_turn");
+  }
+  const body = gateway.state.chatBodies[2];
+  assert.deepEqual(fileParts(body), Array.from({ length: 21 }, () => expectedFile));
+  assert.ok(!JSON.stringify(body.prompt).includes("not sent"));
+  await agent.close();
 }
 
 // Oversized originals in every supported format are withheld with a recoverable
