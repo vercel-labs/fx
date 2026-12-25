@@ -30,6 +30,7 @@ pub const HookNotice = runtime_deps.HookNotice;
 pub const CurrentSelection = runtime_deps.CurrentSelection;
 pub const MissingModelWaitInput = runtime_deps.MissingModelWaitInput;
 pub const RefreshedGatewayCredential = runtime_deps.RefreshedGatewayCredential;
+pub const ChangedFxLoginProof = runtime_deps.ChangedFxLoginProof;
 pub const TurnProgress = runtime_deps.TurnProgress;
 pub const TextEmission = runtime_deps.TextEmission;
 pub const OutOfCreditsChoice = runtime_deps.OutOfCreditsChoice;
@@ -75,6 +76,7 @@ test {
     _ = @import("runtime/cache_warmer.zig");
     _ = @import("runtime/config.zig");
     _ = @import("runtime/finalization.zig");
+    _ = @import("runtime/imitated_turn.zig");
     _ = @import("runtime/model_call_record.zig");
     _ = @import("runtime/orchestrator.zig");
     _ = @import("runtime/output_limit.zig");

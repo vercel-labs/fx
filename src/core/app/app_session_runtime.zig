@@ -3805,6 +3805,10 @@ pub fn Runtime(comptime App: type) type {
         /// kept draft that the box has not taken yet stays with it, after
         /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+            flushDraftForExitBefore(app, agent, null);
+        }
+
+        pub fn flushDraftForExitBefore(app: *App, agent: *AppAgent, handover_ms: ?i64) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
@@ -3823,7 +3827,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer last.deinit(app.alloc);
-            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.flushForExitBefore(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp(), handover_ms);
             withdrawHeldInputs(agent, v2, .kept);
         }
 
@@ -6512,6 +6516,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.session_picker_load.requestStop();
             agent.session_persistence.session_picker_open.cancel("shutdown");
             agent.session_persistence.title_generation.requestStop();
+            agent.session_persistence.draft.requestStop();
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
             }
@@ -18370,6 +18375,116 @@ test "spawnTitleTask sends none only on AI Gateway when resolvedModelCapabilitie
         if (case.expect_queried) try std.testing.expectEqualStrings(case.model, capable.seen_model.?) else try std.testing.expectEqual(@as(?[]const u8, null), capable.seen_model);
         if (case.expect_none) try std.testing.expect(capable.seen_reasoning.?.eql(e("none"))) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), capable.seen_reasoning);
     }
+}
+
+test "spawnTitleTask keeps captured account token after live auth switches account or logs out" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+
+    const SwitchingApp = struct {
+        const Agent = struct {};
+        main_agent: Agent = .{},
+        auth: struct {
+            signed_in: bool = true,
+            api_key: []const u8 = "",
+            account_id: ?[]const u8 = null,
+            team: ?[]const u8 = null,
+            fn gatewayCredential(self: *const @This()) ?@import("../auth/auth_runtime.zig").GatewayCredential {
+                if (!self.signed_in) return null;
+                return .{ .api_key = self.api_key, .gateway_team = self.team, .source = .fx_login };
+            }
+            pub fn accountId(self: *const @This()) ?[]const u8 {
+                if (!self.signed_in) return null;
+                return self.account_id;
+            }
+        } = .{},
+        selected_provider: model_provider.ProviderId = .gateway,
+        entered: *std.Io.Event,
+        release: *std.Io.Event,
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        token_buf: [32]u8 = @splat(0),
+        token_len: usize = 0,
+        account_buf: [32]u8 = @splat(0),
+        account_len: usize = 0,
+        team_buf: [32]u8 = @splat(0),
+        team_len: usize = 0,
+
+        fn copy(buf: []u8, value: ?[]const u8) usize {
+            const bytes = value orelse return 0;
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            return n;
+        }
+
+        pub fn agentStreamProvider(self: *@This(), _: *Agent) @import("../agent/stream_provider.zig").Provider {
+            return .{ .context = self, .stream_fn = stream };
+        }
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(self.release)) return error.TestUnexpectedResult;
+            self.token_len = copy(&self.token_buf, request.credential.secret());
+            self.account_len = copy(&self.account_buf, request.credential.accountId());
+            self.team_len = copy(&self.team_buf, request.credential.tenant());
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const key_a = try alloc.dupe(u8, "tok-acct-a");
+    var key_a_freed = false;
+    defer if (!key_a_freed) alloc.free(key_a);
+    const acct_a = try alloc.dupe(u8, "acct-a");
+    var acct_a_freed = false;
+    defer if (!acct_a_freed) alloc.free(acct_a);
+    const team_a = try alloc.dupe(u8, "team-shared");
+    var team_a_freed = false;
+    defer if (!team_a_freed) alloc.free(team_a);
+
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    var app: SwitchingApp = .{
+        .auth = .{ .api_key = key_a, .account_id = acct_a, .team = team_a },
+        .entered = &entered,
+        .release = &release,
+    };
+    const task = switch (Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso", "test/title-model", "fix the loop", .first_prompt)) {
+        .spawned => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    defer task.destroy();
+    defer release.set(io_mod.getIo());
+
+    try std.testing.expect(testing_event.setInTime(&entered));
+    @memcpy(key_a, "tok-acct-b");
+    @memcpy(acct_a, "acct-b");
+    @memcpy(team_a, "team-other0");
+    alloc.free(key_a);
+    key_a_freed = true;
+    alloc.free(acct_a);
+    acct_a_freed = true;
+    alloc.free(team_a);
+    team_a_freed = true;
+    app.auth = .{ .api_key = "tok-acct-b", .account_id = "acct-b", .team = "team-shared" };
+
+    release.set(io_mod.getIo());
+    task.join();
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
+    try std.testing.expectEqualStrings("tok-acct-a", app.token_buf[0..app.token_len]);
+    try std.testing.expectEqualStrings("acct-a", app.account_buf[0..app.account_len]);
+    try std.testing.expectEqualStrings("team-shared", app.team_buf[0..app.team_len]);
+
+    app.auth.signed_in = false;
+    try std.testing.expect(Runtime(SwitchingApp).spawnTitleTask(&app, &app.main_agent, "s-iso-2", "test/title-model", "fix the loop", .first_prompt) == .no_sign_in);
+    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.seq_cst));
 }
 
 test "session title generation starts once per session, even before a stopped turn reaches the history" {

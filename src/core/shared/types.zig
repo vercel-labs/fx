@@ -449,6 +449,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// provider web search), never when fx executes the tool locally.
         /// Only the transcript's compact rows read it.
         provider_executed: bool = false,
+        /// Whether this provisional start keeps steering waiting until a tool boundary.
+        blocks_steering: bool = true,
         /// Reserved step ordinal so later known provisional rows keep exact
         /// model order beside earlier non-provisional calls.
         step_order: ?ToolStepOrder = null,
@@ -550,6 +552,8 @@ pub const TurnPhaseUpdate = struct {
     turn_id: u64,
     step_id: u64,
     phase: TurnPhase,
+    /// Whether a `.running` phase holds steering until the step's tool boundary.
+    blocks_steering: bool = true,
 };
 
 pub const HeldBlockProgress = struct {
@@ -866,6 +870,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ConnectionRefused", "connection refused" },
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "OpenJobLimitReached", "too many pending connections" },
         .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
         .{ "TlsConnectionTruncated", "secure connection ended early" },
@@ -883,7 +888,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ProxyConnectFailed", "the proxy refused the connection" },
         .{ "Timeout", "timed out" },
         .{ "StreamStalled", "stream stalled" },
-        .{ "UnknownHostName", "cannot resolve host" },
+        .{ "UnknownHostName", "cannot resolve host (check network)" },
         .{ "NameServerFailure", "DNS lookup failed" },
         .{ "NoAddressReturned", "DNS returned no address" },
         .{ "NetworkUnreachable", "network unreachable" },
@@ -907,6 +912,8 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ResponsesEventTooLarge", "reply too large to read" },
         .{ "InvalidProviderFinishReason", "unreadable reply" },
         .{ "GatewaySseEventTooLarge", "reply too large to read" },
+        .{ "GatewayStreamTooLarge", "reply too large to read" },
+        .{ "GatewayStreamRepetition", "repeated output" },
         .{ "OpenAICodexSseEventTooLarge", "reply too large to read" },
         .{ "XaiGrokSseEventTooLarge", "reply too large to read" },
         // Storage faults read as fx says them on startup and in ACP.
@@ -934,7 +941,8 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
 
 test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
     try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
-    try std.testing.expectEqualStrings("cannot resolve host", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("cannot resolve host (check network)", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("too many pending connections", knownErrorText("OpenJobLimitReached").?);
     try std.testing.expectEqualStrings("DNS returned no address", knownErrorText("NoAddressReturned").?);
     try std.testing.expectEqualStrings("connection closed", knownErrorText("SocketUnconnected").?);
     try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);

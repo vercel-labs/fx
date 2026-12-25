@@ -240,14 +240,20 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         &events,
         stream_provider.EventSink.onContentChunk,
         stream_provider.EventSink.onToolStart,
+        stream_provider.EventSink.onStreamToolStart,
         stream_provider.EventSink.onReasoningChunk,
         stream_provider.EventSink.onReasoningStart,
         stream_provider.EventSink.onProviderToolResult,
+        stream_provider.EventSink.onProviderToolStart,
         request.cancel_flag,
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         request.credential.secret(),
         request.model,
+        .{
+            .relaxed = request.relaxed_repetition_limit,
+            .fingerprint_out = &request.attempt_evidence.repetition_fingerprint,
+        },
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -879,7 +885,7 @@ fn pulse(value: ?stream_provider.CooperativePulse) !void {
 
 pub fn deadlineExpired(deadline: ?std.Io.Clock.Timestamp) bool {
     const value = deadline orelse return false;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), value.clock);
     return !std.Io.Clock.Timestamp.compare(now, .lt, value);
 }
 

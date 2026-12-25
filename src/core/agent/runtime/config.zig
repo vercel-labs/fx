@@ -54,10 +54,10 @@ pub const Config = struct {
     /// flag. Without it, such a request ends the turn.
     recovery_continue_flag: ?*std.atomic.Value(bool) = null,
     /// Optional retry budget in milliseconds from a request's first failure.
-    /// Only `fx ask` sets this; null retries transient failures without a cap.
-    recovery_retry_budget_ms: ?u64 = null,
+    /// `fx ask` and its subagents set this; null retries transient failures without a cap.
+    recovery_retry_budget_ms: ?u64,
     /// Call-scoped output flag set when the turn ended because
-    /// `recovery_retry_budget_ms` ran out. Only `fx ask` sets this.
+    /// `recovery_retry_budget_ms` ran out. Only `fx ask`'s parent turn sets this.
     recovery_retry_budget_exhausted: ?*bool = null,
     /// Set by the same host when the sign-in it opened for a request that
     /// waits for one closes without a new login, so the request tries the
@@ -102,6 +102,8 @@ pub const Config = struct {
     tool_image_display: ?*tool_image_display.Store = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     subagent_id: u64 = 0,
+    /// Human-readable subagent name recorded in `/trace` so closed subagents stay identifiable.
+    subagent_name: []const u8 = "",
     /// The chat this turn's work belongs to (`diagnostics.openChat`), which
     /// its trace records carry; a subagent's turn takes its instance's.
     trace_chat: u64 = 0,
@@ -156,6 +158,7 @@ test "a request's provider options keep what its model takes and add the provide
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .provider_capabilities = .{ .gateway_prompt_caching = false },
     };
     const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true }, .on(.gateway, &order, true));

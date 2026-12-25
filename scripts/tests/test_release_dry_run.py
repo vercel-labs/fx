@@ -111,6 +111,20 @@ class OutcomeTests(unittest.TestCase):
     def test_a_skipped_job_without_a_failure_is_incomplete_not_a_pass(self) -> None:
         self.assertEqual(("incomplete", []), outcome({**PASSED, "package-linux": {"result": "skipped"}}))
 
+    def test_inactive_mode_build_jobs_skipped_is_a_pass(self) -> None:
+        for mode, active, inactive in (
+            ("full", release_dry_run.FULL_PGSO_JOBS, release_dry_run.FAST_PGSO_JOBS),
+            ("fast", release_dry_run.FAST_PGSO_JOBS, release_dry_run.FULL_PGSO_JOBS),
+        ):
+            with self.subTest(mode=mode):
+                needs = {
+                    "select": {"result": "success", "outputs": {"pgso_mode": mode}},
+                    "package-linux": {"result": "success", "outputs": {}},
+                    **{job: {"result": "success", "outputs": {}} for job in active},
+                    **{job: {"result": "skipped", "outputs": {}} for job in inactive},
+                }
+                self.assertEqual(("passed", []), outcome(needs))
+
     def test_no_jobs_is_an_error_not_a_pass(self) -> None:
         with self.assertRaises(ReleaseDryRunError):
             outcome({})
@@ -218,7 +232,8 @@ class TriggerAndSafetyTests(unittest.TestCase):
         triggers = top_level_triggers(dry_run())
         self.assertEqual({"schedule", "workflow_dispatch"}, set(triggers))
         self.assertRegex(triggers["schedule"], r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$')
-        self.assertEqual("", triggers["workflow_dispatch"].strip())
+        self.assertIn("pgso_mode:", triggers["workflow_dispatch"])
+        self.assertIn("default: full", triggers["workflow_dispatch"])
 
     def test_has_its_own_concurrency_group_and_never_cancels_a_running_night(self) -> None:
         group, cancel = concurrency(dry_run())
@@ -296,26 +311,33 @@ class ReleaseParityTests(unittest.TestCase):
     def test_package_linux_is_releases_job_without_the_version_check(self) -> None:
         ours = workflow_job(dry_run(), "package-linux")
         theirs = workflow_job(release(), "package-linux")
-        self.assertTrue(has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64]", "    "))
-        self.assertTrue(has_line(theirs, "if: needs.check-version.outputs.needed == 'true'", "    "))
+        self.assertTrue(
+            has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64, build-linux-aarch64-fast, build-linux-x86_64-fast]", "    ")
+        )
+        self.assertIn("needs.check-version.outputs.needed == 'true'", theirs)
         # The dry run checks the artifact ID before using the release steps.
         check = "      - name: Require one evidence artifact\n"
         ours = ours.replace(check + workflow_step(ours, check), "")
+        # Normalize the mode output reference (select vs check-version).
+        theirs_norm = theirs.replace("needs.check-version.outputs.pgso_mode", "needs.select.outputs.pgso_mode")
         # A comment above the next job header reads as the end of this body.
         # Ours checks out the picked commit; Release checks out its own.
         self.assertEqual(
-            without_lines(theirs, "    needs:", "    if:", "  #", "        with:").rstrip(),
+            without_lines(theirs_norm, "    needs:", "    if:", "  #", "        with:").rstrip(),
             without_lines(ours, "    needs:", "    if:", "  #", "        with:", f"          ref: {PICKED}").rstrip(),
         )
 
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
         ours = workflow_job(dry_run(), "check-macos-arm64")
-        theirs = workflow_job(release(), "sign-macos")
-        self.assertTrue(has_line(ours, "needs: [select, build-macos-arm64]", "    "))
+        theirs = workflow_job(release(), "sign-macos-arm64")
+        self.assertTrue(has_line(ours, "needs: [select, build-macos-arm64, build-macos-arm64-fast]", "    "))
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
                 line = f"      - name: {name}\n"
-                self.assertEqual(workflow_step(theirs, line), workflow_step(ours, line))
+                expected_step = workflow_step(theirs, line).replace(
+                    "needs.check-version.outputs.pgso_mode", "needs.select.outputs.pgso_mode"
+                )
+                self.assertEqual(expected_step, workflow_step(ours, line))
         self.assertTrue(has_line(ours, "runs-on: macos-15", "    "))
         self.assertTrue(has_line(theirs, "runs-on: macos-15", "    "))
 
@@ -500,20 +522,20 @@ class GreenCommitTests(unittest.TestCase):
     def test_main_builds_the_newest_green_commit(self) -> None:
         result, outputs = self.pick("refs/heads/main", FAKE_GREEN=GREEN_SHA)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"sha={GREEN_SHA}\n", outputs)
+        self.assertEqual(f"pgso_mode=full\nsha={GREEN_SHA}\n", outputs)
 
     def test_main_builds_its_head_when_no_commit_is_green_or_the_lookup_fails(self) -> None:
         for name, env in (("none green", {}), ("lookup failed", {"FAKE_GREEN_FAIL": "1"})):
             with self.subTest(name):
                 result, outputs = self.pick("refs/heads/main", **env)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual(f"sha={HEAD_SHA}\n", outputs)
+                self.assertEqual(f"pgso_mode=full\nsha={HEAD_SHA}\n", outputs)
                 self.assertIn("::warning::", result.stdout)
 
     def test_a_branch_builds_its_own_commit_without_a_lookup(self) -> None:
         result, outputs = self.pick("refs/heads/fazxes/x", FAKE_GREEN_FAIL="1")
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f"sha={HEAD_SHA}\n", outputs)
+        self.assertEqual(f"pgso_mode=full\nsha={HEAD_SHA}\n", outputs)
         self.assertNotIn("::warning::", result.stdout)
 
 
@@ -533,28 +555,58 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 job = self.jobs[job_name]
                 self.assertEqual(job["needs"], "check-version")
-                self.assertEqual(job["if"], "needs.check-version.outputs.needed == 'true'")
+                self.assertEqual(
+                    job["if"],
+                    "needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'full'",
+                )
                 self.assertEqual(job["uses"], pgso_workflow)
                 self.assertEqual(job["with"]["embed-google-client-secret"], "true")
 
+        for fast_job, runner in (
+            ("build-linux-aarch64-fast", "ubuntu-24.04-arm"),
+            ("build-linux-x86_64-fast", "ubuntu-24.04"),
+            ("build-macos-arm64-fast", "macos-15"),
+        ):
+            with self.subTest(fast_job=fast_job):
+                job = self.jobs[fast_job]
+                self.assertEqual(job["needs"], "check-version")
+                self.assertEqual(
+                    job["if"],
+                    "needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.pgso_mode == 'fast'",
+                )
+                self.assertEqual(job["runs-on"], runner)
+
         # Every release archive comes only from a PGSO workflow artifact or the plain Intel build.
         package_linux = self.jobs["package-linux"]
-        self.assertEqual(package_linux["needs"], ["check-version", "build-linux-aarch64", "build-linux-x86_64"])
+        self.assertEqual(
+            package_linux["needs"],
+            ["check-version", "build-linux-aarch64", "build-linux-x86_64", "build-linux-aarch64-fast", "build-linux-x86_64-fast"],
+        )
         matrix_sources = {entry["name"]: entry["artifact-id"] for entry in package_linux["strategy"]["matrix"]["include"]}
         self.assertEqual(
             matrix_sources,
             {
-                "linux-aarch64": "${{ needs.build-linux-aarch64.outputs.artifact-id }}",
-                "linux-x86_64": "${{ needs.build-linux-x86_64.outputs.artifact-id }}",
+                "linux-aarch64": "${{ needs.build-linux-aarch64.outputs.artifact-id || needs.build-linux-aarch64-fast.outputs.artifact-id }}",
+                "linux-x86_64": "${{ needs.build-linux-x86_64.outputs.artifact-id || needs.build-linux-x86_64-fast.outputs.artifact-id }}",
             },
         )
-        sign = self.jobs["sign-macos"]
-        self.assertEqual(sign["needs"], ["check-version", "build-macos-arm64", "build-macos-x86_64", "package-linux"])
-        self.assertEqual(sign["environment"], "apple-signing")
-        arm64_download = next(s for s in sign["steps"] if s.get("name") == "Download eligible candidate")
-        self.assertEqual(arm64_download["with"]["artifact-ids"], "${{ needs.build-macos-arm64.outputs.artifact-id }}")
-        intel_download = next(s for s in sign["steps"] if s.get("name") == "Download the unsigned Intel binary")
+        sign_x64 = self.jobs["sign-macos-x86_64"]
+        self.assertEqual(sign_x64["needs"], ["check-version", "build-macos-x86_64"])
+        self.assertEqual(sign_x64["environment"], "apple-signing")
+        intel_download = next(s for s in sign_x64["steps"] if s.get("name") == "Download the unsigned Intel binary")
         self.assertEqual(intel_download["with"]["name"], "unsigned-macos-x86_64")
+
+        sign_arm64 = self.jobs["sign-macos-arm64"]
+        self.assertEqual(
+            sign_arm64["needs"],
+            ["check-version", "build-macos-arm64", "build-macos-arm64-fast"],
+        )
+        self.assertEqual(sign_arm64["environment"], "apple-signing")
+        arm64_download = next(s for s in sign_arm64["steps"] if s.get("name") == "Download eligible candidate")
+        self.assertEqual(
+            arm64_download["with"]["artifact-ids"],
+            "${{ needs.build-macos-arm64.outputs.artifact-id || needs.build-macos-arm64-fast.outputs.artifact-id }}",
+        )
         self.assertEqual(self.jobs["build-macos-x86_64"]["if"], "needs.check-version.outputs.needed == 'true'")
         self.assertEqual(self.jobs["release"]["environment"], "release")
 

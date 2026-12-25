@@ -70,7 +70,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
                     progress.user,
                     progress.execution,
                     progress.saved_execution,
-                    .{ .calls = progress.running_calls, .assistant = progress.running_assistant, .waits = waits },
+                    .{ .calls = progress.running_calls, .assistant = progress.running_assistant, .waits = waits, .discard = progress.discard_running },
                     progress.recovery_record,
                 ) catch |err| {
                     traceStoreFailed(sink, "turn_progress_save_failed", err);

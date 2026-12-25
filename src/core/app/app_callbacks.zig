@@ -573,6 +573,10 @@ pub fn Bindings(comptime App: type) type {
                     sameFxLoginAccount
                 else
                     null,
+                .prove_changed_fx_login = if (comptime @hasField(App, "auth"))
+                    proveChangedFxLogin
+                else
+                    null,
                 .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
                     agentAskOutOfCredits
                 else
@@ -694,6 +698,18 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
+            return try finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed);
+        }
+
+        fn finishWorkerCredentialRefresh(
+            app: *App,
+            agent: *AppAgent,
+            alloc: std.mem.Allocator,
+            source: credentials.Source,
+            expected_account_id: ?[]const u8,
+            refreshed: *credentials.Credential,
+            owns_refreshed: *bool,
+        ) !agent_runtime.RefreshedGatewayCredential {
             // A worker renews the fx login of this process's own key, which
             // no selection decides (`LoginPerTeam.tla` `NoSilentMove`). Any
             // other refreshed login must be the request's own source and
@@ -703,9 +719,9 @@ pub fn Bindings(comptime App: type) type {
             const own_key = if (refreshed.source == .fx_login) try oauth_session.processKey(alloc) else null;
             defer if (own_key) |key| alloc.free(key);
             const decision: auth_transition.WorkerRefresh = if (own_key) |key|
-                (if (refreshed.source == source and auth_runtime.credentialServesKey(refreshed, key)) .share else .refuse)
+                (if (refreshed.source == source and auth_runtime.credentialServesKey(refreshed.*, key)) .share else .refuse)
             else
-                app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
+                app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed.*);
             if (decision == .refuse) return error.CredentialAuthorityChanged;
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
@@ -723,10 +739,10 @@ pub fn Bindings(comptime App: type) type {
             errdefer if (worker_team) |team| alloc.free(team);
             const worker_team_label = if (refreshed.team_slug) |slug| try alloc.dupe(u8, slug) else null;
             errdefer if (worker_team_label) |label| alloc.free(label);
-            const boxed = try worker_runtime.box(std.heap.c_allocator, refreshed);
+            const boxed = try worker_runtime.box(std.heap.c_allocator, refreshed.*);
             errdefer std.heap.c_allocator.destroy(boxed);
             try app_worker_runtime.Runtime(App).pushOwnedEvent(app, agent, .{ .credential_refreshed = boxed });
-            owns_refreshed = false;
+            owns_refreshed.* = false;
             return .{
                 .token = worker_token,
                 .gateway_team = worker_team,
@@ -737,6 +753,22 @@ pub fn Bindings(comptime App: type) type {
         fn sameFxLoginAccount(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             return credentials.sameFxLoginAccount(alloc, appOf(agent).auth.oauthTransport(), turn_token, new_token);
+        }
+
+        fn proveChangedFxLogin(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8) !?agent_runtime.ChangedFxLoginProof {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
+            const app = appOf(agent);
+            var proof = (try credentials.proveChangedFxLogin(std.heap.c_allocator, app.auth.oauthTransport(), turn_token)) orelse return null;
+            return switch (proof) {
+                .same => |*credential| blk: {
+                    var owns = true;
+                    defer if (owns) credential.deinit(std.heap.c_allocator);
+                    const finished = try finishWorkerCredentialRefresh(app, agent, alloc, .fx_login, null, credential, &owns);
+                    break :blk .{ .same = finished };
+                },
+                .turn_bound => .turn_bound,
+                .unproven => .unproven,
+            };
         }
 
         /// Resolves models for `agent`, under its own turn settings.

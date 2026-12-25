@@ -7,3 +7,7 @@
 
 # Changes to the repository rules need the maintainer's approval (RULES.md R0.1).
 /RULES.md @fazxes
+
+# Review changes to gateway transport and request recovery policy.
+/src/gateway/ @fazxes
+/src/core/recovery/ @fazxes

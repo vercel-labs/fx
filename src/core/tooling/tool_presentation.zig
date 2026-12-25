@@ -155,6 +155,8 @@ const ActionWords = struct {
 const action_words = std.StaticStringMap(ActionWords).initComptime(.{
     .{ "close", ActionWords{ .verb = "close", .doing = "closing", .done = "closed" } },
     .{ "stop", ActionWords{ .verb = "stop", .doing = "stopping", .done = "stopped" } },
+    .{ "approve", ActionWords{ .verb = "approve", .doing = "approving", .done = "approved" } },
+    .{ "deny", ActionWords{ .verb = "deny", .doing = "denying", .done = "denied" } },
     .{ "status", ActionWords{ .verb = "check", .doing = "checking", .done = "checked", .no_agent = "subagents" } },
     // A wait takes every report, whatever agent it names.
     .{ "wait", ActionWords{ .verb = "wait for", .doing = "waiting for", .done = "waited for", .target = "subagents" } },
@@ -203,8 +205,8 @@ fn namedTarget(scratch: Allocator, args: std.json.ObjectMap, action: []const u8)
 
 /// The `agent` a `subagent` call of `action` names, or null. The decoder reads
 /// an empty `agent` on a `status` or a `wait` as none, so such a call's row
-/// reads as it does without the key. A `stop`, `close`, or `message` needs an
-/// agent, so for those an empty one stays as written.
+/// reads as it does without the key. A `stop`, `close`, `approve`, `deny`, or
+/// `message` needs an agent, so for those an empty one stays as written.
 fn namedAgent(args: std.json.ObjectMap, action: []const u8) ?[]const u8 {
     const agent = tool_args.optionalStringArg(args, "agent") orelse return null;
     const optional = std.mem.eql(u8, action, "status") or std.mem.eql(u8, action, "wait");
@@ -1392,6 +1394,28 @@ pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) 
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
+    // `subagent` `approve` and `deny` return `ok: true` even when refused, when
+    // no approval request was waiting, or when it ended before answering
+    // (`src/core/subagent/tool_host.zig`). Allowlist the confirmed outcome
+    // prefixes so live, CLI, ACP, and resumed views never display `Approved` or
+    // `Denied` unless the action actually succeeded.
+    if (result.object.get("ok")) |ok_val| if (ok_val == .bool and ok_val.bool) {
+        if (tool_args.optionalStringArg(result.object, "result")) |msg| {
+            if (try subagentAction(scratch, call, .completed)) |done| {
+                if (std.mem.startsWith(u8, done.label, "approved ")) {
+                    const target = done.label["approved ".len..];
+                    if (std.mem.startsWith(u8, msg, "Allowed ")) return null;
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return try alloc.print("refused {s}", .{target});
+                    return try alloc.print("couldn't approve {s}", .{target});
+                }
+                if (std.mem.startsWith(u8, done.label, "denied ")) {
+                    const target = done.label["denied ".len..];
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return null;
+                    return try alloc.print("couldn't deny {s}", .{target});
+                }
+            }
+        }
+    };
     const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
     const ok = result.object.get("ok") orelse return null;
@@ -1435,6 +1459,124 @@ pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error!
     return if (std.mem.eql(u8, code, "child_cancelled") or std.mem.eql(u8, code, "child_interrupted") or std.mem.eql(u8, code, "child_lost")) "Interrupted" else "Failed";
 }
 
+pub const malformed_arguments_reason = "invalid JSON arguments";
+pub const non_object_arguments_reason = "non-object arguments";
+
+pub const SubagentSettingNames = struct {
+    profile: bool = false,
+    model: bool = false,
+    effort: bool = false,
+};
+
+/// The short cause a refused subagent message names on its row.
+pub fn subagentRefusalCause(code: []const u8, named: SubagentSettingNames) []const u8 {
+    if (std.mem.eql(u8, code, "override_after_create")) {
+        return if (named.profile and !named.model and !named.effort) "different profile" else "different settings";
+    }
+    const causes =
+        "invalid_json=invalid request\n" ++
+        "host_unavailable=subagents unavailable\n" ++
+        "caller_unavailable=not allowed\n" ++
+        "child_busy=instructions refused\n" ++
+        "child_closing=subagent closing\n" ++
+        "child_unavailable=subagent unavailable\n" ++
+        "child_not_persistent=not persistent\n" ++
+        "child_cancelled=cancelled\n" ++
+        "child_restarting=fx restarting\n" ++
+        "state_unavailable=unavailable\n" ++
+        "operation_conflict=conflicting retry\n" ++
+        "no_parent=parent unavailable\n" ++
+        "feedback_capacity=unread messages\n" ++
+        "profile_unavailable=unknown profile\n" ++
+        "feedback_not_applied=not applied\n" ++
+        "child_result_unavailable=no result\n" ++
+        "child_failed=subagent failed\n" ++
+        "child_interrupted=interrupted\n" ++
+        "child_lost=subagent lost\n" ++
+        "invalid_field_type=invalid field\n" ++
+        "invalid_enum=invalid action\n";
+    var lines = std.mem.splitScalar(u8, causes, '\n');
+    while (lines.next()) |line| {
+        const split = std.mem.findScalar(u8, line, '=') orelse continue;
+        if (std.mem.eql(u8, code, line[0..split])) return line[split + 1 ..];
+    }
+    if (code.len == 0 or code.len > 32 or
+        std.mem.findNone(u8, code, "abcdefghijklmnopqrstuvwxyz_") != null or
+        std.mem.trim(u8, code, "_").len == 0)
+        return "request refused";
+    return code;
+}
+
+fn shownRefusalCause(buffer: []u8, code: []const u8, named: SubagentSettingNames) []const u8 {
+    const raw = subagentRefusalCause(code, named);
+    @memcpy(buffer[0..raw.len], raw);
+    std.mem.replaceScalar(u8, buffer[0..raw.len], '_', ' ');
+    return buffer[0..raw.len];
+}
+
+test "subagent refusal causes map each message code to a short cause" {
+    const Named = SubagentSettingNames;
+    const cases = [_]struct { code: []const u8, named: Named = .{}, cause: []const u8 }{
+        .{ .code = "invalid_json", .cause = "invalid request" },
+        .{ .code = "invalid_agent", .cause = "invalid agent" },
+        .{ .code = "invalid_message", .cause = "invalid message" },
+        .{ .code = "invalid_instructions", .cause = "invalid instructions" },
+        .{ .code = "invalid_report", .cause = "invalid report" },
+        .{ .code = "invalid_model", .cause = "invalid model" },
+        .{ .code = "invalid_effort", .cause = "invalid effort" },
+        .{ .code = "invalid_profile", .cause = "invalid profile" },
+        .{ .code = "invalid_parent_message", .cause = "invalid parent message" },
+        .{ .code = "host_unavailable", .cause = "subagents unavailable" },
+        .{ .code = "caller_unavailable", .cause = "not allowed" },
+        .{ .code = "child_busy", .cause = "instructions refused" },
+        .{ .code = "override_after_create", .named = .{ .profile = true }, .cause = "different profile" },
+        .{ .code = "override_after_create", .named = .{ .model = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .effort = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .profile = true, .model = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{ .profile = true, .effort = true }, .cause = "different settings" },
+        .{ .code = "override_after_create", .named = .{}, .cause = "different settings" },
+        .{ .code = "child_closing", .cause = "subagent closing" },
+        .{ .code = "child_unavailable", .cause = "subagent unavailable" },
+        .{ .code = "child_not_persistent", .cause = "not persistent" },
+        .{ .code = "child_cancelled", .cause = "cancelled" },
+        .{ .code = "child_restarting", .cause = "fx restarting" },
+        .{ .code = "state_unavailable", .cause = "unavailable" },
+        .{ .code = "operation_conflict", .cause = "conflicting retry" },
+        .{ .code = "queue_full", .cause = "queue full" },
+        .{ .code = "no_parent", .cause = "parent unavailable" },
+        .{ .code = "host_failure", .cause = "host failure" },
+        .{ .code = "feedback_capacity", .cause = "unread messages" },
+        .{ .code = "start_failed", .cause = "start failed" },
+        .{ .code = "profile_unavailable", .cause = "unknown profile" },
+        .{ .code = "ambiguous_model", .cause = "ambiguous model" },
+        .{ .code = "unknown_model", .cause = "unknown model" },
+        .{ .code = "feedback_not_applied", .cause = "not applied" },
+        .{ .code = "child_result_unavailable", .cause = "no result" },
+        .{ .code = "child_failed", .cause = "subagent failed" },
+        .{ .code = "child_interrupted", .cause = "interrupted" },
+        .{ .code = "child_lost", .cause = "subagent lost" },
+        .{ .code = "invalid_field_type", .cause = "invalid field" },
+        .{ .code = "missing_field", .cause = "missing field" },
+        .{ .code = "unknown_field", .cause = "unknown field" },
+        .{ .code = "conflicting_fields", .cause = "conflicting fields" },
+        .{ .code = "invalid_enum", .cause = "invalid action" },
+        .{ .code = "not_a_code", .cause = "not a code" },
+        .{ .code = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .cause = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        .{ .code = "", .cause = "request refused" },
+        .{ .code = "___", .cause = "request refused" },
+        .{ .code = "Bad_code", .cause = "request refused" },
+        .{ .code = "code1", .cause = "request refused" },
+        .{ .code = "with-dash", .cause = "request refused" },
+        .{ .code = "this_code_is_longer_than_thirty_two_bytes", .cause = "request refused" },
+    };
+    for (cases) |case| {
+        var buffer: [64]u8 = undefined;
+        const got = shownRefusalCause(&buffer, case.code, case.named);
+        try std.testing.expectEqualStrings(case.cause, got);
+        try std.testing.expect(std.mem.countScalar(u8, got, ' ') + 1 <= 4);
+    }
+}
+
 test "subagent pending result does not claim completion" {
     const alloc = std.testing.allocator;
     const call = ToolCall{ .id = "call", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"worker\",\"message\":\"work\"}" };
@@ -1442,6 +1584,22 @@ test "subagent pending result does not claim completion" {
     defer alloc.free(line);
     try std.testing.expectEqualStrings("worker still running · work", line);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":true,\"result\":\"done\"}")) == null);
+    const approve_call: ToolCall = .{ .id = "a", .name = "subagent", .arguments_json = "{\"action\":\"approve\",\"agent\":\"worker\"}" };
+    const refused_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")).?;
+    defer alloc.free(refused_line);
+    try std.testing.expectEqualStrings("refused worker", refused_line);
+    const expired_line = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker's request: run touch ok is no longer waiting.\"}")).?;
+    defer alloc.free(expired_line);
+    try std.testing.expectEqualStrings("couldn't approve worker", expired_line);
+    try std.testing.expect((try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}")) == null);
+    const none_approve = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_approve);
+    try std.testing.expectEqualStrings("couldn't approve worker", none_approve);
+    const deny_call: ToolCall = .{ .id = "d", .name = "subagent", .arguments_json = "{\"action\":\"deny\",\"agent\":\"worker\"}" };
+    try std.testing.expect((try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")) == null);
+    const none_deny = (try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_deny);
+    try std.testing.expectEqualStrings("couldn't deny worker", none_deny);
 }
 
 test "subagent rows project request identity state and bounded safe previews" {
@@ -1458,6 +1616,12 @@ test "subagent rows project request identity state and bounded safe previews" {
         .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't close tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .active, .label = "stopping tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .completed, .label = "stopped tester", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .active, .label = "approving worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .completed, .label = "approved worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't approve worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .active, .label = "denying worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .completed, .label = "denied worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't deny worker", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .active, .label = "waiting for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .completed, .label = "waited for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .{ .stopped = "Cancelled" }, .label = "Cancelled subagents", .detail = "" },
@@ -1472,7 +1636,7 @@ test "subagent rows project request identity state and bounded safe previews" {
         try std.testing.expectEqualStrings(case.label, action.label);
         try std.testing.expectEqualStrings(case.detail, action.detail);
     }
-    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}" }) |args| {
+    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}", "{\"action\":\"approve\"}", "{\"action\":\"deny\"}" }) |args| {
         try std.testing.expectEqual(@as(?SubagentAction, null), try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = args }, .active));
     }
     const unsafe = (try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"a\\u001b[2J\",\"message\":\"Check 日本語\\u001b[31m\"}" }, .active)).?;

@@ -515,6 +515,10 @@ pub const QueuedPrompt = struct {
     /// The first turn after a resume whose history names shell handles this
     /// process does not own. The turn starts with a note saying so (D93).
     stale_shell_handles: bool = false,
+    /// `SessionRuntime.warmingEpoch` captured when the prompt was snapshotted.
+    /// Never updated while queued so a stale queued prompt cannot arm after a
+    /// mid-turn auth, route, or setting change.
+    warming_epoch: u64 = 0,
 };
 
 pub const ContextCompactionTask = struct {
@@ -4525,7 +4529,11 @@ pub const WorkerRuntime = struct {
         switch (event) {
             .turn_phase_update => |update| if (update.turn_id == self.active_turn_id) {
                 switch (update.phase) {
-                    .running => self.tool_phase_step_id = update.step_id,
+                    .running => if (update.blocks_steering) {
+                        self.tool_phase_step_id = update.step_id;
+                    } else if (self.tool_phase_step_id != update.step_id) {
+                        self.endToolPhaseLocked();
+                    },
                     .waiting_for_subagent => {},
                     // Working comes before the model does anything, or once
                     // no tool call of the step runs here, whatever the step.
@@ -8858,6 +8866,7 @@ pub fn dupeToolLifecycleEvent(
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .provider_executed = started.provider_executed,
+                .blocks_steering = started.blocks_steering,
                 .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
                 .target = target,
@@ -10606,6 +10615,26 @@ test "a phase that ends the tools phase leaves mail and a step's own text after 
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
     try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
     try std.testing.expect(!runtime.isCancelRequested());
+}
+
+test "non-blocking running phase leaves steering open, keeps same-step lock, and clears prior step lock" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 1, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 1, .phase = .running, .blocks_steering = true } });
+    try std.testing.expectEqual(@as(?u64, 1), runtime.tool_phase_step_id);
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 1, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, 1), runtime.tool_phase_step_id);
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 2, .phase = .running, .blocks_steering = false } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
 }
 
 test "subagent wait phase preserves steering control and existing tool boundaries" {

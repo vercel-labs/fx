@@ -420,8 +420,8 @@ const LIVE_TURN_STATUS_ROW =
 const LIVE_WAIT_ROW = /^(?:•\s+|\s*)Working \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
-  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$)|(?:Connecting|Sending|Waiting for reply) \(\d+(?:s|m(?: \d+s)?|h(?: \d+m)?)\)(?:\s+·(?:\s+try\b|[ \t]*$)|[ \t]*$))/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · in(?:\s+\d+|[ \t]*$)|Gateway refused the login ·(?: in(?:\s+\d+|[ \t]*$)|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
@@ -430,11 +430,12 @@ const MAX_STATUS_ROW_LINES = 3;
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 // Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· retrying in \d+/,
+  /· in \d+/,
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
   /· retrying \(try \d+\)/,
+  /· try \d+/,
 ];
-// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+// A single-row retrying clip drops its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
@@ -2552,4 +2553,46 @@ export function lastComposerLine(pane: string): string | undefined {
     .map((line) => line.trimEnd())
     .filter((line) => line.startsWith("┃"));
   return barLines.at(-1);
+}
+
+const NON_REPEATING_PAD = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(7);
+
+// Base-20 lowercase letters ('g'..'z') avoid digits, hex, and punctuation so
+// compaction fact verifiers and URL/Markdown assertions treat tags as prose.
+function nonRepeatingTag(n: number): string {
+  let v = n >>> 0;
+  let out = "";
+  for (let k = 0; k < 7; k++) {
+    out = String.fromCharCode(103 + (v % 20)) + out;
+    v = Math.floor(v / 20);
+  }
+  return out;
+}
+
+/**
+ * Deterministic, non-repeating ASCII filler of exact byte length `bytes` for
+ * fake-gateway fixtures that need large output without tripping the streaming
+ * repetition breaker.
+ */
+export function nonRepeatingText(bytes: number, seed = 0, unit = ""): string {
+  if (bytes <= 0) return "";
+  const body = unit ? unit.repeat(Math.max(1, Math.floor(240 / unit.length))) : NON_REPEATING_PAD;
+  const suffix = unit.endsWith("\n") ? "\n" : unit.endsWith(" ") ? " " : "";
+  const parts: string[] = [];
+  let remaining = bytes;
+  for (let i = 0; remaining > 0; i++) {
+    const tag = `${nonRepeatingTag(seed + i)}${suffix}`;
+    const block = `${body}${tag}`;
+    if (remaining >= block.length) {
+      parts.push(block);
+      remaining -= block.length;
+    } else if (suffix === "\n") {
+      parts.push(block.slice(0, remaining - 1) + "\n");
+      break;
+    } else {
+      parts.push(block.slice(0, remaining));
+      break;
+    }
+  }
+  return parts.join("");
 }

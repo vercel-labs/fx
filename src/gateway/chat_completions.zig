@@ -45,7 +45,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
-        .permission_reviewer = .{ .context = context, .review_fn = review },
+        .permission_reviewer = .{ .context = context, .review_fn = review, .records_network_calls = true },
     };
 }
 

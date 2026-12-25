@@ -150,6 +150,7 @@ const CommandAction = struct {
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     monitor_until: ?[]const u8 = null,
+    git_config_warning: ?[]const u8 = null,
 };
 
 const FileMutationAction = struct {
@@ -538,6 +539,7 @@ pub const AttemptLog = struct {
     pub const Attempt = struct {
         result: AttemptLog.Result,
         elapsed_ms: u32,
+        started_at_ms: i64 = 0,
         /// For a failed send, its error or condition (`TransportFailure`).
         /// Static text.
         error_name: []const u8 = "",
@@ -606,6 +608,7 @@ const SendReport = struct {
         if (self.log) |log| log.add(.{
             .result = result,
             .elapsed_ms = elapsed_ms,
+            .started_at_ms = started_ms,
             .error_name = if (failure) |value| value.error_name else "",
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
@@ -863,6 +866,8 @@ const ProviderFn = *const fn (
 pub const Provider = struct {
     context: ?*anyopaque = null,
     review_fn: ProviderFn,
+    /// True when the transport already records each send through `gateway_step`.
+    records_network_calls: bool = false,
 };
 
 pub const Reviewer = struct {
@@ -1978,6 +1983,7 @@ const copied_field_labels = [_][]const u8{
     "shell",
     "every",
     "stop_conditions",
+    "git_config_warning",
 };
 const prior_result_label_prefix = "prior_tool_result[";
 const review_row_label_prefix = "review[";
@@ -2143,9 +2149,45 @@ fn refuseSignIn(source: ?types.CredentialSource) ParseOutcome {
 }
 
 const max_action_field_bytes: usize = 64 * 1024;
-const max_review_evidence_bytes: usize = max_action_field_bytes;
+pub const max_review_evidence_bytes: usize = max_action_field_bytes;
 const current_branch_max_bytes: usize = 255;
 const review_viewport_rows: usize = 128;
+
+fn reviewRowPrefixLen(op: diff_mod.PreviewOp) usize {
+    return review_row_label_prefix.len + @tagName(op).len + "]: ".len;
+}
+
+/// Returns the exact untruncated serialized byte length of `review`'s rows
+/// as `serializeEvidence` formats them (`review[<op>]: <terminalSafe>\n`).
+/// Saturates on overflow and returns `error.Cancelled` if `cancel_flag` is set.
+pub fn serializedFileReviewBytes(
+    alloc: std.mem.Allocator,
+    review: diff_mod.FileReview,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) error{ OutOfMemory, Cancelled }!usize {
+    const total_rows = review.rowCount();
+    var total_bytes: usize = 0;
+    var start_row: usize = 0;
+    var buffer: [256]u8 = undefined;
+    while (start_row < total_rows) {
+        if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        var viewport = try review.viewport(alloc, start_row, review_viewport_rows);
+        defer viewport.deinit(alloc);
+        if (viewport.lines.len == 0) break;
+        for (viewport.lines) |line| {
+            if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+            var counter: std.Io.Writer.Discarding = .init(&buffer);
+            counter.writer.print("{f}", .{text_utils.terminalSafe(line.text)}) catch |err| switch (err) {
+                // Discarding never fails a write.
+                error.WriteFailed => unreachable,
+            };
+            const encoded_bytes: usize = std.math.cast(usize, counter.fullCount()) orelse std.math.maxInt(usize);
+            total_bytes +|= reviewRowPrefixLen(line.op) +| encoded_bytes +| 1;
+        }
+        start_row += viewport.lines.len;
+    }
+    return total_bytes;
+}
 
 const SerializedEvidence = struct {
     text: []u8,
@@ -2402,6 +2444,9 @@ fn serializeEvidence(
                 .{ command.background, @tagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
+            if (command.git_config_warning) |warning| {
+                try writeBoundedField(&out.writer, alloc, "git_config_warning", warning, max_action_field_bytes, &action_complete);
+            }
             if (command.monitor_kind != .none) {
                 try out.writer.print("monitor_kind: {s}\n", .{@tagName(command.monitor_kind)});
                 if (command.monitor_every) |every| {
@@ -2720,12 +2765,13 @@ fn writeXmlElementText(writer: *std.Io.Writer, value: []const u8) !void {
 }
 
 fn awakeNow() std.Io.Clock.Timestamp {
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    // Use `.boot` so safety-review attempt budgets keep advancing across sleep.
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .boot);
     if (comptime builtin.is_test) {
         const offset_ms = test_awake_offset_ms.load(.seq_cst);
         if (offset_ms != 0) {
             return .{
-                .clock = .awake,
+                .clock = .boot,
                 .raw = .fromNanoseconds(now.raw.nanoseconds +| @as(i96, offset_ms) * std.time.ns_per_ms),
             };
         }
@@ -2736,7 +2782,7 @@ fn awakeNow() std.Io.Clock.Timestamp {
 fn reviewAttemptDeadline(timeout_ms: u32) std.Io.Clock.Timestamp {
     const now = awakeNow();
     return .{
-        .clock = .awake,
+        .clock = now.clock,
         .raw = .fromNanoseconds(now.raw.nanoseconds +| @as(i96, timeout_ms) * std.time.ns_per_ms),
     };
 }
@@ -2746,7 +2792,10 @@ fn checkBudget(
     cancel_flag: *std.atomic.Value(bool),
 ) error{ Cancelled, TimedOut }!void {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    const now = awakeNow();
+    const now = if (deadline.clock == .boot)
+        awakeNow()
+    else
+        std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     if (now.raw.nanoseconds >= deadline.raw.nanoseconds) return error.TimedOut;
 }
 
@@ -5789,9 +5838,9 @@ test "a review that cannot reach its reviewer waits, shows the try it waits for,
     try std.testing.expectEqual(@as(usize, 3), fixture.sends);
     // Each wait counts down to its try, and each resend is a live line.
     try fixture.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · in 1s (try 3)" },
         .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
     });
     try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
@@ -5812,9 +5861,9 @@ test "a review's wait refreshes its countdown each second until it sends again" 
     defer outcome.deinit(std.testing.allocator);
     try std.testing.expect(outcome == .valid);
     try fixture.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 3s (try 2)" },
-        .{ 1, .waiting, "Waiting for safety review · retrying in 2s (try 2)" },
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 3s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 2s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
     });
 }
@@ -5829,7 +5878,7 @@ test "a review's shown attempt agrees with its try after a malformed answer or a
     try std.testing.expectEqual(Decision.clear, malformed_outcome.valid.decision);
     try std.testing.expectEqual(@as(usize, 3), malformed.sends);
     try malformed.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
     });
     // /trace still lists every send of the decision.
@@ -5850,10 +5899,10 @@ test "a review's shown attempt agrees with its try after a malformed answer or a
     try std.testing.expectEqual(Decision.caution, confirmed_outcome.valid.decision);
     try std.testing.expectEqual(@as(usize, 4), confirmed.sends);
     try confirmed.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 2s (try 3)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · in 2s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · in 1s (try 3)" },
         .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
     });
 }
@@ -5915,7 +5964,7 @@ test "reviewer escalates transport retry deadlines, resets on format retry, and 
             _: *std.atomic.Value(bool),
         ) !TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+            const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
             self.budgets_ms[self.sends] = @intCast(@divTrunc(deadline.raw.nanoseconds - now.raw.nanoseconds, std.time.ns_per_ms));
             self.deadlines[self.sends] = deadline.raw.nanoseconds;
             self.sends += 1;
@@ -6314,7 +6363,7 @@ test "review response recovery is bounded and releases every completion" {
             }
             if (self.mode == .cancel_second and self.sends == 2) self.cancel.store(true, .seq_cst);
             if (self.mode == .expired) {
-                while (std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake), .lt, deadline)) io_mod.sleep(std.time.ns_per_ms);
+                while (std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock), .lt, deadline)) io_mod.sleep(std.time.ns_per_ms);
             }
             const caution = self.mode == .caution or self.mode == .recover_caution;
             const invalid = switch (self.mode) {
@@ -6379,17 +6428,16 @@ test "review response recovery is bounded and releases every completion" {
                     .cancel_between, .cancel_second => unreachable,
                 }
             }
-            // A proven caution adds one confirmation review. Offline sends
-            // wait 1, 2, then 5 seconds, so 26 fit in two minutes; jittered
-            // timeout waits fit 8 or 9.
+            // A proven caution adds one confirmation review. Both offline
+            // (1, 2, 5, 10, 15, 30 s) and timeout waits are jittered at
+            // 80–100%, so 8 or 9 sends fit in two minutes.
             const expected_sends: usize = switch (mode) {
                 .cancel_between, .expired, .permanent, .transport_throws, .transport_throws_twice => 1,
                 .transport_then_invalid, .recover_caution => 3,
-                .transport => 26,
-                .transport_timeout => fixture.sends,
+                .transport, .transport_timeout => fixture.sends,
                 else => 2,
             };
-            if (mode == .transport_timeout) try std.testing.expect(fixture.sends == 8 or fixture.sends == 9);
+            if (mode == .transport or mode == .transport_timeout) try std.testing.expect(fixture.sends == 8 or fixture.sends == 9);
             const expected_released: usize = switch (mode) {
                 .transport, .transport_timeout, .transport_throws, .transport_throws_twice, .permanent => 0,
                 .transport_recover => 1,
@@ -6655,6 +6703,42 @@ test "automatic review fails closed when prepared file evidence exceeds its byte
 
     try std.testing.expect(!evidence.action_complete);
     try std.testing.expect(std.mem.find(u8, evidence.text, "review_omitted_rows:") != null);
+}
+
+test "serializedFileReviewBytes counts exact rows across the 64 KiB cap, escapes, and cancel" {
+    const alloc = std.testing.allocator;
+    const prefix_and_nl = "review[addition]: ".len + 1;
+    var exact_buf: [max_review_evidence_bytes - prefix_and_nl + 1]u8 = undefined;
+    @memset(exact_buf[0 .. exact_buf.len - 1], 'a');
+    exact_buf[exact_buf.len - 1] = '\n';
+    var exact_review = try diff_mod.FileReview.init(alloc, "", &exact_buf);
+    defer exact_review.deinit(alloc);
+    try std.testing.expectEqual(max_review_evidence_bytes, try serializedFileReviewBytes(alloc, exact_review, null));
+
+    var over_buf: [max_review_evidence_bytes - prefix_and_nl + 2]u8 = undefined;
+    @memset(over_buf[0 .. over_buf.len - 1], 'a');
+    over_buf[over_buf.len - 1] = '\n';
+    var over_review = try diff_mod.FileReview.init(alloc, "", &over_buf);
+    defer over_review.deinit(alloc);
+    try std.testing.expectEqual(max_review_evidence_bytes + 1, try serializedFileReviewBytes(alloc, over_review, null));
+
+    // A single line wider than 64 KiB reports its full untruncated encoded length.
+    const wide = try alloc.alloc(u8, max_review_evidence_bytes + 100);
+    defer alloc.free(wide);
+    @memset(wide[0 .. wide.len - 1], 'z');
+    wide[wide.len - 1] = '\n';
+    var wide_review = try diff_mod.FileReview.init(alloc, "", wide);
+    defer wide_review.deinit(alloc);
+    try std.testing.expectEqual(prefix_and_nl + wide.len - 1, try serializedFileReviewBytes(alloc, wide_review, null));
+
+    // Control escapes expand identically to `encodeTerminalSafe`.
+    var esc_review = try diff_mod.FileReview.init(alloc, "", "\x1b\n");
+    defer esc_review.deinit(alloc);
+    try std.testing.expectEqual(prefix_and_nl + "\\x1b".len, try serializedFileReviewBytes(alloc, esc_review, null));
+
+    // Cancellation stops before scanning.
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, serializedFileReviewBytes(alloc, exact_review, &cancelled));
 }
 
 test "normal automatic review serializes the pending call without root task text" {

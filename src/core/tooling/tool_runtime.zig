@@ -1323,7 +1323,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         arena,
         call.name,
         reason,
-        if (outcome.auto_review_result) |result| result.rationale else null,
+        if (outcome.auto_review_result) |result|
+            result.rationale
+        else if (reason == .review_evidence_incomplete)
+            outcome.review_explanation
+        else
+            null,
         outcome.auto_review_failure,
     ) };
 }
@@ -7355,6 +7360,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
             .ephemeral_command_replay = &store,
         },
         tool_result_limits.default_max_tool_result_bytes,
@@ -7536,6 +7542,7 @@ test "run_command timeout returns model-visible failure" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
         .session_child_capability = &capability,
     };
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(

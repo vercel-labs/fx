@@ -30,10 +30,22 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// `ToolStartCallback` carrying `early_request` and wire `provider_executed` provenance atomically.
+pub const StreamToolStartCallback = *const fn (
+    ctx: *anyopaque,
+    tool_id: []const u8,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+    arguments_json: ?[]const u8,
+    early_request: bool,
+    provider_executed: ?bool,
+) void;
 /// A provider-run call with its final result, borrowed for the call only.
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
+    /// A piece of the reply's text. An empty one says that a text part starts,
+    /// where the provider marks it.
     content_delta: []const u8,
     reasoning_delta: []const u8,
     tool_started: struct {
@@ -46,6 +58,8 @@ pub const Event = union(enum) {
         /// separate wire start event (standalone AI Gateway `tool-call` or
         /// Chat Completions tool deltas).
         early_request: bool = false,
+        /// Wire-reported provider execution flag, or null when omitted by the adapter (`RULES.md` R3.3).
+        provider_executed: ?bool = null,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -115,12 +129,39 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
     }
 
+    pub fn onStreamToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+        early_request: bool,
+        provider_executed: ?bool,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = early_request, .provider_executed = provider_executed } });
+    }
+
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
         fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
+    pub fn onProviderToolStart(context: *anyopaque, name: []const u8) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = "", .name = name, .provider_executed = true } });
+    }
+
     fn fromContext(context: *anyopaque) *EventSink {
         return @ptrCast(@alignCast(context));
+    }
+};
+
+pub const TransportStage = enum(u8) { connecting, sending, waiting_for_reply };
+
+pub const StageSink = struct {
+    context: *anyopaque,
+    emit_fn: *const fn (context: *anyopaque, stage: TransportStage) void,
+
+    pub fn emit(self: StageSink, stage: TransportStage) void {
+        self.emit_fn(self.context, stage);
     }
 };
 
@@ -245,11 +286,99 @@ pub const AttemptEvidence = struct {
     /// told that the network is down. Borrowed until the attempt's failure is
     /// handled.
     unreachable_text: ?[]const u8 = null,
-    /// A request that a stop ended after its reply's finish, with the price
-    /// that reply confirmed, so fx can still record it. Only AI Gateway's
-    /// native transport sets it; the host transport returns such a reply.
+    /// Confirmed price receipt kept when a stop ended the reply after finish.
+    /// Only AI Gateway's native transport sets it; the host transport returns such a reply.
     stopped_receipt: ?session_usage.Receipt = null,
+    /// SHA-256 fingerprint of the cut stream when `GatewayStreamRepetition`
+    /// fires, used to relax the third identical retry to 64 KiB.
+    repetition_fingerprint: ?[32]u8 = null,
+    host_buf: [255]u8 = undefined,
+    host_len: u8 = 0,
+    dns_error_buf: [24]u8 = undefined,
+    dns_error_len: u8 = 0,
+    so_error_buf: [24]u8 = undefined,
+    so_error_len: u8 = 0,
+    x_vercel_id_buf: [64]u8 = undefined,
+    x_vercel_id_len: u8 = 0,
+    request_bytes: u32 = 0,
+
+    fn copyInline(buf: []u8, value: []const u8) u8 {
+        const len = @min(value.len, buf.len);
+        @memcpy(buf[0..len], value[0..len]);
+        return @intCast(len);
+    }
+
+    pub fn setHost(self: *AttemptEvidence, value: []const u8) void {
+        const safe = if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+        self.host_len = copyInline(&self.host_buf, safe);
+    }
+
+    pub fn host(self: *const AttemptEvidence) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    pub fn setDnsError(self: *AttemptEvidence, value: []const u8) void {
+        self.dns_error_len = copyInline(&self.dns_error_buf, value);
+    }
+
+    pub fn dnsError(self: *const AttemptEvidence) []const u8 {
+        return self.dns_error_buf[0..self.dns_error_len];
+    }
+
+    pub fn setSoError(self: *AttemptEvidence, value: []const u8) void {
+        self.so_error_len = copyInline(&self.so_error_buf, value);
+    }
+
+    pub fn soError(self: *const AttemptEvidence) []const u8 {
+        return self.so_error_buf[0..self.so_error_len];
+    }
+
+    pub fn setXVercelId(self: *AttemptEvidence, value: []const u8) void {
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
+    }
+
+    pub fn xVercelId(self: *const AttemptEvidence) []const u8 {
+        return self.x_vercel_id_buf[0..self.x_vercel_id_len];
+    }
 };
+
+test "AttemptEvidence stores inline fields with truncation and copies by value" {
+    var ev: AttemptEvidence = .{};
+    try std.testing.expectEqualStrings("", ev.host());
+    try std.testing.expectEqualStrings("", ev.dnsError());
+    try std.testing.expectEqualStrings("", ev.soError());
+    try std.testing.expectEqualStrings("", ev.xVercelId());
+
+    ev.setHost("ai-gateway.vercel.sh");
+    ev.setDnsError("EAI_NONAME");
+    ev.setSoError("ECONNRESET");
+    ev.setXVercelId("sfo1::abc-123");
+    ev.request_bytes = 4096;
+
+    const copy = ev;
+    ev.setHost("changed.example");
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", copy.host());
+    try std.testing.expectEqualStrings("EAI_NONAME", copy.dnsError());
+    try std.testing.expectEqualStrings("ECONNRESET", copy.soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", copy.xVercelId());
+    try std.testing.expectEqual(@as(u32, 4096), copy.request_bytes);
+
+    const long_id: [80]u8 = @splat('x');
+    ev.setXVercelId(&long_id);
+    try std.testing.expectEqual(@as(usize, 64), ev.xVercelId().len);
+
+    const Capture = struct {
+        last: ?TransportStage = null,
+        fn emit(raw: *anyopaque, stage: TransportStage) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = stage;
+        }
+    };
+    var cap: Capture = .{};
+    const sink: StageSink = .{ .context = &cap, .emit_fn = Capture.emit };
+    sink.emit(.waiting_for_reply);
+    try std.testing.expectEqual(@as(?TransportStage, .waiting_for_reply), cap.last);
+}
 
 /// The words that name the connection, the bound, and the setting to raise,
 /// written to `buf`: the retry status shows them, and the failure text
@@ -676,9 +805,13 @@ pub const ModelRequest = struct {
     delivery: *DeliveryCertainty,
     attempt_evidence: *AttemptEvidence,
     events: EventSink,
+    stage: ?StageSink = null,
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,
+    /// When true, raise the gateway repetition cut threshold from 8 KiB to
+    /// 64 KiB for this single attempt after two identical repetition cuts.
+    relaxed_repetition_limit: bool = false,
 
     pub fn data(self: ModelRequest) RequestData {
         return .{
@@ -1155,6 +1288,9 @@ pub const Provider = struct {
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
+    /// Models to name when the account cannot use the request's model, best
+    /// first. Static data; empty names none.
+    fallback_models: []const []const u8 = &.{},
     /// Whose own on-demand compaction writes `model`'s compaction block
     /// through this provider; null when none does. The only answer to
     /// whether a compaction asks the provider for its block: callers ask

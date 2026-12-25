@@ -723,7 +723,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports(
             "src/core/indexer",
             "The indexer may import only std, its own files, io.zig and debug_trace.zig:",
-            names=frozenset({"std", "builtin"}),
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=("src/core/shared/io.zig", "src/core/shared/debug_trace.zig"),
         ),
         Scan(
@@ -841,6 +841,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             ),
             # Test fixtures after their file's first test.
             allowed_decls=(
+                ("src/gateway/client.zig", "FirstOpenStalls"),
                 ("src/gateway/client.zig", "RequestOpenProbe"),
                 ("src/gateway/client.zig", "StuckLookupOpen"),
                 ("src/mcp/io/http.zig", "bypassingRequest"),

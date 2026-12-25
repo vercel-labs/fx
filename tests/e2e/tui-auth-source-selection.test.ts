@@ -393,6 +393,7 @@ function writeSeededFxLogin(
   expiresAtMs = Date.now() + 60 * 60 * 1000,
   issuer = "https://vercel.com",
   teamId?: string,
+  fxAccount?: string,
 ): void {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
@@ -412,6 +413,7 @@ function writeSeededFxLogin(
     auth.team_id = teamId;
     auth.team_slug = "example-internal-team";
   }
+  if (fxAccount) auth.fx_account = fxAccount;
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
 }
@@ -12814,6 +12816,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
       if (rejected) {
         expect(result.stderr).toContain("invalid_prompt: OUTCOME_REJECTED");
         expect(result.stderr).not.toContain("retrying");
+        expect(result.stderr).not.toMatch(/· in \d+/);
         if (mode === "rejected-partial") {
           const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
           expect(detail.code).toBe(0);
@@ -12842,7 +12845,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
           expect(direct!.bodies[1]).toContain("Continue exactly where it stopped, without repeating it.");
         }
         // A retry shows the recovery module's wording, never the provider's detail.
-        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
         const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;
@@ -16573,7 +16576,7 @@ tmuxTest(
       },
     });
     oauth = startFakeOAuth("unexpected-refresh-token");
-    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123");
+    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123", "acct_fixture");
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
       AI_GATEWAY_API_KEY: undefined,
@@ -17612,7 +17615,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Gemini API key saved.") &&
-        pane.includes("Switched to Google with gemini-4-hydrogen."),
+        pane.includes("Switched to Google with gemini-helium."),
       TIMEOUT,
     );
 
@@ -17641,8 +17644,9 @@ tmuxTest(
       TIMEOUT,
     );
     expect(modelPicker).toContain("Google catalog: authenticated with Gemini API key.");
-    // Hydrogen, the default, leads, then Neon and Carbon, whatever order Google lists them in.
-    const order = ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    // Helium, the default, leads, then Neon, Carbon, and Hydrogen, whatever order Google lists them in.
+    const order = ["Gemini Helium", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    expect(order).not.toContain(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
