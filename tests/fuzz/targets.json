@@ -171,6 +171,7 @@
     {"name": "capture_retention_parse", "module": "fx", "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes", "iterations": 3000000},
     {"name": "safe_git_output", "module": "fx", "test": "safe git parses fuzzed index listings and version lines without inventing entries", "iterations": 1500000},
     {"name": "git_config_parse", "module": "fx", "test": "git config parser rejects null bytes and never panics on fuzzed bytes", "iterations": 400000},
+    {"name": "collect_git_target_dirs", "module": "fx", "test": "collectGitTargetDirs stays bounded and fails closed on fuzzed commands", "iterations": 400000},
     {"name": "mcp_call_error_text", "module": "fx", "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends", "iterations": 150000},
     {"name": "unsupported_tool_name", "module": "fx", "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends", "iterations": 300000},
     {"name": "mcp_tool_alias", "module": "fx", "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes", "iterations": 400000},
@@ -219,6 +220,7 @@
     {"name": "vercel_consent_record", "module": "fx", "test": "a consent record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 300000},
     {"name": "vercel_wait_answer", "module": "fx", "test": "a wait answer parses or is refused, and a parsed exit code holds when it is written back, on fuzzed bytes", "iterations": 200000},
     {"name": "gateway_json_decode", "module": "fx", "test": "gateway JSON body decode stays bounded and round-trips gzip on fuzzed bytes", "iterations": 20000},
+    {"name": "gateway_replay_metadata", "module": "fx", "test": "gateway replay metadata filters or refuses fuzzed JSON", "iterations": 400000},
     {"name": "next_word_piece_end", "module": "fx", "test": "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries", "iterations": 620000},
     {"name": "hook_file_parse", "module": "fx", "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes", "iterations": 500000},
     {"name": "hook_matcher_compile", "module": "fx", "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes", "iterations": 140000},
@@ -277,6 +279,7 @@
     {"name": "denied_read_file_mutation", "module": "fx", "test": "denied-read file mutation halts identically before reading on fuzzed arguments", "iterations": 20000},
     {"name": "bounded_rejected_arguments", "module": "fx", "test": "boundedRejectedArguments stays bounded and valid JSON for fuzzed bytes", "iterations": 200000},
     {"name": "session_codec_append_answered_running", "module": "fx", "test": "appendAnsweredRunning preserves counts, matching results, and consumed prefix on fuzzed inputs", "iterations": 500000},
-    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000}
+    {"name": "identical_failure_escalation_observe", "module": "fx", "test": "identical_failure_escalation_observe: observe stays bounded and ignores volatile shell JSON fields on fuzzed input", "iterations": 200000},
+    {"name": "allowlist_view", "module": "fx", "test": "fuzz allowlist view settings", "iterations": 100000}
   ]
 }
