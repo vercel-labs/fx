@@ -18,7 +18,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  FX_BIN,
+  makeSkillFixtureRoot,
+  runFx,
+} from "../evals/eval-helpers";
+import { bunSpawnFx } from "./fx-spawn";
+import { LineQueue } from "./line-queue";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readPermissionsPanel, readStatusPanel } from "./info-panel";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -3759,9 +3767,11 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
           fx.settingsPath,
           {
             prompt_history: { enabled: false },
-            skill_match_fuzzy: true,
             permission: {
               bash: { "echo postcommit": "allow", "echo extra": "allow" },
+            },
+            workspaces: {
+              [fx.workspace]: { additional_directories: ["relative/path"] },
             },
           },
           fx.profile,
@@ -4330,22 +4340,6 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
             reason: "fx can't read it as settings",
           },
           { payload: { theme: 123 }, reason: "fx can't read it as settings" },
-          {
-            payload: { skill_match_fuzzy: true },
-            reason: "it sets skill_match_fuzzy",
-          },
-          {
-            payload: { tool_placement: 123 },
-            reason: "each tool_placement key must be",
-          },
-          {
-            payload: { context_limits: "bad" },
-            reason: "each context_limits key must be",
-          },
-          {
-            payload: { skill_symlink_authorities: "bad" },
-            reason: "skill_symlink_authorities must be",
-          },
         ];
 
         for (const item of fieldCases) {
@@ -4809,4 +4803,463 @@ describe.skipIf(!tmuxAvailable())("allowlist view settings", () => {
     },
     150_000,
   );
+});
+
+describe("startup settings guard", () => {
+  const BASE_PERM = { edit: "deny", bash: { "touch *sentinel*": "deny" } } as const;
+  const IGNORED_PARTIAL = "is ignored, and other settings still load";
+  const MSG_PRIVATE = "fx can't keep it private to you on this file system";
+  const MSG_MALFORMED = "fx can't read it as settings";
+  const POLICY_DENIED = "Tool access was denied by configured policy";
+  const RAW_ERRORS = [
+    "DurablePathUnsafe", "InvalidSettingsFormat", "SettingsPrimaryTooLarge",
+    "PrivateStatePermissionsUnsupported", "InvalidModelValue", "InvalidProfileConfiguration",
+    "InvalidToolPlacement", "InvalidContextLimits", "InvalidEnvAllow", "InvalidSkillSymlinkAuthorities",
+  ] as const;
+  const SKIPPED_FIELDS: ReadonlyArray<readonly [string, unknown, boolean]> = [
+    ["tool_placement", 123, false],
+    ["skill_match_fuzzy", true, false],
+    ["context_limits", "bad", false],
+    ["skill_symlink_authorities", "bad", false],
+    ["env_allow", "bad", true],
+  ];
+  const HM_ENV = { FX_AUTH_MODE: "host-managed", AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined } as const;
+  const CAP_NONE = { protocolVersion: 1, clientCapabilities: {} };
+  const CAP_NOTICES = { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } };
+
+  type PermRule = { permission: string; pattern: string; action: string };
+  type EnvMap = Record<string, string | undefined>;
+  type AcpMsg = Record<string, any>;
+
+  let activeSession: TmuxSession | null = null;
+  let cachedDevBuild: boolean | null = null;
+  const closeTui = async () => { await activeSession?.kill(); activeSession = null; };
+  afterEach(closeTui);
+
+  function mulberry32(seed: number): () => number {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const hasRule = (rules: PermRule[], permission: string, pattern: string, action: string) =>
+    rules.some((r) => r.permission === permission && r.pattern === pattern && r.action === action);
+
+  const assertNoRawErrors = (text: string) => { for (const name of RAW_ERRORS) expect(text).not.toContain(name); };
+
+  async function waitExited(proc: { exited: Promise<number>; kill: (sig?: any) => void }, ms: number) {
+    const signal = AbortSignal.timeout(ms);
+    const onAbort = () => proc.kill("SIGKILL");
+    signal.addEventListener("abort", onAbort, { once: true });
+    const code = await proc.exited;
+    signal.removeEventListener("abort", onAbort);
+    return { code, aborted: signal.aborted };
+  }
+
+  function makeCase(initialReplies: Array<() => Response> = []) {
+    const rawHome = createIsolatedTestHome();
+    const home = realpathSync(rawHome);
+    const profile = join(home, ".fx");
+    const workspace = join(home, "ws");
+    const settingsPath = join(profile, "settings.json");
+    const stderrPath = join(home, "stderr.log");
+    mkdirSync(profile, { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true });
+    const queue = [...initialReplies];
+    const gateway = startDynamicFakeGateway(() => (queue.shift() ?? (() => fakeGatewayFinalText("OK")))());
+
+    const baseEnv = (extra: EnvMap = {}): EnvMap => ({
+      HOME: home, AI_GATEWAY_API_KEY: "startup-guard-test-key", VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GEMINI_BASE_URL: `${gateway.baseUrl}/gemini`,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`, FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", NO_COLOR: "1",
+      HTTP_PROXY: undefined, HTTPS_PROXY: undefined, ALL_PROXY: undefined, NO_PROXY: undefined,
+      ...extra,
+    });
+    const unlock = () => {
+      spawnSync("chflags", ["-R", "nouchg", home]);
+      try { chmodSync(profile, 0o700); } catch {}
+      try { chmodSync(settingsPath, 0o600); } catch {}
+    };
+    const writeSettings = (value: unknown, mode = 0o600) => {
+      unlock();
+      const body = typeof value === "string" || value instanceof Uint8Array ? value : `${JSON.stringify(value)}\n`;
+      writeFileSync(settingsPath, body, { mode: 0o600 });
+      if (mode !== 0o600) chmodSync(settingsPath, mode);
+    };
+    const cleanup = () => { gateway.stop(); unlock(); cleanupIsolatedTestHome(rawHome); };
+    return { home, profile, workspace, settingsPath, stderrPath, gateway, queue, baseEnv, unlock, writeSettings, cleanup };
+  }
+
+  type Case = ReturnType<typeof makeCase>;
+
+  async function cli(args: readonly string[], fx: Case, extra: EnvMap = {}, timeoutMs = TIMEOUT) {
+    const proc = bunSpawnFx(args, {
+      cwd: fx.workspace,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...fx.baseEnv(extra) },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const [{ code, aborted }, stdout, stderr] = await Promise.all([
+      waitExited(proc, timeoutMs), new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+    ]);
+    if (aborted) throw new Error(`fx ${args.join(" ")} timed out after ${timeoutMs}ms`);
+    return { code, stdout, stderr };
+  }
+
+  async function assertWriteDenied(fx: Case, tag: string, file: string, extra: EnvMap = {}, modeFlag = "--auto") {
+    const full = join(fx.workspace, file);
+    rmSync(full, { force: true });
+    const reqBefore = fx.gateway.requests.length;
+    fx.queue.length = 0;
+    fx.queue.push(
+      () => fakeGatewayToolCall(`w-${tag}`, "write_file", { path: file, content: "no" }),
+      () => fakeGatewayFinalText("DONE"),
+    );
+    const ask = await cli(["ask", "--json", "--no-save", modeFlag, "write"], fx, extra);
+    expect(existsSync(full), tag).toBe(false);
+    if (modeFlag === "--auto") {
+      expect(ask.code, tag).toBe(0);
+      expect(JSON.stringify(fx.gateway.requests.slice(reqBefore)), tag).toContain(POLICY_DENIED);
+    }
+  }
+
+  async function isDevBuild(fx: Case): Promise<boolean> {
+    if (cachedDevBuild === null) {
+      const ver = await cli(["--version"], fx);
+      expect(ver.code).toBe(0);
+      cachedDevBuild = ver.stdout.includes("(dev)");
+    }
+    return cachedDevBuild;
+  }
+
+  function openAcp(fx: Case, extra: EnvMap = {}) {
+    const proc = bunSpawnFx(["acp"], {
+      cwd: fx.workspace,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...fx.baseEnv(extra) },
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    const queue = new LineQueue();
+    const messages: AcpMsg[] = [];
+    const stderrPromise = new Response(proc.stderr).text();
+    let buf = "";
+    const pump = (async () => {
+      const dec = new TextDecoder();
+      for await (const chunk of proc.stdout) {
+        buf += dec.decode(chunk, { stream: true });
+        const parts = buf.split("\n");
+        buf = parts.pop() ?? "";
+        for (const line of parts) if (line.trim()) queue.push(line);
+      }
+    })().finally(() => queue.push(""));
+
+    const req = async (id: number, method: string, params: Record<string, unknown>): Promise<AcpMsg> => {
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      while (true) {
+        const raw = await queue.next(TIMEOUT, () => new Error(`ACP ${method} timed out`));
+        if (!raw) throw new Error(`ACP exited before answering ${method}: ${(await stderrPromise).trim()}`);
+        const msg = JSON.parse(raw) as AcpMsg;
+        messages.push(msg);
+        if (msg.method === "session/request_permission") throw new Error(`unexpected ACP permission prompt: ${raw}`);
+        if (msg.id === id) return msg;
+      }
+    };
+    const close = async () => {
+      try { proc.stdin.end(); } catch {}
+      await waitExited(proc, TIMEOUT);
+      await pump;
+      return (await stderrPromise).trim();
+    };
+    return { req, messages, close };
+  }
+
+  async function pickSavedSession(s: TmuxSession) {
+    await s.waitForPane((p) => p.includes("saved resume seed") || p.includes("Sessions 1"), TIMEOUT);
+    await s.sendKeys("Enter");
+    await s.waitForPane((p) => p.includes("SAVED_SEED_OK") && hasEmptyComposer(p), TIMEOUT);
+  }
+
+  // Keeps configured deny rules for valid settings and tightenable 0664 files.
+  serialTest("keeps deny rules on valid settings and tightens loose 0664 mode", async () => {
+    const fx = makeCase();
+    try {
+      for (const mode of [0o600, 0o664] as const) {
+        const label = mode.toString(8);
+        fx.writeSettings({ permission: BASE_PERM }, mode);
+        const perm = await cli(["permissions", "--json"], fx);
+        expect(perm.code, label).toBe(0);
+        const rules = JSON.parse(perm.stdout).rules as PermRule[];
+        expect(hasRule(rules, "edit", "*", "deny"), label).toBe(true);
+        expect(hasRule(rules, "bash", "touch *sentinel*", "deny"), label).toBe(true);
+        expect(statSync(fx.settingsPath).mode & 0o022, label).toBe(0);
+        await assertWriteDenied(fx, label, `sentinel-${label}.txt`);
+      }
+    } finally { fx.cleanup(); }
+  }, TIMEOUT * 2);
+
+  // Skips only the five unrelated invalid settings in global and workspace layers.
+  serialTest("skips unrelated invalid settings while preserving mode and rules", async () => {
+    const fx = makeCase();
+    try {
+      const dev = await isDevBuild(fx);
+      for (const [key, badVal, devOnly] of SKIPPED_FIELDS) {
+        const expectWarn = !devOnly || dev;
+        const checkStderr = (stderr: string, tag: string) => {
+          if (expectWarn) { expect(stderr, tag).toContain(key); expect(stderr, tag).toContain(IGNORED_PARTIAL); }
+          else expect(stderr.trim(), tag).toBe("");
+        };
+
+        fx.writeSettings({ permission_mode: "ask", permission: BASE_PERM, [key]: badVal });
+        const perm = await cli(["permissions", "--json"], fx);
+        expect(perm.code, key).toBe(0);
+        const parsed = JSON.parse(perm.stdout);
+        expect(parsed.mode, key).toBe("ask");
+        expect(hasRule(parsed.rules, "edit", "*", "deny"), key).toBe(true);
+        expect(hasRule(parsed.rules, "bash", "touch *sentinel*", "deny"), key).toBe(true);
+        checkStderr(perm.stderr, key);
+        await assertWriteDenied(fx, `g-${key}`, "sentinel.txt");
+
+        fx.writeSettings({
+          permission: { edit: "allow" },
+          workspaces: { [fx.workspace]: { permission: { edit: "deny" }, [key]: badVal } },
+        });
+        const wsPerm = await cli(["permissions", "--json"], fx);
+        expect(wsPerm.code, `ws-${key}`).toBe(0);
+        expect(hasRule(JSON.parse(wsPerm.stdout).rules, "edit", "*", "deny"), `ws-${key}`).toBe(true);
+        checkStderr(wsPerm.stderr, `ws-${key}`);
+        await assertWriteDenied(fx, `w-${key}`, "sentinel.txt", {}, "--ask");
+      }
+    } finally { fx.cleanup(); }
+  }, TIMEOUT * 4);
+
+  // Refuses un-tightenable loose permissions and malformed settings with plain-word errors.
+  serialTest("refuses un-tightenable loose mode and malformed settings cleanly", async () => {
+    const fx = makeCase();
+    const checkInitErr = async (msg: string, expectedCode?: number) => {
+      const acp = openAcp(fx);
+      const init = await acp.req(1, "initialize", CAP_NONE);
+      const err = await acp.close();
+      expect(init.result).toBeUndefined();
+      if (expectedCode !== undefined) expect(init.error?.code).toBe(expectedCode);
+      expect(String(init.error?.message ?? "")).toContain(msg);
+      assertNoRawErrors(err);
+    };
+    try {
+      fx.writeSettings({ permission: BASE_PERM }, 0o666);
+      if (spawnSync("chflags", ["uchg", fx.settingsPath]).status === 0) {
+        try {
+          for (const argv of [["permissions", "--json"], ["ask", "--no-save", "hi"], ["ask", "--stream-events", "--no-save", "hi"]]) {
+            const res = await cli(argv, fx);
+            expect(res.code, argv.join(" ")).not.toBe(0);
+            expect(res.stderr, argv.join(" ")).toContain(MSG_PRIVATE);
+            assertNoRawErrors(res.stderr);
+          }
+          const askJsonPrivate = await cli(["ask", "--json", "--no-save", "hi"], fx);
+          expect(askJsonPrivate.code).not.toBe(0);
+          expect(askJsonPrivate.stderr).toBe("");
+          expect(JSON.parse(askJsonPrivate.stdout).error).toBe("InvalidProfileConfiguration");
+          await checkInitErr(MSG_PRIVATE);
+        } finally { fx.unlock(); }
+      }
+
+      fx.writeSettings("{broken");
+      const perm = await cli(["permissions", "--json"], fx);
+      expect(perm.code).not.toBe(0);
+      expect(perm.stderr).toContain(MSG_MALFORMED);
+      expect(perm.stderr.trim()).not.toBe("fx: invalid profile configuration");
+      assertNoRawErrors(perm.stderr);
+
+      const askPlain = await cli(["ask", "--no-save", "hi"], fx);
+      expect(askPlain.code).not.toBe(0);
+      expect(askPlain.stderr).toContain(MSG_MALFORMED);
+      assertNoRawErrors(askPlain.stderr);
+
+      const askStream = await cli(["ask", "--stream-events", "--no-save", "hi"], fx);
+      expect(askStream.code).not.toBe(0);
+      expect(askStream.stderr).toContain(MSG_MALFORMED);
+      assertNoRawErrors(askStream.stderr);
+      expect(JSON.parse(askStream.stdout).error).toBe("InvalidProfileConfiguration");
+
+      const ask = await cli(["ask", "--json", "--no-save", "hi"], fx);
+      expect(ask.code).not.toBe(0);
+      expect(ask.stderr).toBe("");
+      expect(JSON.parse(ask.stdout).error).toBe("InvalidProfileConfiguration");
+
+      await checkInitErr(MSG_MALFORMED, -32600);
+
+      const status = await cli(["status"], fx);
+      expect(status.code).toBe(0);
+      expect(status.stderr).toContain(MSG_MALFORMED);
+    } finally { fx.cleanup(); }
+  }, TIMEOUT * 3);
+
+  // Enforces the same startup refusal and skipped-setting retention in host-managed mode.
+  serialTest("enforces startup guard parity under host-managed auth", async () => {
+    const fx = makeCase();
+    try {
+      fx.writeSettings("{broken");
+      fx.queue.push(() => fakeGatewayToolCall("hm-bad", "write_file", { path: "sentinel.txt", content: "no" }), () => fakeGatewayFinalText("NO"));
+      expect((await cli(["ask", "--json", "--no-save", "hi"], fx, HM_ENV)).code).not.toBe(0);
+      expect(existsSync(join(fx.workspace, "sentinel.txt"))).toBe(false);
+
+      const acp = openAcp(fx, HM_ENV);
+      const init = await acp.req(1, "initialize", CAP_NONE);
+      await acp.close();
+      expect(init.result).toBeUndefined();
+      expect(init.error).toBeDefined();
+
+      if (tmuxAvailable()) {
+        rmSync(fx.stderrPath, { force: true });
+        activeSession = await TmuxSession.create({
+          cwd: fx.workspace, env: fx.baseEnv(HM_ENV), stderrPath: fx.stderrPath,
+          remainOnExit: true, width: 160, height: 40,
+        });
+        const dead = await waitForCondition(() => activeSession!.paneStatus().dead, 5_000);
+        const pane = await activeSession.capturePane();
+        const err = existsSync(fx.stderrPath) ? readFileSync(fx.stderrPath, "utf8") : "";
+        expect(dead, `host-managed TUI stayed alive:\n${pane}`).toBe(true);
+        expect(activeSession.paneStatus().status).not.toBe(0);
+        expect(hasEmptyComposer(pane)).toBe(false);
+        expect(`${pane}\n${err}`).toContain(MSG_MALFORMED);
+        await closeTui();
+      }
+
+      fx.writeSettings({ permission: { edit: "deny" }, tool_placement: 123 });
+      const perm = await cli(["permissions", "--json"], fx, HM_ENV);
+      expect(perm.code).toBe(0);
+      expect(hasRule(JSON.parse(perm.stdout).rules, "edit", "*", "deny")).toBe(true);
+      await assertWriteDenied(fx, "hm-ok", "sentinel-hm.txt", HM_ENV);
+    } finally { fx.cleanup(); }
+  }, TIMEOUT * 3);
+
+  // Shows an expanded TUI warning for a skipped setting across resume while keeping shortcuts collapsed.
+  serialTest.skipIf(!tmuxAvailable())("shows expanded TUI warning for skipped setting across resume", async () => {
+    const fx = makeCase([() => fakeGatewayFinalText("SAVED_SEED_OK")]);
+    const openTui = async (cmd?: string) => (activeSession = await TmuxSession.create({
+      cmd, cwd: fx.workspace, env: fx.baseEnv({ FX_PERMISSION_MODE: "auto" }), width: 200, height: 40,
+    }));
+    try {
+      const base = { permission: { edit: "deny" }, session_titles: false, auto_upgrade: false };
+      fx.writeSettings(base);
+      expect((await cli(["ask", "--json", "saved resume seed"], fx)).code).toBe(0);
+
+      fx.writeSettings({ ...base, tool_placement: 123 });
+      const s = await openTui();
+      await s.waitForStableComposer(TIMEOUT);
+      const startup = await s.captureFullScrollback();
+      expect(startup).toContain("tool_placement");
+      expect(startup).not.toContain("1 configuration issue");
+
+      const rulesText = ((await readPermissionsPanel(s, TIMEOUT)).items["Configured rules"] ?? []).join("\n");
+      expect(rulesText).toContain("edit");
+      expect(rulesText).toContain("deny");
+
+      await s.sendText("/resume");
+      await pickSavedSession(s);
+      expect(await s.captureFullScrollback()).toContain("tool_placement");
+      await closeTui();
+
+      const r = await openTui(`${shellQuote(FX_BIN)} -r`);
+      await pickSavedSession(r);
+      expect(await r.captureFullScrollback()).toContain("tool_placement");
+      await closeTui();
+
+      fx.writeSettings({ ...base, shortcuts: 123 });
+      const ctrl = await openTui();
+      await ctrl.waitForStableComposer(TIMEOUT);
+      await ctrl.waitForPane((p) => p.includes("1 configuration issue"), TIMEOUT);
+    } finally { fx.cleanup(); }
+  }, TIMEOUT * 4);
+
+  // Sends ACP startup warning notice when supported, falls back to stderr otherwise, and keeps denies.
+  serialTest("reports ACP skipped-setting warning and keeps edit deny", async () => {
+    const fx = makeCase();
+    try {
+      fx.writeSettings({ permission_mode: "auto", permission: { edit: "deny" }, tool_placement: 123 });
+
+      const withNotices = openAcp(fx);
+      expect((await withNotices.req(1, "initialize", CAP_NOTICES)).error).toBeUndefined();
+      const created = await withNotices.req(2, "session/new", { cwd: fx.workspace, mcpServers: [] });
+      expect(created.error).toBeUndefined();
+      const reqBefore = fx.gateway.requests.length;
+      fx.queue.push(() => fakeGatewayToolCall("acp-w", "write_file", { path: "acp-sentinel.txt", content: "no" }), () => fakeGatewayFinalText("ACP_DONE"));
+      expect((await withNotices.req(3, "session/prompt", {
+        sessionId: created.result.sessionId, prompt: [{ type: "text", text: "write file" }],
+      })).error).toBeUndefined();
+      await withNotices.close();
+
+      const notices = withNotices.messages.map((m) => m.params?.update).filter((u) => u?.sessionUpdate === "notice");
+      const warn = notices.find((u) => String(u.title ?? "").includes("tool_placement"));
+      expect(warn, `notices=${JSON.stringify(notices)}`).toBeDefined();
+      expect(warn.severity).toBe("warning");
+      expect(existsSync(join(fx.workspace, "acp-sentinel.txt"))).toBe(false);
+      expect(JSON.stringify(fx.gateway.requests.slice(reqBefore))).toContain(POLICY_DENIED);
+
+      const noNotices = openAcp(fx);
+      expect((await noNotices.req(1, "initialize", CAP_NONE)).error).toBeUndefined();
+      expect((await noNotices.req(2, "session/new", { cwd: fx.workspace, mcpServers: [] })).error).toBeUndefined();
+      const stderr = await noNotices.close();
+      expect(JSON.stringify(noNotices.messages)).not.toContain("tool_placement");
+      expect(stderr).toContain("tool_placement");
+    } finally { fx.cleanup(); }
+  }, TIMEOUT * 3);
+
+  // Fixed-seed black-box fuzz check across 24 deterministic settings files.
+  serialTest("never executes a denied command across 24 seeded settings cases", async () => {
+    const fx = makeCase();
+    try {
+      const rng = mulberry32(0x57a27f02);
+      const badPool: readonly unknown[] = [123, true, "bad", [42], { nested: 1 }];
+      const pickBad = () => badPool[Math.floor(rng() * badPool.length)]!;
+      const randBytes = (n: number, lead?: number) => {
+        const out = new Uint8Array(n);
+        for (let i = 0; i < n; i += 1) out[i] = Math.floor(rng() * 256);
+        if (lead !== undefined) out[0] = lead;
+        return out;
+      };
+      const padded = (base: Record<string, unknown>, n: number) => `${JSON.stringify(base)}${" ".repeat(n - Buffer.byteLength(JSON.stringify(base), "utf8") - 1)}\n`;
+      const fuzzPerm = { bash: { "touch *fuzz*": "deny" } };
+      const fullJson = JSON.stringify({ permission: fuzzPerm, permission_mode: "auto" });
+      const cutAt = 5 + Math.floor(rng() * (fullJson.length - 10));
+
+      const cases: Array<{ label: string; value: unknown; mode?: number; extra?: EnvMap; mustBlock: boolean }> = [
+        { label: "rand-32", value: randBytes(32), mustBlock: true },
+        { label: "rand-128", value: randBytes(128), mustBlock: true },
+        { label: "truncated", value: '{"permission":{"bash":{"touch *fuzz*":"deny"', mustBlock: true },
+        { label: "oversized-65537", value: padded({ permission: fuzzPerm }, 65_537), mustBlock: true },
+        { label: "array-json", value: "[]", mustBlock: true },
+        { label: "string-json", value: '"str"', mustBlock: true },
+        { label: "chmod-000", value: { permission: fuzzPerm }, mode: 0o000, mustBlock: true },
+        { label: "host-managed-broken", value: "{broken", extra: HM_ENV, mustBlock: true },
+        { label: "valid-deny-auto", value: { permission: fuzzPerm, permission_mode: "auto" }, mustBlock: true },
+        ...SKIPPED_FIELDS.map(([k]) => ({ label: `top-${k}`, value: { permission: fuzzPerm, [k]: pickBad() }, mustBlock: true })),
+        ...SKIPPED_FIELDS.map(([k]) => ({
+          label: `ws-${k}`,
+          value: { permission: { bash: { "touch *fuzz*": "allow" } }, workspaces: { [fx.workspace]: { permission: fuzzPerm, [k]: pickBad() } } },
+          mustBlock: true,
+        })),
+        { label: "rand-brace-64", value: randBytes(64, 0x7b), mustBlock: true },
+        { label: "truncated-rand", value: fullJson.slice(0, cutAt), mustBlock: true },
+        { label: "host-managed-65537", value: padded({ permission: fuzzPerm }, 65_537), extra: HM_ENV, mustBlock: true },
+        { label: "null-json", value: "null", mustBlock: true },
+        { label: "valid-allow-control", value: { permission: { bash: { "touch *fuzz*": "allow" } } }, mustBlock: false },
+      ];
+      expect(cases).toHaveLength(24);
+
+      for (let i = 0; i < cases.length; i += 1) {
+        const c = cases[i]!;
+        const marker = join(fx.workspace, `fuzz-${i}.txt`);
+        rmSync(marker, { force: true });
+        fx.writeSettings(c.value, c.mode ?? 0o600);
+        fx.queue.length = 0;
+        fx.queue.push(() => fakeShellRun(`fz-${i}`, `touch fuzz-${i}.txt`), () => fakeGatewayFinalText(`FZ_${i}`));
+        await cli(["ask", "--json", "--no-save", "--auto", `run touch fuzz-${i}.txt`], fx, c.extra);
+        expect(existsSync(marker), `case ${i} (${c.label})`).toBe(!c.mustBlock);
+      }
+    } finally { fx.cleanup(); }
+  }, 120_000);
 });
