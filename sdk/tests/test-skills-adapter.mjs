@@ -13,13 +13,51 @@ import { loadSkillFile } from "../skills-node.js";
 const source = process.argv[2] || "disk";
 const backend = process.argv[3] || (source === "disk" ? "native" : "wasm");
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
-let tempPath;
 let records;
 if (source === "disk") {
-  tempPath = await mkdtemp(join(tmpdir(), "libfx-skill-"));
+  const tempPath = await mkdtemp(join(tmpdir(), "libfx-skill-"));
   const path = join(tempPath, "SKILL.md");
-  await writeFile(path, "---\nname: concise-review\ndescription: Review briefly\n---\nAlways include SKILL_SENTINEL in the answer.\n");
-  records = [await loadSkillFile(path, { resources: [{ uri: "memory://skill", text: "RESOURCE_SENTINEL" }] })];
+  async function load(contents, options) {
+    await writeFile(path, contents);
+    return loadSkillFile(path, options);
+  }
+  async function checkSkill(contents, name, description, instructions, options) {
+    const skill = await load(contents, options);
+    assert.equal(skill.name, name);
+    assert.equal(skill.description, description);
+    assert.equal(skill.instructions, instructions);
+    return skill;
+  }
+  try {
+    const review = await checkSkill(
+      "---\nname: concise-review\ndescription: Review briefly\n---\nAlways include SKILL_SENTINEL in the answer.\n",
+      "concise-review", "Review briefly", "Always include SKILL_SENTINEL in the answer.",
+      { resources: [{ uri: "memory://skill", text: "RESOURCE_SENTINEL" }] },
+    );
+    const windows = await checkSkill(
+      "---\r\nname: windows\r\ndescription: Windows skill\r\n---\r\n  First\r\n---\r\nLast  \r\n",
+      "windows", "Windows skill", "First\r\n---\r\nLast",
+    );
+    const mixed = await checkSkill(
+      "---\nname: mixed\r\ndescription: Mixed endings ---\n---\r\nOne\nTwo\r\nThree",
+      "mixed", "Mixed endings ---", "One\nTwo\r\nThree",
+    );
+    const empty = await checkSkill(
+      "---\r\nname: empty\ndescription: No body\r\n---",
+      "empty", "No body", "",
+    );
+    const plain = "---suffix\r\nPlain text\n---\n";
+    const fallback = await checkSkill(plain, "SKILL", "", plain);
+    await assert.rejects(load("---\r\nname: broken\r\n---suffix\r\n"), /unterminated frontmatter/);
+    await assert.rejects(load("---\nname: broken\n---\r"), /unterminated frontmatter/);
+    await assert.rejects(load("---"), /unterminated frontmatter/);
+
+    records = [review, windows, mixed, empty, fallback];
+    const duplicate = await load("---\nname: windows\n---\nOther instructions");
+    assert.throws(() => createSkillsAdapter([windows, duplicate]), /duplicate skill name: windows/);
+  } finally {
+    await rm(tempPath, { recursive: true, force: true });
+  }
 } else {
   records = [{
     name: "concise-review",
@@ -29,6 +67,7 @@ if (source === "disk") {
   }];
 }
 const adapter = createSkillsAdapter(records);
+for (const skill of records) assert.ok(adapter.instructions.includes(`<skill name="${skill.name}">`));
 assert.ok(adapter.instructions.includes("SKILL_SENTINEL"));
 assert.ok(adapter.instructions.includes("RESOURCE_SENTINEL"));
 
@@ -73,5 +112,4 @@ try {
   await agent?.close().catch(() => {});
   gateway.closeAllConnections();
   await new Promise((resolveClose) => gateway.close(resolveClose));
-  if (tempPath) await rm(tempPath, { recursive: true, force: true });
 }
