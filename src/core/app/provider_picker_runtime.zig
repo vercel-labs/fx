@@ -141,6 +141,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn columnQuery(app: *App) ?Query {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
+            if (paste_blocks.hasRegisteredBlock(
+                editor.input.items,
+                app.input_runtime.entities.pasted_blocks.items,
+            )) return null;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
             return queryOf(app, command);
         }
@@ -376,11 +380,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn hasQuery(app: *App) bool {
-            if (comptime !supported(App)) return false;
-            if (paste_blocks.hasRegisteredBlock(
-                app.input_runtime.edit_state.input.items,
-                app.input_runtime.entities.pasted_blocks.items,
-            )) return false;
             return columnQuery(app) != null;
         }
 
@@ -2094,6 +2093,7 @@ test "provider picker hasQuery returns false when composer contains a collapsed 
         .line_count = 1,
         .span = .{ .raw_start = "/provider ".len, .raw_end = raw.len },
     });
+    try std.testing.expect(rt.columnQuery(&app) == null);
     try std.testing.expect(!rt.hasQuery(&app));
     try std.testing.expect(!try rt.submit(&app));
 }
