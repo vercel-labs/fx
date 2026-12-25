@@ -1557,8 +1557,8 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
         const images = try arena.alloc(types.ToolImage, smith.valueRangeAtMost(u8, 0, 3));
         var taken: std.ArrayList(types.ToolImage) = .empty;
         for (images) |*image| {
-            const from = smith.valueRangeAtMost(usize, 0, raw.len);
-            const pick = smith.valueRangeAtMost(usize, 0, known.len);
+            const from = smith.valueRangeAtMost(u16, 0, @intCast(raw.len));
+            const pick = smith.valueRangeAtMost(u8, 0, known.len);
             const encoder = std.base64.standard.Encoder;
             const data = try arena.alloc(u8, encoder.calcSize(raw[from..].len));
             _ = encoder.encode(data, raw[from..]);
@@ -1569,15 +1569,18 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
             };
             for (tool_image_types) |name| if (std.ascii.eqlIgnoreCase(name, image.mime_type)) try taken.append(arena, image.*);
         }
-        const denied = smith.boolWeighted(3, 1);
-        const text = if (denied) denial else try arena.print("{f}", .{std.unicode.fmtUtf8(raw)});
+        const failed = smith.boolWeighted(1, 1);
+        // A tool that worked can return a denial's text too.
+        const denial_text = smith.boolWeighted(3, 1);
+        const denied = failed and denial_text;
+        const text = if (denial_text) denial else try arena.print("{f}", .{std.unicode.fmtUtf8(raw)});
         result.* = .{ .text = text, .denied = denied, .taken = taken.items };
         message.* = .{
             .role = .tool,
             .tool_call_id = call.id,
             .tool_name = "read_file",
             .content = text,
-            .tool_result_status = if (denied) .failure else .success,
+            .tool_result_status = if (failed) .failure else .success,
             .tool_result_memory = .{ .tool_images = images },
         };
     }
@@ -1609,11 +1612,21 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
-    // Three calls with an image each, once of each type Google takes, and a denied call.
+    // Two calls: one with a PNG and a GIF, and one that failed with a denial's text and a WebP.
     const reads: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{
-        .{ .int = 3 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 },
-        .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 },
-        .{ .int = 0 }, .{ .int = 2 }, .{ .int = 1 },
+        .{ .int = 2 },
+        .{ .int = 2 },
+        .{ .int = 0 },
+        .{ .int = 0 },
+        .{ .int = 0 },
+        .{ .int = 3 },
+        .{ .int = 0 },
+        .{ .int = 0 },
+        .{ .int = 1 },
+        .{ .int = 0 },
+        .{ .int = 2 },
+        .{ .int = 1 },
+        .{ .int = 1 },
     } };
     const seeds = @import("fuzz_seed").slicesThen(.{ "", "an image", "\xff\"\\\n\x00" }, reads);
     try std.testing.fuzz({}, fuzzToolImages, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_tool_images.*) });

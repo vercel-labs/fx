@@ -5,6 +5,7 @@
 //! History is never changed.
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
+const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const types = @import("../../shared/types.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const image_data = @import("../../images/image_data.zig");
@@ -313,6 +314,8 @@ pub fn withholdToolImageTypes(
     var withheld: usize = 0;
     for (messages, 0..) |message, index| {
         const memory = message.tool_result_memory orelse continue;
+        // A denied call sends no image, and a note would hide the denial.
+        if (message.tool_result_status == .failure and tool_result_errors.toolPermissionDenialReason(message.content orelse "") != null) continue;
         var kept: std.ArrayList(types.ToolImage) = .empty;
         var left: ?types.ToolImage = null;
         for (memory.tool_images) |image| {
