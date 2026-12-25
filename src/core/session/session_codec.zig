@@ -950,6 +950,7 @@ fn containsCallId(ids: []const []const u8, id: []const u8) bool {
 /// answer that it may have partly run. A turn that goes on asks it again
 /// (D118). Allocates in `scratch`.
 pub fn isStoppedQuestion(scratch: Allocator, call: types.ToolCall, result: types.PersistedToolResult) Allocator.Error!bool {
+    if (result.provider_native or call.executionProvenance() != .fx_local) return false;
     if (!std.mem.eql(u8, call.id, result.tool_call_id)) return false;
     if (result.status != .failure or !std.mem.eql(u8, result.output, continuation.unfinished_call_output)) return false;
     const carried = try toolbox.carriedCall(scratch, call.name, call.arguments_json);
@@ -996,6 +997,19 @@ test "a question a stop left open is found by the call that ran, and only in the
     // A recorded answer, or another call's result, is no open question.
     try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })));
     try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q2", "ask_user_question", null)));
+    // Provider-executed calls and provider-native results are never open local questions.
+    var provider_direct = direct;
+    provider_direct.provenance = .provider_executed;
+    try std.testing.expect(!try isStoppedQuestion(arena, provider_direct, answeredResult("q1", "ask_user_question", null)));
+    var provider_carried = carried;
+    provider_carried.provenance = .provider_executed;
+    try std.testing.expect(!try isStoppedQuestion(arena, provider_carried, answeredResult("q2", "toolbox", null)));
+    var payload_direct = direct;
+    payload_direct.provider_result = "[]";
+    try std.testing.expect(!try isStoppedQuestion(arena, payload_direct, answeredResult("q1", "ask_user_question", null)));
+    var native_result = answeredResult("q1", "ask_user_question", null);
+    native_result.provider_native = true;
+    try std.testing.expect(!try isStoppedQuestion(arena, direct, native_result));
 
     var open_calls = [_]types.ToolCall{direct};
     var open_results = [_]types.PersistedToolResult{answeredResult("q1", "ask_user_question", null)};
@@ -1013,6 +1027,40 @@ test "a question a stop left open is found by the call that ran, and only in the
     try std.testing.expect(try continuationBase(alloc, &asks) != &asks);
     try std.testing.expectEqual(@as(usize, 0), (try continuationBase(alloc, &asks)).tool_steps.len);
     try std.testing.expect(try continuationBase(alloc, &answered_before) == &answered_before);
+}
+
+test "v1 round-trip of provider-executed question calls never restores user answers" {
+    const alloc = std.testing.allocator;
+    const answers = "[{\"question\":\"Q?\",\"answer\":\"A\"}]";
+    var calls = [_]session.ToolCall{
+        .{ .id = "p1", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = answers },
+        .{ .id = "p2", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{}}", .provenance = .provider_executed, .provider_result = answers },
+    };
+    var results = [_]session.PersistedToolResult{
+        .{ .tool_call_id = @constCast("p1"), .tool_name = @constCast("ask_user_question"), .status = .success, .output = @constCast(answers), .output_bytes = answers.len, .stored_output_bytes = answers.len },
+        .{ .tool_call_id = @constCast("p2"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast(answers), .output_bytes = answers.len, .stored_output_bytes = answers.len },
+    };
+    var steps = [_]session.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const turn: session.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("check") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    try writeHistoryTurn(&encoded.writer, turn);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+    defer parsed.deinit();
+    const decoded = try parseHistoryTurn(alloc, parsed.value);
+    defer session.freeHistoryTurn(alloc, decoded);
+
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try session.appendExecutionMemoryChatMessages(alloc, &messages, decoded.assistant.execution);
+    for (messages.items[1..]) |rebuilt| {
+        try std.testing.expect(!rebuilt.user_answer);
+        try std.testing.expect(rebuilt.user_answer_source == null);
+    }
 }
 
 test "appendAnsweredRunning splits cumulative prefixes, skips represented, and preserves empty vs null deltas" {

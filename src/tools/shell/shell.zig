@@ -405,13 +405,11 @@ fn actionFieldProblems(
 
 /// A run whose command line was written as its action, such as
 /// `{"action":"cd src && make"}`, as DeepSeek V4.1 Flash sends. Only text
-/// that cannot be an action name moves: one bare word may be a misspelled
-/// action, so it stays refused (`tests/tla/shell_command/ShellContract.tla`
-/// Exactness).
+/// that cannot be an action name, leaked markup, or a known-action prefix
+/// moves (`tests/tla/shell_command/ShellContract.tla` Exactness).
 fn repairCommandInAction(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
     const action = object.get("action") orelse return null;
-    if (action != .string or std.meta.stringToEnum(Action, action.string) != null) return null;
-    if (!readsAsCommandLine(action.string)) return null;
+    if (classifyAction(action) != .command_line) return null;
     for ([_][]const u8{ "command", "session_id", "chars", "force" }) |name| {
         const value = object.get(name) orelse continue;
         if (tool_repair.isAbsentPlaceholder(value) or tool_args.isEmptyArgumentValue(value)) continue;
@@ -423,13 +421,74 @@ fn repairCommandInAction(_: ?*const anyopaque, arena: Allocator, object: *std.js
     return "action";
 }
 
-fn readsAsCommandLine(text: []const u8) bool {
+const action_preview_max_bytes: usize = 32;
+
+const leaked_action_markup_tokens = [_][]const u8{
+    "<arg_key>",            "</arg_key>",        "<arg_value>",   "</arg_value>",
+    "\u{ff5c}DSML\u{ff5c}", "<|DSML|",           "<parameter",    "</parameter>",
+    "</invoke>",            "</function_calls>", "<tool_call>",   "</tool_call>",
+    "<minimax:tool_call>",  "<|im_end|>",        "<|endoftext|>",
+};
+
+const ActionClassification = union(enum) {
+    valid: Action,
+    non_string: []const u8,
+    empty,
+    too_long,
+    nul_byte,
+    leaked_markup: []const u8,
+    known_prefix: Action,
+    bare_word,
+    command_line,
+};
+
+fn classifyAction(value: std.json.Value) ActionClassification {
+    const text = switch (value) {
+        .string => |s| s,
+        .null => return .{ .non_string = "null" },
+        .bool => return .{ .non_string = "boolean" },
+        .integer, .float, .number_string => return .{ .non_string = "number" },
+        .array => return .{ .non_string = "array" },
+        .object => return .{ .non_string = "object" },
+    };
+    if (std.meta.stringToEnum(Action, text)) |action| return .{ .valid = action };
     const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
-    if (trimmed.len == 0 or trimmed.len > terminal_contracts.max_command_bytes) return false;
-    for (trimmed) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return true;
+    if (trimmed.len == 0) return .empty;
+    if (trimmed.len > terminal_contracts.max_command_bytes) return .too_long;
+    if (std.mem.findScalar(u8, trimmed, 0) != null) return .nul_byte;
+    for (leaked_action_markup_tokens) |token| {
+        if (std.mem.find(u8, trimmed, token) != null) return .{ .leaked_markup = token };
     }
-    return false;
+    for (std.enums.values(Action)) |action| {
+        const name = @tagName(action);
+        if (!std.ascii.startsWithIgnoreCase(trimmed, name) or trimmed.len <= name.len) continue;
+        const rest = trimmed[name.len..];
+        if (rest[0] == '<' or rest[0] == '>' or rest[0] == '"') return .{ .known_prefix = action };
+        const after_ws = std.mem.trimStart(u8, rest, &std.ascii.whitespace);
+        if (after_ws.len < rest.len and std.mem.startsWith(u8, after_ws, "\">")) return .{ .known_prefix = action };
+    }
+    for (trimmed) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return .command_line;
+    }
+    return .bare_word;
+}
+
+fn invalidActionProblem(arena: Allocator, value: std.json.Value, classification: ActionClassification) Allocator.Error![]const u8 {
+    var preview_buf: [action_preview_max_bytes]u8 = undefined;
+    const preview = if (value == .string)
+        text_utils.writeTerminalSafePrefix(&preview_buf, std.mem.trim(u8, value.string, &std.ascii.whitespace))
+    else
+        "";
+    return switch (classification) {
+        .valid => unreachable, // Caller extracts `.valid` before formatting a rejection.
+        .non_string => |kind| try arena.print("action must be a string (run, interact, or stop), not {s}.", .{kind}),
+        .empty => "action must not be empty; use run, interact, or stop, and put the shell command in command.",
+        .too_long => try arena.print("action exceeds {d} bytes; use run, interact, or stop, and put the shell command in command.", .{terminal_contracts.max_command_bytes}),
+        .nul_byte => try arena.print("action \"{s}\" contains a NUL byte; use run, interact, or stop, and put the shell command in command.", .{preview}),
+        .leaked_markup => |token| try arena.print("action \"{s}\" contains leaked tool-call markup ({s}); put the shell command in command.", .{ preview, token }),
+        .known_prefix => |prefix| try arena.print("action \"{s}\" starts with {s} followed by unexpected punctuation; use {s} and put the shell command in command.", .{ preview, @tagName(prefix), @tagName(prefix) }),
+        .bare_word, .command_line => try arena.print("action \"{s}\" is not run, interact, or stop; put the shell command in command.", .{preview}),
+    };
 }
 
 fn decodeInputFor(
@@ -608,11 +667,14 @@ fn requestCorrectionFor(
     elideKnownNullFields(&object);
     const action_value = object.get("action");
     const action: Action = if (action_value) |value| blk: {
-        if (value == .string) {
-            if (std.meta.stringToEnum(Action, value.string)) |action| break :blk action;
+        const classification = classifyAction(value);
+        switch (classification) {
+            .valid => |action| break :blk action,
+            else => {
+                try problems.append(arena, try invalidActionProblem(arena, value, classification));
+                return correction_json(alloc, problems.items, null);
+            },
         }
-        try problems.append(arena, "action must be run, interact, or stop; put the shell command in command.");
-        return correction_json(alloc, problems.items, null);
     } else blk: {
         try problems.append(arena, "action is required.");
         const command = object.get("command") orelse return correction_json(alloc, problems.items, null);
@@ -777,6 +839,7 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
 }
 
 fn elideKnownNullFields(object: *std.json.ObjectMap) void {
+    comptime std.debug.assert(std.mem.eql(u8, public_field_names[0], "action"));
     for (public_field_names[1..]) |field_name| {
         const value = object.get(field_name) orelse continue;
         if (value == .null or
@@ -886,7 +949,7 @@ fn validateRun(
     input: Input,
 ) tool_dispatch.DispatchError!?[]u8 {
     if (argument_problem(input)) |problem| return try ctx.allocator.dupe(u8, problem);
-    _ = resolveCwd(arena, ctx, input.cwd) catch |err| {
+    _ = resolveCwd(arena, ctx, input.cwd, false) catch |err| {
         return try ctx.allocator.print(
             "shell run cwd is invalid: {s}",
             .{@errorName(err)},
@@ -943,7 +1006,7 @@ fn callRun(
     var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(request_arena_state);
     const request_arena = request_arena_state.allocator();
-    const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
+    const cwd = resolveCwd(request_arena, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try ctx.allocator.print(
             "shell run cwd is invalid: {s}",
@@ -2152,7 +2215,7 @@ fn callTtyRun(
     const owner = ctx.session_child_capability orelse return unavailable(ctx);
     const durable_session_id = ctx.terminal_owner_session_id orelse return unavailable(ctx);
     const command = input.command orelse return unavailable(ctx);
-    const cwd = resolveCwd(ctx.allocator, ctx, input.cwd) catch |err| {
+    const cwd = resolveCwd(ctx.allocator, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
@@ -3669,17 +3732,33 @@ fn resolveCwd(
     arena: Allocator,
     ctx: tool_dispatch.DispatchContext,
     requested: ?[]const u8,
+    check_primary: bool,
 ) ![]const u8 {
     const primary = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
-    const value = requested orelse return arena.dupe(u8, primary);
-    if (std.mem.eql(u8, value, ".")) {
-        return arena.dupe(u8, primary);
+    const is_primary = requested == null or std.mem.eql(u8, requested.?, ".");
+    const resolved = if (is_primary)
+        try arena.dupe(u8, primary)
+    else
+        try pathing.resolveWorkspaceOrExternalPath(arena, primary, requested.?);
+    errdefer arena.free(resolved);
+    if (check_primary or !is_primary) try ensureEnterableDirectory(resolved);
+    return resolved;
+}
+
+/// Confirms `path` is a directory a child process can enter (`chdir` needs
+/// search permission, not read permission, while Linux `openDir` uses `O_PATH`).
+fn ensureEnterableDirectory(path: []const u8) !void {
+    if (comptime host_target.is_wasm) return;
+    if (!std.Io.Dir.path.isAbsolute(path)) return;
+    const io = io_mod.getIo();
+    if (comptime builtin.target.os.tag == .windows) {
+        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+        dir.close(io);
+        return;
     }
-    return pathing.resolveWorkspaceOrExternalPath(
-        arena,
-        primary,
-        value,
-    );
+    const stat = try io_mod.statFileWithIo(io, std.Io.Dir.cwd(), path, .{});
+    if (stat.kind != .directory) return error.NotDir;
+    try std.Io.Dir.accessAbsolute(io, path, .{ .execute = true });
 }
 
 fn commandEnvironment(
@@ -4482,6 +4561,118 @@ test "shell intake runs a command line DeepSeek wrote as the action, and only th
     try expectShellRepair("{\"action\":\"ls\"}", null);
     try expectShellRepair("{\"action\":\"cd src && make\",\"session_id\":\"shell-1\"}", null);
     try expectShellRepair("{\"action\":\"cd src && make\",\"command\":\"make\"}", null);
+}
+
+test "shell action repair rejects leaked markup, bad prefixes, NUL, and oversize values while preserving valid repairs" {
+    const tokens = [_][]const u8{
+        "<arg_key>",         "</arg_key>",    "<arg_value>",  "</arg_value>",
+        "｜DSML｜",
+        "<|DSML|",           "<parameter",    "</parameter>", "</invoke>",
+        "</function_calls>", "<tool_call>",   "</tool_call>", "<minimax:tool_call>",
+        "<|im_end|>",        "<|endoftext|>",
+    };
+    const alloc = std.testing.allocator;
+    for (tokens) |tok| {
+        const js = try alloc.print("{{\"action\":\"echo '{s}'\"}}", .{tok});
+        defer alloc.free(js);
+        try expectShellRepair(js, null);
+    }
+    const bad = [_][]const u8{
+        "run>out",      "RUN<in",         "run\"x",      "interact<in",   "stop>x",     "STOP\"x",
+        "run \">",      "run\t\">",       "run\n\">\n",  "run\r\">",      "run\x0b\">", "run\x0c\">",
+        "  RUN  \">  ", "interact\t\">x", "stop\x0b\">", "echo hi\x00ok", "",           "  \t\n ",
+        "runn",         "RUN",            "run-tests",   "pwd",           " run ",
+    };
+    for (bad) |action| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"action\":");
+        try text_utils.writeJsonCompact(action, &out.writer);
+        try out.writer.writeByte('}');
+        try expectShellRepair(out.written(), null);
+    }
+    try expectShellRepair("{\"action\":\"run>out\",\"command\":\"echo ok\"}", null);
+    try expectShellRepair("{\"action\":\"echo ok\",\"command\":\"echo ok\"}", null);
+    try expectShellRepair("{\"action\":\"echo ok\",\"chars\":\"x\"}", null);
+    try expectShellRepair("{\"action\":\"echo ok\",\"force\":true}", null);
+    try expectShellRepair("{\"action\":\"run\",\"command\":\"echo '<arg_key>'\"}", "{\"action\":\"run\",\"command\":\"echo '<arg_key>'\"}");
+    try expectShellRepair("{\"action\":\"run\",\"command\":\"run>out\"}", "{\"action\":\"run\",\"command\":\"run>out\"}");
+    const good = [_][]const u8{
+        "cd src && make", "ls -la",        "cat < in.txt", "./script.sh",   "run --help",
+        "run_tests.sh",   "run=1 echo ok", "run; echo ok", "<in.txt wc -l", "  echo hi  ",
+    };
+    for (good) |action| {
+        const in_js = try alloc.print("{{\"action\":\"{s}\"}}", .{action});
+        defer alloc.free(in_js);
+        const exp_js = try alloc.print("{{\"action\":\"run\",\"command\":\"{s}\"}}", .{action});
+        defer alloc.free(exp_js);
+        try expectShellRepair(in_js, exp_js);
+    }
+    try expectShellRepair("{\"action\":\"echo ok\",\"session_id\":\"none\",\"chars\":\"\",\"force\":false}", "{\"action\":\"run\",\"chars\":\"\",\"force\":false,\"command\":\"echo ok\"}");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const over = try arena.alloc(u8, terminal_contracts.max_command_bytes + 1);
+    @memset(over, 'a');
+    over[1] = ' ';
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(arena, "action", .{ .string = over });
+    try std.testing.expect((try repairCommandInAction(null, arena, &obj)) == null);
+    try std.testing.expectEqual(ActionClassification.too_long, classifyAction(.{ .string = over }));
+    try std.testing.expect(std.mem.find(u8, try invalidActionProblem(arena, .{ .string = over }, .too_long), "65536") != null);
+    try obj.put(arena, "action", .{ .string = over[0..terminal_contracts.max_command_bytes] });
+    try std.testing.expectEqualStrings("action", (try repairCommandInAction(null, arena, &obj)).?);
+}
+
+fn actionProblemFor(alloc: Allocator, args_json: []const u8) ![]u8 {
+    const corr = try request_correction(alloc, args_json, true);
+    defer alloc.free(corr);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, corr, .{});
+    defer parsed.deinit();
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_shell_request", err.get("code").?.string);
+    try std.testing.expect(!err.get("executed").?.bool);
+    try std.testing.expect(err.get("retry_with") == null);
+    try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(corr)) != null);
+    const problem = err.get("problems").?.array.items[0].string;
+    try std.testing.expect(text_utils.isTerminalSafe(problem));
+    return try alloc.dupe(u8, problem);
+}
+
+test "shell action correction names the invalid action problem across all five formats" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":7}"), "number") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":true}"), "boolean") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":{}}"), "object") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":[]}"), "array") != null);
+    try std.testing.expect(std.mem.find(u8, try actionProblemFor(a, "{\"action\":null}"), "null") != null);
+    const p_empty = try actionProblemFor(a, "{\"action\":\"\"}");
+    try std.testing.expect(std.mem.find(u8, p_empty, "empty") != null);
+    try std.testing.expectEqualStrings(p_empty, try actionProblemFor(a, "{\"action\":\" \\t\\n\"}"));
+    const p_order = try actionProblemFor(a, "{\"action\":\"" ++ text_utils.repeat("a", 32) ++ "</arg_value><arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_order, "<arg_key>") != null and std.mem.find(u8, p_order, "</arg_value>") == null);
+    const p_u2 = try actionProblemFor(a, "{\"action\":\"" ++ text_utils.repeat("\xc3\xa9", 20) ++ "<arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_u2, text_utils.repeat("\xc3\xa9", 16)) != null and std.mem.find(u8, p_u2, text_utils.repeat("\xc3\xa9", 17)) == null);
+    const p_u3 = try actionProblemFor(a, "{\"action\":\"a" ++ text_utils.repeat("\xe4\xb8\xad", 15) ++ "<arg_key>\"}");
+    try std.testing.expect(std.mem.find(u8, p_u3, text_utils.repeat("\xe4\xb8\xad", 10)) != null and std.mem.find(u8, p_u3, text_utils.repeat("\xe4\xb8\xad", 11)) == null);
+    const p_ansi = try actionProblemFor(a, "{\"action\":\"echo \\u001b[31mred <arg_key>\"}");
+    try std.testing.expect(std.mem.findScalar(u8, p_ansi, 0x1b) == null and std.mem.find(u8, p_ansi, "<arg_key>") != null);
+    const p_ia = try actionProblemFor(a, "{\"action\":\"interact<arg_key>a\"}");
+    const p_ib = try actionProblemFor(a, "{\"action\":\"interact<arg_key>b\"}");
+    const p_sb = try actionProblemFor(a, "{\"action\":\"stop<arg_key>b\"}");
+    try std.testing.expect(!std.mem.eql(u8, p_ia, p_ib) and !std.mem.eql(u8, p_ib, p_sb) and !std.mem.eql(u8, p_ia, p_sb));
+    const p_gt = try actionProblemFor(a, "{\"action\":\"run>out\"}");
+    const p_qt = try actionProblemFor(a, "{\"action\":\"run\\\"x\"}");
+    const p_runn = try actionProblemFor(a, "{\"action\":\"runn\"}");
+    try std.testing.expect(!std.mem.eql(u8, p_gt, p_qt) and std.mem.find(u8, p_gt, "run>out") != null and std.mem.find(u8, p_qt, "run\"x") != null);
+    try std.testing.expect(!std.mem.eql(u8, p_gt, try std.mem.replaceOwned(u8, a, p_runn, "runn", "run>out")));
+    try std.testing.expect(std.mem.find(u8, p_runn, "runn") != null and !std.mem.eql(u8, p_runn, p_empty));
+    const p_nul = try actionProblemFor(a, "{\"action\":\"echo\\u0000hi\"}");
+    try std.testing.expect(std.mem.findScalar(u8, p_nul, 0) == null and std.mem.find(u8, p_nul, "NUL") != null);
+    const p_cmd = try actionProblemFor(a, "{\"action\":\"cd src && make\",\"session_id\":\"s1\"}");
+    try std.testing.expect(std.mem.find(u8, p_cmd, "cd src && make") != null);
 }
 
 test "shell intake drops a placeholder for a field the action does not take" {
@@ -8364,4 +8555,326 @@ test "captured shell run exports the chat and the agent of its call, not the ses
     }, null);
     defer without_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
+}
+
+const shell_action_repair_buffer_bytes: usize = 512;
+
+fn fuzzShellActionRepair(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [shell_action_repair_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw_corr = try request_correction(arena, raw, false);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(raw_corr));
+    if (!std.unicode.utf8ValidateSlice(raw)) return;
+    var encoded: std.Io.Writer.Allocating = .init(arena);
+    try encoded.writer.writeAll("{\"action\":");
+    try text_utils.writeJsonCompact(raw, &encoded.writer);
+    try encoded.writer.writeByte('}');
+    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, encoded.written(), .{});
+    const cls = classifyAction(.{ .string = raw });
+    const repaired = try repairCommandInAction(null, arena, &parsed.object) != null;
+    try std.testing.expectEqual(cls == .command_line, repaired);
+    if (cls == .valid) return;
+    if (repaired) {
+        try std.testing.expectEqualStrings("run", parsed.object.get("action").?.string);
+        try std.testing.expectEqualStrings(raw, parsed.object.get("command").?.string);
+        try std.testing.expect(std.mem.findScalar(u8, raw, 0) == null);
+    }
+    const corr = try request_correction(arena, encoded.written(), false);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(corr) and corr.len <= 1024);
+    const err = (try std.json.parseFromSliceLeaky(std.json.Value, arena, corr, .{})).object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_shell_request", err.get("code").?.string);
+    try std.testing.expect(!err.get("executed").?.bool and err.get("retry_with") == null);
+    const problems = err.get("problems").?.array.items;
+    try std.testing.expect(problems.len == 1 and text_utils.isTerminalSafe(problems[0].string));
+}
+
+test "shell action repair and rejection stay safe, bounded, and consistent on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzShellActionRepair, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",                                  "run",                    "runn",        "run>out", "run\n\">", "interact<arg_key>a",
+            "echo \xef\xbd\x9cDSML\xef\xbd\x9c", "echo \x1b[31m<arg_key>", "echo \x00ok", "ls -la",
+        }) ++ @import("fuzz_corpus").shell_action_repair.*),
+    });
+}
+
+const ShellCwdFixture = struct {
+    tmp: std.testing.TmpDir,
+    workspace: []u8,
+    locked_000: []u8,
+    locked_444: []u8,
+    exec_only: []u8,
+    enforce_modes: bool,
+
+    fn init(alloc: Allocator) !ShellCwdFixture {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "valid");
+        try tmp.dir.createDirPath(io, "exec_only");
+        try tmp.dir.createDirPath(io, "locked_000");
+        try tmp.dir.createDirPath(io, "locked_444");
+        var plain = try tmp.dir.createFile(io, "plain", .{});
+        plain.close(io);
+        try tmp.dir.symLink(io, "valid", "link_dir", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "plain", "link_file", .{});
+        try tmp.dir.symLink(io, "absent", "link_dangling", .{});
+        try tmp.dir.symLink(io, "loop", "loop", .{});
+
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(workspace);
+        const locked_000 = try std.Io.Dir.path.join(alloc, &.{ workspace, "locked_000" });
+        errdefer alloc.free(locked_000);
+        const locked_444 = try std.Io.Dir.path.join(alloc, &.{ workspace, "locked_444" });
+        errdefer alloc.free(locked_444);
+        const exec_only = try std.Io.Dir.path.join(alloc, &.{ workspace, "exec_only" });
+        errdefer alloc.free(exec_only);
+
+        var enforce_modes = false;
+        if (comptime builtin.target.os.tag != .windows and !host_target.is_wasm) {
+            try std.Io.Dir.cwd().setFilePermissions(io, locked_000, std.Io.File.Permissions.fromMode(0o000), .{});
+            errdefer restoreFixtureDirMode(locked_000);
+            try std.Io.Dir.cwd().setFilePermissions(io, locked_444, std.Io.File.Permissions.fromMode(0o444), .{});
+            errdefer restoreFixtureDirMode(locked_444);
+            try std.Io.Dir.cwd().setFilePermissions(io, exec_only, std.Io.File.Permissions.fromMode(0o111), .{});
+            errdefer restoreFixtureDirMode(exec_only);
+            enforce_modes = if (std.Io.Dir.accessAbsolute(io, locked_000, .{ .execute = true })) |_| false else |_| true;
+        }
+        return .{
+            .tmp = tmp,
+            .workspace = workspace,
+            .locked_000 = locked_000,
+            .locked_444 = locked_444,
+            .exec_only = exec_only,
+            .enforce_modes = enforce_modes,
+        };
+    }
+
+    fn deinit(self: *ShellCwdFixture, alloc: Allocator) void {
+        if (comptime builtin.target.os.tag != .windows and !host_target.is_wasm) {
+            restoreFixtureDirMode(self.locked_000);
+            restoreFixtureDirMode(self.locked_444);
+            restoreFixtureDirMode(self.exec_only);
+        }
+        alloc.free(self.exec_only);
+        alloc.free(self.locked_444);
+        alloc.free(self.locked_000);
+        alloc.free(self.workspace);
+        self.tmp.cleanup();
+    }
+};
+
+fn restoreFixtureDirMode(path: []const u8) void {
+    std.Io.Dir.cwd().setFilePermissions(
+        std.testing.io,
+        path,
+        std.Io.File.Permissions.fromMode(0o755),
+        .{},
+    ) catch {
+        // Best-effort cleanup so `tmp.cleanup()` can remove the fixture directory during deinit.
+    };
+}
+
+fn checkCwdClassification(
+    workspace: []const u8,
+    enforce_modes: bool,
+    cwd: ?[]const u8,
+    tty: bool,
+    check_primary: bool,
+) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .captured_command_host = .workspace_clean,
+    };
+    const resolved_err: ?anyerror = if (resolveCwd(arena, ctx, cwd, check_primary)) |_| null else |err| err;
+    const refusal = try validateRun(ctx, arena, .{
+        .action = .run,
+        .command = "pwd",
+        .cwd = cwd,
+        .tty = tty,
+    });
+    defer if (refusal) |text| alloc.free(text);
+
+    if (resolved_err) |err| {
+        const expected = try arena.print("shell run cwd is invalid: {s}", .{@errorName(err)});
+        try std.testing.expectEqualStrings(expected, refusal orelse return error.TestExpectedEqual);
+    } else {
+        try std.testing.expectEqual(@as(?[]u8, null), refusal);
+    }
+
+    const name = cwd orelse return;
+    if (std.mem.eql(u8, name, "valid") or std.mem.eql(u8, name, "link_dir") or std.mem.eql(u8, name, "exec_only") or std.mem.eql(u8, name, ".")) {
+        try std.testing.expectEqual(@as(?anyerror, null), resolved_err);
+    } else if (std.mem.eql(u8, name, "plain") or std.mem.eql(u8, name, "link_file") or std.mem.eql(u8, name, "plain/child")) {
+        try std.testing.expectEqual(@as(?anyerror, error.NotDir), resolved_err);
+    } else if (std.mem.eql(u8, name, "missing") or std.mem.eql(u8, name, "link_dangling")) {
+        try std.testing.expectEqual(@as(?anyerror, error.FileNotFound), resolved_err);
+    } else if (std.mem.eql(u8, name, "loop")) {
+        try std.testing.expectEqual(@as(?anyerror, error.SymLinkLoop), resolved_err);
+    } else if (enforce_modes and (std.mem.eql(u8, name, "locked_000") or std.mem.eql(u8, name, "locked_444"))) {
+        const err = resolved_err orelse return error.TestExpectedEqual;
+        try std.testing.expect(err == error.AccessDenied or err == error.PermissionDenied);
+    }
+}
+
+test "resolveCwd and validateRun reject non-directory and unsearchable cwd paths for non-TTY and TTY" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try ShellCwdFixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const names = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    for (names) |name| {
+        for ([_]bool{ false, true }) |tty| {
+            for ([_]bool{ false, true }) |check_primary| {
+                try checkCwdClassification(fixture.workspace, fixture.enforce_modes, name, tty, check_primary);
+            }
+        }
+    }
+
+    // Synthetic missing workspace_root remains accepted in validateRun when cwd is omitted or ".",
+    // while check_primary = true catches missing/non-directory/unsearchable roots without leaking.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const missing_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = "/nonexistent-fx-synthetic-workspace",
+        .captured_command_host = .workspace_clean,
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try validateRun(missing_ctx, arena_state.allocator(), .{ .action = .run, .command = "pwd" }));
+    try std.testing.expectEqual(@as(?[]u8, null), try validateRun(missing_ctx, arena_state.allocator(), .{ .action = .run, .command = "pwd", .cwd = "." }));
+    try std.testing.expectError(error.FileNotFound, resolveCwd(alloc, missing_ctx, null, true));
+    try std.testing.expectError(error.FileNotFound, resolveCwd(alloc, missing_ctx, ".", true));
+
+    const plain_root = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "plain" });
+    defer alloc.free(plain_root);
+    try std.testing.expectError(error.NotDir, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = plain_root }, null, true));
+
+    if (fixture.enforce_modes) {
+        try std.testing.expectError(error.AccessDenied, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = fixture.locked_000 }, null, true));
+        try std.testing.expectError(error.AccessDenied, resolveCwd(alloc, .{ .allocator = alloc, .workspace_root = fixture.locked_444 }, ".", true));
+    }
+}
+
+test "fixed-seed PRNG checks resolveCwd and validateRun consistency" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try ShellCwdFixture.init(alloc);
+    defer fixture.deinit(alloc);
+
+    const names = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eedb722);
+    const rng = prng.random();
+    for (0..256) |_| {
+        const cwd = names[rng.uintLessThan(usize, names.len)];
+        try checkCwdClassification(fixture.workspace, fixture.enforce_modes, cwd, rng.boolean(), rng.boolean());
+    }
+}
+
+const shell_validate_cwd_buffer_bytes: usize = 256;
+
+const ShellCwdFuzzContext = struct {
+    workspace: []const u8,
+    enforce_modes: bool,
+};
+
+fn fuzzShellValidateCwd(ctx: ShellCwdFuzzContext, smith: *std.testing.Smith) !void {
+    var buf: [shell_validate_cwd_buffer_bytes]u8 = undefined;
+    const bytes = buf[0..smith.slice(&buf)];
+    const known = [_]?[]const u8{
+        null,
+        ".",
+        "valid",
+        "link_dir",
+        "exec_only",
+        "plain",
+        "link_file",
+        "plain/child",
+        "missing",
+        "link_dangling",
+        "loop",
+        "locked_000",
+        "locked_444",
+    };
+    if (bytes.len == 0 or (bytes[0] & 1) == 0) {
+        for (bytes[0..@min(bytes.len, 16)]) |b| {
+            const cwd = known[b % known.len];
+            try checkCwdClassification(ctx.workspace, ctx.enforce_modes, cwd, (b & 16) != 0, (b & 32) != 0);
+        }
+        return;
+    }
+
+    // Build a bounded relative path without ".." so fuzzing never leaves `ctx.workspace`.
+    const alphabet = "validplnm04_/";
+    var rel_buf: [64]u8 = undefined;
+    const raw = bytes[1..];
+    const len = @min(raw.len, rel_buf.len);
+    for (raw[0..len], 0..) |b, i| {
+        const ch = alphabet[b % alphabet.len];
+        rel_buf[i] = if (i == 0 and ch == '/') 'a' else ch;
+    }
+    const cwd: ?[]const u8 = if (len == 0) null else rel_buf[0..len];
+    try checkCwdClassification(ctx.workspace, ctx.enforce_modes, cwd, (bytes[0] & 2) != 0, (bytes[0] & 4) != 0);
+}
+
+test "shell_validate_cwd: resolveCwd and validateRun classify directories and non-enterable paths consistently" {
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var fixture = try ShellCwdFixture.init(std.testing.allocator);
+    defer fixture.deinit(std.testing.allocator);
+    try std.testing.fuzz(
+        ShellCwdFuzzContext{ .workspace = fixture.workspace, .enforce_modes = fixture.enforce_modes },
+        fuzzShellValidateCwd,
+        .{
+            .corpus = &(@import("fuzz_seed").slices(.{
+                "",
+                "\x00\x05\x06\x0b\x0c",
+                "\x12\x24\x09\x0a\x02",
+                "\x01plain/child",
+            }) ++ @import("fuzz_corpus").shell_validate_cwd.*),
+        },
+    );
+}
+
+test "every saved input of the shell_validate_cwd fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").shell_validate_cwd,
+        shell_validate_cwd_buffer_bytes,
+    );
 }

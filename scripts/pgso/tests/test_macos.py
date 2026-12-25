@@ -224,6 +224,22 @@ class MacosLinkerTest(unittest.TestCase):
         self.assertNotIn("-no_adhoc_codesign", instr_argv)
         self.assertNotIn("-Wl,-no_adhoc_codesign", instr_argv)
 
+        shard0 = self.paths.instrumented / "split" / "fx.0.o"
+        shard1 = self.paths.instrumented / "split" / "fx.1.o"
+        split_argv = macos.instrumented_link_argv(
+            toolchain,
+            self.paths,
+            runtime,
+            "15.0",
+            objects=(shard0, shard1),
+        )
+        self.assertIn(str(shard0), split_argv)
+        self.assertIn(str(shard1), split_argv)
+        self.assertIn("-Wl,-u,___llvm_prf_nm", split_argv)
+        self.assertNotIn("-Wl,-u,___llvm_prf_nm", instr_argv)
+        self.assertNotIn(str(self.paths.instrumented_object), split_argv)
+        self.assertEqual(split_argv.index(str(shard0)) + 1, split_argv.index(str(shard1)))
+
     def test_candidate_link_and_runtime_probe_disable_unwind_tables(self) -> None:
         toolchain = self._make_toolchain()
         link_argv = macos.candidate_link_argv(toolchain, self.paths)

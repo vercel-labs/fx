@@ -70,6 +70,7 @@ from scripts.pgso.pipeline import (
 from scripts.pgso.profile_supplement import ProfileSupplement, verify_supplement_functions
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
+    INTERACTIVE_WORKLOADS,
     STARTUP_COMMANDS,
     TAIL_SAMPLES,
     BenchmarkPair,
@@ -78,8 +79,10 @@ from scripts.pgso.qualify import (
     build_benchmark_pair,
     build_profile_linked_benchmarks,
     heavy_workload_samples,
+    interactive_workload_samples,
     link_prebuilt_benchmarks,
     measure_heavy_workloads,
+    measure_interactive_workloads,
     measure_startup,
     measurement_payload,
     profile_linked_benchmark_evidence,
@@ -166,6 +169,7 @@ def measurement_names() -> tuple[str, ...]:
     return (
         *(f"startup-{name}" for name, _argv in STARTUP_COMMANDS),
         *(workload.name for plan in BENCHMARK_PLANS for workload in plan.workloads),
+        *INTERACTIVE_WORKLOADS,
     )
 
 
@@ -307,17 +311,19 @@ def matrix_payload(shards: Sequence[ShardPlan]) -> dict[str, object]:
 
 
 def measure_matrix_payload(shards: Sequence[ShardPlan]) -> dict[str, object]:
-    """A measure job's startup commands and heavy workloads, kept apart
-    because the aggregate reads each kind's evidence on its own."""
+    """A measure job's startup commands, heavy workloads, and interactive
+    workloads, kept apart because aggregate reads each kind's evidence on its own."""
     if not shards or any(not shard.names for shard in shards):
         raise PgsoError("shard matrix cannot contain empty jobs")
     startup = {f"startup-{name}": name for name, _argv in STARTUP_COMMANDS}
+    interactive = set(INTERACTIVE_WORKLOADS)
     return {
         "include": [
             {
                 "id": shard.shard_id,
                 "startup": ",".join(startup[name] for name in shard.names if name in startup),
-                "heavy": ",".join(name for name in shard.names if name not in startup),
+                "heavy": ",".join(name for name in shard.names if name not in startup and name not in interactive),
+                "interactive": ",".join(name for name in shard.names if name in interactive),
             }
             for shard in shards
         ]
@@ -741,9 +747,12 @@ def aggregate_measurement_shards(
             raise PgsoError(f"duplicate {phase} measurement: {name}")
         if measurement.get("passed") is not True:
             raise PgsoError(f"{phase} measurement failed: {name}")
-        required_samples = (
-            TAIL_SAMPLES if phase == "startup" else heavy_workload_samples(name)
-        )
+        if phase == "startup":
+            required_samples = TAIL_SAMPLES
+        elif phase == "interactive":
+            required_samples = interactive_workload_samples(name)
+        else:
+            required_samples = heavy_workload_samples(name)
         if measurement.get("requested_samples") != required_samples:
             raise PgsoError(
                 f"{phase} measurement requires exactly {required_samples} samples: {name}"
@@ -2406,6 +2415,7 @@ def _measure_one(
             log_dir / "hyperfine-version.json",
         )
     merged_supplements: Mapping[str, object] | None = None
+    interactive_aa: dict[str, dict[str, object]] | None = None
     if kind == "startup":
         results = measure_startup(
             repo_root=REPO_ROOT,
@@ -2418,6 +2428,16 @@ def _measure_one(
             command_names=(name,),
         )
         phase = "startup"
+    elif kind == "interactive":
+        results, interactive_aa = measure_interactive_workloads(
+            repo_root=REPO_ROOT,
+            control_binary=candidate_paths.control_binary,
+            candidate_binary=candidate_paths.candidate_binary,
+            output_dir=output / "measurements",
+            bun=getattr(arguments, "bun", "bun"),
+            workload_names=(name,),
+        )
+        phase = "interactive"
     else:
         benchmark_pairs, merged_supplements = _load_prebuilt_benchmark_pairs(
             candidate_paths,
@@ -2439,15 +2459,19 @@ def _measure_one(
         phase = "heavy"
     if len(results) != 1:
         raise PgsoError(f"{phase} shard produced {len(results)} measurements")
-    payload = {
+    measured_item = measurement_payload(results)[0]
+    payload: dict[str, object] = {
         "schema_version": 1,
         "status": "passed" if results[0].passed else "failed",
         "phase": phase,
         "shard_id": results[0].name,
         "identity": dataclasses.asdict(identity),
         "artifact_sha256": candidate_hash,
-        "measurement": measurement_payload(results)[0],
+        "measurement": measured_item,
     }
+    if phase == "interactive" and interactive_aa is not None and name in interactive_aa:
+        measured_item["aa_noise"] = interactive_aa[name]
+        payload["aa_noise"] = interactive_aa[name]
     if phase == "heavy":
         profile = _mapping(
             _evidence.get("profile"),
@@ -2503,6 +2527,7 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
     assigned = [
         *(("startup", name) for name in _optional_names(arguments.startup)),
         *(("heavy", name) for name in _optional_names(arguments.heavy)),
+        *(("interactive", name) for name in _optional_names(getattr(arguments, "interactive", ""))),
     ]
     if not assigned:
         raise PgsoError("measure shard has no assigned measurements")
@@ -2676,6 +2701,28 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
         expected_profile_linkage=heavy_profile_linkage,
     )
+    interactive_dir = getattr(arguments, "interactive_dir", None)
+    if interactive_dir is None:
+        raise PgsoError("aggregate requires --interactive-dir for interactive speed qualification")
+    interactive_documents = _load_documents(interactive_dir)
+    interactive = aggregate_measurement_shards(
+        interactive_documents,
+        phase="interactive",
+        expected_names=INTERACTIVE_WORKLOADS,
+        expected_identity=identity,
+        expected_artifact_sha256=candidate_hash,
+    )
+    interactive_aa: dict[str, Mapping[str, object]] = {}
+    for doc in interactive_documents:
+        shard_name = str(doc.get("shard_id", ""))
+        aa = doc.get("aa_noise")
+        if isinstance(aa, Mapping):
+            interactive_aa[shard_name] = dict(aa)
+        elif isinstance(doc.get("measurement"), Mapping) and isinstance(doc["measurement"].get("aa_noise"), Mapping):
+            interactive_aa[shard_name] = dict(doc["measurement"]["aa_noise"])
+    missing_interactive_aa = sorted(set(INTERACTIVE_WORKLOADS) - set(interactive_aa))
+    if missing_interactive_aa:
+        raise PgsoError("missing interactive A/A noise evidence: " + ", ".join(missing_interactive_aa))
     unit_tests_evidence = None
     unit_dir = getattr(arguments, "unit_tests_dir", None)
     if unit_dir is not None:
@@ -2707,6 +2754,10 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         },
         "startup": startup,
         "heavy_workloads": heavy,
+        "interactive_workloads": interactive,
+        "aa_noise": {
+            "interactive": interactive_aa,
+        },
     }
     if differential_evidence is not None:
         evidence["differential"] = differential_evidence
@@ -2717,7 +2768,11 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "command": "distributed",
         "status": "passed",
         "stage": "complete",
-        "eligible": measurements_eligible(startup_documents) and measurements_eligible(heavy_documents),
+        "eligible": (
+            measurements_eligible(startup_documents)
+            and measurements_eligible(heavy_documents)
+            and measurements_eligible(interactive_documents)
+        ),
         "error": None,
         "evidence": evidence,
     }
@@ -2814,6 +2869,8 @@ def _parser() -> argparse.ArgumentParser:
     measurement.add_argument("--output-dir", required=True, type=pathlib.Path)
     measurement.add_argument("--startup", default="")
     measurement.add_argument("--heavy", default="")
+    measurement.add_argument("--interactive", default="")
+    measurement.add_argument("--bun", default="bun")
     measurement.add_argument("--hyperfine", default="hyperfine")
     measurement.add_argument("--samples", type=int, default=50)
     measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
@@ -2832,6 +2889,7 @@ def _parser() -> argparse.ArgumentParser:
     aggregate.add_argument("--behavior-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--startup-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--heavy-dir", required=True, type=pathlib.Path)
+    aggregate.add_argument("--interactive-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--differential-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--unit-tests-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--unit-test-shards", type=int, default=DEFAULT_UNIT_TEST_SHARD_COUNT)

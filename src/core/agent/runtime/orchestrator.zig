@@ -29,10 +29,10 @@ const worker_runtime = @import("../worker_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const continuation = @import("../../continuation/continuation.zig");
 const result_store = @import("../../session/result_store.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
-const fmt_rt = @import("../../shared/fmt_rt.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
@@ -6290,6 +6290,18 @@ fn activeRootForSelection(
     return root;
 }
 
+/// Single-door deferral exemption check for scoped-rules gating. Always takes
+/// the unwrapped subject (`toolbox_subjects[i] orelse call`). Dynamic calls
+/// remain fail-closed when unseen rules apply (RULES.md R4.4).
+fn callExemptFromContextDeferral(
+    registry: tool_dispatch.Registry,
+    subject: ToolCall,
+    candidate: tool_preparation.Candidate,
+) bool {
+    if (candidate.kind == .advertised_dynamic or candidate.kind == .deferred_dynamic) return false;
+    return runtime_parallel_execution.isReadOnlyCall(registry, subject);
+}
+
 fn candidateHasApplicableContextDelta(
     arena: Allocator,
     context_registry: context_contract.Registry,
@@ -6319,7 +6331,7 @@ fn candidateHasApplicableContextDelta(
         .replaced_sources = replaced_sources,
     });
     defer selected.deinit(arena);
-    return selected.content != null;
+    return selected.hasUnseenRules();
 }
 
 fn appendNotExecutedToolResult(
@@ -9480,7 +9492,8 @@ const UntriedImagesResend = struct {
 /// Whether a refused request goes again once without the images its model
 /// has not taken before (`request_image_budget.ImageRefusals`). A refusal of
 /// the request's length, of the account, or for used-up credits or limits
-/// has its own handling, and a step resends this way once for each model.
+/// has its own handling, as does one whose adapter reads another cause in it,
+/// and a step resends this way once for each model.
 fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, resend: UntriedImagesResend) bool {
     const refused = failure.kind == .invalid_request or failure.kind == .provider_error;
     return !resend.cancelled and
@@ -9490,9 +9503,76 @@ fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, rese
         resend.replay_safe and
         resend.untried_images > 0 and
         refused and
+        failure.image_refusal != .other_cause and
         !failure.daily_limit and
         !failure.needs_account_change and
         !agent_stream_provider.isContextOverflow(failure);
+}
+
+const RefusedRequest = struct {
+    route: []const u8,
+    model: []const u8,
+    messages: []const ChatMessage,
+    failure: *const agent_stream_provider.Failure,
+    replay_safe: bool,
+    cancelled: bool,
+    step_ctx: TraceContext,
+};
+
+/// Whether the step sends a refused request again without its new images. A
+/// provider can refuse a request for one image it carries, and every later
+/// request would carry it again. The request goes again once without the
+/// images this model has not taken before, each replaced by a note; when that
+/// request succeeds, the refused ones stay out of the conversation
+/// (`ImageRefusals`). An unclear refusal does not blame them.
+/// `step_images` and `resent_routes` live in `arena`.
+noinline fn leaveUntriedImagesOut(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    attempt_arena: Allocator,
+    refusals: *const request_image_budget.ImageRefusals,
+    step_images: *request_image_budget.StepImages,
+    resent_routes: *std.ArrayList([]const u8),
+    refused: RefusedRequest,
+) !bool {
+    const failure = refused.failure.*;
+    const status = failureStatus(failure);
+    // The request without them failed too, for a reason fx does not wait
+    // out, so they were not shown to be the cause: the next send carries
+    // them again, and none is kept out.
+    const left_out = step_images.refused.len + step_images.doubted.len;
+    if (left_out > 0) {
+        debug_trace.eventf("images", "refused_images_not_the_cause", refused.step_ctx, "images={d} status={d}", .{ left_out, @backingInt(status) });
+        step_images.* = .{};
+    }
+    const untried = try refusals.untried(attempt_arena, refused.route, try request_image_budget.imageKeys(attempt_arena, refused.messages));
+    const detail = failure.detail orelse "";
+    if (!shouldResendWithoutUntriedImages(failure, .{
+        .untried_images = untried.len,
+        .already_resent = containsRoute(resent_routes.items, refused.route),
+        .out_of_credits = gateway_error_format.namesOutOfCredits(attempt_arena, detail),
+        .replay_safe = refused.replay_safe,
+        .cancelled = refused.cancelled,
+        .model_missing = untried.len > 0 and gateway_error_format.namesModelSurelyMissing(attempt_arena, status, detail, refused.model),
+    })) return false;
+    const unclear = failure.image_refusal == .unclear;
+    const ids = try arena.dupe(u64, untried);
+    if (unclear) step_images.doubted = ids else step_images.refused = ids;
+    try resent_routes.append(arena, refused.route);
+    debug_trace.eventf("images", "refused_request_resent_without_images", refused.step_ctx, "model={s} images={d} status={d} refusal={s}", .{
+        refused.model,
+        untried.len,
+        @backingInt(status),
+        @tagName(failure.image_refusal),
+    });
+    const one = untried.len == 1;
+    try deps.push_text(deps.ctx, .{ .operational = if (unclear)
+        (if (one) "The request failed, so fx tried again without the new image.\n" else try fmt_rt.allocPrint(arena, "The request failed, so fx tried again without the {d} new images.\n", .{untried.len}))
+    else if (one)
+        "The provider refused a request with 1 new image, so fx sent it again without the image.\n"
+    else
+        try fmt_rt.allocPrint(arena, "The provider refused a request with {d} new images, so fx sent it again without them.\n", .{untried.len}) });
+    return true;
 }
 
 test "a refused request with new images goes again once without them" {
@@ -9504,6 +9584,10 @@ test "a refused request with new images goes again once without them" {
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 0 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .replay_safe = false }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
+    // The adapter's reading of the refusal, when it has one.
+    for (std.meta.tags(agent_stream_provider.ImageRefusal)) |read| {
+        try std.testing.expectEqual(read != .other_cause, shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .image_refusal = read }, .{ .untried_images = 1 }));
+    }
     // Refusals with their own handling.
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request }, .{ .untried_images = 1, .model_missing = true }));
@@ -9642,7 +9726,8 @@ fn fitAndBuildRequest(
     attempt_arena: Allocator,
     provider: agent_stream_provider.Provider,
     request_data: *agent_stream_provider.RequestData,
-    refused_image_ids: []const u64,
+    image_refusals: *const request_image_budget.ImageRefusals,
+    step_images: *const request_image_budget.StepImages,
     largest_request_bytes: usize,
     image_limits: request_image_budget.Limits,
     max_tool_result_bytes: usize,
@@ -9652,7 +9737,8 @@ fn fitAndBuildRequest(
     const refused = try request_image_budget.withholdRefused(
         attempt_arena,
         request_data.messages,
-        refused_image_ids,
+        image_refusals,
+        step_images,
         max_tool_result_bytes,
     );
     if (refused.withheld > 0) {
@@ -9718,7 +9804,8 @@ const RebuiltRequestMeasurer = struct {
     takes_tools: bool,
     configured_first_tool_choice_pending: bool,
     template_request: agent_stream_provider.RequestData,
-    refused_image_ids: []const u64,
+    image_refusals: *const request_image_budget.ImageRefusals,
+    step_images: *const request_image_budget.StepImages,
     largest_request_bytes: usize,
     image_limits: request_image_budget.Limits,
     step_ctx: TraceContext,
@@ -9838,7 +9925,8 @@ const RebuiltRequestMeasurer = struct {
             arena,
             self.deps.agent_stream_provider,
             &next_request,
-            self.refused_image_ids,
+            self.image_refusals,
+            self.step_images,
             self.largest_request_bytes,
             self.image_limits,
             self.job.agent_settings.max_tool_result_bytes,
@@ -10846,18 +10934,33 @@ fn pushTerminalProviderFailureStatus(
     });
 }
 
+const ReconciliationViolation = enum {
+    unexpected,
+    malformed,
+
+    fn failureText(self: ReconciliationViolation) []const u8 {
+        return switch (self) {
+            .unexpected => "Tool state needs review: UnexpectedToolCallDuringReconciliation",
+            .malformed => "Tool state needs review: MalformedToolCallDuringReconciliation",
+        };
+    }
+};
+
 /// A resend that had to reconcile uncertain tool evidence returned another
 /// tool call. fx cannot prove the earlier call didn't run, so the turn stops
 /// with its checkpoint kept for the user to inspect, as before; only the
 /// automatic recovery around it changed.
 fn finishUncertainToolReview(
+    fail_on_review: bool,
     deps: *const AgentRuntimeDeps,
     request: *runtime_request_recovery.RequestRecovery,
     finalization: *TurnFinalizationGuard,
     stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    recovery_has_unexecuted_tool_start: *bool,
     arena: Allocator,
     finish_trace: *PromptFinishTrace,
     diagnostic: types.ModelFailureDiagnostic,
+    violation: ReconciliationViolation,
 ) !void {
     try stream_ctx.provisional_statuses.finishUnmatchedRecoveryStarts(
         deps,
@@ -10866,12 +10969,20 @@ fn finishUncertainToolReview(
         finalization.turn_id,
         &.{},
     );
+    // Clear so `StepScope.deinit` does not cancel unconfirmed provider tools
+    // when a subagent ends this turn `.failed` instead of `.paused`.
+    recovery_has_unexecuted_tool_start.* = false;
     try request.replaceStatus(.{
         .kind = .unsafe_tool_start,
         .attempt = request.attempt(),
         .diagnostic = diagnostic,
     });
-    try finalization.finish(.paused, null, null);
+    if (fail_on_review) {
+        finalization.noteFailure(types.ModelFailureDiagnostic.init(violation.failureText()));
+        try finalization.finish(.failed, null, null);
+    } else {
+        try finalization.finish(.paused, null, null);
+    }
     finish_trace.finish("uncertain_tool_review");
 }
 
@@ -14998,7 +15109,7 @@ fn processQueuedPromptLoop(
         // before. This step's requests leave them out after the one resend
         // without them, and a success keeps them out of the conversation.
         // Allocated in `arena`.
-        var images_refused_in_step: []const u64 = &.{};
+        var step_images: request_image_budget.StepImages = .{};
         // The routes (`routeKey`) this step's resends without refused images
         // went to. Each route gets one, since another provider or model has
         // refused none of its images, however the step came to it. Allocated
@@ -15471,7 +15582,6 @@ fn processQueuedPromptLoop(
             };
             // What this conversation learned for this provider and model.
             const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
-            const refused_image_ids = try std.mem.concat(attempt_arena, u64, &.{ agent.image_refusals.refused[0..agent.image_refusals.refused_len], images_refused_in_step });
             const largest_request_bytes = request_image_budget.largestRequestBytes(agent.requestByteLimit(attempt_route));
             var prepared_request_body: ?[]const u8 = null;
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
@@ -15486,7 +15596,8 @@ fn processQueuedPromptLoop(
                 attempt_arena,
                 deps.agent_stream_provider,
                 &request_data,
-                refused_image_ids,
+                &agent.image_refusals,
+                &step_images,
                 largest_request_bytes,
                 image_limits,
                 job.agent_settings.max_tool_result_bytes,
@@ -15695,7 +15806,8 @@ fn processQueuedPromptLoop(
                         .takes_tools = takes_tools,
                         .configured_first_tool_choice_pending = configured_first_tool_choice_pending,
                         .template_request = request_data,
-                        .refused_image_ids = refused_image_ids,
+                        .image_refusals = &agent.image_refusals,
+                        .step_images = &step_images,
                         .largest_request_bytes = largest_request_bytes,
                         .image_limits = image_limits,
                         .step_ctx = step_ctx,
@@ -16361,13 +16473,16 @@ fn processQueuedPromptLoop(
                         try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                         try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                         try finishUncertainToolReview(
+                            config.origin == .subagent or config.fail_uncertain_tool_review,
                             deps,
                             &request_recovery,
                             finalization,
                             &stream_ctx,
+                            &recovery_has_unexecuted_tool_start,
                             arena,
                             &finish_trace,
                             failure_diagnostic,
+                            .unexpected,
                         );
                         return;
                     }
@@ -16588,13 +16703,16 @@ fn processQueuedPromptLoop(
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                 try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                 try finishUncertainToolReview(
+                    config.origin == .subagent or config.fail_uncertain_tool_review,
                     deps,
                     &request_recovery,
                     finalization,
                     &stream_ctx,
+                    &recovery_has_unexecuted_tool_start,
                     arena,
                     &finish_trace,
                     types.ModelFailureDiagnostic.init("UnexpectedToolCallDuringReconciliation"),
+                    .unexpected,
                 );
                 return;
             }
@@ -16931,50 +17049,22 @@ fn processQueuedPromptLoop(
                 }
             };
 
-            // A provider can refuse a request for one image it carries, and
-            // every later request would carry it again. The request goes
-            // again once without the images this model has not taken
-            // before, each replaced by a note; when that request succeeds,
-            // they stay out of the conversation (`ImageRefusals`).
-            if (response_failure) |failure| {
-                // The request without them failed too, for a reason fx does
-                // not wait out, so they were not shown to be the cause: the
-                // next send carries them again, and none is kept out.
-                if (images_refused_in_step.len > 0) {
-                    debug_trace.eventf("images", "refused_images_not_the_cause", step_ctx, "images={d} status={d}", .{
-                        images_refused_in_step.len,
-                        @backingInt(failureStatus(failure)),
-                    });
-                    images_refused_in_step = &.{};
-                }
-                const untried = try agent.image_refusals.untried(attempt_arena, attempt_route, try request_image_budget.imageKeys(attempt_arena, request_data.messages));
-                if (shouldResendWithoutUntriedImages(failure, .{
-                    .untried_images = untried.len,
-                    .already_resent = containsRoute(image_refusal_resent_routes.items, attempt_route),
-                    .out_of_credits = gateway_error_format.namesOutOfCredits(attempt_arena, failure.detail orelse ""),
-                    .replay_safe = attemptReplaySafe(&stream_ctx),
-                    .cancelled = config.cancel_flag.load(.seq_cst),
-                    .model_missing = untried.len > 0 and gateway_error_format.namesModelSurelyMissing(attempt_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
-                })) {
-                    images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
-                    try image_refusal_resent_routes.append(arena, attempt_route);
-                    debug_trace.eventf("images", "refused_request_resent_without_images", step_ctx, "model={s} images={d} status={d}", .{
-                        gateway_model,
-                        untried.len,
-                        @backingInt(failureStatus(failure)),
-                    });
-                    try deps.push_text(deps.ctx, .{ .operational = if (untried.len == 1)
-                        "The provider refused a request with 1 new image, so fx sent it again without the image.\n"
-                    else
-                        try fmt_rt.allocPrint(arena, "The provider refused a request with {d} new images, so fx sent it again without them.\n", .{untried.len}) });
-                    stream_result.deinit(arena);
-                    stream_result_set = false;
-                    // A refused request reached no model.
-                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
-                    reset_stream_for_next_attempt = true;
-                    continue;
-                }
-            }
+            if (response_failure) |*failure| if (try leaveUntriedImagesOut(deps, arena, attempt_arena, &agent.image_refusals, &step_images, &image_refusal_resent_routes, .{
+                .route = attempt_route,
+                .model = gateway_model,
+                .messages = request_data.messages,
+                .failure = failure,
+                .replay_safe = attemptReplaySafe(&stream_ctx),
+                .cancelled = config.cancel_flag.load(.seq_cst),
+                .step_ctx = step_ctx,
+            })) {
+                stream_result.deinit(arena);
+                stream_result_set = false;
+                // A refused request reached no model.
+                recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                reset_stream_for_next_attempt = true;
+                continue;
+            };
 
             // On a host that can ask, an error that resending alone cannot fix
             // waits for the user: Enter or a picker choice resends the
@@ -17321,13 +17411,16 @@ fn processQueuedPromptLoop(
                             .keep,
                         );
                         try finishUncertainToolReview(
+                            config.origin == .subagent or config.fail_uncertain_tool_review,
                             deps,
                             &request_recovery,
                             finalization,
                             &stream_ctx,
+                            &recovery_has_unexecuted_tool_start,
                             arena,
                             &finish_trace,
                             types.ModelFailureDiagnostic.init("MalformedToolCallDuringReconciliation"),
+                            .malformed,
                         );
                         return;
                     }
@@ -17579,9 +17672,10 @@ fn processQueuedPromptLoop(
                 (settled_disposition == .completed or settled_disposition == .length_limited))
             {
                 try request_recovery.succeeded();
+                if (request_recovery.hasAutoRetried()) finalization.noteRecoveredFromRetry();
             }
             if (streamSucceeded(stream_result)) {
-                agent.image_refusals.noteRefused(images_refused_in_step);
+                agent.image_refusals.noteRefused(step_images.refused);
                 agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(attempt_arena, request_data.messages));
                 if (request_cost_for_attempt) |taken| {
                     const refused_here: ?usize = if (unknown_window_refusal) |refusal|
@@ -18874,7 +18968,6 @@ fn processQueuedPromptLoop(
             );
         };
         @memset(context_deferred_calls, false);
-        var context_delta = false;
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
@@ -18905,52 +18998,37 @@ fn processQueuedPromptLoop(
             defer selected.deinit(arena);
             for (selected.notices) |notice| try deps.pushContextNotice(notice);
 
-            context_delta = selected.content != null;
-            if (context_delta) {
-                if (prepared_tool_calls.len == 1) {
-                    if (!runtime_parallel_execution.isReadOnlyCall(
-                        deps.tool_registry,
-                        effective_tool_calls[0],
-                    )) {
-                        if (preparation_batch.preparations[0]) |preparation| {
-                            context_deferred_calls[0] = preparation == .candidate;
-                        }
-                    }
-                } else if (!config.cancel_flag.load(.seq_cst)) context_probes: {
-                    for (preparation_batch.preparations, effective_tool_calls, 0..) |maybe_preparation, tool_call, index| {
-                        if (runtime_parallel_execution.isReadOnlyCall(
-                            deps.tool_registry,
-                            tool_call,
-                        )) continue;
-                        const preparation = maybe_preparation orelse continue;
-                        const candidate = switch (preparation) {
-                            .terminal => continue,
-                            .candidate => |candidate| candidate,
-                        };
-                        context_deferred_calls[index] = candidateHasApplicableContextDelta(
-                            arena,
-                            context_registry,
-                            config,
-                            &context_delivery_state,
-                            active_root,
-                            replaced_note_sources.items,
-                            candidate,
-                            &instruction_filter_state,
-                            &instruction_read_check,
-                        ) catch |err| {
-                            if (config.cancel_flag.load(.seq_cst)) break :context_probes;
-                            return settleFailedContextGate(
-                                deps,
-                                &stream_ctx.provisional_statuses,
-                                stream_ctx.alloc,
-                                turn_id,
-                                effective_tool_calls,
-                                advertised_dynamic_tool_names,
-                                err,
-                            );
-                        };
+            if (selected.hasUnseenRules() and !config.cancel_flag.load(.seq_cst)) context_probes: {
+                for (preparation_batch.preparations, effective_tool_calls, 0..) |maybe_preparation, tool_call, index| {
+                    const candidate = switch (maybe_preparation orelse continue) {
+                        .terminal => continue,
+                        .candidate => |candidate| candidate,
+                    };
+                    const subject = toolbox_subjects[index] orelse tool_call;
+                    if (callExemptFromContextDeferral(deps.tool_registry, subject, candidate)) continue;
+                    context_deferred_calls[index] = if (prepared_tool_calls.len == 1) true else candidateHasApplicableContextDelta(
+                        arena,
+                        context_registry,
+                        config,
+                        &context_delivery_state,
+                        active_root,
+                        replaced_note_sources.items,
+                        candidate,
+                        &instruction_filter_state,
+                        &instruction_read_check,
+                    ) catch |err| {
                         if (config.cancel_flag.load(.seq_cst)) break :context_probes;
-                    }
+                        return settleFailedContextGate(
+                            deps,
+                            &stream_ctx.provisional_statuses,
+                            stream_ctx.alloc,
+                            turn_id,
+                            effective_tool_calls,
+                            advertised_dynamic_tool_names,
+                            err,
+                        );
+                    };
+                    if (config.cancel_flag.load(.seq_cst)) break :context_probes;
                 }
             }
 
@@ -21844,6 +21922,7 @@ fn finishFailedTurnWithNotice(
     trace_outcome: []const u8,
     disposition: ?types.ProviderCompletionDisposition,
 ) !void {
+    finalization.noteFailure(types.ModelFailureDiagnostic.init(trace_outcome));
     try deps.push_text(deps.ctx, .{ .turn_failure = notice });
     try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
     if (stop_state.retained_candidate != null) {
@@ -22229,6 +22308,47 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.finish_user_input_id);
+    try std.testing.expect(notice_guard.failure != null);
+    try std.testing.expectEqualStrings("failed_notice", notice_guard.failure.?.view());
+}
+
+test "finishUncertainToolReview fails with normalized text and clears recovery start flag when requested" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |fail_on_review| {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var request = runtime_request_recovery.RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        var guard = TurnFinalizationGuard.init(&deps, 42, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+        defer guard.deinit();
+        var stream_ctx = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 42, .alloc = alloc };
+        defer stream_ctx.deinit();
+        var has_start = true;
+        var trace: runtime_finalization.PromptFinishTrace = .{ .ctx = .{} };
+        try finishUncertainToolReview(
+            fail_on_review,
+            &deps,
+            &request,
+            &guard,
+            &stream_ctx,
+            &has_start,
+            alloc,
+            &trace,
+            types.ModelFailureDiagnostic.init("raw provider diagnostic"),
+            .unexpected,
+        );
+        try std.testing.expect(!has_start);
+        if (fail_on_review) {
+            try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .failed), guard.outcome);
+            try std.testing.expectEqualStrings("Tool state needs review: UnexpectedToolCallDuringReconciliation", guard.failure.?.view());
+        } else {
+            try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .paused), guard.outcome);
+            try std.testing.expect(guard.failure == null);
+        }
+    }
 }
 
 test "a prompt with images goes back as one copy that the turn keeps, and a model's answer or a subagent's prompt keeps it with no copy" {
