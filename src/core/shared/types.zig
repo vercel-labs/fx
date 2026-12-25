@@ -2382,7 +2382,7 @@ fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
 }
 
 /// Caller owns the copy; free it with `freeModelCallRecords`.
-fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
+noinline fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
     const copies = try alloc.alloc(ModelCallRecord, records.len);
     var done: usize = 0;
     errdefer {
@@ -2399,35 +2399,41 @@ fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallReco
 /// Caller owns the copy's strings; free them with `freeModelCallRecordStrings`.
 pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !ModelCallRecord {
     var copy = record;
+    copy.provider = "";
+    copy.model = "";
+    copy.served_by = null;
+    copy.served_model = null;
+    copy.routed_model = null;
+    copy.generation_id = null;
+    copy.finish = null;
+    copy.failure = null;
+    copy.failure_detail = null;
+    copy.retry_cause = null;
+    copy.resent_cause = null;
+    errdefer freeModelCallRecordStrings(alloc, copy);
     copy.provider = try alloc.dupe(u8, record.provider);
-    errdefer alloc.free(copy.provider);
     copy.model = try alloc.dupe(u8, record.model);
-    errdefer alloc.free(copy.model);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
-    errdefer if (copy.served_by) |text| alloc.free(text);
     copy.served_model = try dupeOptionalText(alloc, record.served_model);
-    errdefer if (copy.served_model) |text| alloc.free(text);
     copy.routed_model = try dupeOptionalText(alloc, record.routed_model);
-    errdefer if (copy.routed_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
-    errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
-    errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
-    errdefer if (copy.failure) |text| alloc.free(text);
     copy.failure_detail = try dupeOptionalText(alloc, record.failure_detail);
-    errdefer if (copy.failure_detail) |text| alloc.free(text);
     copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
-    errdefer if (copy.retry_cause) |text| alloc.free(text);
     copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
     return copy;
 }
 
 fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
+    return if (try dupeOptionalBytes(alloc, text)) |value| value else null;
+}
+
+noinline fn dupeOptionalBytes(alloc: std.mem.Allocator, text: ?[]const u8) !?[]u8 {
     return if (text) |value| try alloc.dupe(u8, value) else null;
 }
 
-pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
+pub noinline fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
     inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
@@ -2494,7 +2500,7 @@ pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallR
 }
 
 /// Caller owns the copy; free it with `freeBridgeCallRecords`.
-fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
+noinline fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
     const copies = try alloc.alloc(BridgeCallRecord, records.len);
     var done: usize = 0;
     errdefer {
@@ -2508,7 +2514,7 @@ fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRe
     return copies;
 }
 
-fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
+noinline fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
     for (records) |record| freeBridgeCallRecordStrings(alloc, record);
     alloc.free(records);
 }
@@ -2569,34 +2575,36 @@ pub fn dupeSavedSentRules(
     copies_source: []const SavedRuleCopy,
     compaction_count: usize,
 ) std.mem.Allocator.Error!SavedSentRules {
-    const workspace_root = try alloc.dupe(u8, workspace_root_source);
-    errdefer alloc.free(workspace_root);
-    const instructions = try alloc.dupe(u8, instructions_source);
-    errdefer alloc.free(instructions);
-    const copies = try alloc.alloc(SavedRuleCopy, copies_source.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (copies[0..initialized]) |copy| freeSavedRuleCopy(alloc, copy);
-        alloc.free(copies);
+    var out: SavedSentRules = .{
+        .workspace_root = &.{},
+        .instructions = &.{},
+        .compaction_count = compaction_count,
+    };
+    errdefer freeSavedSentRules(alloc, out);
+    out.workspace_root = try alloc.dupe(u8, workspace_root_source);
+    out.instructions = try alloc.dupe(u8, instructions_source);
+    if (copies_source.len > 0) {
+        const copies = try alloc.alloc(SavedRuleCopy, copies_source.len);
+        @memset(copies, .{ .path = &.{}, .stamp = 0 });
+        out.copies = copies;
+        for (copies_source, copies) |source, *copy| {
+            copy.stamp = source.stamp;
+            copy.seeded = source.seeded;
+            copy.path = try alloc.dupe(u8, source.path);
+            copy.text = try dupeOptionalBytes(alloc, source.text);
+        }
     }
-    for (copies_source, copies) |source, *copy| {
-        const path = try alloc.dupe(u8, source.path);
-        errdefer alloc.free(path);
-        const text: ?[]u8 = if (source.text) |value| try alloc.dupe(u8, value) else null;
-        copy.* = .{ .path = path, .stamp = source.stamp, .text = text, .seeded = source.seeded };
-        initialized += 1;
-    }
-    return .{ .workspace_root = workspace_root, .instructions = instructions, .copies = copies, .compaction_count = compaction_count };
+    return out;
 }
 
-pub fn freeSavedSentRules(alloc: std.mem.Allocator, saved: SavedSentRules) void {
+pub noinline fn freeSavedSentRules(alloc: std.mem.Allocator, saved: SavedSentRules) void {
     for (saved.copies) |copy| freeSavedRuleCopy(alloc, copy);
     alloc.free(saved.copies);
     alloc.free(saved.instructions);
     alloc.free(saved.workspace_root);
 }
 
-fn freeSavedRuleCopy(alloc: std.mem.Allocator, copy: SavedRuleCopy) void {
+noinline fn freeSavedRuleCopy(alloc: std.mem.Allocator, copy: SavedRuleCopy) void {
     alloc.free(copy.path);
     if (copy.text) |text| alloc.free(text);
 }
@@ -2720,65 +2728,45 @@ pub fn dupeToolImages(alloc: std.mem.Allocator, images: []const ToolImage) ![]To
 /// source memory is owned by a shorter-lived scope (for example a parallel
 /// tool attempt whose run result is deinitialized after assembly).
 pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) !ToolResultMemory {
-    const tool_images = try dupeToolImages(alloc, memory.tool_images);
-    errdefer freeToolImages(alloc, tool_images);
-    const tool_image_handle = if (memory.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
-    errdefer if (tool_image_handle) |handle| alloc.free(handle);
-    const tool_image_views = try dupeToolImageViews(alloc, memory.tool_image_views);
-    errdefer freeToolImageViews(alloc, tool_image_views);
-    const output_handle = if (memory.output_handle) |handle| try alloc.dupe(u8, handle) else null;
-    errdefer if (output_handle) |handle| alloc.free(handle);
-    const preview = if (memory.preview) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (preview) |value| alloc.free(value);
-    const committed_file_presentation = if (memory.committed_file_presentation) |presentation|
-        try dupeCommittedFilePresentation(alloc, presentation)
-    else
-        null;
-    errdefer if (committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
-    const command_output_replay = if (memory.command_output_replay) |replay|
-        try dupeCommandOutputReplay(alloc, replay)
-    else
-        null;
-    errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
-    const quiet_crossing: ?QuietCrossing = if (memory.quiet_crossing) |crossing|
-        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
-    else
-        null;
-    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
-    const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
-    errdefer freeOpenedRecord(alloc, opened_record);
-    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (display_output) |value| alloc.free(value);
-    const user_answer_text = if (memory.user_answer_text) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (user_answer_text) |value| alloc.free(value);
-    return .{
+    var out: ToolResultMemory = .{
         .review_feedback = memory.review_feedback,
-        .tool_images = tool_images,
-        .tool_image_handle = tool_image_handle,
-        .tool_image_views = tool_image_views,
-        .output_handle = output_handle,
-        .preview = preview,
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
         .view_cap_bytes = memory.view_cap_bytes,
         .model_view_covers_full_file = memory.model_view_covers_full_file,
-        .committed_file_presentation = committed_file_presentation,
-        .command_output_replay = command_output_replay,
         .command_process_presentation = memory.command_process_presentation,
         .terminal_action_presentation = memory.terminal_action_presentation,
-        .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
-        .opened_record = opened_record,
         .command_placement = memory.command_placement,
-        .display_output = display_output,
-        .user_answer_text = user_answer_text,
     };
+    errdefer freeToolResultMemory(alloc, out);
+    out.tool_images = try dupeToolImages(alloc, memory.tool_images);
+    out.tool_image_handle = try dupeOptionalText(alloc, memory.tool_image_handle);
+    out.tool_image_views = try dupeToolImageViews(alloc, memory.tool_image_views);
+    out.output_handle = try dupeOptionalText(alloc, memory.output_handle);
+    out.preview = try dupeOptionalText(alloc, memory.preview);
+    out.committed_file_presentation = if (memory.committed_file_presentation) |presentation|
+        try dupeCommittedFilePresentation(alloc, presentation)
+    else
+        null;
+    out.command_output_replay = if (memory.command_output_replay) |replay|
+        try dupeCommandOutputReplay(alloc, replay)
+    else
+        null;
+    out.quiet_crossing = if (memory.quiet_crossing) |crossing|
+        .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
+    else
+        null;
+    out.opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
+    out.display_output = try dupeOptionalText(alloc, memory.display_output);
+    out.user_answer_text = try dupeOptionalText(alloc, memory.user_answer_text);
+    return out;
 }
 
 /// Frees the slice-bearing fields of a ToolResultMemory owned by the caller,
 /// as produced by dupeToolResultMemory.
-pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) void {
+pub noinline fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) void {
     freeToolImages(alloc, memory.tool_images);
     if (memory.tool_image_handle) |handle| alloc.free(handle);
     freeToolImageViews(alloc, memory.tool_image_views);
@@ -4722,7 +4710,7 @@ pub const ResolveMode = enum {
     create,
 };
 
-pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
+pub noinline fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
     switch (turn) {
         .compacted_summary => |entry| {
             alloc.free(entry.summary);
@@ -4797,107 +4785,72 @@ pub fn freeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) vo
 }
 
 pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn {
-    return switch (turn) {
-        .compacted_summary => |entry| blk: {
-            const summary = try alloc.dupe(u8, entry.summary);
-            errdefer alloc.free(summary);
-            const root_user_messages = try dupeCompletedToolNames(
+    var out: HistoryTurn = switch (turn) {
+        .compacted_summary => |entry| .{ .compacted_summary = .{
+            .summary = &.{},
+            .removed_turn_count = entry.removed_turn_count,
+            .compaction_count = entry.compaction_count,
+            .root_user_messages_complete = entry.root_user_messages_complete,
+            .permission_feedback_complete = entry.permission_feedback_complete,
+            .kept_turns = entry.kept_turns,
+            .kept_without_reasoning = entry.kept_without_reasoning,
+        } },
+        .assistant => .{ .assistant = .{
+            .user = .{ .text = &.{} },
+            .assistant = &.{},
+        } },
+        .interrupted => |entry| .{ .interrupted = .{
+            .user = .{ .text = &.{} },
+            .terminal_reason = entry.terminal_reason,
+            .cancellation_origin = entry.cancellation_origin,
+            .steering_handoff = entry.steering_handoff,
+            .cancel_question = entry.cancel_question,
+            .stopped_by_exit = entry.stopped_by_exit,
+            .yielded = entry.yielded,
+        } },
+    };
+    errdefer freeHistoryTurn(alloc, out);
+    switch (turn) {
+        .compacted_summary => |entry| {
+            out.compacted_summary.summary = try alloc.dupe(u8, entry.summary);
+            out.compacted_summary.root_user_messages = try dupeCompletedToolNames(
                 alloc,
                 entry.root_user_messages,
             );
-            errdefer freeCompletedToolNames(alloc, root_user_messages);
-            const permission_feedback = try dupePermissionFeedback(
+            out.compacted_summary.permission_feedback = try dupePermissionFeedback(
                 alloc,
                 entry.permission_feedback,
             );
-            break :blk .{ .compacted_summary = .{
-                .summary = summary,
-                .removed_turn_count = entry.removed_turn_count,
-                .compaction_count = entry.compaction_count,
-                .root_user_messages = root_user_messages,
-                .root_user_messages_complete = entry.root_user_messages_complete,
-                .permission_feedback = permission_feedback,
-                .permission_feedback_complete = entry.permission_feedback_complete,
-                .kept_turns = entry.kept_turns,
-                .kept_without_reasoning = entry.kept_without_reasoning,
-            } };
         },
-        .assistant => |entry| blk: {
-            const user = try dupeUserTurn(alloc, entry.user);
-            errdefer freeUserTurn(alloc, user);
-
-            const assistant = try alloc.dupe(u8, entry.assistant);
-            errdefer alloc.free(assistant);
-
-            const execution = try dupeExecutionMemory(alloc, entry.execution);
-            errdefer freeExecutionMemory(alloc, execution);
-            const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
-            errdefer if (saved_execution) |saved| freeExecutionMemory(alloc, saved);
-            const replay = if (entry.provider_replay) |value| try dupeProviderReplay(alloc, value) else null;
-            break :blk .{ .assistant = .{
-                .user = user,
-                .assistant = assistant,
-                .execution = execution,
-                .provider_replay = replay,
-                .saved_execution = saved_execution,
-            } };
+        .assistant => |entry| {
+            out.assistant.user = try dupeUserTurn(alloc, entry.user);
+            out.assistant.assistant = try alloc.dupe(u8, entry.assistant);
+            out.assistant.execution = try dupeExecutionMemory(alloc, entry.execution);
+            out.assistant.saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
+            out.assistant.provider_replay = if (entry.provider_replay) |value| try dupeProviderReplay(alloc, value) else null;
         },
-        .interrupted => |entry| blk: {
-            const user = try dupeUserTurn(alloc, entry.user);
-            errdefer freeUserTurn(alloc, user);
-
-            const assistant = if (entry.assistant) |text| try alloc.dupe(u8, text) else null;
-            errdefer if (assistant) |text| alloc.free(text);
-
-            const tool_call = if (entry.tool_call) |call| try dupeToolCall(alloc, call) else null;
-            errdefer if (tool_call) |call| freeToolCall(alloc, call);
-
-            const completed_tool_names = try dupeCompletedToolNames(alloc, entry.completed_tool_names);
-            errdefer freeCompletedToolNames(alloc, completed_tool_names);
-
-            const cancelled_command = if (entry.cancelled_command) |presentation|
+        .interrupted => |entry| {
+            out.interrupted.user = try dupeUserTurn(alloc, entry.user);
+            out.interrupted.assistant = try dupeOptionalBytes(alloc, entry.assistant);
+            out.interrupted.tool_call = if (entry.tool_call) |call| try dupeToolCall(alloc, call) else null;
+            out.interrupted.completed_tool_names = try dupeCompletedToolNames(alloc, entry.completed_tool_names);
+            out.interrupted.cancelled_command = if (entry.cancelled_command) |presentation|
                 try dupeCancelledCommandPresentation(alloc, presentation)
             else
                 null;
-            errdefer if (cancelled_command) |presentation| {
-                freeCancelledCommandPresentation(alloc, presentation);
-            };
-
-            const cancelled_wait = if (entry.cancelled_wait) |presentation|
+            out.interrupted.cancelled_wait = if (entry.cancelled_wait) |presentation|
                 try dupeCancelledWaitPresentation(alloc, presentation)
             else
                 null;
-            errdefer if (cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
-
-            const cancelled_pending_calls = try dupeToolCallSlice(alloc, entry.cancelled_pending_calls);
-            errdefer freeToolCallSlice(alloc, cancelled_pending_calls);
-
-            const execution = try dupeExecutionMemory(alloc, entry.execution);
-            errdefer freeExecutionMemory(alloc, execution);
-            const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
-
-            break :blk .{ .interrupted = .{
-                .user = user,
-                .assistant = assistant,
-                .tool_call = tool_call,
-                .completed_tool_names = completed_tool_names,
-                .execution = execution,
-                .cancelled_command = cancelled_command,
-                .cancelled_wait = cancelled_wait,
-                .cancelled_pending_calls = cancelled_pending_calls,
-                .terminal_reason = entry.terminal_reason,
-                .cancellation_origin = entry.cancellation_origin,
-                .steering_handoff = entry.steering_handoff,
-                .cancel_question = entry.cancel_question,
-                .stopped_by_exit = entry.stopped_by_exit,
-                .yielded = entry.yielded,
-                .saved_execution = saved_execution,
-            } };
+            out.interrupted.cancelled_pending_calls = try dupeToolCallSlice(alloc, entry.cancelled_pending_calls);
+            out.interrupted.execution = try dupeExecutionMemory(alloc, entry.execution);
+            out.interrupted.saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
         },
-    };
+    }
+    return out;
 }
 
-fn dupeCancelledCommandPresentation(
+noinline fn dupeCancelledCommandPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledCommandPresentation,
 ) !CancelledCommandPresentation {
@@ -4923,7 +4876,7 @@ pub fn freeCancelledCommandPresentation(
     if (presentation.command_artifact_handle) |handle| alloc.free(@constCast(handle));
 }
 
-fn dupeCancelledWaitPresentation(
+noinline fn dupeCancelledWaitPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledWaitPresentation,
 ) !CancelledWaitPresentation {
@@ -4955,7 +4908,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
     };
 }
 
-fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
+noinline fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
     if (items.len == 0) return &.{};
 
     const copy = try alloc.alloc([]u8, items.len);
@@ -4982,44 +4935,29 @@ pub fn freeCompletedToolNames(alloc: std.mem.Allocator, items: [][]u8) void {
 }
 
 pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !ExecutionMemory {
-    const tool_steps = try dupeToolExecutionSteps(alloc, memory.tool_steps);
-    errdefer freeToolExecutionSteps(alloc, tool_steps);
-    const files = try dupeFileEvidenceSlice(alloc, memory.files);
-    errdefer freeFileEvidenceSlice(alloc, files);
-    const steering = try dupePersistedSteering(alloc, memory.steering);
-    errdefer freePersistedSteering(alloc, steering);
-    const context_notes = try dupePersistedContextNotes(alloc, memory.context_notes);
-    errdefer freePersistedContextNotes(alloc, context_notes);
-    const runtime_context = if (memory.runtime_context) |texts| try dupeRuntimeContext(alloc, texts) else null;
-    errdefer if (runtime_context) |texts| freeRuntimeContext(alloc, texts);
-    const toolbox_menu: ?SavedToolboxMenu = if (memory.toolbox_menu) |menu|
-        .{ .text = try alloc.dupe(u8, menu.text), .entries_hash = menu.entries_hash }
-    else
-        null;
-    errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
-    const sent_rules = if (memory.sent_rules) |saved| try dupeSavedSentRules(alloc, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count) else null;
-    errdefer if (sent_rules) |saved| freeSavedSentRules(alloc, saved);
-    const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
-    errdefer freeModelCallRecords(alloc, model_calls);
-    const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
-    return .{
-        .tool_steps = tool_steps,
-        .files = files,
-        .steering = steering,
-        .context_notes = context_notes,
-        .runtime_context = runtime_context,
-        .toolbox_menu = toolbox_menu,
+    var out: ExecutionMemory = .{
         .toolbox_noted = memory.toolbox_noted,
         .turn_effort = memory.turn_effort,
         .effort_update = memory.effort_update,
-        .sent_rules = sent_rules,
         .turn_summary = memory.turn_summary,
-        .model_calls = model_calls,
-        .bridge_calls = bridge_calls,
     };
+    errdefer freeExecutionMemory(alloc, out);
+    out.tool_steps = try dupeToolExecutionSteps(alloc, memory.tool_steps);
+    out.files = try dupeFileEvidenceSlice(alloc, memory.files);
+    out.steering = try dupePersistedSteering(alloc, memory.steering);
+    out.context_notes = try dupePersistedContextNotes(alloc, memory.context_notes);
+    out.runtime_context = if (memory.runtime_context) |texts| try dupeRuntimeContext(alloc, texts) else null;
+    out.toolbox_menu = if (memory.toolbox_menu) |menu|
+        .{ .text = try alloc.dupe(u8, menu.text), .entries_hash = menu.entries_hash }
+    else
+        null;
+    out.sent_rules = if (memory.sent_rules) |saved| try dupeSavedSentRules(alloc, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count) else null;
+    out.model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
+    out.bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
+    return out;
 }
 
-pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) void {
+pub noinline fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) void {
     freeBridgeCallRecords(alloc, memory.bridge_calls);
     freeModelCallRecords(alloc, memory.model_calls);
     freeToolExecutionSteps(alloc, memory.tool_steps);
@@ -5052,7 +4990,7 @@ pub fn freeRuntimeContext(alloc: std.mem.Allocator, texts: []const []u8) void {
 }
 
 /// Caller owns the result; free it with `freePersistedContextNotes`.
-fn dupePersistedContextNotes(
+noinline fn dupePersistedContextNotes(
     alloc: std.mem.Allocator,
     notes: []const PersistedContextNote,
 ) ![]PersistedContextNote {
@@ -5103,38 +5041,24 @@ pub fn freePersistedContextNote(alloc: std.mem.Allocator, note: PersistedContext
     freeNoteSources(alloc, note.sources);
 }
 
-fn dupePersistedSteering(
+noinline fn dupePersistedSteering(
     alloc: std.mem.Allocator,
     steering: []const PersistedSteering,
 ) ![]PersistedSteering {
     if (steering.len == 0) return &.{};
     const copy = try alloc.alloc(PersistedSteering, steering.len);
-    errdefer alloc.free(copy);
-    var copied: usize = 0;
-    errdefer for (copy[0..copied]) |item| {
-        alloc.free(item.text);
-        if (item.assistant_prefix) |prefix| alloc.free(prefix);
-    };
+    @memset(copy, .{ .text = &.{}, .after_tool_step_count = 0 });
+    errdefer freePersistedSteering(alloc, copy);
     for (steering, copy) |item, *dest| {
-        const text = try alloc.dupe(u8, item.text);
-        errdefer alloc.free(text);
-        const assistant_prefix = if (item.assistant_prefix) |prefix|
-            try alloc.dupe(u8, prefix)
-        else
-            null;
-        errdefer if (assistant_prefix) |prefix| alloc.free(prefix);
-        dest.* = .{
-            .text = text,
-            .assistant_prefix = assistant_prefix,
-            .after_tool_step_count = item.after_tool_step_count,
-            .input_id = item.input_id,
-        };
-        copied += 1;
+        dest.after_tool_step_count = item.after_tool_step_count;
+        dest.input_id = item.input_id;
+        dest.text = try alloc.dupe(u8, item.text);
+        dest.assistant_prefix = try dupeOptionalBytes(alloc, item.assistant_prefix);
     }
     return copy;
 }
 
-pub fn freePersistedSteering(alloc: std.mem.Allocator, steering: []PersistedSteering) void {
+pub noinline fn freePersistedSteering(alloc: std.mem.Allocator, steering: []PersistedSteering) void {
     for (steering) |item| {
         alloc.free(item.text);
         if (item.assistant_prefix) |prefix| alloc.free(prefix);
@@ -5166,24 +5090,17 @@ pub fn freeToolExecutionSteps(alloc: std.mem.Allocator, steps: []ToolExecutionSt
     if (steps.len > 0) alloc.free(steps);
 }
 
-fn dupeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) !ToolExecutionStep {
-    const assistant = if (step.assistant) |text| try alloc.dupe(u8, text) else null;
-    errdefer if (assistant) |text| alloc.free(text);
-    const tool_calls = try dupeToolCallSlice(alloc, step.tool_calls);
-    errdefer freeToolCallSlice(alloc, tool_calls);
-    const tool_results = try dupePersistedToolResults(alloc, step.tool_results);
-    errdefer freePersistedToolResults(alloc, tool_results);
-    const replay = if (step.provider_replay) |value| try dupeProviderReplay(alloc, value) else null;
-
-    return .{
-        .assistant = assistant,
-        .provider_replay = replay,
-        .tool_calls = tool_calls,
-        .tool_results = tool_results,
-    };
+noinline fn dupeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) !ToolExecutionStep {
+    var out: ToolExecutionStep = .{};
+    errdefer freeToolExecutionStep(alloc, out);
+    out.assistant = try dupeOptionalBytes(alloc, step.assistant);
+    out.tool_calls = try dupeToolCallSlice(alloc, step.tool_calls);
+    out.tool_results = try dupePersistedToolResults(alloc, step.tool_results);
+    out.provider_replay = if (step.provider_replay) |value| try dupeProviderReplay(alloc, value) else null;
+    return out;
 }
 
-fn freeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) void {
+noinline fn freeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) void {
     if (step.assistant) |assistant| alloc.free(assistant);
     if (step.provider_replay) |replay| freeProviderReplay(alloc, replay);
     freeToolCallSlice(alloc, step.tool_calls);
@@ -5274,51 +5191,33 @@ pub fn dupeCommittedFilePresentation(
     alloc: std.mem.Allocator,
     presentation: CommittedFilePresentation,
 ) !CommittedFilePresentation {
-    const path = try alloc.dupe(u8, presentation.path);
-    errdefer alloc.free(path);
-    const lines = try dupeCommittedFilePresentationLines(alloc, presentation.lines);
-    errdefer freeCommittedFilePresentationLines(alloc, lines);
-    const previous_content = if (presentation.previous_content) |content|
-        try alloc.dupe(u8, content)
-    else
-        null;
-    errdefer if (previous_content) |content| alloc.free(content);
-    const after_content = if (presentation.after_content) |content|
-        try alloc.dupe(u8, content)
-    else
-        null;
-    errdefer if (after_content) |content| alloc.free(content);
-    const lifecycle_id: ?ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
+    var out: CommittedFilePresentation = .{
+        .path = &.{},
+        .kind = presentation.kind,
+        .lines = &.{},
+        .additions = presentation.additions,
+        .deletions = presentation.deletions,
+        .truncated = presentation.truncated,
+    };
+    errdefer freeCommittedFilePresentation(alloc, out);
+    out.path = try alloc.dupe(u8, presentation.path);
+    out.lines = try dupeCommittedFilePresentationLines(alloc, presentation.lines);
+    out.previous_content = try dupeOptionalText(alloc, presentation.previous_content);
+    out.after_content = try dupeOptionalText(alloc, presentation.after_content);
+    out.lifecycle_id = if (presentation.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
         .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
-    errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
-    const content_handle = if (presentation.content_handle) |handle|
-        try alloc.dupe(u8, handle)
-    else
-        null;
-    errdefer if (content_handle) |handle| alloc.free(handle);
-    const review_lines = if (presentation.review_lines) |rows|
+    out.content_handle = try dupeOptionalText(alloc, presentation.content_handle);
+    out.review_lines = if (presentation.review_lines) |rows|
         try dupeCommittedFilePresentationLines(alloc, rows)
     else
         null;
-    return .{
-        .path = path,
-        .kind = presentation.kind,
-        .lines = lines,
-        .additions = presentation.additions,
-        .deletions = presentation.deletions,
-        .truncated = presentation.truncated,
-        .previous_content = previous_content,
-        .after_content = after_content,
-        .lifecycle_id = lifecycle_id,
-        .content_handle = content_handle,
-        .review_lines = review_lines,
-    };
+    return out;
 }
 
-pub fn freeCommittedFilePresentation(
+pub noinline fn freeCommittedFilePresentation(
     alloc: std.mem.Allocator,
     presentation: CommittedFilePresentation,
 ) void {
@@ -5331,64 +5230,46 @@ pub fn freeCommittedFilePresentation(
     if (presentation.review_lines) |rows| freeCommittedFilePresentationLines(alloc, rows);
 }
 
-fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult) !PersistedToolResult {
-    const tool_call_id = try alloc.dupe(u8, result.tool_call_id);
-    errdefer alloc.free(tool_call_id);
-    const tool_name = try alloc.dupe(u8, result.tool_name);
-    errdefer alloc.free(tool_name);
-    const output = try alloc.dupe(u8, result.output);
-    errdefer alloc.free(output);
-    const output_handle = if (result.output_handle) |handle| try alloc.dupe(u8, handle) else null;
-    errdefer if (output_handle) |handle| alloc.free(handle);
-    const preview = if (result.preview) |text| try alloc.dupe(u8, text) else null;
-    errdefer if (preview) |text| alloc.free(text);
-    const permission_feedback = try dupePermissionFeedback(alloc, result.permission_feedback);
-    errdefer freePermissionFeedback(alloc, permission_feedback);
-    const committed_file_presentation = if (result.committed_file_presentation) |presentation|
-        try dupeCommittedFilePresentation(alloc, presentation)
-    else
-        null;
-    errdefer if (committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
-    const command_output_replay = if (result.command_output_replay) |replay|
-        try dupeCommandOutputReplay(alloc, replay)
-    else
-        null;
-    errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
-    const tool_image_handle = if (result.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
-    errdefer if (tool_image_handle) |handle| alloc.free(handle);
-    const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
-    errdefer freeOpenedRecord(alloc, opened_record);
-    const display_output = if (result.display_output) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (display_output) |value| alloc.free(value);
-    const tool_images = try dupeToolImages(alloc, result.tool_images);
-    return .{
-        .tool_images = tool_images,
-        .tool_image_handle = tool_image_handle,
-        .tool_call_id = tool_call_id,
-        .tool_name = tool_name,
+noinline fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult) !PersistedToolResult {
+    var out: PersistedToolResult = .{
+        .tool_call_id = &.{},
+        .tool_name = &.{},
         .status = result.status,
-        .output = output,
-        .output_handle = output_handle,
-        .preview = preview,
+        .output = &.{},
         .output_bytes = result.output_bytes,
         .stored_output_bytes = result.stored_output_bytes,
         .truncated = result.truncated,
         .provider_native = result.provider_native,
         .review_feedback = result.review_feedback,
         .created_at_ms = result.created_at_ms,
-        .permission_feedback = permission_feedback,
-        .committed_file_presentation = committed_file_presentation,
-        .command_output_replay = command_output_replay,
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
-        .opened_record = opened_record,
-        .display_output = display_output,
         .view_cap_bytes = result.view_cap_bytes,
     };
+    errdefer freePersistedToolResult(alloc, out);
+    out.tool_call_id = try alloc.dupe(u8, result.tool_call_id);
+    out.tool_name = try alloc.dupe(u8, result.tool_name);
+    out.output = try alloc.dupe(u8, result.output);
+    out.output_handle = try dupeOptionalBytes(alloc, result.output_handle);
+    out.preview = try dupeOptionalBytes(alloc, result.preview);
+    out.permission_feedback = try dupePermissionFeedback(alloc, result.permission_feedback);
+    out.committed_file_presentation = if (result.committed_file_presentation) |presentation|
+        try dupeCommittedFilePresentation(alloc, presentation)
+    else
+        null;
+    out.command_output_replay = if (result.command_output_replay) |replay|
+        try dupeCommandOutputReplay(alloc, replay)
+    else
+        null;
+    out.tool_image_handle = try dupeOptionalBytes(alloc, result.tool_image_handle);
+    out.opened_record = try dupeOpenedRecord(alloc, result.opened_record);
+    out.display_output = try dupeOptionalBytes(alloc, result.display_output);
+    out.tool_images = try dupeToolImages(alloc, result.tool_images);
+    return out;
 }
 
-pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult) void {
+pub noinline fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult) void {
     alloc.free(result.tool_call_id);
     alloc.free(result.tool_name);
     alloc.free(result.output);
@@ -5447,7 +5328,7 @@ pub fn freeCommandOutputReplay(
     }
 }
 
-fn dupePermissionFeedback(
+noinline fn dupePermissionFeedback(
     alloc: std.mem.Allocator,
     feedback: []const []const u8,
 ) ![][]u8 {
@@ -5496,7 +5377,7 @@ pub fn freeFileEvidenceSlice(alloc: std.mem.Allocator, files: []FileEvidence) vo
     if (files.len > 0) alloc.free(files);
 }
 
-fn dupeFileEvidence(alloc: std.mem.Allocator, file: FileEvidence) !FileEvidence {
+noinline fn dupeFileEvidence(alloc: std.mem.Allocator, file: FileEvidence) !FileEvidence {
     const path = try alloc.dupe(u8, file.path);
     errdefer alloc.free(path);
     const new_path = if (file.new_path) |value| try alloc.dupe(u8, value) else null;
@@ -5525,30 +5406,25 @@ pub fn freeFileEvidence(alloc: std.mem.Allocator, file: FileEvidence) void {
 }
 
 pub fn dupeToolCall(alloc: std.mem.Allocator, call: ToolCall) !ToolCall {
-    const id = try alloc.dupe(u8, call.id);
-    errdefer alloc.free(id);
-    const name = try alloc.dupe(u8, call.name);
-    errdefer alloc.free(name);
-    const arguments_json = try alloc.dupe(u8, call.arguments_json);
-    errdefer alloc.free(arguments_json);
-    const provisional_id = if (call.provisional_id) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (provisional_id) |value| alloc.free(value);
-    const provider_result = if (call.provider_result) |result| try alloc.dupe(u8, result) else null;
-    errdefer if (provider_result) |result| alloc.free(result);
-    return .{
-        .id = id,
-        .name = name,
-        .arguments_json = arguments_json,
+    var out: ToolCall = .{
+        .id = &.{},
+        .name = &.{},
+        .arguments_json = &.{},
         .argument_integrity = call.argument_integrity,
         .argument_diagnostic = call.argument_diagnostic,
-        .provisional_id = provisional_id,
-        .provider_result = provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
     };
+    errdefer freeToolCall(alloc, out);
+    out.id = try alloc.dupe(u8, call.id);
+    out.name = try alloc.dupe(u8, call.name);
+    out.arguments_json = try alloc.dupe(u8, call.arguments_json);
+    out.provisional_id = try dupeOptionalText(alloc, call.provisional_id);
+    out.provider_result = try dupeOptionalText(alloc, call.provider_result);
+    return out;
 }
 
-pub fn freeToolCall(alloc: std.mem.Allocator, call: ToolCall) void {
+pub noinline fn freeToolCall(alloc: std.mem.Allocator, call: ToolCall) void {
     alloc.free(call.id);
     alloc.free(call.name);
     alloc.free(call.arguments_json);
@@ -5822,52 +5698,24 @@ pub fn dupeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []const I
 /// A copy of `attachment` that owns every field it has; free it with
 /// `freeImageAttachment`.
 pub fn dupeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment) !ImageAttachment {
-    const path = try alloc.dupe(u8, attachment.path);
-    errdefer alloc.free(path);
-
-    const media_type = try alloc.dupe(u8, attachment.media_type);
-    errdefer alloc.free(media_type);
-
-    const snapshot_path = if (attachment.snapshot_path) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (snapshot_path) |value| alloc.free(value);
-
-    const snapshot_sha256 = if (attachment.snapshot_sha256) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (snapshot_sha256) |value| alloc.free(value);
-
-    const inline_data = if (attachment.inline_data) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (inline_data) |value| alloc.free(value);
-    const source_ref = if (attachment.source_ref) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (source_ref) |value| alloc.free(value);
-    const blob_path = if (attachment.blob_path) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    return .{
+    var out: ImageAttachment = .{
         .id = attachment.id,
-        .path = path,
-        .media_type = media_type,
-        .snapshot_path = snapshot_path,
-        .snapshot_sha256 = snapshot_sha256,
-        .inline_data = inline_data,
-        .source_ref = source_ref,
-        .blob_path = blob_path,
+        .path = &.{},
+        .media_type = &.{},
     };
+    errdefer freeImageAttachment(alloc, out);
+    out.path = try alloc.dupe(u8, attachment.path);
+    out.media_type = try alloc.dupe(u8, attachment.media_type);
+    out.snapshot_path = try dupeOptionalBytes(alloc, attachment.snapshot_path);
+    out.snapshot_sha256 = try dupeOptionalBytes(alloc, attachment.snapshot_sha256);
+    out.inline_data = try dupeOptionalBytes(alloc, attachment.inline_data);
+    out.source_ref = try dupeOptionalBytes(alloc, attachment.source_ref);
+    out.blob_path = try dupeOptionalBytes(alloc, attachment.blob_path);
+    return out;
 }
 
 /// Frees the owned fields in one attachment; caller owns any containing storage.
-pub fn freeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment) void {
+pub noinline fn freeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment) void {
     alloc.free(attachment.path);
     alloc.free(attachment.media_type);
     if (attachment.snapshot_path) |path| alloc.free(path);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
+const fmt_rt = @import("fmt_rt.zig");
 const ascii_case = @import("ascii_case.zig");
 const testing_allocator = @import("testing_allocator.zig");
 
@@ -1102,7 +1103,7 @@ fn wholeCharactersLen(text: []const u8, max_bytes: usize) usize {
 
 pub fn sanitizeModelText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     if (isModelSafeText(text)) return text;
-    return arena.print("binary or non-utf8 tool output omitted ({d} bytes)", .{text.len});
+    return fmt_rt.allocPrint(arena, "binary or non-utf8 tool output omitted ({d} bytes)", .{text.len});
 }
 
 pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {

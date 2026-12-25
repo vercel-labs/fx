@@ -3801,81 +3801,89 @@ fn parseExecutionMemory(alloc: Allocator, value: std.json.Value) !session.Execut
 }
 
 /// `parseExecutionMemory`, reading named tool images from `sources`.
-fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: ImageSources) !session.ExecutionMemory {
+noinline fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: ImageSources) !session.ExecutionMemory {
     const source = try requireObject(value);
     const schema_version = try requireU64(source, "schema_version");
-    const object = switch (schema_version) {
-        1...4 => try exactObject(value, &.{ "schema_version", "tool_steps", "files" }),
-        5 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "turn_summary" }),
-        6 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "turn_summary" }),
-        7...10 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "turn_summary" }),
-        11 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "turn_summary" }),
-        12 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "turn_summary" }),
-        13 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_summary" }),
-        14 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "turn_summary" }),
-        15 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "turn_summary" }),
+    // `exactObject` checks key-set equality regardless of order.
+    const all_keys = [_][]const u8{
+        "schema_version",
+        "tool_steps",
+        "files",
+        "turn_summary",
+        "steering",
+        "context_notes",
+        "runtime_context",
+        "toolbox_menu",
+        "toolbox_noted",
+        "turn_effort",
+        "effort_update",
+        "sent_rules",
+    };
+    const key_count: usize = switch (schema_version) {
+        1...4 => 3,
+        5 => 4,
+        6...10 => 5,
+        11 => 6,
+        12 => 7,
+        13 => 9,
+        14 => 11,
+        15 => all_keys.len,
         else => return error.InvalidSessionFormat,
     };
-    const tool_steps = try parseToolSteps(
+    const object = try exactObject(value, all_keys[0..key_count]);
+    var mem: session.ExecutionMemory = .{};
+    errdefer session.freeExecutionMemory(alloc, mem);
+    mem.tool_steps = try parseToolSteps(
         alloc,
         object.get("tool_steps") orelse return error.InvalidSessionFormat,
         schema_version,
         sources,
     );
-    errdefer session.freeExecutionMemory(alloc, .{ .tool_steps = tool_steps });
-    const files = try parseFiles(alloc, object.get("files") orelse return error.InvalidSessionFormat);
-    errdefer types.freeFileEvidenceSlice(alloc, files);
-    const steering: []types.PersistedSteering = if (schema_version >= 6)
-        try parsePersistedSteering(
+    mem.files = try parseFiles(alloc, object.get("files") orelse return error.InvalidSessionFormat);
+    if (schema_version >= 6) {
+        mem.steering = try parsePersistedSteering(
             alloc,
             object.get("steering") orelse return error.InvalidSessionFormat,
             schema_version,
-            tool_steps.len,
-        )
-    else
-        &.{};
-    errdefer types.freePersistedSteering(alloc, steering);
-    const context_notes: []types.PersistedContextNote = if (object.get("context_notes")) |notes|
-        try parsePersistedContextNotes(alloc, notes, tool_steps.len)
-    else
-        &.{};
-    errdefer types.freePersistedContextNotes(alloc, context_notes);
-    const runtime_context: ?[][]u8 = if (object.get("runtime_context")) |texts|
-        if (schema_version >= 13 and texts == .null) null else try parseRuntimeContext(alloc, texts)
-    else
-        null;
-    errdefer if (runtime_context) |texts| types.freeRuntimeContext(alloc, texts);
-    const toolbox_menu = if (object.get("toolbox_menu")) |menu| try parseToolboxMenu(alloc, menu) else null;
-    errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
-    const toolbox_noted = if (object.get("toolbox_noted")) |noted| try parseToolboxNoted(noted) else null;
-    const turn_effort: ?types.ReasoningEffort = if (object.get("turn_effort")) |label| try parseOptionalTurnEffort(label) else null;
-    const effort_update: ?types.ReasoningEffort = if (object.get("effort_update")) |label| try parseOptionalTurnEffort(label) else null;
+            mem.tool_steps.len,
+        );
+    }
+    if (object.get("context_notes")) |notes| {
+        mem.context_notes = try parsePersistedContextNotes(alloc, notes, mem.tool_steps.len);
+    }
+    if (object.get("runtime_context")) |texts| {
+        if (schema_version < 13 or texts != .null) {
+            mem.runtime_context = try parseRuntimeContext(alloc, texts);
+        }
+    }
+    if (object.get("toolbox_menu")) |menu| {
+        mem.toolbox_menu = try parseToolboxMenu(alloc, menu);
+    }
+    if (object.get("toolbox_noted")) |noted| {
+        mem.toolbox_noted = try parseToolboxNoted(noted);
+    }
+    if (object.get("turn_effort")) |label| {
+        mem.turn_effort = try parseOptionalTurnEffort(label);
+    }
+    if (object.get("effort_update")) |label| {
+        mem.effort_update = try parseOptionalTurnEffort(label);
+    }
     // Version 14 is written only for a turn that saved an effort.
-    if (schema_version == 14 and turn_effort == null and effort_update == null) return error.InvalidSessionFormat;
+    if (schema_version == 14 and mem.turn_effort == null and mem.effort_update == null) {
+        return error.InvalidSessionFormat;
+    }
     // Version 15 is written only for a turn that saved its rules.
-    const sent_rules: ?types.SavedSentRules = if (object.get("sent_rules")) |saved| try parseSentRules(alloc, saved) else null;
-    errdefer if (sent_rules) |saved| types.freeSavedSentRules(alloc, saved);
-    const turn_summary = if (schema_version >= 5)
-        try parseOptionalTurnSummary(object.get("turn_summary").?)
-    else
-        null;
-    return .{
-        .tool_steps = tool_steps,
-        .files = files,
-        .steering = steering,
-        .context_notes = context_notes,
-        .runtime_context = runtime_context,
-        .toolbox_menu = toolbox_menu,
-        .toolbox_noted = toolbox_noted,
-        .turn_effort = turn_effort,
-        .effort_update = effort_update,
-        .sent_rules = sent_rules,
-        .turn_summary = turn_summary,
-    };
+    if (object.get("sent_rules")) |saved| {
+        mem.sent_rules = try parseSentRules(alloc, saved);
+    }
+    if (schema_version >= 5) {
+        mem.turn_summary = try parseOptionalTurnSummary(object.get("turn_summary").?);
+    }
+    return mem;
 }
 
 /// Caller owns the result; free it with `types.freeSavedSentRules` (D93).
-fn parseSentRules(alloc: Allocator, value: std.json.Value) !types.SavedSentRules {
+noinline fn parseSentRules(alloc: Allocator, value: std.json.Value) !types.SavedSentRules {
     const object = try exactObject(value, &.{ "workspace_root", "instructions", "copies", "compaction_count" });
     const workspace_root = try parseRequiredDurableBytes(alloc, object, "workspace_root");
     errdefer alloc.free(workspace_root);
@@ -3931,7 +3939,7 @@ fn parseToolboxNoted(value: std.json.Value) !?types.ToolboxNoted {
 /// Caller owns the result. Boundaries never decrease and never pass the
 /// turn's steps.
 /// Caller owns the result. A saved runtime context has at least one message.
-fn parseRuntimeContext(alloc: Allocator, value: std.json.Value) ![][]u8 {
+noinline fn parseRuntimeContext(alloc: Allocator, value: std.json.Value) ![][]u8 {
     if (value != .array or value.array.items.len == 0) return error.InvalidSessionFormat;
     for (value.array.items) |item| {
         if (item != .string) return error.InvalidSessionFormat;
@@ -3949,7 +3957,7 @@ fn parseRuntimeContext(alloc: Allocator, value: std.json.Value) ![][]u8 {
     return texts;
 }
 
-fn parsePersistedContextNotes(
+noinline fn parsePersistedContextNotes(
     alloc: Allocator,
     value: std.json.Value,
     tool_step_count: usize,
@@ -3997,7 +4005,7 @@ fn parseNoteSources(alloc: Allocator, value: std.json.Value) ![]types.ContextNot
     return sources;
 }
 
-fn parsePersistedSteering(
+noinline fn parsePersistedSteering(
     alloc: Allocator,
     value: std.json.Value,
     schema_version: u64,
@@ -4051,7 +4059,7 @@ fn parsePersistedSteering(
     return steering;
 }
 
-fn parseOptionalTurnSummary(value: std.json.Value) !?types.TurnSummary {
+noinline fn parseOptionalTurnSummary(value: std.json.Value) !?types.TurnSummary {
     if (value == .null) return null;
     const object = try exactObject(value, &.{
         "started_at_ms",
@@ -4084,7 +4092,7 @@ fn parseOptionalTurnSummary(value: std.json.Value) !?types.TurnSummary {
     return summary;
 }
 
-fn parseToolSteps(
+noinline fn parseToolSteps(
     alloc: Allocator,
     value: std.json.Value,
     schema_version: u64,
@@ -5029,7 +5037,7 @@ fn parseOptionalToolLifecycleId(
     };
 }
 
-fn parseFiles(alloc: Allocator, value: std.json.Value) ![]session.FileEvidence {
+noinline fn parseFiles(alloc: Allocator, value: std.json.Value) ![]session.FileEvidence {
     if (value != .array) return error.InvalidSessionFormat;
     if (value.array.items.len == 0) return &.{};
     const files = try alloc.alloc(session.FileEvidence, value.array.items.len);
