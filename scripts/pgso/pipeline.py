@@ -642,8 +642,25 @@ def merge_similar_cold_argv(
     )
 
 
+IR_SRET_ERROR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_sret_error.py")
 IR_LIFETIME_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_lifetime.py")
 INSERT_LIFETIME_MIN_BYTES = 32
+
+
+def sret_error_tag_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_sret_error", IR_SRET_ERROR_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        str(source),
+        str(output),
+    )
 
 
 def insert_lifetime_argv(
@@ -1404,6 +1421,20 @@ def rewrite_sparse_constants(
         remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = cold_sched
     if paths.selector in ("fx", "unit_tests"):
+        sret_err = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".sret-err"
+        )
+        run_checked(
+            sret_error_tag_argv(toolchain, cleanup_input, sret_err),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "sret-error-tag.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(sret_err, "sret-error-tag bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = sret_err
         lifetime = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".lifetime"
         )

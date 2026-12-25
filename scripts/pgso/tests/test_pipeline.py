@@ -2979,6 +2979,7 @@ if "--output" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
 print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
+        self.patch_sret_error_pass(actions)
         self.patch_insert_lifetime_pass(actions)
         return dataclasses.replace(
             self.toolchain,
@@ -2988,6 +2989,21 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             ir_merge_similar=ir_merge_similar,
             ir_cold_pre_minsize=ir_cold_pre_minsize,
         )
+
+    def patch_sret_error_pass(self, actions: pathlib.Path) -> None:
+        from scripts.pgso import pipeline
+
+        script = self.write_executable(
+            f"fake-ir-sret-error-{actions.stem}",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open('a') as stream:
+    stream.write('sret-error-tag ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdesret')
+print('{{"pass": "sret-error-tag"}}')""",
+        )
+        patcher = mock.patch.object(pipeline, "IR_SRET_ERROR_SCRIPT", script)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def patch_insert_lifetime_pass(self, actions: pathlib.Path) -> None:
         from scripts.pgso import pipeline
@@ -3088,14 +3104,15 @@ print('{{"pass": "insert-lifetime"}}')""",
         self.assertTrue(lines[17].startswith("merge-similar-cold --libllvm "))
         self.assertIn("compress-cold-rodata ", lines[18])
         self.assertIn("overlay-pointer-constants ", lines[19])
-        self.assertTrue(lines[20].startswith("insert-lifetime --libllvm "))
-        self.assertIn("--min-bytes 32", lines[20])
-        self.assertIn("cold-frame-pointer ", lines[21])
-        self.assertIn("--mode non-leaf", lines[21])
-        self.assertIn("-passes=globaldce ", lines[22])
-        self.assertTrue(lines[22].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[23])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".lifetime", ".cold-fp"):
+        self.assertTrue(lines[20].startswith("sret-error-tag --libllvm "))
+        self.assertTrue(lines[21].startswith("insert-lifetime --libllvm "))
+        self.assertIn("--min-bytes 32", lines[21])
+        self.assertIn("cold-frame-pointer ", lines[22])
+        self.assertIn("--mode non-leaf", lines[22])
+        self.assertIn("-passes=globaldce ", lines[23])
+        self.assertTrue(lines[23].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[24])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar", ".cold-rodata", ".ptr-overlaid", ".sret-err", ".lifetime", ".cold-fp"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -3123,18 +3140,20 @@ print('{{"pass": "insert-lifetime"}}')""",
                     lines = actions.read_text().splitlines()
                     compress_idx = next(i for i, line in enumerate(lines) if "compress-cold-rodata " in line)
                     overlay_idx = next(i for i, line in enumerate(lines) if "overlay-pointer-constants " in line)
+                    sret_idx = next(i for i, line in enumerate(lines) if line.startswith("sret-error-tag "))
                     lifetime_idx = next(i for i, line in enumerate(lines) if line.startswith("insert-lifetime "))
                     fp_idx = next(i for i, line in enumerate(lines) if "cold-frame-pointer " in line)
                     verify_idx = next(i for i, line in enumerate(lines) if "-passes=globaldce " in line)
                     self.assertLess(compress_idx, overlay_idx, lines)
-                    self.assertLess(overlay_idx, lifetime_idx, lines)
+                    self.assertLess(overlay_idx, sret_idx, lines)
+                    self.assertLess(sret_idx, lifetime_idx, lines)
                     self.assertLess(lifetime_idx, fp_idx, lines)
                     self.assertLess(fp_idx, verify_idx, lines)
                     if target == "aarch64-linux":
                         sched_idx = next(i for i, line in enumerate(lines) if "cold-arm64-scheduling " in line)
                         self.assertLess(overlay_idx, sched_idx, lines)
-                        self.assertLess(sched_idx, lifetime_idx, lines)
-                    for suffix in (".cold-rodata", ".ptr-overlaid", ".lifetime", ".cold-fp"):
+                        self.assertLess(sched_idx, sret_idx, lines)
+                    for suffix in (".cold-rodata", ".ptr-overlaid", ".sret-err", ".lifetime", ".cold-fp"):
                         self.assertFalse(
                             paths.profile_use_bitcode.with_name(
                                 paths.profile_use_bitcode.name + suffix
@@ -3172,6 +3191,42 @@ print('{{"pass": "insert-lifetime"}}')""",
                                 paths.profile_use_bitcode.name + ".lifetime"
                             ).exists()
                         )
+
+    def test_sret_error_tag_runs_only_for_fx_and_unit_tests_on_all_targets(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        for target, plat in (
+            ("aarch64-linux", linux.ARM64),
+            ("x86_64-linux", linux.X86_64),
+            ("aarch64-macos", macos),
+        ):
+            for selector in ("fx", "unit_tests", "file_index"):
+                with self.subTest(target=target, selector=selector):
+                    actions = self.root / f"sret-actions-{target}-{selector}"
+                    paths = PipelinePaths.create(self.root / f"sret-{target}-{selector}", selector=selector)
+                    paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                    toolchain = dataclasses.replace(
+                        self.profile_use_toolchain(actions),
+                        target=target,
+                        platform=plat,
+                    )
+                    rewrite_sparse_constants(toolchain, paths)
+                    lines = actions.read_text().splitlines()
+                    sret_lines = [line for line in lines if line.startswith("sret-error-tag ")]
+                    if selector in ("fx", "unit_tests"):
+                        self.assertEqual(1, len(sret_lines), lines)
+                        self.assertNotIn("--allow-hot", sret_lines[0])
+                        self.assertNotIn("--min-callers", sret_lines[0])
+                        self.assertNotIn("--min-replaced", sret_lines[0])
+                        self.assertTrue((paths.logs / "sret-error-tag.json").is_file())
+                        self.assertFalse(
+                            paths.profile_use_bitcode.with_name(
+                                paths.profile_use_bitcode.name + ".sret-err"
+                            ).exists()
+                        )
+                    else:
+                        self.assertEqual([], sret_lines, lines)
 
     def test_cold_memops_fixed_helpers_enabled_only_for_linux_x86_64_fx_and_unit_tests(self) -> None:
         from scripts.pgso import linux
@@ -3398,6 +3453,7 @@ if "--output" in sys.argv:
     pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload), encoding="utf-8")
 print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
         )
+        self.patch_sret_error_pass(actions)
         self.patch_insert_lifetime_pass(actions)
         toolchain = self.make_toolchain(
             opt=opt,
